@@ -7,9 +7,10 @@ use futures::StreamExt;
 use futures::executor::block_on;
 
 use loom_core::{
-    Agent, AgentEndReason, AgentEvent, CancellationToken, ErrorKind, LoomError, Message,
-    Middleware, ModelCallNext, ModelEvent, ModelRequest, RetryConfig, RetryMiddleware,
-    RetryOutcome, ScriptedProvider, backoff_delay, parse_http_date, parse_retry_after,
+    Agent, AgentEndReason, AgentEvent, CancellationToken, CompactionOutcome, CompactionTrigger,
+    ErrorKind, LoomError, Message, Middleware, ModelCallNext, ModelEvent, ModelRequest,
+    RetryConfig, RetryMiddleware, RetryOutcome, ScriptedProvider, backoff_delay, parse_http_date,
+    parse_retry_after,
 };
 
 fn request() -> ModelRequest {
@@ -379,4 +380,75 @@ fn backoff_delay_jitter_range_and_retry_after_ignores_jitter() {
     for _ in 0..50 {
         assert!(backoff_delay(&cap, 1, None) <= Duration::from_secs(2));
     }
+}
+
+#[test]
+fn retry_skips_leading_compaction_metadata_before_retrying_error() {
+    let trigger = CompactionTrigger::Manual;
+    let metadata = |outcome: CompactionOutcome| {
+        vec![
+            ModelEvent::CompactionStart {
+                trigger: trigger.clone(),
+            },
+            ModelEvent::CompactionEnd {
+                trigger: trigger.clone(),
+                outcome,
+                error: None,
+            },
+        ]
+    };
+
+    let mut first_attempt = metadata(CompactionOutcome::Skipped);
+    first_attempt.push(ModelEvent::Error(LoomError::new(
+        ErrorKind::RateLimit,
+        "slow down",
+    )));
+    let mut second_attempt = metadata(CompactionOutcome::Skipped);
+    second_attempt.push(ModelEvent::TextDelta {
+        index: 0,
+        delta: "ok".into(),
+    });
+
+    let (next, calls) = make_next(vec![first_attempt, second_attempt]);
+    let middleware = RetryMiddleware::new(fast_config(2));
+    let events = run_middleware(&middleware, request(), next);
+
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, ModelEvent::RetryStart { attempt: 1, .. })),
+        "expected RetryStart, got {events:?}"
+    );
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            ModelEvent::RetryEnd {
+                attempt: 1,
+                outcome: RetryOutcome::Succeeded
+            }
+        )),
+        "expected RetryEnd Succeeded, got {events:?}"
+    );
+    // Only the final attempt's compaction notices survive; the failed
+    // attempt's metadata is discarded instead of being duplicated.
+    let compaction_events = events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event,
+                ModelEvent::CompactionStart { .. } | ModelEvent::CompactionEnd { .. }
+            )
+        })
+        .count();
+    assert_eq!(compaction_events, 2, "got {events:?}");
+    assert!(events.iter().any(|event| matches!(
+        event,
+        ModelEvent::TextDelta { delta, .. } if delta == "ok"
+    )));
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, ModelEvent::Error(_)))
+    );
 }

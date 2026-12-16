@@ -46,6 +46,15 @@ impl RetryConfig {
     }
 }
 
+/// Lifecycle notices that carry no model content. The retry loop looks past
+/// them when deciding whether a call has emitted anything the client has seen.
+fn is_metadata(event: &ModelEvent) -> bool {
+    matches!(
+        event,
+        ModelEvent::CompactionStart { .. } | ModelEvent::CompactionEnd { .. }
+    )
+}
+
 fn now_unix_secs() -> Option<i64> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -237,7 +246,22 @@ impl Middleware for RetryMiddleware {
                 let mut attempt: u32 = 0;
                 loop {
                     let mut stream = next(request.clone()).await;
-                    let Some(first) = stream.next().await else {
+                    // Compaction lifecycle notices can precede the provider's
+                    // first event when CompactionMiddleware runs inside this
+                    // one. They are metadata, not content: buffer them so a
+                    // retryable leading error is still retried, and discard the
+                    // failed attempt's notices instead of replaying them.
+                    let mut leading = Vec::new();
+                    let first = loop {
+                        match stream.next().await {
+                            Some(event) if is_metadata(&event) => leading.push(event),
+                            other => break other,
+                        }
+                    };
+                    let Some(first) = first else {
+                        for event in leading {
+                            yield event;
+                        }
                         if attempt > 0 {
                             yield ModelEvent::RetryEnd {
                                 attempt,
@@ -278,6 +302,9 @@ impl Middleware for RetryMiddleware {
                                     Either::Left(_) => continue,
                                 }
                             }
+                            for event in leading {
+                                yield event;
+                            }
                             if attempt > 0 {
                                 yield ModelEvent::RetryEnd {
                                     attempt,
@@ -288,6 +315,9 @@ impl Middleware for RetryMiddleware {
                             break;
                         }
                         other => {
+                            for event in leading {
+                                yield event;
+                            }
                             if attempt > 0 {
                                 yield ModelEvent::RetryEnd {
                                     attempt,
