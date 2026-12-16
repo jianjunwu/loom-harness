@@ -1,9 +1,18 @@
 use loom_core::{LoomError, Message};
 
 use crate::compaction::Summarizer;
-use crate::entry::{EntryKind, SessionEntry};
+use crate::entry::{EntryId, EntryKind, SessionEntry};
 use crate::session::{Session, project_entry};
 use crate::store::SessionStore;
+
+/// Result of forking a session at an earlier entry.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ForkOutcome {
+    /// The appended branch summary entry, if the abandoned tail had messages.
+    pub summary_entry: Option<SessionEntry>,
+    /// The session's new leaf: the summary entry when appended, else the fork point.
+    pub leaf: EntryId,
+}
 
 /// Append a branch summary entry. When `from_leaf` is provided it must name an
 /// entry that exists in the session.
@@ -106,9 +115,72 @@ pub async fn summarize_branch(
     if messages.is_empty() {
         return Err(LoomError::session("no branch messages to summarize"));
     }
-    let summary = summarizer.summarize(&messages).await?;
+    summarize_non_empty(summarizer, &messages).await
+}
+
+async fn summarize_non_empty(
+    summarizer: &dyn Summarizer,
+    messages: &[Message],
+) -> Result<String, LoomError> {
+    let summary = summarizer.summarize(messages).await?;
     if summary.trim().is_empty() {
         return Err(LoomError::session("summarizer returned an empty summary"));
     }
     Ok(summary)
+}
+
+/// Fork the session at `from_entry_id`, summarizing the abandoned tail first.
+///
+/// Messages strictly after `from_entry_id` on the current path are summarized
+/// before the leaf moves, so an unknown entry or empty summary leaves the
+/// session unchanged. When the fork point is already the leaf or the tail has
+/// no messages, this behaves like a plain `SessionStore::fork` with no summary.
+/// Otherwise the summary is appended at the fork point with `from_leaf` set to
+/// the previous leaf and becomes the new leaf.
+pub async fn fork_with_summary(
+    store: &dyn SessionStore,
+    session_id: &str,
+    from_entry_id: &str,
+    summarizer: &dyn Summarizer,
+) -> Result<ForkOutcome, LoomError> {
+    let session = store.load(session_id)?;
+    let fork_entry_id = from_entry_id.to_string();
+    if session.get(&fork_entry_id).is_none() {
+        return Err(LoomError::session(format!(
+            "unknown fork entry: {from_entry_id}"
+        )));
+    }
+    let old_leaf = session.leaf.clone();
+    if old_leaf.as_deref() == Some(from_entry_id) || old_leaf.is_none() {
+        store.fork(session_id, &fork_entry_id)?;
+        return Ok(ForkOutcome {
+            summary_entry: None,
+            leaf: fork_entry_id,
+        });
+    }
+    let messages = branch_since(&session, from_entry_id)?;
+    let summary = if messages.is_empty() {
+        None
+    } else {
+        Some(summarize_non_empty(summarizer, &messages).await?)
+    };
+
+    store.fork(session_id, &fork_entry_id)?;
+    let Some(summary) = summary else {
+        return Ok(ForkOutcome {
+            summary_entry: None,
+            leaf: fork_entry_id,
+        });
+    };
+    let summary_entry = store.append(
+        session_id,
+        EntryKind::BranchSummary {
+            summary,
+            from_leaf: old_leaf,
+        },
+    )?;
+    Ok(ForkOutcome {
+        leaf: summary_entry.id.clone(),
+        summary_entry: Some(summary_entry),
+    })
 }

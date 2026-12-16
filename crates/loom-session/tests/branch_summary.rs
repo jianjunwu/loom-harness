@@ -7,7 +7,7 @@ use futures::executor::block_on;
 use loom_core::{ErrorKind, LoomError, Message};
 use loom_session::{
     EntryKind, FileSessionStore, Session, SessionEntry, SessionStore, Summarizer,
-    append_branch_summary, branch_since, summarize_branch,
+    append_branch_summary, branch_since, fork_with_summary, summarize_branch,
 };
 
 struct TempDir {
@@ -270,4 +270,181 @@ fn append_branch_summary_verifies_from_leaf_and_appends() {
         other => panic!("expected session error, got {other:?}"),
     }
     assert_eq!(store.load(&id).unwrap().entries.len(), before);
+}
+
+fn append_messages(store: &FileSessionStore, id: &str, messages: &[Message]) -> Vec<SessionEntry> {
+    messages
+        .iter()
+        .map(|message| {
+            store
+                .append(
+                    id,
+                    EntryKind::Message {
+                        message: message.clone(),
+                    },
+                )
+                .unwrap()
+        })
+        .collect()
+}
+
+#[test]
+fn fork_with_summary_attaches_summary_under_fork_point_and_projects_it() {
+    let tmp = TempDir::new();
+    let store = FileSessionStore::new(tmp.path().join("sessions"));
+    let id = store.create().unwrap().id;
+    let entries = append_messages(
+        &store,
+        &id,
+        &[
+            Message::user("q1"),
+            Message::assistant_text("r1"),
+            Message::user("q2"),
+            Message::assistant_text("r2"),
+        ],
+    );
+    let a1 = &entries[1];
+    let a2 = &entries[3];
+
+    let summarizer = MockSummarizer::new("ABANDONED WORK");
+    let outcome = block_on(fork_with_summary(&store, &id, &a1.id, &summarizer)).unwrap();
+    assert_eq!(
+        *summarizer.seen.lock().unwrap(),
+        vec![Message::user("q2"), Message::assistant_text("r2")]
+    );
+    let summary_entry = outcome.summary_entry.clone().expect("summary entry");
+    assert_eq!(summary_entry.parent_id.as_deref(), Some(a1.id.as_str()));
+    assert_eq!(
+        summary_entry.kind,
+        EntryKind::BranchSummary {
+            summary: "ABANDONED WORK".to_string(),
+            from_leaf: Some(a2.id.clone()),
+        }
+    );
+    assert_eq!(outcome.leaf, summary_entry.id);
+
+    let reloaded = store.load(&id).unwrap();
+    assert_eq!(reloaded.leaf.as_deref(), Some(summary_entry.id.as_str()));
+    let fork_children = reloaded.children(Some(&a1.id));
+    assert_eq!(fork_children.len(), 2);
+    assert_eq!(fork_children[1].id, summary_entry.id);
+    assert_eq!(
+        reloaded.project().unwrap(),
+        vec![
+            Message::user("q1"),
+            Message::assistant_text("r1"),
+            Message::user("[branch summary]\nABANDONED WORK"),
+        ]
+    );
+}
+
+#[test]
+fn fork_with_summary_at_current_leaf_skips_summary() {
+    let tmp = TempDir::new();
+    let store = FileSessionStore::new(tmp.path().join("sessions"));
+    let id = store.create().unwrap().id;
+    let entries = append_messages(
+        &store,
+        &id,
+        &[Message::user("q1"), Message::assistant_text("r1")],
+    );
+    let a1 = &entries[1];
+    let before = store.load(&id).unwrap();
+
+    let summarizer = MockSummarizer::new("UNUSED");
+    let outcome = block_on(fork_with_summary(&store, &id, &a1.id, &summarizer)).unwrap();
+    assert!(outcome.summary_entry.is_none());
+    assert_eq!(outcome.leaf, a1.id);
+    assert!(summarizer.seen.lock().unwrap().is_empty());
+    let reloaded = store.load(&id).unwrap();
+    assert_eq!(reloaded.entries, before.entries);
+    assert_eq!(reloaded.leaf.as_deref(), Some(a1.id.as_str()));
+}
+
+#[test]
+fn fork_with_summary_errors_for_unknown_entry() {
+    let tmp = TempDir::new();
+    let store = FileSessionStore::new(tmp.path().join("sessions"));
+    let id = store.create().unwrap().id;
+    append_messages(
+        &store,
+        &id,
+        &[Message::user("q1"), Message::assistant_text("r1")],
+    );
+    let before = store.load(&id).unwrap();
+
+    let summarizer = MockSummarizer::new("UNUSED");
+    match block_on(fork_with_summary(&store, &id, "ghost", &summarizer)) {
+        Err(LoomError {
+            kind: ErrorKind::Session,
+            message: msg,
+            ..
+        }) => assert!(msg.contains("ghost"), "{msg}"),
+        other => panic!("expected session error, got {other:?}"),
+    }
+    assert!(summarizer.seen.lock().unwrap().is_empty());
+    assert_eq!(store.load(&id).unwrap(), before);
+}
+
+#[test]
+fn fork_with_summary_empty_summary_errors_without_moving_leaf() {
+    let tmp = TempDir::new();
+    let store = FileSessionStore::new(tmp.path().join("sessions"));
+    let id = store.create().unwrap().id;
+    let entries = append_messages(
+        &store,
+        &id,
+        &[
+            Message::user("q1"),
+            Message::assistant_text("r1"),
+            Message::user("q2"),
+        ],
+    );
+    let u1 = &entries[0];
+    let before = store.load(&id).unwrap();
+
+    let summarizer = MockSummarizer::new("   ");
+    match block_on(fork_with_summary(&store, &id, &u1.id, &summarizer)) {
+        Err(LoomError {
+            kind: ErrorKind::Session,
+            message: msg,
+            ..
+        }) => assert_eq!(msg, "summarizer returned an empty summary"),
+        other => panic!("expected empty summary error, got {other:?}"),
+    }
+    assert_eq!(
+        *summarizer.seen.lock().unwrap(),
+        vec![Message::assistant_text("r1"), Message::user("q2")]
+    );
+    assert_eq!(store.load(&id).unwrap(), before);
+}
+
+#[test]
+fn fork_with_summary_skips_summary_when_tail_has_no_messages() {
+    let tmp = TempDir::new();
+    let store = FileSessionStore::new(tmp.path().join("sessions"));
+    let id = store.create().unwrap().id;
+    let u1 = append_messages(&store, &id, &[Message::user("q1")])
+        .pop()
+        .unwrap();
+    let leaf_change = store
+        .append(
+            &id,
+            EntryKind::ModelChange {
+                model: "m".to_string(),
+                provider: None,
+            },
+        )
+        .unwrap();
+    let before = store.load(&id).unwrap();
+    assert_eq!(before.leaf.as_deref(), Some(leaf_change.id.as_str()));
+
+    let summarizer = MockSummarizer::new("UNUSED");
+    let outcome = block_on(fork_with_summary(&store, &id, &u1.id, &summarizer)).unwrap();
+    assert!(outcome.summary_entry.is_none());
+    assert_eq!(outcome.leaf, u1.id);
+    assert!(summarizer.seen.lock().unwrap().is_empty());
+    let after = store.load(&id).unwrap();
+    assert_eq!(after.entries, before.entries);
+    assert_eq!(after.leaf.as_deref(), Some(u1.id.as_str()));
 }
