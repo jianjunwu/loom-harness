@@ -233,15 +233,44 @@ pub fn parse_response(expected_id: u64, value: Value) -> Result<Value, LoomError
         .with_phase(ErrorPhase::Protocol));
     };
 
-    if let Some(response_id) = obj.get("id")
-        && !response_id.is_null()
-        && normalize_rpc_id(response_id) != Some(expected_id)
-    {
+    // A JSON-RPC response must not carry a server request's `method` field,
+    // must declare `jsonrpc: "2.0"`, and must echo the request id. The only
+    // ambiguous id JSON-RPC allows is a null id on an error response.
+    if obj.contains_key("method") {
         return Err(LoomError::new(
             ErrorKind::Internal,
-            format!("mcp response id mismatch: expected {expected_id}, got {response_id}"),
+            format!(
+                "invalid JSON-RPC response: message carries a method ({})",
+                truncate(&value.to_string(), 200)
+            ),
         )
         .with_phase(ErrorPhase::Protocol));
+    }
+    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return Err(LoomError::new(
+            ErrorKind::Internal,
+            format!(
+                "invalid JSON-RPC response: expected jsonrpc version 2.0 ({})",
+                truncate(&value.to_string(), 200)
+            ),
+        )
+        .with_phase(ErrorPhase::Protocol));
+    }
+    let response_id = obj.get("id");
+    if let Some(response_id) = response_id
+        && response_id.is_null()
+        && obj.get("error").is_some_and(|error| !error.is_null())
+    {
+        // Null-id error responses are valid JSON-RPC parse-error replies.
+    } else if response_id.and_then(normalize_rpc_id) != Some(expected_id) {
+        let detail = match response_id {
+            Some(response_id) => format!("id mismatch: expected {expected_id}, got {response_id}"),
+            None => format!("missing id (expected {expected_id})"),
+        };
+        return Err(
+            LoomError::new(ErrorKind::Internal, format!("mcp response {detail}"))
+                .with_phase(ErrorPhase::Protocol),
+        );
     }
 
     if let Some(error) = obj.get("error").filter(|err| !err.is_null()) {

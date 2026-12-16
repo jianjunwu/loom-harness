@@ -182,13 +182,11 @@ fn map_embedded_resource(item: &Value) -> Result<ContentBlock, LoomError> {
     }
     let uri = resource.get("uri").and_then(Value::as_str).unwrap_or("");
     let mime_type = resource.get("mimeType").and_then(Value::as_str);
-    if let Some(mime_type) = mime_type
-        && mime_kind(mime_type) == MediaKind::Image
-        && let Some(data) = resource.get("blob").and_then(Value::as_str)
-    {
+    if let Some(data) = resource.get("blob").and_then(Value::as_str) {
+        let media_type = mime_type.unwrap_or("application/octet-stream");
         return Ok(ContentBlock::media(
-            MediaKind::Image,
-            mime_type,
+            mime_kind(media_type),
+            media_type,
             MediaSource::Base64 {
                 data: data.to_string(),
             },

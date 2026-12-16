@@ -297,6 +297,10 @@ async fn call_tool_maps_embedded_resources_and_resource_links() {
                     "type": "resource",
                     "resource": {"uri": "file:///doc.pdf", "mimeType": "application/pdf", "blob": "JVBERi0="}
                 },
+                {
+                    "type": "resource",
+                    "resource": {"uri": "file:///a.wav", "mimeType": "audio/wav", "blob": "aGk="}
+                },
                 {"type": "resource", "resource": {"uri": "file:///bin", "blob": "Yg=="}}
             ]
         }))
@@ -309,10 +313,39 @@ async fn call_tool_maps_embedded_resources_and_resource_links() {
             ContentBlock::text("a.txt: file:///a.txt"),
             ContentBlock::text("embedded"),
             media(MediaKind::Image, "image/png", "aGk="),
-            ContentBlock::text("[binary resource file:///doc.pdf (application/pdf) omitted]"),
-            ContentBlock::text("[binary resource file:///bin (unknown type) omitted]"),
+            media(MediaKind::File, "application/pdf", "JVBERi0="),
+            media(MediaKind::Audio, "audio/wav", "aGk="),
+            media(MediaKind::File, "application/octet-stream", "Yg=="),
         ]
     );
+}
+
+#[test]
+fn parse_response_rejects_requests_and_ambiguous_ids() {
+    let err = parse_response(
+        7,
+        json!({"jsonrpc": "2.0", "id": 7, "method": "tools/list", "result": {}}),
+    )
+    .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Internal);
+    assert_eq!(err.phase, Some(ErrorPhase::Protocol));
+
+    let err = parse_response(7, json!({"jsonrpc": "2.0", "result": {}})).unwrap_err();
+    assert!(err.message.contains("id"), "{err:?}");
+    let err = parse_response(7, json!({"jsonrpc": "2.0", "id": null, "result": {}})).unwrap_err();
+    assert!(err.message.contains("id"), "{err:?}");
+    let err = parse_response(7, json!({"id": 7, "result": {}})).unwrap_err();
+    assert!(err.message.contains("jsonrpc"), "{err:?}");
+    let err = parse_response(7, json!({"jsonrpc": "1.0", "id": 7, "result": {}})).unwrap_err();
+    assert!(err.message.contains("jsonrpc"), "{err:?}");
+
+    // Null id remains valid for a JSON-RPC error response.
+    let err = parse_response(
+        7,
+        json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": "parse error"}}),
+    )
+    .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::ToolError);
 }
 
 #[test]

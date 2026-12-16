@@ -310,13 +310,21 @@ async fn http_sse_stream_without_matching_response_errors() {
 #[tokio::test]
 async fn http_oauth_bearer_header_from_token_store() {
     let server = MockServer::start().await;
+    struct EchoIdHandler;
+    impl Respond for EchoIdHandler {
+        fn respond(&self, request: &Request) -> ResponseTemplate {
+            let body = body_json(request);
+            ResponseTemplate::new(200).set_body_json(json!({
+                "jsonrpc": "2.0",
+                "id": body["id"],
+                "result": {"tools": []},
+            }))
+        }
+    }
     Mock::given(method("POST"))
         .and(path("/mcp"))
         .and(header("authorization", "Bearer tok-abc"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_json(json!({"jsonrpc": "2.0", "result": {"tools": []}})),
-        )
+        .respond_with(EchoIdHandler)
         .mount(&server)
         .await;
 
