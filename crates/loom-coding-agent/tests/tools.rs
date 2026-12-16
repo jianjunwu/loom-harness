@@ -14,6 +14,7 @@ fn ctx(name: &str) -> ToolContext {
         call_id: "1".into(),
         tool_name: name.into(),
         cancel: CancellationToken::new(),
+        updates: None,
     }
 }
 

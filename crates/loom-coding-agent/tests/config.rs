@@ -5,7 +5,7 @@ use loom_coding_agent::config::{
     build_catalog, build_provider, compaction_config, infer_provider_from_id,
     resolve_model_with_env, resolved_permission_mode,
 };
-use loom_core::{LoomError, ModelParams, PermissionMode, ThinkingConfig};
+use loom_core::{ModelParams, PermissionMode, ThinkingConfig};
 use loom_providers::{Modality, ModelCapabilities, ModelCatalog, ModelInfo};
 
 const FULL_TOML: &str = r#"
@@ -181,7 +181,7 @@ fn missing_files_default_and_invalid_toml_errors_with_path() {
     let bad_path = dir.path().join("bad.toml");
     std::fs::write(&bad_path, "this is not valid toml = = =").unwrap();
     let error = Config::load_file(&bad_path).unwrap_err();
-    assert!(matches!(error, LoomError::Config(_)));
+    assert!(error.kind == loom_core::ErrorKind::Config);
     let rendered = error.to_string();
     assert!(
         rendered.contains(&bad_path.display().to_string()),
@@ -411,7 +411,7 @@ fn resolve_provider_prefix_and_unknown_errors() {
         ..Config::default()
     };
     let error = resolve_model_with_env(&unknown, &catalog, &no_env).unwrap_err();
-    assert!(matches!(error, LoomError::Config(_)));
+    assert!(error.kind == loom_core::ErrorKind::Config);
     assert!(error.to_string().contains("mystery"));
 
     // Unknown model with override provider in config.models.
@@ -473,7 +473,7 @@ fn build_provider_unknown_provider_errors() {
         Ok(_) => panic!("expected error for unknown provider"),
         Err(error) => error,
     };
-    assert!(matches!(error, LoomError::Config(_)));
+    assert!(error.kind == loom_core::ErrorKind::Config);
     assert!(
         error.to_string().contains("unknown provider"),
         "unexpected error: {error}"
@@ -640,6 +640,6 @@ fn permission_mode_parse_merge_default_and_invalid() {
         ..Config::default()
     };
     let error = resolved_permission_mode(&invalid).unwrap_err();
-    assert!(matches!(error, LoomError::Config(_)), "{error:?}");
+    assert!(error.kind == loom_core::ErrorKind::Config, "{error:?}");
     assert!(error.to_string().contains("unknown permission mode: yolo"));
 }

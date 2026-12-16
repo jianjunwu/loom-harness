@@ -28,6 +28,7 @@ fn test_config() -> Config {
 fn text_response(text: &str) -> Vec<ModelEvent> {
     vec![
         ModelEvent::TextDelta {
+            index: 0,
             delta: text.to_string(),
         },
         ModelEvent::Message(Message::assistant_text(text)),
@@ -154,6 +155,7 @@ fn is_command_checks_trimmed_prefix() {
 fn text_delta(delta: &str) -> AgentEvent {
     AgentEvent::MessageUpdate {
         delta: MessageDelta::TextDelta {
+            index: 0,
             delta: delta.to_string(),
         },
     }
@@ -162,6 +164,7 @@ fn text_delta(delta: &str) -> AgentEvent {
 fn thinking_delta(delta: &str) -> AgentEvent {
     AgentEvent::MessageUpdate {
         delta: MessageDelta::ThinkingDelta {
+            index: 0,
             delta: delta.to_string(),
         },
     }
@@ -344,6 +347,7 @@ fn renderer_tool_end_error_and_empty_output() {
         result: ToolResult {
             content: vec![],
             is_error: false,
+            error: None,
         },
         is_error: false,
     }]);
@@ -355,7 +359,7 @@ fn renderer_error_and_agent_end_reasons() {
     let err = render_events(&[AgentEvent::Error {
         error: LoomError::provider("boom"),
     }]);
-    assert_eq!(err, "error: provider error: boom\n");
+    assert_eq!(err, "error: boom\n");
 
     let cancelled = render_events(&[AgentEvent::AgentEnd {
         reason: AgentEndReason::Cancelled,
@@ -384,7 +388,7 @@ fn renderer_error_and_agent_end_reasons() {
             error: LoomError::provider("boom"),
         },
     ]);
-    assert_eq!(partial, "partial\nerror: provider error: boom\n");
+    assert_eq!(partial, "partial\nerror: boom\n");
 }
 
 #[test]
@@ -516,7 +520,7 @@ async fn command_fork_and_errors() {
     let error = handle_command(&mut session, "/fork no-such-entry")
         .await
         .unwrap_err();
-    assert!(matches!(error, LoomError::Session(_)), "{error:?}");
+    assert!(error.kind == loom_core::ErrorKind::Session, "{error:?}");
 }
 
 #[tokio::test]

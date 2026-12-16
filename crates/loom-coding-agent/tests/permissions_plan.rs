@@ -11,7 +11,7 @@ use loom_coding_agent::repl::{CommandAction, handle_command, run_repl_with_lines
 use loom_coding_agent::session::{CodingSession, sessions_dir};
 use loom_core::{
     AgentEndReason, AgentEvent, CancellationToken, ContentBlock, InteractionKind,
-    InteractionResolution, LoomError, Message, ModelEvent, ModelProvider, PermissionBroker,
+    InteractionResolution, Message, ModelEvent, ModelProvider, PermissionBroker,
     PermissionDecision, PermissionMode, PermissionRequest, Role, ScriptedProvider, StopReason,
 };
 use loom_session::{
@@ -299,7 +299,7 @@ fn config_permission_mode_parse_merge_default_and_invalid() {
         ..Config::default()
     };
     let error = resolved_permission_mode(&invalid).unwrap_err();
-    assert!(matches!(error, LoomError::Config(_)), "{error:?}");
+    assert!(error.kind == loom_core::ErrorKind::Config, "{error:?}");
     assert!(error.to_string().contains("unknown permission mode: bogus"));
 }
 
@@ -312,7 +312,7 @@ async fn session_rejects_invalid_permission_mode() {
             Ok(_) => panic!("invalid permission mode must be rejected"),
             Err(error) => error,
         };
-    assert!(matches!(error, LoomError::Config(_)), "{error:?}");
+    assert!(error.kind == loom_core::ErrorKind::Config, "{error:?}");
     assert!(error.to_string().contains("unknown permission mode: bogus"));
 }
 

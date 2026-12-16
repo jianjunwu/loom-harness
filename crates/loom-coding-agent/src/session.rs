@@ -3,26 +3,28 @@ use std::sync::{Arc, Mutex};
 
 use futures::StreamExt;
 use loom_core::{
-    Agent, AgentEndReason, AgentEvent, CancellationToken, CompactionHandler, CompactionMiddleware,
-    ContentBlock, HookRegistry, LoomError, Message, ModelProvider, OutputBudgetConfig,
-    PermissionBroker, PermissionMode, SystemPrompt, Tool, ToolDefinition, ToolGroup, Toolkit,
+    Agent, AgentEndReason, AgentEvent, AgentInput, BlobStore, CancellationToken, CompactionHandler,
+    CompactionMiddleware, ContentBlock, HookRegistry, LoomError, Message, ModelProvider,
+    OutputBudgetConfig, PermissionBroker, PermissionMode, RetryMiddleware, SystemPrompt, Tool,
+    ToolDefinition, ToolGroup, Toolkit,
 };
 use loom_policy::PolicyEngine;
 use loom_providers::ModelCatalog;
 use loom_resources::{ResourceSet, SkillTool, load_resources};
 use loom_session::{
     EntryKind, FileSessionStore, Session, SessionEntry, SessionStore, SessionSummary, Summarizer,
-    compact_session, compact_session_forced, needs_compaction_with_usage, record_prompt_snapshot,
-    record_usage,
+    compact_session, compact_session_forced, limit_context_media, needs_compaction_with_usage,
+    record_prompt_snapshot, record_usage,
 };
 
 use crate::approval::{ApprovalRequest, ChannelPermissionBroker};
-use crate::artifacts::FileArtifactStore;
+use crate::artifacts::FileBlobStore;
 use crate::compaction::{CodingCompactionHandler, latest_relevant_usage};
 use crate::config::{self, Config, ResolvedModel};
 use crate::extensions::{
     Extensions, extension_hooks, extension_tools, load_extensions, select_provider,
 };
+use crate::media::MediaMiddleware;
 use crate::permission::{CodingPermissionPolicy, PlanModeState};
 use crate::prompt::system_prompt_for;
 use crate::tools;
@@ -88,11 +90,25 @@ fn assemble_tools(
     resources: &Arc<ResourceSet>,
     mut extension_tools: Vec<Arc<dyn Tool>>,
     plan: PlanModeState,
+    config: &Config,
 ) -> Vec<Arc<dyn Tool>> {
-    let mut tools = tools::builtin_tools(workspace.to_path_buf(), plan);
+    let mut tools = tools::builtin_tools_with_image_limit(
+        workspace.to_path_buf(),
+        plan,
+        config.media.resolved_read_max_image_bytes(),
+    );
     tools.append(&mut extension_tools);
     if !resources.skills.is_empty() {
         tools.push(Arc::new(SkillTool::new(resources.clone())));
+    }
+    if config.tools.default_timeout_ms.is_some() || !config.tools.timeouts.is_empty() {
+        tools = tools
+            .into_iter()
+            .map(|tool| {
+                let timeout = config.tools.resolve_timeout(tool.name());
+                Arc::new(tools::TimeoutTool::new(tool, timeout)) as Arc<dyn Tool>
+            })
+            .collect();
     }
     tools
 }
@@ -107,12 +123,12 @@ fn tool_names_from_definitions(definitions: &[ToolDefinition]) -> Vec<String> {
 #[derive(Clone)]
 pub struct SteerHandle {
     agent: Agent,
-    pending: Arc<Mutex<Vec<String>>>,
+    pending: Arc<Mutex<Vec<AgentInput>>>,
 }
 
 impl SteerHandle {
     /// Queue steering input for the running turn.
-    pub fn steer(&self, input: impl Into<String>) {
+    pub fn steer(&self, input: impl Into<AgentInput>) {
         let input = input.into();
         self.agent.steer(input.clone());
         self.pending
@@ -136,7 +152,7 @@ pub struct CodingSession {
     resources: Arc<ResourceSet>,
     toolkit: Toolkit,
     agent: Agent,
-    pending_steering: Arc<Mutex<Vec<String>>>,
+    pending_steering: Arc<Mutex<Vec<AgentInput>>>,
     permission_mode: PermissionMode,
     permission_broker: Option<Arc<dyn PermissionBroker>>,
     plan: PlanModeState,
@@ -209,6 +225,7 @@ impl CodingSession {
             &resources,
             extension_tools(&extensions),
             plan.clone(),
+            &config,
         );
         let hooks = extension_hooks(&extensions, &plan);
         let (agent, toolkit, system_prompt) = rebuild_agent(AgentBuild {
@@ -321,6 +338,7 @@ impl CodingSession {
             &resources,
             extension_tools(&extensions),
             plan.clone(),
+            &config,
         );
         let hooks = extension_hooks(&extensions, &plan);
         let (agent, toolkit, _system_prompt) = rebuild_agent(AgentBuild {
@@ -366,6 +384,17 @@ impl CodingSession {
 
     pub fn session_id(&self) -> &str {
         &self.session_id
+    }
+
+    /// Shared session store backing this session (used by hosts such as the
+    /// app-server to persist interactions and read transcripts).
+    pub fn store(&self) -> Arc<dyn SessionStore> {
+        self.store.clone()
+    }
+
+    /// Content-addressed blob store rooted at the workspace `.loom/blobs`.
+    pub fn blob_store(&self) -> Arc<dyn BlobStore> {
+        Arc::new(FileBlobStore::for_workspace(&self.workspace))
     }
 
     pub fn model(&self) -> &str {
@@ -498,6 +527,7 @@ impl CodingSession {
                 &self.resources,
                 set.tools(),
                 self.plan.clone(),
+                &self.config,
             );
             let hooks = extension_hooks(&self.extensions, &self.plan);
             let (agent, toolkit, _system_prompt) = rebuild_agent(AgentBuild {
@@ -589,11 +619,11 @@ impl CodingSession {
     /// Drive one user turn.
     pub async fn run_turn(
         &mut self,
-        input: impl Into<String>,
+        input: impl Into<AgentInput>,
         cancel: CancellationToken,
         on_event: &mut dyn FnMut(&AgentEvent),
     ) -> Result<AgentEndReason, LoomError> {
-        let input = input.into();
+        let input: AgentInput = input.into();
 
         let compaction_config = config::compaction_config(&self.resolved, &self.config);
         let session = self.load_session()?;
@@ -608,7 +638,13 @@ impl CodingSession {
             // is still under threshold, so compact forcefully once triggered.
             self.compact(true).await?;
         }
-        let context = self.project()?;
+        let mut context = self.project()?;
+        // Cap older images in the model-visible request only; the session log
+        // keeps every original media block.
+        limit_context_media(
+            &mut context,
+            self.config.media.resolved_max_context_images(),
+        );
 
         let definitions = self.toolkit.active_definitions();
         let sections =
@@ -626,7 +662,7 @@ impl CodingSession {
         store.append(
             &session_id,
             EntryKind::Message {
-                message: Message::user(input.clone()),
+                message: input.to_user_message(),
             },
         )?;
 
@@ -677,7 +713,7 @@ impl CodingSession {
                             },
                         )?;
                     }
-                    let steered: Vec<String> = {
+                    let steered: Vec<AgentInput> = {
                         let mut queue = pending.lock().unwrap_or_else(|e| e.into_inner());
                         queue.drain(..).collect()
                     };
@@ -685,7 +721,7 @@ impl CodingSession {
                         store.append(
                             &session_id,
                             EntryKind::Message {
-                                message: Message::user(s),
+                                message: s.to_user_message(),
                             },
                         )?;
                     }
@@ -779,6 +815,7 @@ impl CodingSession {
             &self.resources,
             extension_tools(&self.extensions),
             plan.clone(),
+            &self.config,
         );
         let hooks = extension_hooks(&self.extensions, &self.plan);
         let (agent, toolkit, system_prompt) = rebuild_agent(AgentBuild {
@@ -849,16 +886,28 @@ fn build_agent(build: &AgentBuild<'_>, toolkit: Toolkit, system_prompt: SystemPr
         build.resolved.model.clone(),
         build.resolved.params.clone(),
     ));
+    let blob_store: Arc<dyn BlobStore> = Arc::new(FileBlobStore::for_workspace(build.workspace));
     let handler: Arc<dyn CompactionHandler> = Arc::new(CodingCompactionHandler::new(
         build.store.clone(),
         build.session_id.to_string(),
         compaction_config,
         summarizer,
+        blob_store.clone(),
     ));
     let policy = Arc::new(CodingPermissionPolicy::new(
         PolicyEngine::new(build.permission_mode.clone()),
         build.plan.clone(),
     ));
+    // Middleware order is outermost-first: media resolution/capability gating
+    // runs before retry so those errors are never retried, retry wraps
+    // compaction so a compacted-and-retried call stays inside the retry budget,
+    // and compaction sits closest to the provider.
+    let media = MediaMiddleware::new(
+        blob_store.clone(),
+        build.resolved.info.effective_capabilities().clone(),
+    );
+    let retry = RetryMiddleware::new(build.config.retry.resolved());
+    let compaction = CompactionMiddleware::new(handler);
     let mut builder = Agent::builder(build.provider.clone(), build.resolved.model.clone())
         .toolkit(toolkit)
         .hooks(build.hooks.clone())
@@ -866,18 +915,17 @@ fn build_agent(build: &AgentBuild<'_>, toolkit: Toolkit, system_prompt: SystemPr
         .system_prompt(system_prompt)
         .permission_mode(build.permission_mode.clone())
         .permission_policy(policy)
-        .middleware(Arc::new(CompactionMiddleware::new(handler)));
+        .blob_store(blob_store)
+        .middleware(Arc::new(media))
+        .middleware(Arc::new(retry))
+        .middleware(Arc::new(compaction));
     if let Some(broker) = build.permission_broker {
         builder = builder.permission_broker(Arc::clone(broker));
     }
     if let Some(max_output_chars) = build.config.output_budget_chars
         && max_output_chars > 0
     {
-        builder = builder
-            .artifact_store(Arc::new(FileArtifactStore::new(
-                build.workspace.join(".loom").join("artifacts"),
-            )))
-            .output_budget(OutputBudgetConfig::new(max_output_chars));
+        builder = builder.output_budget(OutputBudgetConfig::new(max_output_chars));
     }
     builder.build()
 }

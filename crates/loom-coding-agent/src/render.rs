@@ -29,8 +29,8 @@ impl<W: std::io::Write> Renderer<W> {
     pub fn render(&mut self, event: &AgentEvent) {
         match event {
             AgentEvent::MessageUpdate { delta } => match delta {
-                MessageDelta::TextDelta { delta } => self.render_text_delta(delta),
-                MessageDelta::ThinkingDelta { delta } => self.render_thinking_delta(delta),
+                MessageDelta::TextDelta { delta, .. } => self.render_text_delta(delta),
+                MessageDelta::ThinkingDelta { delta, .. } => self.render_thinking_delta(delta),
                 MessageDelta::BlockEnd { .. } => {
                     if self.thinking_open {
                         self.write_str("\n");
@@ -38,7 +38,9 @@ impl<W: std::io::Write> Renderer<W> {
                         self.mid_line = false;
                     }
                 }
-                MessageDelta::ToolCallStart { .. } | MessageDelta::ToolCallArgsDelta { .. } => {}
+                MessageDelta::SignatureDelta { .. }
+                | MessageDelta::ToolCallStart { .. }
+                | MessageDelta::ToolCallArgsDelta { .. } => {}
             },
             AgentEvent::MessageEnd { .. } => {
                 self.ensure_line_start();
@@ -56,15 +58,7 @@ impl<W: std::io::Write> Renderer<W> {
                 result, is_error, ..
             } => {
                 self.ensure_line_start();
-                let raw_text = result
-                    .content
-                    .iter()
-                    .filter_map(|block| match block {
-                        ContentBlock::Text { text } => Some(text.as_str()),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
+                let raw_text = tool_result_text(&result.content);
                 let text = if raw_text.is_empty() {
                     "(no output)".to_string()
                 } else {
@@ -89,6 +83,10 @@ impl<W: std::io::Write> Renderer<W> {
             | AgentEvent::TurnStart { .. }
             | AgentEvent::MessageStart { .. }
             | AgentEvent::ToolExecutionUpdate { .. }
+            | AgentEvent::RetryStart { .. }
+            | AgentEvent::RetryEnd { .. }
+            | AgentEvent::CompactionStart { .. }
+            | AgentEvent::CompactionEnd { .. }
             | AgentEvent::TurnEnd { .. }
             | AgentEvent::Custom(_) => {}
         }
@@ -148,6 +146,22 @@ impl<W: std::io::Write> Renderer<W> {
 
 fn compact_json(value: &serde_json::Value) -> String {
     serde_json::to_string(value).unwrap_or_default()
+}
+
+/// Plain-text projection of tool result content for terminal output: text
+/// blocks verbatim, media blocks as `[image]` placeholders, nested tool
+/// results flattened.
+fn tool_result_text(blocks: &[ContentBlock]) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for block in blocks {
+        match block {
+            ContentBlock::Text { text } => parts.push(text.clone()),
+            ContentBlock::Media { .. } => parts.push("[image]".to_string()),
+            ContentBlock::ToolResult { content, .. } => parts.push(tool_result_text(content)),
+            _ => {}
+        }
+    }
+    parts.join("\n")
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {

@@ -1,11 +1,19 @@
-use std::path::PathBuf;
+use std::fs::File;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
-use loom_core::{ExecutionMode, Tool, ToolContext, ToolResult, parse_tool_args, schema_for};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use loom_core::{
+    ContentBlock, ErrorKind, ExecutionMode, MediaKind, MediaSource, Tool, ToolContext, ToolResult,
+    parse_tool_args, schema_for,
+};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
 use super::resolve_path;
+use crate::config::DEFAULT_READ_MAX_IMAGE_BYTES;
 
 const DEFAULT_LIMIT: u64 = 2000;
 
@@ -23,12 +31,102 @@ struct ReadArgs {
 
 pub struct ReadTool {
     root: PathBuf,
+    max_image_bytes: usize,
 }
 
 impl ReadTool {
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self::with_max_image_bytes(root, DEFAULT_READ_MAX_IMAGE_BYTES)
     }
+
+    pub fn with_max_image_bytes(root: impl Into<PathBuf>, max_image_bytes: usize) -> Self {
+        Self {
+            root: root.into(),
+            max_image_bytes,
+        }
+    }
+}
+
+fn extension_media_type(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        _ => None,
+    }
+}
+
+fn magic_media_type(path: &Path) -> Option<&'static str> {
+    let mut file = File::open(path).ok()?;
+    let mut header = [0u8; 12];
+    let read = file.read(&mut header).ok()?;
+    let header = &header[..read];
+    if header.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]) {
+        return Some("image/png");
+    }
+    if header.starts_with(&[0xff, 0xd8, 0xff]) {
+        return Some("image/jpeg");
+    }
+    if header.starts_with(b"GIF87a") || header.starts_with(b"GIF89a") {
+        return Some("image/gif");
+    }
+    if header.len() >= 12 && &header[0..4] == b"RIFF" && &header[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    None
+}
+
+/// Image media type for a path: content magic wins so mislabelled extensions
+/// still route to the right MIME type; the extension is the fallback for empty
+/// or truncated files.
+fn detect_image_media_type(path: &Path) -> Option<&'static str> {
+    magic_media_type(path).or_else(|| extension_media_type(path))
+}
+
+fn read_image(full_path: &Path, args_path: &str, max_image_bytes: usize) -> Option<ToolResult> {
+    let media_type = detect_image_media_type(full_path)?;
+    let metadata = match std::fs::metadata(full_path) {
+        Ok(metadata) => metadata,
+        Err(err) => {
+            return Some(ToolResult::error(format!(
+                "failed to read {args_path}: {err}"
+            )));
+        }
+    };
+    if metadata.len() > max_image_bytes as u64 {
+        return Some(ToolResult::error_kind(
+            ErrorKind::ToolError,
+            format!(
+                "image {args_path} exceeds maximum size of {max_image_bytes} bytes ({} bytes)",
+                metadata.len()
+            ),
+        ));
+    }
+    let bytes = match std::fs::read(full_path) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            return Some(ToolResult::error(format!(
+                "failed to read {args_path}: {err}"
+            )));
+        }
+    };
+    let name = full_path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned());
+    Some(ToolResult {
+        content: vec![ContentBlock::Media {
+            kind: MediaKind::Image,
+            media_type: media_type.to_string(),
+            source: MediaSource::Base64 {
+                data: STANDARD.encode(&bytes),
+            },
+            name,
+        }],
+        is_error: false,
+        error: None,
+    })
 }
 
 #[async_trait]
@@ -38,7 +136,7 @@ impl Tool for ReadTool {
     }
 
     fn description(&self) -> &str {
-        "Read a file and return its contents with 1-based line numbers. Supports offset and limit for pagination."
+        "Read a file and return its contents with 1-based line numbers. Supports offset and limit for pagination. Image files are returned as image attachments."
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -63,6 +161,9 @@ impl Tool for ReadTool {
             Err(err) => return err,
         };
         let full_path = resolve_path(&self.root, &args.path);
+        if let Some(result) = read_image(&full_path, &args.path, self.max_image_bytes) {
+            return result;
+        }
         let content = match std::fs::read_to_string(&full_path) {
             Ok(content) => content,
             Err(err) => {

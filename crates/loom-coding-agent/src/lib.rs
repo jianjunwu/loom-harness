@@ -1,8 +1,10 @@
 pub mod approval;
 pub mod artifacts;
+pub mod attachments;
 pub mod compaction;
 pub mod config;
 pub mod extensions;
+pub mod media;
 pub mod permission;
 pub mod prompt;
 pub mod render;

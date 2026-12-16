@@ -1,15 +1,14 @@
 use std::sync::Arc;
 
-use loom_coding_agent::artifacts::FileArtifactStore;
+use loom_coding_agent::artifacts::{FileBlobStore, sha256_hex};
 use loom_coding_agent::compaction::{CodingCompactionHandler, latest_relevant_usage};
 use loom_coding_agent::config::{CompactionSettings, Config, ModelOverride};
 use loom_coding_agent::session::{
     CodingSession, ProviderSummarizer, SESSIONS_SUBDIR, sessions_dir,
 };
 use loom_core::{
-    AgentEndReason, AgentEvent, Artifact, ArtifactStore, CancellationToken, CompactionHandler,
-    CompactionTrigger, ContentBlock, LoomError, Message, ModelEvent, ModelParams, Role,
-    ScriptedProvider, Usage,
+    AgentEndReason, AgentEvent, BlobStore, CancellationToken, CompactionHandler, CompactionTrigger,
+    ContentBlock, LoomError, Message, ModelEvent, ModelParams, Role, ScriptedProvider, Usage,
 };
 use loom_session::{CompactionConfig, EntryKind, FileSessionStore, SessionStore, latest_usage};
 use serde_json::{Value, json};
@@ -365,44 +364,49 @@ async fn toolkit_exposes_builtin_groups_and_tool_search() {
 }
 
 #[tokio::test]
-async fn file_artifact_store_writes_json_and_maps_errors() {
+async fn file_blob_store_is_content_addressed_and_roundtrips() {
     let dir = tempdir().unwrap();
-    let root = dir.path().join("nested/.loom/artifacts");
-    let store = FileArtifactStore::new(&root);
+    let root = dir.path().join("nested/.loom/blobs");
+    let store = FileBlobStore::new(&root);
     assert_eq!(store.root(), root.as_path());
 
-    let content = vec![ContentBlock::text("artifact payload")];
-    let artifact = Artifact {
-        tool_call_id: "call_1".to_string(),
-        tool_name: "bash".to_string(),
-        content: content.clone(),
-    };
-    let stored = store.store(artifact.clone()).await.unwrap();
+    let payload = b"artifact payload".to_vec();
+    let stored = store.put(payload.clone()).await.unwrap();
     assert!(root.is_dir(), "store must lazily create its root");
-    assert_eq!(stored.id.len(), 32);
+    assert_eq!(stored.id, sha256_hex(&payload));
+    assert_eq!(stored.id.len(), 64);
     assert!(stored.id.chars().all(|c| c.is_ascii_hexdigit()));
-    let expected_path = root.join(format!("{}.json", stored.id));
+    assert_eq!(stored.bytes, payload.len());
+    assert_eq!(stored.sha256.as_deref(), Some(stored.id.as_str()));
+    let expected_path = root.join(&stored.id);
     assert_eq!(stored.location, expected_path.display().to_string());
-    let bytes = std::fs::read(&expected_path).unwrap();
-    assert_eq!(stored.bytes, bytes.len());
-    let parsed: Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(parsed, serde_json::to_value(&content).unwrap());
+    assert_eq!(std::fs::read(&expected_path).unwrap(), payload);
 
-    let second = store.store(artifact).await.unwrap();
-    assert_ne!(second.id, stored.id);
+    let second = store.put(payload.clone()).await.unwrap();
+    assert_eq!(second.id, stored.id, "identical content deduplicates");
+    let files: Vec<_> = std::fs::read_dir(&root)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(files.len(), 1, "{files:?}");
+
+    assert_eq!(store.read(&stored, 0, 4).await.unwrap(), b"arti");
+    assert_eq!(
+        store.read(&stored, 9, usize::MAX).await.unwrap(),
+        b"payload"
+    );
+    assert!(store.read(&stored, 100, 4).await.unwrap().is_empty());
+
+    let mut invalid = stored.clone();
+    invalid.id = "not-a-digest".to_string();
+    let error = store.read(&invalid, 0, 4).await.unwrap_err();
+    assert_eq!(error.kind, loom_core::ErrorKind::NotFound);
 
     let blocker = dir.path().join("blocker");
     std::fs::write(&blocker, "not a directory").unwrap();
-    let failing = FileArtifactStore::new(blocker.join("artifacts"));
-    let error = failing
-        .store(Artifact {
-            tool_call_id: "call_2".to_string(),
-            tool_name: "bash".to_string(),
-            content: vec![ContentBlock::text("x")],
-        })
-        .await
-        .unwrap_err();
-    assert!(matches!(error, LoomError::Tool(_)), "{error:?}");
+    let failing = FileBlobStore::new(blocker.join("blobs"));
+    let error = failing.put(b"x".to_vec()).await.unwrap_err();
+    assert_eq!(error.kind, loom_core::ErrorKind::Internal, "{error:?}");
 }
 
 #[tokio::test]
@@ -433,22 +437,20 @@ async fn output_budget_truncates_tool_output_and_stores_artifact() {
     let text = text_of(tool_message);
     assert!(text.contains("[output truncated:"), "{text}");
     assert!(text.contains("full output stored as artifact"), "{text}");
-    assert!(text.contains(".loom/artifacts"), "{text}");
+    assert!(text.contains(".loom/blobs"), "{text}");
     assert!(
         !text.contains(&"0".repeat(200)),
         "budgeted transcript still contains the full output"
     );
 
-    let artifacts_dir = workspace.join(".loom/artifacts");
-    let files: Vec<_> = std::fs::read_dir(&artifacts_dir)
+    let blobs_dir = workspace.join(".loom/blobs");
+    let files: Vec<_> = std::fs::read_dir(&blobs_dir)
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .collect();
     assert_eq!(files.len(), 1, "{files:?}");
-    assert_eq!(
-        files[0].extension().and_then(|ext| ext.to_str()),
-        Some("json")
-    );
+    let name = files[0].file_name().unwrap().to_string_lossy().into_owned();
+    assert_eq!(name.len(), 64, "{name}");
     let json_text = std::fs::read_to_string(&files[0]).unwrap();
     assert!(json_text.contains(&"0".repeat(200)));
 }
@@ -483,11 +485,13 @@ async fn compaction_handler_records_first_kept_and_propagates_summarizer_error()
         "test-model",
         ModelParams::default(),
     ));
+    let blob_store: Arc<dyn BlobStore> = Arc::new(FileBlobStore::new(dir.path().join("blobs")));
     let failing_handler = CodingCompactionHandler::new(
         store.clone(),
         id.clone(),
         config.clone(),
         failing_summarizer,
+        blob_store.clone(),
     );
     let error = failing_handler
         .compact(CompactionTrigger::Overflow { attempt: 1 })
@@ -509,7 +513,8 @@ async fn compaction_handler_records_first_kept_and_propagates_summarizer_error()
         "test-model",
         ModelParams::default(),
     ));
-    let handler = CodingCompactionHandler::new(store.clone(), id.clone(), config, summarizer);
+    let handler =
+        CodingCompactionHandler::new(store.clone(), id.clone(), config, summarizer, blob_store);
     assert_eq!(handler.config().keep_turns, 1);
     let replacement = handler
         .compact(CompactionTrigger::Overflow { attempt: 1 })

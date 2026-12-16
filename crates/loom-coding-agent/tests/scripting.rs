@@ -740,7 +740,7 @@ provider = "no_such_provider"
 
     let err = CodingSession::new(&workspace).err().expect("should fail");
     assert!(
-        matches!(err, loom_core::LoomError::Config(_)),
+        err.kind == loom_core::ErrorKind::Config,
         "expected Config error, got {err:?}"
     );
     assert!(

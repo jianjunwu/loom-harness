@@ -1,0 +1,176 @@
+use loom_coding_agent::tools::BashTool;
+use loom_core::{CancellationToken, Tool, ToolContext, ToolResult, ToolUpdateSender};
+use serde_json::{Value, json};
+use tempfile::tempdir;
+
+fn streaming_ctx() -> (
+    ToolContext,
+    futures::channel::mpsc::UnboundedReceiver<Value>,
+) {
+    let (tx, rx) = futures::channel::mpsc::unbounded();
+    let ctx = ToolContext {
+        call_id: "call-1".into(),
+        tool_name: "bash".into(),
+        cancel: CancellationToken::new(),
+        updates: Some(ToolUpdateSender::new(tx)),
+    };
+    (ctx, rx)
+}
+
+fn text_of(result: &ToolResult) -> String {
+    result
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            loom_core::ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn kind_of(update: &Value) -> &str {
+    update["kind"].as_str().unwrap_or_default()
+}
+
+#[tokio::test]
+async fn bash_streams_stdout_and_stderr_deltas_without_losing_output() {
+    let dir = tempdir().unwrap();
+    let tool = BashTool::new(dir.path());
+    let (ctx, mut updates) = streaming_ctx();
+    let result = tool
+        .execute(
+            json!({"command": "printf 'out-one'; printf 'err-one' 1>&2; printf 'out-two'"}),
+            ctx,
+        )
+        .await;
+    assert!(!result.is_error, "{result:?}");
+    let final_text = text_of(&result);
+    assert!(final_text.contains("out-oneout-two"), "{final_text}");
+    assert!(final_text.contains("err-one"), "{final_text}");
+
+    let mut stdout = String::new();
+    let mut stderr = String::new();
+    while let Ok(update) = updates.try_recv() {
+        match kind_of(&update) {
+            "stdout_delta" => stdout.push_str(update["delta"].as_str().unwrap_or_default()),
+            "stderr_delta" => stderr.push_str(update["delta"].as_str().unwrap_or_default()),
+            other => panic!("unexpected update kind: {other}"),
+        }
+    }
+    assert_eq!(stdout, "out-oneout-two");
+    assert_eq!(stderr, "err-one");
+}
+
+#[tokio::test]
+async fn bash_streams_incrementally_across_time() {
+    let dir = tempdir().unwrap();
+    let tool = BashTool::new(dir.path());
+    let (ctx, mut updates) = streaming_ctx();
+    let result = tool
+        .execute(
+            json!({"command": "printf 'first'; sleep 0.08; printf 'second'"}),
+            ctx,
+        )
+        .await;
+    assert!(!result.is_error, "{result:?}");
+
+    let mut deltas = Vec::new();
+    while let Ok(update) = updates.try_recv() {
+        if kind_of(&update) == "stdout_delta" {
+            deltas.push(update["delta"].as_str().unwrap_or_default().to_string());
+        }
+    }
+    assert_eq!(deltas.concat(), "firstsecond");
+    assert!(
+        deltas.len() >= 2,
+        "expected the coalescing window to flush before exit: {deltas:?}"
+    );
+    assert_eq!(text_of(&result), "firstsecond");
+}
+
+#[tokio::test]
+async fn bash_streams_large_output_past_flush_threshold() {
+    let dir = tempdir().unwrap();
+    let tool = BashTool::new(dir.path());
+    let (ctx, mut updates) = streaming_ctx();
+    let result = tool
+        .execute(
+            json!({"command": "head -c 20000 /dev/zero | tr '\\0' 'a'"}),
+            ctx,
+        )
+        .await;
+    assert!(!result.is_error);
+    let final_text = text_of(&result);
+    assert_eq!(final_text.chars().count(), 20_000);
+
+    let mut streamed = String::new();
+    let mut chunks = 0;
+    while let Ok(update) = updates.try_recv() {
+        if kind_of(&update) == "stdout_delta" {
+            streamed.push_str(update["delta"].as_str().unwrap_or_default());
+            chunks += 1;
+        }
+    }
+    assert_eq!(streamed.chars().count(), 20_000);
+    assert!(chunks > 1, "large output should flush more than once");
+}
+
+#[tokio::test]
+async fn bash_final_output_still_truncates_at_output_budget() {
+    let dir = tempdir().unwrap();
+    let tool = BashTool::new(dir.path());
+    let (ctx, _updates) = streaming_ctx();
+    let result = tool
+        .execute(
+            json!({"command": "head -c 40000 /dev/zero | tr '\\0' 'a'"}),
+            ctx,
+        )
+        .await;
+    assert!(!result.is_error);
+    let final_text = text_of(&result);
+    assert!(
+        final_text.ends_with("\n... (output truncated)"),
+        "{final_text}"
+    );
+    assert_eq!(
+        final_text.chars().count(),
+        30_000 + "\n... (output truncated)".chars().count()
+    );
+}
+
+#[tokio::test]
+async fn bash_without_update_channel_still_returns_output() {
+    let dir = tempdir().unwrap();
+    let tool = BashTool::new(dir.path());
+    let ctx = ToolContext {
+        call_id: "call-2".into(),
+        tool_name: "bash".into(),
+        cancel: CancellationToken::new(),
+        updates: None,
+    };
+    let result = tool.execute(json!({"command": "printf hi"}), ctx).await;
+    assert!(!result.is_error);
+    assert_eq!(text_of(&result), "hi");
+}
+
+#[tokio::test]
+async fn bash_cancel_while_running_stops_child() {
+    let dir = tempdir().unwrap();
+    let tool = BashTool::new(dir.path());
+    let (ctx, _updates) = streaming_ctx();
+    let cancel = ctx.cancel.clone();
+    let handle = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        cancel.cancel();
+    });
+    let started = std::time::Instant::now();
+    let result = tool.execute(json!({"command": "sleep 5"}), ctx).await;
+    handle.await.unwrap();
+    assert!(result.is_error);
+    assert!(text_of(&result).contains("cancelled"));
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(3),
+        "cancelled command must not wait for the child"
+    );
+}

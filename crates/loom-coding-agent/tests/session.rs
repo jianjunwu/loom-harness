@@ -510,7 +510,7 @@ async fn switch_model_failure_leaves_state_unchanged() {
     let before = session.load_session().unwrap().entries.len();
 
     let err = session.switch_model("totally-unknown-model").unwrap_err();
-    assert!(matches!(err, LoomError::Config(_)));
+    assert!(err.kind == loom_core::ErrorKind::Config);
     assert_eq!(session.model(), "test-model");
     assert_eq!(session.load_session().unwrap().entries.len(), before);
 }
@@ -677,7 +677,7 @@ async fn resume_missing_session_returns_session_error() {
         Ok(_) => panic!("expected resume to fail"),
         Err(err) => err,
     };
-    assert!(matches!(err, LoomError::Session(_)));
+    assert!(err.kind == loom_core::ErrorKind::Session);
 }
 
 #[test]
@@ -735,6 +735,7 @@ fn render_transcript_formats_blocks() {
 async fn provider_summarizer_sends_transcript_and_collects_text() {
     let provider = Arc::new(ScriptedProvider::new(vec![vec![
         ModelEvent::TextDelta {
+            index: 0,
             delta: "ignored".to_string(),
         },
         ModelEvent::Message(Message::assistant(vec![

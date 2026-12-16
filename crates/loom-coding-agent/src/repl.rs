@@ -7,6 +7,7 @@ use loom_core::{CancellationToken, LoomError, PermissionDecision, PermissionMode
 use loom_session::EntryKind;
 
 use crate::approval::ApprovalRequest;
+use crate::attachments::build_input;
 use crate::render::Renderer;
 use crate::session::CodingSession;
 
@@ -312,6 +313,8 @@ pub async fn run_repl_with_lines_mode<W: Write>(
     let mut lines = std::pin::pin!(lines);
     let out = Rc::new(RefCell::new(out));
     let mut approval_rx = session.install_interactive_broker();
+    let workspace = session.workspace().to_path_buf();
+    let blob_store = session.blob_store();
 
     writeln_out(
         &out,
@@ -349,7 +352,7 @@ pub async fn run_repl_with_lines_mode<W: Write>(
             continue;
         }
 
-        let input = trimmed.to_string();
+        let input = build_input(trimmed, &workspace, blob_store.as_ref()).await;
         let turn_result = {
             let cancel = CancellationToken::new();
             let steer = steer_during_turn.then(|| session.steering_handle());
@@ -384,7 +387,13 @@ pub async fn run_repl_with_lines_mode<W: Write>(
                                         cancel.cancel();
                                     } else if !trimmed.is_empty() {
                                         if let Some(steer) = &steer {
-                                            steer.steer(trimmed);
+                                            let input = build_input(
+                                                trimmed,
+                                                &workspace,
+                                                blob_store.as_ref(),
+                                            )
+                                            .await;
+                                            steer.steer(input);
                                         }
                                         writeln_out(&out, "(queued steering input)");
                                     }

@@ -1,8 +1,11 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
-use loom_core::{LoomError, ModelParams, ModelProvider, PermissionMode, ThinkingConfig};
+use loom_core::{
+    LoomError, ModelParams, ModelProvider, PermissionMode, RetryConfig, ThinkingConfig,
+};
 use loom_providers::{
     AnthropicProvider, Modality, ModelCapabilities, ModelCatalog, ModelInfo, OpenAiProvider,
 };
@@ -11,6 +14,8 @@ use loom_session::CompactionConfig;
 pub const DEFAULT_MODEL: &str = "claude-sonnet-4-5";
 pub const FALLBACK_CONTEXT_WINDOW: usize = 128_000;
 pub const FALLBACK_MAX_OUTPUT_TOKENS: usize = 8_192;
+pub const DEFAULT_MAX_CONTEXT_IMAGES: usize = 5;
+pub const DEFAULT_READ_MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct Config {
@@ -32,6 +37,105 @@ pub struct Config {
     /// [`resolved_permission_mode`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_mode: Option<String>,
+    #[serde(default)]
+    pub retry: RetrySettings,
+    #[serde(default)]
+    pub tools: ToolsSettings,
+    #[serde(default)]
+    pub media: MediaSettings,
+}
+
+/// `[retry]`: model-call retry policy owned by the core retry middleware.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RetrySettings {
+    pub max_retries: Option<u32>,
+    pub initial_backoff_ms: Option<u64>,
+    pub max_backoff_ms: Option<u64>,
+    pub jitter: Option<bool>,
+}
+
+impl RetrySettings {
+    pub fn resolved(&self) -> RetryConfig {
+        let defaults = RetryConfig::default();
+        RetryConfig {
+            max_retries: self.max_retries.unwrap_or(defaults.max_retries),
+            initial_backoff: self
+                .initial_backoff_ms
+                .map(Duration::from_millis)
+                .unwrap_or(defaults.initial_backoff),
+            max_backoff: self
+                .max_backoff_ms
+                .map(Duration::from_millis)
+                .unwrap_or(defaults.max_backoff),
+            jitter: self.jitter.unwrap_or(defaults.jitter),
+        }
+    }
+
+    fn merged_with(&self, overlay: &RetrySettings) -> RetrySettings {
+        RetrySettings {
+            max_retries: overlay.max_retries.or(self.max_retries),
+            initial_backoff_ms: overlay.initial_backoff_ms.or(self.initial_backoff_ms),
+            max_backoff_ms: overlay.max_backoff_ms.or(self.max_backoff_ms),
+            jitter: overlay.jitter.or(self.jitter),
+        }
+    }
+}
+
+/// `[tools]`: default and per-tool timeout overrides in milliseconds.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ToolsSettings {
+    pub default_timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub timeouts: BTreeMap<String, u64>,
+}
+
+impl ToolsSettings {
+    /// Per-tool override wins over `default_timeout_ms`; `None` leaves the
+    /// tool's own declared timeout in place.
+    pub fn resolve_timeout(&self, tool_name: &str) -> Option<Duration> {
+        self.timeouts
+            .get(tool_name)
+            .copied()
+            .or(self.default_timeout_ms)
+            .map(Duration::from_millis)
+    }
+
+    fn merged_with(&self, overlay: &ToolsSettings) -> ToolsSettings {
+        let mut timeouts = self.timeouts.clone();
+        for (name, ms) in &overlay.timeouts {
+            timeouts.insert(name.clone(), *ms);
+        }
+        ToolsSettings {
+            default_timeout_ms: overlay.default_timeout_ms.or(self.default_timeout_ms),
+            timeouts,
+        }
+    }
+}
+
+/// `[media]`: image budget controls for the model-visible context and tools.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MediaSettings {
+    pub max_context_images: Option<usize>,
+    pub read_max_image_bytes: Option<usize>,
+}
+
+impl MediaSettings {
+    pub fn resolved_max_context_images(&self) -> usize {
+        self.max_context_images
+            .unwrap_or(DEFAULT_MAX_CONTEXT_IMAGES)
+    }
+
+    pub fn resolved_read_max_image_bytes(&self) -> usize {
+        self.read_max_image_bytes
+            .unwrap_or(DEFAULT_READ_MAX_IMAGE_BYTES)
+    }
+
+    fn merged_with(&self, overlay: &MediaSettings) -> MediaSettings {
+        MediaSettings {
+            max_context_images: overlay.max_context_images.or(self.max_context_images),
+            read_max_image_bytes: overlay.read_max_image_bytes.or(self.read_max_image_bytes),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -121,6 +225,9 @@ impl Config {
             trust_project: self.trust_project,
             output_budget_chars: overlay.output_budget_chars.or(self.output_budget_chars),
             permission_mode: self.permission_mode.clone(),
+            retry: self.retry.merged_with(&overlay.retry),
+            tools: self.tools.merged_with(&overlay.tools),
+            media: self.media.merged_with(&overlay.media),
         }
     }
 

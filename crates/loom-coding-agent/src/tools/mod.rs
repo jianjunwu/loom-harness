@@ -13,6 +13,7 @@ pub mod glob_tool;
 pub mod grep;
 pub mod plan;
 pub mod read;
+pub mod timeout;
 pub mod write;
 
 pub use bash::BashTool;
@@ -21,14 +22,28 @@ pub use glob_tool::GlobTool;
 pub use grep::GrepTool;
 pub use plan::{EnterPlanModeTool, ExitPlanModeTool};
 pub use read::ReadTool;
+pub use timeout::TimeoutTool;
 pub use write::WriteTool;
 
 /// All built-in tools bound to a workspace root, in order: read, write, edit,
 /// bash, glob, grep, enter_plan_mode, exit_plan_mode.
 pub fn builtin_tools(root: impl Into<PathBuf>, plan: PlanModeState) -> Vec<Arc<dyn Tool>> {
+    builtin_tools_with_image_limit(root, plan, crate::config::DEFAULT_READ_MAX_IMAGE_BYTES)
+}
+
+/// Like [`builtin_tools`], configuring the image byte limit accepted by the
+/// read tool.
+pub fn builtin_tools_with_image_limit(
+    root: impl Into<PathBuf>,
+    plan: PlanModeState,
+    read_max_image_bytes: usize,
+) -> Vec<Arc<dyn Tool>> {
     let root = root.into();
     vec![
-        Arc::new(ReadTool::new(root.clone())),
+        Arc::new(ReadTool::with_max_image_bytes(
+            root.clone(),
+            read_max_image_bytes,
+        )),
         Arc::new(WriteTool::new(root.clone())),
         Arc::new(EditTool::new(root.clone())),
         Arc::new(BashTool::new(root.clone())),

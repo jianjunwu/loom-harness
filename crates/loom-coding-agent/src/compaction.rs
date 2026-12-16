@@ -4,9 +4,11 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use loom_core::CancellationToken;
 use loom_core::{
-    CompactionHandler, CompactionTrigger, ContentBlock, LoomError, Message, ModelEvent,
-    ModelParams, ModelProvider, ModelRequest, Role, Usage,
+    BlobStore, CompactionHandler, CompactionTrigger, ContentBlock, LoomError, MediaKind, Message,
+    ModelEvent, ModelParams, ModelProvider, ModelRequest, Role, Usage,
 };
+
+use crate::media::resolve_messages;
 use loom_session::{
     CompactionConfig, CompactionOptions, EntryKind, Session, SessionStore, Summarizer,
     compact_session_with_options, needs_compaction_with_usage,
@@ -45,11 +47,15 @@ fn has_unattempted_compaction(session: &Session) -> Result<bool, LoomError> {
 }
 
 /// Session-backed compaction handler for the core compaction middleware.
+/// Compacted transcripts are projected from the session log, where media
+/// blocks still carry `Artifact` sources; the handler materializes them via
+/// the blob store so a compacted request is directly provider-ready.
 pub struct CodingCompactionHandler {
     store: Arc<dyn SessionStore>,
     session_id: String,
     config: CompactionConfig,
     summarizer: Arc<dyn Summarizer>,
+    blob_store: Arc<dyn BlobStore>,
 }
 
 impl CodingCompactionHandler {
@@ -58,12 +64,14 @@ impl CodingCompactionHandler {
         session_id: String,
         config: CompactionConfig,
         summarizer: Arc<dyn Summarizer>,
+        blob_store: Arc<dyn BlobStore>,
     ) -> Self {
         Self {
             store,
             session_id,
             config,
             summarizer,
+            blob_store,
         }
     }
 
@@ -89,7 +97,9 @@ impl CodingCompactionHandler {
             return Ok(None);
         }
         let session = self.store.load(&self.session_id)?;
-        Ok(Some(session.project()?))
+        let mut messages = session.project()?;
+        resolve_messages(&mut messages, self.blob_store.as_ref()).await?;
+        Ok(Some(messages))
     }
 }
 
@@ -205,7 +215,12 @@ fn render_block(block: &ContentBlock) -> String {
             let marker = if *is_error { " [error]" } else { "" };
             format!("tool_result {tool_call_id}{marker}: {text}")
         }
-        ContentBlock::Image { .. } => "[image]".to_string(),
+        ContentBlock::Media { kind, .. } => match kind {
+            MediaKind::Image => "[image]".to_string(),
+            MediaKind::Audio => "[audio]".to_string(),
+            MediaKind::Video => "[video]".to_string(),
+            MediaKind::File => "[file]".to_string(),
+        },
         ContentBlock::Hint { hint } => format!("[hint] {hint}"),
         ContentBlock::Custom { kind, .. } => format!("[custom {kind}]"),
     }
@@ -232,6 +247,7 @@ impl CompactionHandler for CodingCompactionHandler {
                 self.compact_forced().await
             }
             CompactionTrigger::Overflow { .. } => self.compact_forced().await,
+            CompactionTrigger::Manual => self.compact_forced().await,
         }
     }
 }

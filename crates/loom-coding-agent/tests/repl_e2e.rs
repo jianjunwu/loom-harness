@@ -101,9 +101,11 @@ async fn repl_end_to_end_with_mock_model() {
     let provider = Arc::new(ScriptedProvider::new(vec![
         vec![
             ModelEvent::TextDelta {
+                index: 0,
                 delta: "po".to_string(),
             },
             ModelEvent::TextDelta {
+                index: 0,
                 delta: "ng".to_string(),
             },
             ModelEvent::Message(Message::assistant_text("pong")),
@@ -213,6 +215,7 @@ async fn sequential_mode_runs_piped_lines_in_order() {
 
     let provider = Arc::new(ScriptedProvider::new(vec![vec![
         ModelEvent::TextDelta {
+            index: 0,
             delta: "pong".to_string(),
         },
         ModelEvent::Message(Message::assistant_text("pong")),
