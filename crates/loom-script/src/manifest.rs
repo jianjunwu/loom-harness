@@ -1,30 +1,33 @@
 //! Extension package discovery and manifest validation.
 //!
 //! Packages are immediate subdirectories of an extension directory containing a
-//! `manifest.toml`. A package whose manifest is malformed, whose entry escapes
-//! the package directory, or whose requirements are not satisfied is skipped
-//! with a load error rather than failing the whole extension load.
+//! `manifest.toml`; loose top-level `*.lua` files are user-trusted single-file
+//! extensions. Validation uses `loom_ext` manifest parsing, API-version range
+//! checks, and fail-closed capability checks. Invalid entries and unsatisfied
+//! requirements become load errors instead of failing the whole load.
 
+use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 
-use serde::Deserialize;
+use loom_ext::{
+    CapabilityGrant, EXTENSION_API_VERSION, ExtensionManifest, HostCapabilities,
+    parse_manifest_toml,
+};
 
 use crate::ExtensionError;
-use crate::host::{ExtensionCapabilities, extension_dirs};
+use crate::host::extension_dirs;
 
-pub(crate) enum LoadPlanItem {
-    Script(PathBuf),
-    Error(ExtensionError),
+pub(crate) struct PlannedExtension {
+    pub(crate) id: String,
+    pub(crate) manifest: ExtensionManifest,
+    pub(crate) entry_path: PathBuf,
+    pub(crate) source: String,
 }
 
-#[derive(Debug, Deserialize)]
-struct Manifest {
-    #[allow(dead_code)]
-    name: Option<String>,
-    #[allow(dead_code)]
-    version: Option<String>,
-    entry: Option<String>,
-    requires: Option<Vec<String>>,
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum LoadPlanItem {
+    Extension(PlannedExtension),
+    Error(ExtensionError),
 }
 
 fn manifest_error(source: &Path, message: impl Into<String>) -> ExtensionError {
@@ -32,6 +35,19 @@ fn manifest_error(source: &Path, message: impl Into<String>) -> ExtensionError {
         source: source.to_string_lossy().into_owned(),
         message: message.into(),
     }
+}
+
+fn unique_id(base: String, source: &Path, used: &mut HashSet<String>) -> String {
+    if used.insert(base.clone()) {
+        return base;
+    }
+    let mut candidate = format!("{}@{}", base, source.display());
+    let mut suffix = 2usize;
+    while !used.insert(candidate.clone()) {
+        candidate = format!("{}@{}#{suffix}", base, source.display());
+        suffix += 1;
+    }
+    candidate
 }
 
 fn resolve_entry_path(package_dir: &Path, entry: &str) -> Result<PathBuf, String> {
@@ -73,27 +89,23 @@ fn resolve_entry_path(package_dir: &Path, entry: &str) -> Result<PathBuf, String
 
 fn load_package(
     package_dir: &Path,
-    capabilities: &ExtensionCapabilities,
-) -> Result<PathBuf, ExtensionError> {
+    host_capabilities: &HostCapabilities,
+) -> Result<PlannedExtension, ExtensionError> {
     let manifest_path = package_dir.join("manifest.toml");
     let text = std::fs::read_to_string(&manifest_path)
         .map_err(|e| manifest_error(&manifest_path, format!("failed to read manifest: {e}")))?;
-    let manifest: Manifest = toml::from_str(&text)
-        .map_err(|e| manifest_error(&manifest_path, format!("invalid manifest: {e}")))?;
+    let manifest =
+        parse_manifest_toml(&text).map_err(|e| manifest_error(&manifest_path, e.message))?;
+    manifest
+        .check_api_version(EXTENSION_API_VERSION)
+        .map_err(|e| manifest_error(&manifest_path, e.message))?;
+    CapabilityGrant::from_requirements(
+        manifest.requires.iter().map(String::as_str),
+        host_capabilities,
+    )
+    .map_err(|e| manifest_error(&manifest_path, e.message))?;
 
-    if let Some(requires) = manifest.requires {
-        for requirement in requires {
-            if !capabilities.supports(&requirement) {
-                return Err(manifest_error(
-                    &manifest_path,
-                    format!("missing requirement: {requirement}"),
-                ));
-            }
-        }
-    }
-
-    let entry = manifest.entry.unwrap_or_else(|| "main.lua".to_string());
-    let entry_path = resolve_entry_path(package_dir, &entry)
+    let entry_path = resolve_entry_path(package_dir, &manifest.entry)
         .map_err(|message| manifest_error(&manifest_path, message))?;
     let meta = std::fs::symlink_metadata(&entry_path).map_err(|_| {
         manifest_error(
@@ -104,7 +116,10 @@ fn load_package(
     if meta.file_type().is_symlink() {
         return Err(manifest_error(
             &manifest_path,
-            format!("invalid entry path: `{entry}` must not be a symbolic link"),
+            format!(
+                "invalid entry path: `{}` must not be a symbolic link",
+                manifest.entry
+            ),
         ));
     }
     if !meta.is_file() {
@@ -120,10 +135,58 @@ fn load_package(
     if !canonical_entry.starts_with(&canonical_package) {
         return Err(manifest_error(
             &manifest_path,
-            format!("invalid entry path: `{entry}` escapes the package directory"),
+            format!(
+                "invalid entry path: `{}` escapes the package directory",
+                manifest.entry
+            ),
         ));
     }
-    Ok(entry_path)
+    let source = entry_path.to_string_lossy().into_owned();
+    Ok(PlannedExtension {
+        id: manifest.name.clone(),
+        manifest,
+        entry_path,
+        source,
+    })
+}
+
+fn loose_script(
+    path: &Path,
+    host_capabilities: &HostCapabilities,
+) -> Result<PlannedExtension, ExtensionError> {
+    let stem = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("script");
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("script.lua");
+    // Loose scripts are user-trusted: they receive every capability the host
+    // supports without writing a manifest.
+    let manifest = ExtensionManifest {
+        name: stem.to_string(),
+        version: "0.0.0".to_string(),
+        api_version: Some(EXTENSION_API_VERSION.to_string()),
+        entry: file_name.to_string(),
+        requires: host_capabilities.tokens().as_slice().to_vec(),
+        sha256: None,
+        description: None,
+        skills: Vec::new(),
+        prompts: Vec::new(),
+    };
+    manifest
+        .validate()
+        .map_err(|e| manifest_error(path, e.message))?;
+    manifest
+        .check_api_version(EXTENSION_API_VERSION)
+        .map_err(|e| manifest_error(path, e.message))?;
+    Ok(PlannedExtension {
+        id: stem.to_string(),
+        manifest,
+        entry_path: path.to_path_buf(),
+        source: path.to_string_lossy().into_owned(),
+    })
 }
 
 /// Builds the ordered load plan: per extension directory, top-level `*.lua`
@@ -131,9 +194,10 @@ fn load_package(
 pub(crate) fn discover(
     workspace: &Path,
     config_dir: Option<&Path>,
-    capabilities: &ExtensionCapabilities,
+    host_capabilities: &HostCapabilities,
 ) -> Vec<LoadPlanItem> {
     let mut plan = Vec::new();
+    let mut used_ids = HashSet::new();
     for dir in extension_dirs(workspace, config_dir) {
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
@@ -157,12 +221,22 @@ pub(crate) fn discover(
         }
         scripts.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
         for path in scripts {
-            plan.push(LoadPlanItem::Script(path));
+            match loose_script(&path, host_capabilities) {
+                Ok(mut planned) => {
+                    planned.id = unique_id(std::mem::take(&mut planned.id), &path, &mut used_ids);
+                    plan.push(LoadPlanItem::Extension(planned));
+                }
+                Err(error) => plan.push(LoadPlanItem::Error(error)),
+            }
         }
         packages.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
         for package_dir in packages {
-            match load_package(&package_dir, capabilities) {
-                Ok(entry) => plan.push(LoadPlanItem::Script(entry)),
+            match load_package(&package_dir, host_capabilities) {
+                Ok(mut planned) => {
+                    planned.id =
+                        unique_id(std::mem::take(&mut planned.id), &package_dir, &mut used_ids);
+                    plan.push(LoadPlanItem::Extension(planned));
+                }
                 Err(error) => plan.push(LoadPlanItem::Error(error)),
             }
         }
@@ -170,11 +244,7 @@ pub(crate) fn discover(
     plan
 }
 
-fn collect_fingerprint_files(
-    dir: &Path,
-    out: &mut Vec<PathBuf>,
-    visited: &mut std::collections::HashSet<PathBuf>,
-) {
+fn collect_fingerprint_files(dir: &Path, out: &mut Vec<PathBuf>, visited: &mut HashSet<PathBuf>) {
     let Ok(canonical) = std::fs::canonicalize(dir) else {
         return;
     };
@@ -197,24 +267,18 @@ fn collect_fingerprint_files(
         if meta.is_dir() {
             collect_fingerprint_files(&path, out, visited);
         } else if meta.is_file() {
-            let name = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("");
-            if name.ends_with(".lua") || name == "manifest.toml" {
-                out.push(path);
-            }
+            out.push(path);
         }
     }
 }
 
-/// Every `*.lua` file and `manifest.toml` under the extension directories,
-/// sorted by path, so package additions and manifest edits trigger reloads.
+/// Every regular file under the extension directories, sorted by path, so
+/// script, manifest, and resource edits trigger reloads.
 pub(crate) fn fingerprint_files(workspace: &Path, config_dir: Option<&Path>) -> Vec<PathBuf> {
     let mut files = Vec::new();
     for dir in extension_dirs(workspace, config_dir) {
         let mut in_dir = Vec::new();
-        let mut visited = std::collections::HashSet::new();
+        let mut visited = HashSet::new();
         collect_fingerprint_files(&dir, &mut in_dir, &mut visited);
         in_dir.sort();
         files.extend(in_dir);

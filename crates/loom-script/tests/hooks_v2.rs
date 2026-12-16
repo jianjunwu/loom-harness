@@ -314,7 +314,7 @@ end)
 }
 
 #[tokio::test]
-async fn on_system_prompt_invalid_and_denied_returns_are_ignored() {
+async fn on_system_prompt_invalid_and_denied_returns_fail_closed() {
     let (_dir, host) = host_with_script(
         r#"
 loom.on("on_system_prompt", function(ev)
@@ -345,7 +345,7 @@ end)
         "bad_return",
     ] {
         let mut sections = vec![section(case)];
-        hook.on_system_prompt(&mut sections).await.unwrap();
+        hook.on_system_prompt(&mut sections).await.unwrap_err();
         assert_eq!(
             sections,
             vec![section(case)],
@@ -437,20 +437,16 @@ end)
     );
     assert_eq!(call.arguments, json!({"x": 1}));
     let mut call = call_ctx("unknown", json!({"x": 1}));
-    assert_eq!(
-        hook.before_tool_call(&mut call).await.unwrap(),
-        HookDecision::Continue
-    );
+    let error = hook.before_tool_call(&mut call).await.unwrap_err();
+    assert!(error.message.contains("unknown decision"), "{error:?}");
     assert_eq!(call.arguments, json!({"x": 1}));
     let errors = set.take_runtime_errors();
     assert_eq!(errors.len(), 1);
     assert_eq!(errors[0].source, "hook:before_tool_call");
     assert!(errors[0].message.contains("unknown decision"));
     let mut call = call_ctx("bad_decision", json!({}));
-    assert_eq!(
-        hook.before_tool_call(&mut call).await.unwrap(),
-        HookDecision::Continue
-    );
+    let error = hook.before_tool_call(&mut call).await.unwrap_err();
+    assert!(error.message.contains("decision"), "{error:?}");
     let errors = set.take_runtime_errors();
     assert_eq!(errors.len(), 1);
     assert!(errors[0].message.contains("decision"));
@@ -546,10 +542,9 @@ end)
     assert_eq!(req.model, "continue");
 
     let mut req = request("unknown", None);
-    assert_eq!(
-        hook.before_provider_request(&mut req).await.unwrap(),
-        HookDecision::Continue
-    );
+    let error = hook.before_provider_request(&mut req).await.unwrap_err();
+    assert!(error.message.contains("unknown decision"), "{error:?}");
+    assert_eq!(req.model, "unknown");
     let errors = set.take_runtime_errors();
     assert_eq!(errors.len(), 1);
     assert_eq!(errors[0].source, "hook:before_model_call");
@@ -658,7 +653,7 @@ end)
     assert!(set.take_runtime_errors().is_empty());
     for case in ["deny", "ask", "unknown"] {
         let mut input = AgentInput::text(case);
-        hook.transform_input(&mut input).await.unwrap();
+        hook.transform_input(&mut input).await.unwrap_err();
         assert_eq!(input, AgentInput::text(case));
         let errors = set.take_runtime_errors();
         assert_eq!(errors.len(), 1, "case {case}");
@@ -704,7 +699,7 @@ end)
             tools,
             params: &params,
         };
-        hook.transform_context(&mut context).await.unwrap();
+        hook.transform_context(&mut context).await.unwrap_err();
         assert_eq!(messages, vec![Message::user(case)]);
         let errors = set.take_runtime_errors();
         assert_eq!(errors.len(), 1);
@@ -722,7 +717,9 @@ end)
     assert_eq!(message, Message::assistant_text("legacy"));
     assert!(set.take_runtime_errors().is_empty());
     let mut message = Message::assistant_text("deny");
-    hook.after_provider_response(&mut message).await.unwrap();
+    hook.after_provider_response(&mut message)
+        .await
+        .unwrap_err();
     assert_eq!(message, Message::assistant_text("deny"));
     let errors = set.take_runtime_errors();
     assert_eq!(errors.len(), 1);
@@ -744,7 +741,7 @@ end)
     for case in ["deny", "ask", "bad_result"] {
         let call = call_ctx(case, json!({}));
         let mut result = ToolResult::text("orig");
-        hook.after_tool_call(&call, &mut result).await.unwrap();
+        hook.after_tool_call(&call, &mut result).await.unwrap_err();
         assert_eq!(result, ToolResult::text("orig"));
         let errors = set.take_runtime_errors();
         assert_eq!(errors.len(), 1, "case {case}");
@@ -753,7 +750,7 @@ end)
 }
 
 #[tokio::test]
-async fn malformed_decision_reason_keeps_deny_and_ask_fail_closed() {
+async fn malformed_decision_reason_fails_closed() {
     let (_dir, host) = host_with_script(
         r#"
 loom.on("before_tool_call", function(ev)
@@ -768,15 +765,17 @@ end)
     let hook = hook_of(&set);
 
     let mut call = call_ctx("bash", json!({}));
-    assert_eq!(
-        hook.before_tool_call(&mut call).await.unwrap(),
-        HookDecision::Deny("denied by extension".to_string())
+    let error = hook.before_tool_call(&mut call).await.unwrap_err();
+    assert!(
+        error.message.contains("invalid `reason` value"),
+        "{error:?}"
     );
 
     let mut req = request("m1", None);
-    assert_eq!(
-        hook.before_provider_request(&mut req).await.unwrap(),
-        HookDecision::Ask("approval required by extension".to_string())
+    let error = hook.before_provider_request(&mut req).await.unwrap_err();
+    assert!(
+        error.message.contains("invalid `reason` value"),
+        "{error:?}"
     );
 
     let errors = set.take_runtime_errors();
@@ -801,7 +800,8 @@ end)
     let hook = hook_of(&set);
     let call = call_ctx("bash", json!({}));
     let mut result = ToolResult::text("keep");
-    hook.after_tool_call(&call, &mut result).await.unwrap();
+    let error = hook.after_tool_call(&call, &mut result).await.unwrap_err();
+    assert!(error.message.contains("invalid ToolResult"), "{error:?}");
     assert_eq!(result, ToolResult::text("keep"));
     let errors = set.take_runtime_errors();
     assert_eq!(errors.len(), 1, "errors: {errors:?}");

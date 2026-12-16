@@ -204,21 +204,19 @@ end)
     let tool = set.tools()[0].clone();
     let result = tool.execute(json!({}), tool_ctx("save")).await;
     assert!(result.is_error);
-    assert!(text_of(&result).contains("append_entry is not available (no entry sink configured)"));
+    assert!(text_of(&result).contains("has no session entry sink"));
     let errors = set.take_runtime_errors();
     assert_eq!(errors.len(), 1);
     assert_eq!(errors[0].source, "tool:save");
 
     let hook = hook_of(&set);
     let mut call = call_ctx("save");
-    assert_eq!(
-        hook.before_tool_call(&mut call).await.unwrap(),
-        HookDecision::Continue
-    );
+    let error = hook.before_tool_call(&mut call).await.unwrap_err();
+    assert!(error.message.contains("no session entry sink"), "{error:?}");
     let errors = set.take_runtime_errors();
     assert_eq!(errors.len(), 1);
     assert_eq!(errors[0].source, "hook:before_tool_call");
-    assert!(errors[0].message.contains("no entry sink configured"));
+    assert!(errors[0].message.contains("no session entry sink"));
 }
 
 #[tokio::test]
@@ -299,10 +297,8 @@ end)
 
     let hook = hook_of(&set);
     let mut call = call_ctx("hooked");
-    assert_eq!(
-        hook.before_tool_call(&mut call).await.unwrap(),
-        HookDecision::Continue
-    );
+    let error = hook.before_tool_call(&mut call).await.unwrap_err();
+    assert!(error.message.contains("disk full"), "{error:?}");
     let errors = set.take_runtime_errors();
     assert_eq!(errors.len(), 1);
     assert_eq!(errors[0].source, "hook:before_tool_call");
@@ -369,7 +365,7 @@ loom.register_tool{
     let result = old_writer.execute(json!({}), tool_ctx("writer")).await;
     assert!(result.is_error);
     assert!(
-        text_of(&result).contains("stale extension generation 1 (current 2)"),
+        text_of(&result).contains("stale extension generation"),
         "{}",
         text_of(&result)
     );

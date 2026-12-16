@@ -21,7 +21,7 @@ pub type ToolCallNext = Box<dyn FnOnce(ToolCallContext) -> BoxFuture<'static, To
 pub type CompactionNext =
     Box<dyn FnOnce(Vec<Message>) -> BoxFuture<'static, Result<String, LoomError>> + Send>;
 pub type SystemPromptNext =
-    Box<dyn FnOnce(SystemPrompt) -> BoxFuture<'static, SystemPrompt> + Send>;
+    Box<dyn FnOnce(SystemPrompt) -> BoxFuture<'static, Result<SystemPrompt, LoomError>> + Send>;
 
 /// Two-layer extension point: middleware wraps a call as an onion layer and
 /// may transform inputs, outputs, or short-circuit without calling `next`.
@@ -43,7 +43,11 @@ pub trait Middleware: Send + Sync {
         next(messages).await
     }
 
-    async fn system_prompt(&self, prompt: SystemPrompt, next: SystemPromptNext) -> SystemPrompt {
+    async fn system_prompt(
+        &self,
+        prompt: SystemPrompt,
+        next: SystemPromptNext,
+    ) -> Result<SystemPrompt, LoomError> {
         next(prompt).await
     }
 }
@@ -130,8 +134,9 @@ impl MiddlewareRegistry {
         &self,
         prompt: SystemPrompt,
         terminal: impl FnOnce(SystemPrompt) -> BoxFuture<'static, SystemPrompt> + Send + 'static,
-    ) -> BoxFuture<'static, SystemPrompt> {
-        let mut next: SystemPromptNext = Box::new(terminal);
+    ) -> BoxFuture<'static, Result<SystemPrompt, LoomError>> {
+        let mut next: SystemPromptNext =
+            Box::new(move |prompt| Box::pin(async move { Ok(terminal(prompt).await) }));
         for middleware in self.middlewares.clone().into_iter().rev() {
             let prev = next;
             next = Box::new(move |prompt| {

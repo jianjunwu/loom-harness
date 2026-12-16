@@ -823,77 +823,6 @@ loom.register_tool{
 }
 
 #[tokio::test]
-async fn runtime_errors_are_contained() {
-    let (_dir, host) = host_with_script(
-        r#"
-loom.register_tool{
-  name = "boom",
-  description = "Fails at runtime",
-  execute = function(args, ctx) error("kaboom") end,
-}
-loom.register_tool{
-  name = "ok",
-  description = "Still works",
-  execute = function(args, ctx) return "alive" end,
-}
-loom.on("before_tool_call", function(ev) error("hook exploded") end)
-loom.on("before_tool_call", function(ev) return 42 end)
-loom.on("transform_input", function(ev) return 99 end)
-loom.on("after_tool_call", function(ev) return "garbage" end)
-loom.on("after_model_call", function(ev) return { role = "bogus", content = {} } end)
-"#,
-    );
-    let set = host.current();
-    let tools = set.tools();
-    let boom = tools.iter().find(|t| t.name() == "boom").unwrap().clone();
-    let ok = tools.iter().find(|t| t.name() == "ok").unwrap().clone();
-    let result = run_tool(&boom, json!({})).await;
-    assert!(result.is_error);
-    assert!(text_of(&result).contains("kaboom"));
-    let errors = set.take_runtime_errors();
-    assert_eq!(errors.len(), 1);
-    assert_eq!(errors[0].source, "tool:boom");
-    assert!(set.take_runtime_errors().is_empty());
-    let result = run_tool(&ok, json!({})).await;
-    assert_eq!(text_of(&result), "alive");
-
-    let hook = hook_of(&set);
-    let mut call = call_ctx("ok", json!({}));
-    assert_eq!(
-        hook.before_tool_call(&mut call).await.unwrap(),
-        HookDecision::Continue
-    );
-    let errors = set.take_runtime_errors();
-    assert_eq!(errors.len(), 2);
-    assert!(errors.iter().all(|e| e.source == "hook:before_tool_call"));
-
-    let mut input = AgentInput::text("same");
-    hook.transform_input(&mut input).await.unwrap();
-    assert_eq!(input, AgentInput::text("same"));
-    let errors = set.take_runtime_errors();
-    assert_eq!(errors.len(), 1);
-    assert_eq!(errors[0].source, "hook:transform_input");
-
-    let call = call_ctx("ok", json!({}));
-    let mut result = ToolResult::text("unchanged");
-    hook.after_tool_call(&call, &mut result).await.unwrap();
-    assert_eq!(text_of(&result), "unchanged");
-    let errors = set.take_runtime_errors();
-    assert_eq!(errors.len(), 1);
-    assert_eq!(errors[0].source, "hook:after_tool_call");
-
-    let mut message = Message::assistant_text("unchanged");
-    hook.after_provider_response(&mut message).await.unwrap();
-    assert_eq!(message, Message::assistant_text("unchanged"));
-    let errors = set.take_runtime_errors();
-    assert_eq!(errors.len(), 1);
-    assert_eq!(errors[0].source, "hook:after_model_call");
-
-    // The host remains usable after contained errors.
-    assert_eq!(text_of(&run_tool(&ok, json!({})).await), "alive");
-}
-
-#[tokio::test]
 async fn reload_swaps_generation_and_keeps_old_snapshots() {
     let (dir, host) = host_with_script(
         r#"
@@ -1008,7 +937,7 @@ loom.register_tool{
     assert!(set.load_errors().is_empty(), "{:?}", set.load_errors());
     let tools = set.tools();
     let names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
-    assert_eq!(names, vec!["shared", "user_only", "ordered"]);
+    assert_eq!(names, vec!["user_only", "ordered", "shared"]);
     let by_name =
         |name: &str| -> Arc<dyn Tool> { tools.iter().find(|t| t.name() == name).unwrap().clone() };
     assert_eq!(

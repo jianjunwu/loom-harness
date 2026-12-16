@@ -1,146 +1,88 @@
-//! Immutable snapshot of loaded extensions and the shared Lua runtime.
+//! Immutable snapshot of one published extension generation.
+//!
+//! `loom_ext::ExtensionSnapshot` owns the registry of tools, hooks,
+//! middleware, commands, providers, skills, templates, and event handlers. The
+//! set adds the generation actor handle, per-extension metadata for
+//! `extension/list`, and the contained load/runtime errors.
 
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use loom_core::{Hook, LoomError, ModelProvider, Tool};
-use mlua::{Lua, Value};
+use loom_ext::{EventKind, ExtensionSnapshot, RegisteredSkill, RegisteredTemplate};
 
-use crate::convert::lua_to_json;
-use crate::hook::LuaHook;
-use crate::provider::LuaProvider;
-use crate::registrations::{
-    CommandRegistration, HookRegistration, ProviderRegistration, ToolRegistration,
-};
-use crate::runtime::{LuaRuntime, callback, command_ctx_table};
-use crate::tool::LuaTool;
-use crate::{ExtensionCommandInfo, ExtensionError};
+use crate::actor::ActorHandle;
+use crate::hook::EventDispatchHook;
+use crate::{ExtensionCommandInfo, ExtensionError, ExtensionInfo};
 
 pub struct ExtensionSet {
-    pub(crate) runtime: Arc<LuaRuntime>,
-    pub(crate) workspace: PathBuf,
-    pub(crate) config_dir: Option<PathBuf>,
-    pub(crate) tools: Vec<ToolRegistration>,
-    pub(crate) hooks: Vec<HookRegistration>,
-    pub(crate) commands: Vec<CommandRegistration>,
-    pub(crate) providers: Vec<ProviderRegistration>,
+    pub(crate) snapshot: Arc<ExtensionSnapshot>,
+    pub(crate) actor: Option<ActorHandle>,
+    pub(crate) metadata: Vec<ExtensionInfo>,
     pub(crate) load_errors: Vec<ExtensionError>,
-    pub(crate) generation: u64,
-}
-
-async fn invoke_command(
-    lua: &Lua,
-    reg: &CommandRegistration,
-    workspace: &Path,
-    config_dir: Option<&Path>,
-    args: &str,
-) -> mlua::Result<Value> {
-    let func = callback(lua, &reg.callback_key)?;
-    let ctx = command_ctx_table(lua, workspace, config_dir)?;
-    func.call_async::<Value>((args.to_string(), ctx)).await
-}
-
-fn command_output(value: Value) -> Result<String, String> {
-    match value {
-        Value::String(s) => Ok(s.to_string_lossy()),
-        Value::Nil => Ok(String::new()),
-        other => {
-            let json = lua_to_json(other)?;
-            serde_json::to_string(&json).map_err(|e| e.to_string())
-        }
-    }
 }
 
 impl ExtensionSet {
+    fn has_event_handlers(&self) -> bool {
+        EventKind::ALL
+            .into_iter()
+            .any(|kind| !self.snapshot.event_handlers(kind).is_empty())
+    }
+
+    /// Published `loom_ext` snapshot backing this set.
+    pub fn snapshot(&self) -> Arc<ExtensionSnapshot> {
+        Arc::clone(&self.snapshot)
+    }
+
     pub fn generation(&self) -> u64 {
-        self.generation
+        self.snapshot.generation().get()
     }
 
     pub fn tools(&self) -> Vec<Arc<dyn Tool>> {
-        self.tools
-            .iter()
-            .map(|reg| {
-                Arc::new(LuaTool {
-                    runtime: Arc::clone(&self.runtime),
-                    name: reg.name.clone(),
-                    description: reg.description.clone(),
-                    parameters: reg.parameters.clone(),
-                    callback_key: reg.callback_key.clone(),
-                    workspace: self.workspace.clone(),
-                    config_dir: self.config_dir.clone(),
-                }) as Arc<dyn Tool>
-            })
-            .collect()
+        self.snapshot.tools()
     }
 
     pub fn hooks(&self) -> Vec<Arc<dyn Hook>> {
-        if self.hooks.is_empty() {
-            return Vec::new();
+        let mut hooks = self.snapshot.hooks();
+        if self.has_event_handlers() {
+            hooks.push(Arc::new(EventDispatchHook::new(Arc::clone(&self.snapshot))));
         }
-        vec![Arc::new(LuaHook {
-            runtime: Arc::clone(&self.runtime),
-            hooks: self.hooks.clone(),
-        }) as Arc<dyn Hook>]
+        hooks
+    }
+
+    pub fn middlewares(&self) -> Vec<Arc<dyn loom_core::Middleware>> {
+        self.snapshot.middlewares()
     }
 
     pub fn commands(&self) -> Vec<ExtensionCommandInfo> {
-        self.commands
-            .iter()
-            .map(|reg| ExtensionCommandInfo {
-                name: reg.name.clone(),
-                description: reg.description.clone(),
+        self.snapshot
+            .command_infos()
+            .into_iter()
+            .map(|info| ExtensionCommandInfo {
+                name: info.name,
+                description: info.description,
             })
             .collect()
     }
 
     pub async fn run_command(&self, name: &str, args: &str) -> Result<Option<String>, LoomError> {
-        let Some(reg) = self.commands.iter().find(|reg| reg.name == name) else {
-            return Ok(None);
-        };
-        let source = format!("command:{}", reg.name);
-        let guard = self.runtime.lua.lock().await;
-        let result = invoke_command(
-            &guard,
-            reg,
-            &self.workspace,
-            self.config_dir.as_deref(),
-            args,
-        )
-        .await;
-        match result {
-            Ok(value) => match command_output(value) {
-                Ok(output) => Ok(Some(output)),
-                Err(message) => {
-                    self.runtime.record_error(&source, message.clone());
-                    Err(LoomError::tool(format!(
-                        "extension command `{name}` failed: {message}"
-                    )))
-                }
-            },
-            Err(e) => {
-                let message = e.to_string();
-                self.runtime.record_error(&source, message.clone());
-                Err(LoomError::tool(format!(
-                    "extension command `{name}` failed: {message}"
-                )))
-            }
-        }
+        self.snapshot.run_command(name, args).await
     }
 
     pub fn providers(&self) -> Vec<(String, Arc<dyn ModelProvider>)> {
-        self.providers
-            .iter()
-            .map(|reg| {
-                (
-                    reg.name.clone(),
-                    Arc::new(LuaProvider {
-                        runtime: Arc::clone(&self.runtime),
-                        name: reg.name.clone(),
-                        callback_key: reg.callback_key.clone(),
-                    }) as Arc<dyn ModelProvider>,
-                )
-            })
-            .collect()
+        self.snapshot.providers()
+    }
+
+    pub fn skills(&self) -> Vec<RegisteredSkill> {
+        self.snapshot.skills()
+    }
+
+    pub fn templates(&self) -> Vec<RegisteredTemplate> {
+        self.snapshot.templates()
+    }
+
+    /// Metadata for every planned extension, including load errors.
+    pub fn extensions(&self) -> Vec<ExtensionInfo> {
+        self.metadata.clone()
     }
 
     pub fn load_errors(&self) -> Vec<ExtensionError> {
@@ -148,13 +90,20 @@ impl ExtensionSet {
     }
 
     pub fn take_runtime_errors(&self) -> Vec<ExtensionError> {
-        self.runtime.take_errors()
+        self.actor
+            .as_ref()
+            .map(ActorHandle::take_errors)
+            .unwrap_or_default()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.tools.is_empty()
-            && self.hooks.is_empty()
-            && self.commands.is_empty()
-            && self.providers.is_empty()
+        self.snapshot.tools().is_empty()
+            && self.snapshot.hooks().is_empty()
+            && self.snapshot.middlewares().is_empty()
+            && self.snapshot.command_infos().is_empty()
+            && self.snapshot.providers().is_empty()
+            && self.snapshot.skills().is_empty()
+            && self.snapshot.templates().is_empty()
+            && !self.has_event_handlers()
     }
 }

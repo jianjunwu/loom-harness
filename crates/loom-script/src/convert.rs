@@ -11,9 +11,67 @@ use serde_json::{Map, Number};
 
 const MAX_DEPTH: usize = 64;
 
+/// Owned, JSON-safe representation of a Lua callback reply.
+///
+/// Lua values never leave the actor thread; callbacks convert their return value
+/// into `LuaReply` before sending it over the reply channel.
+#[derive(Debug, Clone)]
+pub(crate) enum LuaReply {
+    Nil,
+    Bool(bool),
+    Number(Number),
+    String(String),
+    /// A Lua table converted into a JSON object or array.
+    Table(serde_json::Value),
+}
+
+impl LuaReply {
+    pub(crate) fn type_name(&self) -> &'static str {
+        match self {
+            Self::Nil => "nil",
+            Self::Bool(_) => "boolean",
+            Self::Number(_) => "number",
+            Self::String(_) => "string",
+            Self::Table(_) => "table",
+        }
+    }
+
+    /// `nil` and `false` are the pass-through convention for hooks.
+    pub(crate) fn is_pass(&self) -> bool {
+        matches!(self, Self::Nil | Self::Bool(false))
+    }
+}
+
+/// Converts a Lua callback return value into an owned [`LuaReply`].
+pub(crate) fn reply_from_value(value: Value) -> Result<LuaReply, String> {
+    match value {
+        Value::Nil => Ok(LuaReply::Nil),
+        Value::Boolean(b) => Ok(LuaReply::Bool(b)),
+        Value::Integer(i) => Ok(LuaReply::Number(Number::from(i))),
+        Value::Number(n) => match number_to_json(n)? {
+            serde_json::Value::Number(number) => Ok(LuaReply::Number(number)),
+            _ => Err(format!("number {n} cannot be represented as a reply")),
+        },
+        Value::String(s) => Ok(LuaReply::String(s.to_string_lossy())),
+        Value::Table(table) => match lua_table_to_json(table)? {
+            value @ (serde_json::Value::Array(_) | serde_json::Value::Object(_)) => {
+                Ok(LuaReply::Table(value))
+            }
+            other => Err(format!(
+                "cannot convert Lua table to a JSON object or array (got {other})"
+            )),
+        },
+        other => Err(format!("cannot convert Lua {} to JSON", other.type_name())),
+    }
+}
+
 /// Converts a Lua value into JSON.
 pub(crate) fn lua_to_json(value: Value) -> Result<serde_json::Value, String> {
     lua_to_json_at(value, 0)
+}
+
+fn lua_table_to_json(table: Table) -> Result<serde_json::Value, String> {
+    table_to_json(table, 1)
 }
 
 fn lua_to_json_at(value: Value, depth: usize) -> Result<serde_json::Value, String> {
@@ -164,4 +222,16 @@ pub(crate) fn lua_value_to_text(value: &Value) -> String {
 /// Reads a table field, treating a missing field as `nil`.
 pub(crate) fn field(table: &Table, key: &str) -> Value {
     table.get::<Value>(key).unwrap_or(Value::Nil)
+}
+
+/// Lua-style type name for a JSON value, used in error messages returned to
+/// scripts and tests.
+pub(crate) fn json_type_name(value: &serde_json::Value) -> &'static str {
+    match value {
+        serde_json::Value::Null => "nil",
+        serde_json::Value::Bool(_) => "boolean",
+        serde_json::Value::Number(_) => "number",
+        serde_json::Value::String(_) => "string",
+        serde_json::Value::Array(_) | serde_json::Value::Object(_) => "table",
+    }
 }

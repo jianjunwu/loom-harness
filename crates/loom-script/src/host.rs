@@ -1,24 +1,36 @@
-//! Extension host: options, loading, script discovery, and reload fingerprints.
+//! Extension host: options, generation loading, lifecycle, and reload
+//! fingerprints.
+//!
+//! Each load publishes a complete `loom_ext::ExtensionSnapshot` generation
+//! backed by one Lua actor thread. Reloads notify the old generation's
+//! `session_shutdown(reload)` handlers while the old generation is still
+//! current, then build and publish the new generation (load-time registrations
+//! and `append_entry` run against the new active generation), and finally
+//! dispatch `session_start(reload)` on the new snapshot. Older snapshots stay
+//! valid for in-flight callers and their actor exits once unreferenced.
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
-use std::time::SystemTime;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, SystemTime};
 
 use loom_core::LoomError;
-use mlua::Lua;
+use loom_ext::{
+    EntrySink, ExtensionError as LoomExtensionError, ExtensionHost as LoomExtensionHost,
+    ExtensionSnapshot, HostCapabilities, RegisteredCommand, RegisteredSkill, RegisteredTemplate,
+    SessionShutdownReason, SessionStartReason,
+};
 
-use crate::manifest::{LoadPlanItem, discover, fingerprint_files};
-use crate::registrations::{Registrations, setup_lua};
-use crate::runtime::LuaRuntime;
-use crate::{ExtensionError, ExtensionSet};
-
-/// Sink for entries appended from Lua via `loom.append_entry`.
-pub trait EntrySink: Send + Sync {
-    fn append_entry(&self, namespace: &str, data: serde_json::Value) -> Result<String, LoomError>;
-}
+use crate::actor::{ActorHandle, spawn_actor};
+use crate::command::LuaCommand;
+use crate::hook::{HookRegistration, LuaEventHandler, LuaHook};
+use crate::manifest::{LoadPlanItem, PlannedExtension, discover, fingerprint_files};
+use crate::middleware::LuaMiddleware;
+use crate::provider::LuaProvider;
+use crate::registrations::RegistrationDescriptor;
+use crate::tool::LuaTool;
+use crate::{ExtensionError, ExtensionInfo, ExtensionSet};
 
 /// Capabilities granted to extension packages, used to evaluate manifest
 /// `requires` entries of the form `category:value`.
@@ -71,34 +83,51 @@ impl ExtensionCapabilities {
         self
     }
 
-    /// `requirement` must be `category:value` with category `mode`, `skill`,
-    /// `feature`, or `tool`; malformed requirements are never satisfied.
+    /// Host capabilities include the standard operation tokens plus this
+    /// host's modes, skills, features, and tools.
+    pub fn to_host_capabilities(&self) -> HostCapabilities {
+        HostCapabilities::standard()
+            .with_modes(self.modes.clone())
+            .with_skills(self.skills.clone())
+            .with_features(self.features.clone())
+            .with_tools(self.tools.clone())
+    }
+
+    /// `requirement` must be a valid capability token supported by the host.
     pub fn supports(&self, requirement: &str) -> bool {
-        let Some((category, value)) = requirement.split_once(':') else {
-            return false;
-        };
-        if category.is_empty() || value.is_empty() {
-            return false;
-        }
-        let list = match category {
-            "mode" => &self.modes,
-            "skill" => &self.skills,
-            "feature" => &self.features,
-            "tool" => &self.tools,
-            _ => return false,
-        };
-        list.iter().any(|entry| entry == value)
+        self.to_host_capabilities().supports(requirement)
     }
 }
 
+/// Default upper bound for one Lua callback invocation.
+pub const DEFAULT_CALLBACK_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Host configuration shared across loads and reloads of an extension host.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct ExtensionOptions {
     pub entry_sink: Option<Arc<dyn EntrySink>>,
     pub capabilities: ExtensionCapabilities,
+    pub host_capabilities: Option<HostCapabilities>,
+    pub callback_timeout: Duration,
+}
+
+impl Default for ExtensionOptions {
+    fn default() -> Self {
+        Self {
+            entry_sink: None,
+            capabilities: ExtensionCapabilities::default(),
+            host_capabilities: None,
+            callback_timeout: DEFAULT_CALLBACK_TIMEOUT,
+        }
+    }
 }
 
 impl ExtensionOptions {
+    pub fn with_callback_timeout(mut self, timeout: Duration) -> Self {
+        self.callback_timeout = timeout;
+        self
+    }
+
     pub fn with_entry_sink(mut self, sink: Arc<dyn EntrySink>) -> Self {
         self.entry_sink = Some(sink);
         self
@@ -106,6 +135,11 @@ impl ExtensionOptions {
 
     pub fn with_capabilities(mut self, capabilities: ExtensionCapabilities) -> Self {
         self.capabilities = capabilities;
+        self
+    }
+
+    pub fn with_host_capabilities(mut self, capabilities: HostCapabilities) -> Self {
+        self.host_capabilities = Some(capabilities);
         self
     }
 }
@@ -173,78 +207,354 @@ fn fingerprint(files: &[PathBuf]) -> Fingerprint {
         .collect()
 }
 
-fn build_set(
+struct BuiltGeneration {
+    snapshot: Arc<ExtensionSnapshot>,
+    actor: Option<ActorHandle>,
+    metadata: Vec<ExtensionInfo>,
+    load_errors: Vec<ExtensionError>,
+}
+
+/// Derives stable metadata for a load error detected before a script could be
+/// planned (manifest parse or validation failure). The name falls back to the
+/// package directory or script file stem so failed extensions still appear in
+/// `extension/list` with their error.
+fn failed_extension_info(error: &ExtensionError) -> ExtensionInfo {
+    let source = Path::new(&error.source);
+    let stem = source
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("extension");
+    let name = if source.file_name().and_then(|name| name.to_str()) == Some("manifest.toml") {
+        source
+            .parent()
+            .and_then(|parent| parent.file_name())
+            .and_then(|name| name.to_str())
+            .unwrap_or(stem)
+            .to_string()
+    } else if source.extension().and_then(|ext| ext.to_str()) == Some("lua") {
+        stem.to_string()
+    } else {
+        error.source.clone()
+    };
+    ExtensionInfo {
+        id: name.clone(),
+        name,
+        version: String::new(),
+        source: error.source.clone(),
+        api_version: None,
+        capabilities: Vec::new(),
+        errors: vec![error.clone()],
+    }
+}
+
+fn build_generation(
+    loom_host: &LoomExtensionHost,
     workspace: &Path,
     config_dir: Option<&Path>,
-    options: &ExtensionOptions,
-    generation: u64,
-    current_generation: &Arc<AtomicU64>,
-    plan: &[LoadPlanItem],
-) -> ExtensionSet {
-    let lua = Lua::new();
-    let registrations = Arc::new(Mutex::new(Registrations::default()));
-    let accepting = Arc::new(AtomicBool::new(true));
+    plan: Vec<LoadPlanItem>,
+    callback_timeout: Duration,
+) -> BuiltGeneration {
+    let mut builder = loom_host.begin_generation();
+    let generation = builder.generation();
     let mut load_errors = Vec::new();
-
-    if let Err(error) = setup_lua(
-        &lua,
-        &registrations,
-        &accepting,
-        options.entry_sink.clone(),
+    let mut metadata = Vec::new();
+    let actor = match spawn_actor(
         generation,
-        current_generation,
+        workspace.to_path_buf(),
+        config_dir.map(Path::to_path_buf),
+        callback_timeout,
     ) {
-        load_errors.push(ExtensionError {
-            source: "loom".to_string(),
-            message: format!("failed to initialize scripting runtime: {error}"),
-        });
-    } else {
-        for item in plan {
-            let path = match item {
-                LoadPlanItem::Error(error) => {
+        Ok(actor) => Some(actor),
+        Err(error) => {
+            let message = format!("failed to initialize scripting runtime: {error}");
+            load_errors.push(ExtensionError {
+                source: "loom".to_string(),
+                message: message.clone(),
+            });
+            builder.record_error(LoomExtensionError::new(message));
+            None
+        }
+    };
+
+    for item in plan {
+        match item {
+            LoadPlanItem::Error(error) => {
+                builder.record_error(LoomExtensionError::new(format!(
+                    "{}: {}",
+                    error.source, error.message
+                )));
+                metadata.push(failed_extension_info(&error));
+                load_errors.push(error);
+            }
+            LoadPlanItem::Extension(planned) => {
+                let PlannedExtension {
+                    id,
+                    manifest,
+                    entry_path,
+                    source,
+                } = planned;
+                let Some(actor_ref) = actor.as_ref() else {
+                    let error = ExtensionError {
+                        source: source.clone(),
+                        message: "scripting runtime unavailable".to_string(),
+                    };
                     load_errors.push(error.clone());
-                    continue;
-                }
-                LoadPlanItem::Script(path) => path,
-            };
-            let source = path.to_string_lossy().into_owned();
-            let script = match std::fs::read_to_string(path) {
-                Ok(script) => script,
-                Err(error) => {
-                    load_errors.push(ExtensionError {
+                    metadata.push(ExtensionInfo {
+                        id,
+                        name: manifest.name,
+                        version: manifest.version,
                         source,
-                        message: format!("failed to read script: {error}"),
+                        api_version: manifest.api_version,
+                        capabilities: manifest.requires,
+                        errors: vec![error],
                     });
                     continue;
+                };
+                let mut api = match builder.begin_extension(id.clone(), manifest.clone()) {
+                    Ok(api) => api,
+                    Err(error) => {
+                        let message = error.message;
+                        let error = ExtensionError {
+                            source: source.clone(),
+                            message: message.clone(),
+                        };
+                        load_errors.push(error.clone());
+                        builder
+                            .record_error(LoomExtensionError::for_extension(id.clone(), message));
+                        metadata.push(ExtensionInfo {
+                            id,
+                            name: manifest.name,
+                            version: manifest.version,
+                            source,
+                            api_version: manifest.api_version,
+                            capabilities: manifest.requires,
+                            errors: vec![error],
+                        });
+                        continue;
+                    }
+                };
+                let context = api.context().clone();
+                let capabilities = context.capabilities().tokens().as_slice().to_vec();
+                let mut ext_errors: Vec<ExtensionError> = Vec::new();
+                let script = match std::fs::read_to_string(&entry_path) {
+                    Ok(script) => script,
+                    Err(error) => {
+                        let error = ExtensionError {
+                            source: source.clone(),
+                            message: format!("failed to read script: {error}"),
+                        };
+                        drop(api);
+                        builder.record_error(LoomExtensionError::for_extension(
+                            id.clone(),
+                            error.message.clone(),
+                        ));
+                        metadata.push(ExtensionInfo {
+                            id,
+                            name: manifest.name,
+                            version: manifest.version,
+                            source,
+                            api_version: manifest.api_version,
+                            capabilities,
+                            errors: vec![error.clone()],
+                        });
+                        load_errors.push(error);
+                        continue;
+                    }
+                };
+                let outcome =
+                    actor_ref.execute_script_blocking(context.clone(), source.clone(), script);
+                let mut descriptors = Vec::new();
+                let mut script_errors: Vec<ExtensionError> = Vec::new();
+                match outcome {
+                    Ok(outcome) => {
+                        if let Some(message) = outcome.error {
+                            script_errors.push(ExtensionError {
+                                source: source.clone(),
+                                message,
+                            });
+                        }
+                        descriptors = outcome.registrations;
+                    }
+                    Err(message) => script_errors.push(ExtensionError {
+                        source: source.clone(),
+                        message,
+                    }),
                 }
-            };
-            let chunk_name = format!("@{source}");
-            if let Err(error) = lua.load(&script).set_name(chunk_name).exec() {
-                load_errors.push(ExtensionError {
+
+                let mut registration_errors: Vec<ExtensionError> = Vec::new();
+                let mut hook_regs: Vec<HookRegistration> = Vec::new();
+                for descriptor in descriptors {
+                    match descriptor {
+                        RegistrationDescriptor::Tool {
+                            name,
+                            description,
+                            parameters,
+                            callback_key,
+                        } => {
+                            let tool = Arc::new(LuaTool {
+                                actor: actor_ref.clone(),
+                                context: context.clone(),
+                                name,
+                                description,
+                                parameters,
+                                callback_key,
+                            });
+                            if let Err(error) = api.register_tool(tool) {
+                                registration_errors.push(ExtensionError {
+                                    source: source.clone(),
+                                    message: error.message,
+                                });
+                            }
+                        }
+                        RegistrationDescriptor::Hook {
+                            event,
+                            event_name,
+                            callback_key,
+                        } => hook_regs.push(HookRegistration {
+                            event,
+                            event_name,
+                            callback_key,
+                        }),
+                        RegistrationDescriptor::Event {
+                            kind,
+                            event_name,
+                            callback_key,
+                        } => {
+                            let handler = Arc::new(LuaEventHandler {
+                                actor: actor_ref.clone(),
+                                event_name,
+                                callback_key,
+                            });
+                            if let Err(error) = api.on(kind, handler) {
+                                registration_errors.push(ExtensionError {
+                                    source: source.clone(),
+                                    message: error.message,
+                                });
+                            }
+                        }
+                        RegistrationDescriptor::Middleware { name, callbacks } => {
+                            let middleware = Arc::new(LuaMiddleware {
+                                actor: actor_ref.clone(),
+                                context: context.clone(),
+                                name,
+                                callbacks,
+                            });
+                            if let Err(error) = api.register_middleware(middleware) {
+                                registration_errors.push(ExtensionError {
+                                    source: source.clone(),
+                                    message: error.message,
+                                });
+                            }
+                        }
+                        RegistrationDescriptor::Command {
+                            name,
+                            description,
+                            callback_key,
+                        } => {
+                            let handler = Arc::new(LuaCommand {
+                                actor: actor_ref.clone(),
+                                name: name.clone(),
+                                callback_key,
+                            });
+                            let command = RegisteredCommand::new(name, description, handler);
+                            if let Err(error) = api.register_command(command) {
+                                registration_errors.push(ExtensionError {
+                                    source: source.clone(),
+                                    message: error.message,
+                                });
+                            }
+                        }
+                        RegistrationDescriptor::Provider { name, callback_key } => {
+                            let provider = Arc::new(LuaProvider {
+                                actor: actor_ref.clone(),
+                                context: context.clone(),
+                                name,
+                                callback_key,
+                            });
+                            if let Err(error) = api.register_provider(provider) {
+                                registration_errors.push(ExtensionError {
+                                    source: source.clone(),
+                                    message: error.message,
+                                });
+                            }
+                        }
+                        RegistrationDescriptor::Skill {
+                            name,
+                            description,
+                            instructions,
+                        } => {
+                            let skill = RegisteredSkill::new(name, description, instructions);
+                            if let Err(error) = api.register_skill(skill) {
+                                registration_errors.push(ExtensionError {
+                                    source: source.clone(),
+                                    message: error.message,
+                                });
+                            }
+                        }
+                        RegistrationDescriptor::Template {
+                            name,
+                            description,
+                            template,
+                        } => {
+                            let template = RegisteredTemplate::new(name, description, template);
+                            if let Err(error) = api.register_template(template) {
+                                registration_errors.push(ExtensionError {
+                                    source: source.clone(),
+                                    message: error.message,
+                                });
+                            }
+                        }
+                    }
+                }
+                if !hook_regs.is_empty() {
+                    let hook = Arc::new(LuaHook {
+                        actor: actor_ref.clone(),
+                        context: context.clone(),
+                        hooks: hook_regs,
+                    });
+                    if let Err(error) = api.register_hook(hook) {
+                        registration_errors.push(ExtensionError {
+                            source: source.clone(),
+                            message: error.message,
+                        });
+                    }
+                }
+                drop(api);
+
+                for error in script_errors.into_iter().chain(registration_errors) {
+                    load_errors.push(error.clone());
+                    ext_errors.push(error.clone());
+                    builder
+                        .record_error(LoomExtensionError::for_extension(id.clone(), error.message));
+                }
+                metadata.push(ExtensionInfo {
+                    id,
+                    name: manifest.name,
+                    version: manifest.version,
                     source,
-                    message: error.to_string(),
+                    api_version: manifest.api_version,
+                    capabilities,
+                    errors: ext_errors,
                 });
             }
         }
     }
 
-    accepting.store(false, Ordering::SeqCst);
-    let regs = registrations
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    let runtime = Arc::new(LuaRuntime::new(lua));
-
-    ExtensionSet {
-        runtime,
-        workspace: workspace.to_path_buf(),
-        config_dir: config_dir.map(Path::to_path_buf),
-        tools: regs.tools,
-        hooks: regs.hooks,
-        commands: regs.commands,
-        providers: regs.providers,
+    let snapshot = match builder.publish() {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            load_errors.push(ExtensionError {
+                source: "loom".to_string(),
+                message: format!("failed to publish extension generation: {}", error.message),
+            });
+            loom_host.current()
+        }
+    };
+    BuiltGeneration {
+        snapshot,
+        actor,
+        metadata,
         load_errors,
-        generation,
     }
 }
 
@@ -257,13 +567,14 @@ struct HostState {
 pub struct ExtensionHost {
     workspace: PathBuf,
     config_dir: Option<PathBuf>,
-    options: ExtensionOptions,
-    current_generation: Arc<AtomicU64>,
+    host_capabilities: HostCapabilities,
+    callback_timeout: Duration,
+    loom_host: LoomExtensionHost,
     state: RwLock<HostState>,
 }
 
 impl ExtensionHost {
-    /// Loads all `*.lua` scripts now, later directories overriding earlier ones.
+    /// Loads all `*.lua` scripts and packages now.
     pub fn load(workspace: impl Into<PathBuf>, config_dir: Option<PathBuf>) -> Self {
         Self::load_with_options(workspace, config_dir, ExtensionOptions::default())
     }
@@ -275,22 +586,42 @@ impl ExtensionHost {
         options: ExtensionOptions,
     ) -> Self {
         let workspace = workspace.into();
-        let current_generation = Arc::new(AtomicU64::new(1));
-        let plan = discover(&workspace, config_dir.as_deref(), &options.capabilities);
+        let host_capabilities = options
+            .host_capabilities
+            .clone()
+            .unwrap_or_else(HostCapabilities::standard)
+            .with_modes(options.capabilities.modes.clone())
+            .with_skills(options.capabilities.skills.clone())
+            .with_features(options.capabilities.features.clone())
+            .with_tools(options.capabilities.tools.clone());
+        let mut loom_host = LoomExtensionHost::new(host_capabilities.clone());
+        if let Some(sink) = &options.entry_sink {
+            loom_host = loom_host.with_entry_sink(Arc::clone(sink));
+        }
+        let plan = discover(&workspace, config_dir.as_deref(), &host_capabilities);
         let fingerprint = fingerprint(&fingerprint_files(&workspace, config_dir.as_deref()));
-        let set = Arc::new(build_set(
+        let built = build_generation(
+            &loom_host,
             &workspace,
             config_dir.as_deref(),
-            &options,
-            1,
-            &current_generation,
-            &plan,
-        ));
+            plan,
+            options.callback_timeout,
+        );
+        let snapshot = Arc::clone(&built.snapshot);
+        let set = Arc::new(ExtensionSet {
+            snapshot: built.snapshot,
+            actor: built.actor,
+            metadata: built.metadata,
+            load_errors: built.load_errors,
+        });
+        let _ =
+            futures::executor::block_on(snapshot.run_session_start(SessionStartReason::Initial));
         Self {
             workspace,
             config_dir,
-            options,
-            current_generation,
+            host_capabilities,
+            callback_timeout: options.callback_timeout,
+            loom_host,
             state: RwLock::new(HostState {
                 current: set,
                 fingerprint,
@@ -306,12 +637,29 @@ impl ExtensionHost {
             .clone()
     }
 
-    /// Rebuilds and swaps the extension set only when script files or contents changed.
+    pub fn host_capabilities(&self) -> &HostCapabilities {
+        &self.host_capabilities
+    }
+
+    /// Dispatches `session_start` lifecycle events to the current generation.
+    pub fn session_start(&self, reason: SessionStartReason) -> Result<(), LoomError> {
+        let snapshot = self.current().snapshot();
+        futures::executor::block_on(snapshot.run_session_start(reason))
+    }
+
+    /// Dispatches `session_shutdown` lifecycle events to the current generation.
+    pub fn session_shutdown(&self, reason: SessionShutdownReason) -> Result<(), LoomError> {
+        let snapshot = self.current().snapshot();
+        futures::executor::block_on(snapshot.run_session_shutdown(reason))
+    }
+
+    /// Rebuilds and swaps the extension set only when script or resource files
+    /// changed.
     pub fn reload_if_changed(&self) -> bool {
         let plan = discover(
             &self.workspace,
             self.config_dir.as_deref(),
-            &self.options.capabilities,
+            &self.host_capabilities,
         );
         let fingerprint = fingerprint(&fingerprint_files(
             &self.workspace,
@@ -321,15 +669,7 @@ impl ExtensionHost {
         if state.fingerprint == fingerprint {
             return false;
         }
-        Self::swap_locked(
-            &mut state,
-            &self.workspace,
-            self.config_dir.as_deref(),
-            &self.options,
-            &self.current_generation,
-            plan,
-            fingerprint,
-        );
+        self.swap_locked(&mut state, plan, fingerprint);
         true
     }
 
@@ -338,49 +678,53 @@ impl ExtensionHost {
         let plan = discover(
             &self.workspace,
             self.config_dir.as_deref(),
-            &self.options.capabilities,
+            &self.host_capabilities,
         );
         let fingerprint = fingerprint(&fingerprint_files(
             &self.workspace,
             self.config_dir.as_deref(),
         ));
         let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
-        Self::swap_locked(
-            &mut state,
-            &self.workspace,
-            self.config_dir.as_deref(),
-            &self.options,
-            &self.current_generation,
-            plan,
-            fingerprint,
-        )
+        self.swap_locked(&mut state, plan, fingerprint)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn swap_locked(
+        &self,
         state: &mut HostState,
-        workspace: &Path,
-        config_dir: Option<&Path>,
-        options: &ExtensionOptions,
-        current_generation: &Arc<AtomicU64>,
         plan: Vec<LoadPlanItem>,
         fingerprint: Fingerprint,
     ) -> Arc<ExtensionSet> {
-        let generation = state.current.generation() + 1;
-        // Publish the in-progress generation before executing scripts so
-        // load-time `loom.append_entry` calls pass the stale-generation guard
-        // while older generations are rejected during the rebuild.
-        current_generation.store(generation, Ordering::SeqCst);
-        let set = Arc::new(build_set(
-            workspace,
-            config_dir,
-            options,
-            generation,
-            current_generation,
-            &plan,
-        ));
+        // Shut down the outgoing generation while it is still current so its
+        // handlers may append session entries.
+        let old_snapshot = Arc::clone(&state.current.snapshot);
+        let _ = futures::executor::block_on(
+            old_snapshot.run_session_shutdown(SessionShutdownReason::Reload),
+        );
+        let built = build_generation(
+            &self.loom_host,
+            &self.workspace,
+            self.config_dir.as_deref(),
+            plan,
+            self.callback_timeout,
+        );
+        let snapshot = Arc::clone(&built.snapshot);
+        let set = Arc::new(ExtensionSet {
+            snapshot: built.snapshot,
+            actor: built.actor,
+            metadata: built.metadata,
+            load_errors: built.load_errors,
+        });
+        let _ = futures::executor::block_on(snapshot.run_session_start(SessionStartReason::Reload));
         state.current = Arc::clone(&set);
         state.fingerprint = fingerprint;
         set
+    }
+}
+
+impl Drop for ExtensionHost {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            let _ = self.session_shutdown(SessionShutdownReason::Shutdown);
+        }
     }
 }

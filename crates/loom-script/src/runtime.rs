@@ -1,47 +1,41 @@
-//! Shared Lua runtime state and helpers for calling extension callbacks.
+//! Per-generation runtime error record and Lua helper tables.
+//!
+//! All Lua state lives inside the generation actor thread; these helpers are
+//! called from within that thread only. The error record is shared with Rust
+//! adapters so callbacks can record failures from either side.
 
 use std::path::Path;
 use std::sync::Mutex;
 
-use loom_core::CancellationToken;
+use loom_core::{CancellationToken, ToolUpdateSender};
 use mlua::{Function, Lua, Result as LuaResult, Table, Value, Variadic};
 
 use crate::ExtensionError;
-use crate::convert::lua_value_to_text;
+use crate::convert::{lua_to_json, lua_value_to_text};
 
 pub(crate) const CALLBACKS_KEY: &str = "__loom_callbacks";
 
-pub(crate) struct LuaRuntime {
-    /// mlua with the `send` feature is `Send` but not `Sync`; serialize every
-    /// access (including across `.await` points in `call_async`) with an async mutex.
-    pub(crate) lua: tokio::sync::Mutex<Lua>,
-    runtime_errors: Mutex<Vec<ExtensionError>>,
+/// Runtime errors recorded against one extension generation.
+#[derive(Default)]
+pub(crate) struct RuntimeErrors {
+    errors: Mutex<Vec<ExtensionError>>,
 }
 
-impl LuaRuntime {
-    pub(crate) fn new(lua: Lua) -> Self {
-        Self {
-            lua: tokio::sync::Mutex::new(lua),
-            runtime_errors: Mutex::new(Vec::new()),
-        }
+impl RuntimeErrors {
+    pub(crate) fn new() -> Self {
+        Self::default()
     }
 
-    pub(crate) fn record_error(&self, source: impl Into<String>, message: impl Into<String>) {
-        let mut errors = self
-            .runtime_errors
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+    pub(crate) fn record(&self, source: impl Into<String>, message: impl Into<String>) {
+        let mut errors = self.errors.lock().unwrap_or_else(|e| e.into_inner());
         errors.push(ExtensionError {
             source: source.into(),
             message: message.into(),
         });
     }
 
-    pub(crate) fn take_errors(&self) -> Vec<ExtensionError> {
-        let mut errors = self
-            .runtime_errors
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+    pub(crate) fn take(&self) -> Vec<ExtensionError> {
+        let mut errors = self.errors.lock().unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut *errors)
     }
 }
@@ -86,6 +80,7 @@ fn set_path_fields(table: &Table, workspace: &Path, config_dir: Option<&Path>) -
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn tool_ctx_table(
     lua: &Lua,
     call_id: &str,
@@ -93,6 +88,8 @@ pub(crate) fn tool_ctx_table(
     workspace: &Path,
     config_dir: Option<&Path>,
     cancel: CancellationToken,
+    updates: Option<ToolUpdateSender>,
+    append_entry: Option<Function>,
 ) -> LuaResult<Table> {
     let ctx = lua.create_table()?;
     ctx.set("tool_call_id", call_id)?;
@@ -102,7 +99,21 @@ pub(crate) fn tool_ctx_table(
         "is_cancelled",
         lua.create_function(move |_, ()| Ok(cancel.is_cancelled()))?,
     )?;
+    ctx.set(
+        "emit_update",
+        lua.create_function(move |_, value: Value| -> LuaResult<bool> {
+            let Some(updates) = updates.as_ref() else {
+                return Ok(false);
+            };
+            let json = lua_to_json(value)
+                .map_err(|e| mlua::Error::RuntimeError(format!("emit_update: {e}")))?;
+            Ok(updates.send(json))
+        })?,
+    )?;
     ctx.set("log", log_function(lua)?)?;
+    if let Some(append_entry) = append_entry {
+        ctx.set("append_entry", append_entry)?;
+    }
     Ok(ctx)
 }
 
@@ -110,9 +121,13 @@ pub(crate) fn command_ctx_table(
     lua: &Lua,
     workspace: &Path,
     config_dir: Option<&Path>,
+    append_entry: Option<Function>,
 ) -> LuaResult<Table> {
     let ctx = lua.create_table()?;
     set_path_fields(&ctx, workspace, config_dir)?;
     ctx.set("log", log_function(lua)?)?;
+    if let Some(append_entry) = append_entry {
+        ctx.set("append_entry", append_entry)?;
+    }
     Ok(ctx)
 }

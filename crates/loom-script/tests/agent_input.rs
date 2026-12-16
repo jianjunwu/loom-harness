@@ -133,7 +133,7 @@ end)
     assert!(set.take_runtime_errors().is_empty());
 
     let mut input = with_image("bad");
-    hook.transform_input(&mut input).await.unwrap();
+    hook.transform_input(&mut input).await.unwrap_err();
     assert_eq!(input, with_image("bad"));
     let errors = set.take_runtime_errors();
     assert_eq!(errors.len(), 1);

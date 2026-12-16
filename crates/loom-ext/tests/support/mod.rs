@@ -175,7 +175,7 @@ impl Middleware for RecordingMiddleware {
         &self,
         mut prompt: SystemPrompt,
         next: loom_core::SystemPromptNext,
-    ) -> SystemPrompt {
+    ) -> Result<SystemPrompt, loom_core::LoomError> {
         prompt
             .sections
             .push(PromptSection::new(self.label.clone(), "", ""));
@@ -195,7 +195,8 @@ pub async fn run_system_prompt_chain(registry: &loom_core::MiddlewareRegistry) -
     };
     let prompt = registry
         .run_system_prompt(SystemPrompt::default(), terminal)
-        .await;
+        .await
+        .expect("system prompt chain succeeds");
     prompt
         .sections
         .into_iter()

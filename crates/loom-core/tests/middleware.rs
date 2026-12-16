@@ -140,7 +140,7 @@ impl Middleware for TraceMiddleware {
         &self,
         prompt: SystemPrompt,
         next: loom_core::SystemPromptNext,
-    ) -> SystemPrompt {
+    ) -> Result<SystemPrompt, LoomError> {
         self.record("prompt_enter");
         let out = next(prompt).await;
         self.record("prompt_exit");
@@ -197,7 +197,8 @@ fn middleware_ordering_is_onion_with_first_added_outermost() {
     log.lock().unwrap().clear();
     let prompt = block_on(registry.run_system_prompt(SystemPrompt::new(), |prompt| {
         Box::pin(async move { prompt })
-    }));
+    }))
+    .unwrap();
     assert!(prompt.is_empty());
     assert_eq!(
         *log.lock().unwrap(),
@@ -254,10 +255,10 @@ impl Middleware for ShortCircuitMiddleware {
         &self,
         _prompt: SystemPrompt,
         _next: loom_core::SystemPromptNext,
-    ) -> SystemPrompt {
+    ) -> Result<SystemPrompt, LoomError> {
         let mut prompt = SystemPrompt::new();
         prompt.push(PromptSection::new("only", "Only", "short"));
-        prompt
+        Ok(prompt)
     }
 }
 
@@ -309,7 +310,8 @@ fn middleware_can_short_circuit_without_calling_next() {
 
     let prompt = block_on(registry.run_system_prompt(SystemPrompt::new(), |_prompt| {
         Box::pin(async { SystemPrompt::new() })
-    }));
+    }))
+    .unwrap();
     assert_eq!(prompt.render(), "# Only\nshort");
 }
 
@@ -410,13 +412,13 @@ impl Middleware for ToolRewriteMiddleware {
         &self,
         mut prompt: SystemPrompt,
         next: loom_core::SystemPromptNext,
-    ) -> SystemPrompt {
+    ) -> Result<SystemPrompt, LoomError> {
         self.log.lock().unwrap().push("prompt_enter".into());
         prompt.push(PromptSection::new("mw-before", "MW", "before"));
-        let mut out = next(prompt).await;
+        let mut out = next(prompt).await?;
         out.push(PromptSection::new("mw-after", "MW", "after"));
         self.log.lock().unwrap().push("prompt_exit".into());
-        out
+        Ok(out)
     }
 }
 

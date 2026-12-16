@@ -102,7 +102,7 @@ async fn package_with_satisfied_requirements_loads_in_order() {
     write_package(
         dir.path(),
         "alpha",
-        "name = \"alpha\"\nversion = \"0.1.0\"\n",
+        "name = \"alpha\"\nversion = \"0.1.0\"\nrequires = [\"tool:register\"]\n",
         "main.lua",
         &format!(
             "{}{}",
@@ -113,7 +113,7 @@ async fn package_with_satisfied_requirements_loads_in_order() {
     write_package(
         dir.path(),
         "beta",
-        "requires = [\"mode:plan\", \"feature:x\"]\nentry = \"scripts/beta.lua\"\n",
+        "name = \"beta\"\nversion = \"0.1.0\"\nrequires = [\"tool:register\", \"mode:plan\", \"feature:x\"]\nentry = \"scripts/beta.lua\"\n",
         "scripts/beta.lua",
         &format!(
             "{}{}",
@@ -133,7 +133,7 @@ async fn package_with_satisfied_requirements_loads_in_order() {
     assert!(set.load_errors().is_empty(), "{:?}", set.load_errors());
     let tools = set.tools();
     let names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
-    assert_eq!(names, vec!["top_tool", "shared", "alpha_tool", "beta_tool"]);
+    assert_eq!(names, vec!["top_tool", "alpha_tool", "beta_tool", "shared"]);
     let shared = tools.iter().find(|t| t.name() == "shared").unwrap().clone();
     let result = shared.execute(json!({}), tool_ctx("shared")).await;
     assert_eq!(text_of(&result), "beta");
@@ -153,7 +153,7 @@ async fn unsatisfied_requirement_skips_package_and_records_error() {
     write_package(
         dir.path(),
         "gated",
-        "name = \"gated\"\nrequires = [\"mode:plan\"]\n",
+        "name = \"gated\"\nversion = \"0.1.0\"\nrequires = [\"mode:plan\", \"tool:register\"]\n",
         "main.lua",
         &tool_source("gated_tool", "gated"),
     );
@@ -200,42 +200,42 @@ async fn malformed_manifests_and_invalid_entries_are_recorded() {
     write_package(
         dir.path(),
         "bad_field",
-        "entry = 5\n",
+        "name = \"bad_field\"\nversion = \"0.1.0\"\nentry = 5\n",
         "main.lua",
         &tool_source("bad_field_tool", "x"),
     );
     write_package(
         dir.path(),
         "traversal",
-        "entry = \"../escape.lua\"\n",
+        "name = \"traversal\"\nversion = \"0.1.0\"\nentry = \"../escape.lua\"\n",
         "main.lua",
         &tool_source("traversal_tool", "x"),
     );
     write_package(
         dir.path(),
         "absolute",
-        "entry = \"/tmp/absolute.lua\"\n",
+        "name = \"absolute\"\nversion = \"0.1.0\"\nentry = \"/tmp/absolute.lua\"\n",
         "main.lua",
         &tool_source("absolute_tool", "x"),
     );
     write_package(
         dir.path(),
         "missing_entry",
-        "entry = \"nope.lua\"\n",
+        "name = \"missing_entry\"\nversion = \"0.1.0\"\nentry = \"nope.lua\"\n",
         "main.lua",
         &tool_source("missing_entry_tool", "x"),
     );
     write_package(
         dir.path(),
         "missing_default",
-        "name = \"missing_default\"\n",
+        "name = \"missing_default\"\nversion = \"0.1.0\"\n",
         "other.lua",
         &tool_source("missing_default_tool", "x"),
     );
     write_package(
         dir.path(),
         "good",
-        "name = \"good\"\n",
+        "name = \"good\"\nversion = \"0.1.0\"\nrequires = [\"tool:register\"]\n",
         "main.lua",
         &tool_source("good_tool", "good"),
     );
@@ -245,23 +245,15 @@ async fn malformed_manifests_and_invalid_entries_are_recorded() {
     let errors = set.load_errors();
     assert_eq!(errors.len(), 6, "{errors:?}");
     let has_error = |needle: &str| errors.iter().any(|e| e.message.contains(needle));
-    assert!(
-        errors
-            .iter()
-            .filter(|e| e.message.contains("invalid manifest:"))
-            .count()
-            == 2,
-        "{errors:?}"
-    );
-    assert!(has_error("invalid entry path:"), "{errors:?}");
     assert_eq!(
         errors
             .iter()
-            .filter(|e| e.message.contains("invalid entry path:"))
+            .filter(|e| e.message.contains("invalid extension manifest:"))
             .count(),
-        2,
+        4,
         "{errors:?}"
     );
+    assert!(has_error("invalid relative path"), "{errors:?}");
     assert!(has_error("missing entry script:"), "{errors:?}");
     assert_eq!(
         errors
@@ -292,7 +284,7 @@ async fn reload_picks_up_manifest_and_package_file_changes() {
     write_package(
         dir.path(),
         "gated",
-        "requires = [\"mode:other\"]\nentry = \"missing.lua\"\n",
+        "name = \"gated\"\nversion = \"0.1.0\"\nrequires = [\"mode:other\", \"tool:register\"]\nentry = \"missing.lua\"\n",
         "main.lua",
         &tool_source("gated_tool", "v1"),
     );
@@ -317,7 +309,7 @@ async fn reload_picks_up_manifest_and_package_file_changes() {
     // Satisfying the requirement and fixing the entry path triggers a reload.
     write_file(
         &ext_dir(dir.path()).join("gated").join("manifest.toml"),
-        "requires = [\"mode:plan\"]\nentry = \"main.lua\"\n",
+        "name = \"gated\"\nversion = \"0.1.0\"\nrequires = [\"mode:plan\", \"tool:register\"]\nentry = \"main.lua\"\n",
     );
     assert!(host.reload_if_changed());
     let set = host.current();
@@ -350,7 +342,7 @@ async fn reload_picks_up_manifest_and_package_file_changes() {
     write_package(
         dir.path(),
         "added",
-        "name = \"added\"\n",
+        "name = \"added\"\nversion = \"0.1.0\"\nrequires = [\"tool:register\"]\n",
         "main.lua",
         &tool_source("added_tool", "added"),
     );
@@ -374,7 +366,10 @@ async fn symlinked_entry_and_directory_loop_are_rejected() {
     let outside = dir.path().join("outside.lua");
     write_file(&outside, &tool_source("escaped", "escaped"));
     let pkg = ext.join("pkg");
-    write_file(&pkg.join("manifest.toml"), "entry = \"link.lua\"\n");
+    write_file(
+        &pkg.join("manifest.toml"),
+        "name = \"pkg\"\nversion = \"0.1.0\"\nentry = \"link.lua\"\n",
+    );
     symlink(&outside, pkg.join("link.lua")).unwrap();
     // A directory symlink loop must not hang fingerprinting or discovery.
     symlink(&ext, ext.join("loop")).unwrap();

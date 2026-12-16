@@ -4,8 +4,9 @@ use std::sync::{Arc, Mutex};
 use loom_artifacts::{BlobStore, OutputBudgetConfig, OutputBudgetMiddleware};
 use loom_compaction::{CompactionHandler, CompactionMiddleware};
 use loom_core::{
-    Agent, AgentInput, HookRegistry, LoomError, ModelProvider, PermissionBroker, PermissionMode,
-    RetryMiddleware, SystemPrompt, Tool, ToolDefinition, ToolGroup, Toolkit, UserInputBroker,
+    Agent, AgentInput, HookRegistry, LoomError, Middleware, ModelProvider, PermissionBroker,
+    PermissionMode, RetryMiddleware, SystemPrompt, Tool, ToolDefinition, ToolGroup, Toolkit,
+    UserInputBroker,
 };
 use loom_policy::{PermissionRule, PolicyEngine};
 use loom_resources::{ResourceSet, SkillTool};
@@ -168,6 +169,9 @@ pub(crate) struct AgentBuild<'a> {
     pub(crate) extra_groups: &'a [ToolGroup],
     pub(crate) resources: &'a Arc<ResourceSet>,
     pub(crate) hooks: HookRegistry,
+    /// Extension middlewares in registration order, appended innermost after
+    /// the built-in media/retry/compaction/budget chain.
+    pub(crate) extension_middlewares: &'a [Arc<dyn Middleware>],
     pub(crate) config: &'a Config,
     pub(crate) permission_mode: &'a PermissionMode,
     pub(crate) permission_rules: &'a [PermissionRule],
@@ -238,6 +242,9 @@ fn build_agent(build: &AgentBuild<'_>, toolkit: Toolkit, system_prompt: SystemPr
             OutputBudgetConfig::new(max_output_chars),
             Some(blob_store.clone()),
         )));
+    }
+    for middleware in build.extension_middlewares {
+        builder = builder.middleware(Arc::clone(middleware));
     }
     if let Some(max_turns) = build.config.max_turns {
         builder = builder.max_turns(max_turns);

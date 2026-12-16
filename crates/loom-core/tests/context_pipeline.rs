@@ -187,7 +187,7 @@ impl Middleware for PromptMiddleware {
         &self,
         mut prompt: SystemPrompt,
         next: SystemPromptNext,
-    ) -> SystemPrompt {
+    ) -> Result<SystemPrompt, LoomError> {
         self.log
             .lock()
             .unwrap()

@@ -1,14 +1,15 @@
-//! Decision-table handling for hook callbacks (`decision = "continue" |
-//! "deny" | "ask" | "modify"`).
+//! JSON fail-closed decision-table helpers for hooks and middleware.
+//!
+//! Every malformed return value is an `Err(String)`: wrapping hooks map it to a
+//! hook error and middleware maps it to an error event/result. Nothing is
+//! silently treated as pass-through.
 
 use loom_core::{Message, ModelParams, ModelRequest, PromptSection};
-use mlua::{Table, Value};
-use serde_json::Value as JsonValue;
+use serde_json::{Map, Value as JsonValue};
 
-use crate::convert::{field, lua_to_json};
-use crate::registrations::HookEvent;
-use crate::runtime::LuaRuntime;
+use crate::convert::json_type_name;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Decision {
     Continue,
     Deny(String),
@@ -16,230 +17,160 @@ pub(crate) enum Decision {
     Modify,
 }
 
-fn record(runtime: &LuaRuntime, event: HookEvent, message: impl Into<String>) {
-    runtime.record_error(event.error_source(), message);
+pub(crate) fn has_key(map: &Map<String, JsonValue>, key: &str) -> bool {
+    map.contains_key(key)
 }
 
-pub(crate) fn has_key(table: &Table, key: &str) -> bool {
-    table.contains_key(key).unwrap_or(false)
-}
-
+/// Parses a message array table; an empty Lua table deserializes as `{}` and
+/// means an empty list.
 pub(crate) fn parse_messages_json(json: JsonValue) -> Result<Vec<Message>, String> {
-    // An empty Lua table is the only way a script can spell an empty list here.
     if let JsonValue::Object(map) = &json
         && map.is_empty()
     {
         return Ok(Vec::new());
     }
-    serde_json::from_value(json).map_err(|e| e.to_string())
+    if !matches!(json, JsonValue::Object(_) | JsonValue::Array(_)) {
+        return Err(format!("expected table, got {}", json_type_name(&json)));
+    }
+    serde_json::from_value(json).map_err(|error| error.to_string())
 }
 
-fn parse_sections_json(json: JsonValue) -> Result<Vec<PromptSection>, String> {
+pub(crate) fn parse_sections_json(json: JsonValue) -> Result<Vec<PromptSection>, String> {
     if let JsonValue::Object(map) = &json
         && map.is_empty()
     {
         return Ok(Vec::new());
     }
-    serde_json::from_value(json).map_err(|e| e.to_string())
+    if !matches!(json, JsonValue::Object(_) | JsonValue::Array(_)) {
+        return Err(format!("expected table, got {}", json_type_name(&json)));
+    }
+    serde_json::from_value(json).map_err(|error| error.to_string())
 }
 
-fn decision_reason(runtime: &LuaRuntime, event: HookEvent, table: &Table, default: &str) -> String {
-    match field(table, "reason") {
-        Value::Nil => default.to_string(),
-        Value::String(s) => s.to_string_lossy(),
-        other => {
-            record(
-                runtime,
-                event,
-                format!(
-                    "invalid `reason` value: expected string, got {}",
-                    other.type_name()
-                ),
-            );
-            // A malformed optional field must not weaken an explicit decision.
-            default.to_string()
+pub(crate) fn apply_sections_json(
+    value: JsonValue,
+    sections: &mut Vec<PromptSection>,
+    context: &str,
+) -> Result<(), String> {
+    match value {
+        value @ (JsonValue::Array(_) | JsonValue::Object(_)) => {
+            let parsed = parse_sections_json(value)
+                .map_err(|error| format!("invalid {context}: {error}"))?;
+            *sections = parsed;
+            Ok(())
         }
+        other => Err(format!(
+            "invalid {context}: expected table, got {}",
+            json_type_name(&other)
+        )),
+    }
+}
+
+fn decision_reason(map: &Map<String, JsonValue>, default: &str) -> Result<String, String> {
+    match map.get("reason") {
+        None | Some(JsonValue::Null) => Ok(default.to_string()),
+        Some(JsonValue::String(reason)) => Ok(reason.clone()),
+        Some(other) => Err(format!(
+            "invalid `reason` value: expected string, got {}",
+            json_type_name(other)
+        )),
     }
 }
 
 /// Returns `None` when the table is a legacy-form return (no `decision` key).
 pub(crate) fn parse_decision(
-    runtime: &LuaRuntime,
-    event: HookEvent,
-    table: &Table,
-) -> Option<Decision> {
-    let raw = match table.get::<Value>("decision") {
-        Ok(value) => value,
-        Err(e) => {
-            record(runtime, event, e.to_string());
-            return Some(Decision::Continue);
-        }
+    map: &Map<String, JsonValue>,
+    event: &str,
+) -> Result<Option<Decision>, String> {
+    let Some(raw) = map.get("decision") else {
+        return Ok(None);
     };
-    if matches!(raw, Value::Nil) {
-        return None;
-    }
     let name = match raw {
-        Value::String(s) => s.to_string_lossy(),
+        JsonValue::String(name) => name.as_str(),
         other => {
-            record(
-                runtime,
-                event,
-                format!(
-                    "invalid `decision` value: expected string, got {}",
-                    other.type_name()
-                ),
-            );
-            return Some(Decision::Continue);
+            return Err(format!(
+                "invalid `decision` value: expected string, got {}",
+                json_type_name(other)
+            ));
         }
     };
-    match name.as_str() {
-        "continue" => Some(Decision::Continue),
-        "modify" => Some(Decision::Modify),
-        "deny" => Some(Decision::Deny(decision_reason(
-            runtime,
-            event,
-            table,
+    match name {
+        "continue" => Ok(Some(Decision::Continue)),
+        "modify" => Ok(Some(Decision::Modify)),
+        "deny" => Ok(Some(Decision::Deny(decision_reason(
+            map,
             "denied by extension",
-        ))),
-        "ask" => Some(Decision::Ask(decision_reason(
-            runtime,
-            event,
-            table,
+        )?))),
+        "ask" => Ok(Some(Decision::Ask(decision_reason(
+            map,
             "approval required by extension",
-        ))),
-        other => {
-            record(
-                runtime,
-                event,
-                format!("unknown decision `{other}` from {} hook", event.as_str()),
-            );
-            Some(Decision::Continue)
-        }
+        )?))),
+        other => Err(format!("unknown decision `{other}` from {event} hook")),
     }
 }
 
-/// Deny/ask only make sense on hooks returning a [`loom_core::HookDecision`];
-/// elsewhere they are recorded as runtime errors and ignored.
-pub(crate) fn unsupported_decision(
-    runtime: &LuaRuntime,
-    event: HookEvent,
-    decision: Decision,
-) -> Decision {
+/// Deny/ask only make sense on hooks returning a [`loom_core::HookDecision`].
+pub(crate) fn unsupported_decision(event: &str, decision: Decision) -> Result<(), String> {
     match decision {
-        Decision::Deny(reason) => {
-            record(
-                runtime,
-                event,
-                format!("{} hook cannot deny: {reason}", event.as_str()),
-            );
-            Decision::Continue
-        }
-        Decision::Ask(reason) => {
-            record(
-                runtime,
-                event,
-                format!("{} hook cannot ask for approval: {reason}", event.as_str()),
-            );
-            Decision::Continue
-        }
-        other => other,
+        Decision::Deny(reason) => Err(format!("{event} hook cannot deny: {reason}")),
+        Decision::Ask(reason) => Err(format!("{event} hook cannot ask for approval: {reason}")),
+        Decision::Continue | Decision::Modify => Ok(()),
     }
 }
 
-pub(crate) fn apply_sections_value(
-    runtime: &LuaRuntime,
-    event: HookEvent,
-    value: Value,
-    sections: &mut Vec<PromptSection>,
-    context: &str,
-) {
-    match value {
-        Value::Table(_) => match lua_to_json(value).and_then(parse_sections_json) {
-            Ok(new_sections) => *sections = new_sections,
-            Err(e) => record(runtime, event, format!("invalid {context}: {e}")),
-        },
-        other => record(
-            runtime,
-            event,
-            format!(
-                "invalid {context}: expected table, got {}",
-                other.type_name()
-            ),
-        ),
+pub(crate) fn parse_model_params(value: JsonValue) -> Result<ModelParams, String> {
+    if !matches!(value, JsonValue::Object(_) | JsonValue::Array(_)) {
+        return Err(format!(
+            "invalid `params` value: expected table, got {}",
+            json_type_name(&value)
+        ));
     }
+    serde_json::from_value(value).map_err(|error| format!("invalid `params` value: {error}"))
 }
 
 pub(crate) fn apply_modify_before_model(
-    runtime: &LuaRuntime,
-    event: HookEvent,
-    table: &Table,
+    map: &Map<String, JsonValue>,
     request: &mut ModelRequest,
-) {
-    if has_key(table, "model") {
-        match field(table, "model") {
-            Value::String(s) => request.model = s.to_string_lossy(),
-            other => record(
-                runtime,
-                event,
-                format!(
+) -> Result<(), String> {
+    if let Some(value) = map.get("model") {
+        match value {
+            JsonValue::String(model) => request.model = model.clone(),
+            other => {
+                return Err(format!(
                     "invalid `model` value: expected string, got {}",
-                    other.type_name()
-                ),
-            ),
+                    json_type_name(other)
+                ));
+            }
         }
     }
-    if has_key(table, "system") {
-        match field(table, "system") {
-            Value::String(s) => request.system = Some(s.to_string_lossy()),
-            Value::Nil => request.system = None,
-            other => record(
-                runtime,
-                event,
-                format!(
+    if let Some(value) = map.get("system") {
+        match value {
+            JsonValue::String(system) => request.system = Some(system.clone()),
+            JsonValue::Null => request.system = None,
+            other => {
+                return Err(format!(
                     "invalid `system` value: expected string, got {}",
-                    other.type_name()
-                ),
-            ),
+                    json_type_name(other)
+                ));
+            }
         }
     }
-    if has_key(table, "params") {
-        match field(table, "params") {
-            value @ Value::Table(_) => {
-                let parsed = lua_to_json(value).and_then(|json| {
-                    serde_json::from_value::<ModelParams>(json).map_err(|e| e.to_string())
-                });
-                match parsed {
-                    Ok(params) => request.params = params,
-                    Err(e) => record(runtime, event, format!("invalid `params` value: {e}")),
-                }
-            }
-            other => record(
-                runtime,
-                event,
-                format!(
-                    "invalid `params` value: expected table, got {}",
-                    other.type_name()
-                ),
-            ),
-        }
+    if let Some(value) = map.get("params").cloned() {
+        request.params = parse_model_params(value)?;
     }
-    if has_key(table, "messages") {
-        match field(table, "messages") {
-            value @ Value::Table(_) => {
-                let parsed = lua_to_json(value).and_then(parse_messages_json);
-                match parsed {
-                    Ok(messages) => request.messages = messages,
-                    Err(e) => record(runtime, event, format!("invalid `messages` value: {e}")),
-                }
+    if let Some(value) = map.get("messages") {
+        match value {
+            value @ (JsonValue::Object(_) | JsonValue::Array(_)) => {
+                request.messages = parse_messages_json(value.clone())
+                    .map_err(|error| format!("invalid `messages` value: {error}"))?;
             }
-            other => record(
-                runtime,
-                event,
-                format!(
+            other => {
+                return Err(format!(
                     "invalid `messages` value: expected table, got {}",
-                    other.type_name()
-                ),
-            ),
+                    json_type_name(other)
+                ));
+            }
         }
     }
+    Ok(())
 }

@@ -6,6 +6,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use futures::stream;
+use loom_app_server::BackendRequest;
+use loom_coding_agent::app_server::app_server_factory;
 use loom_coding_agent::config::Config;
 use loom_coding_agent::repl::{CommandAction, handle_command, run_repl_with_lines};
 use loom_coding_agent::session::CodingSession;
@@ -542,6 +544,14 @@ end)
         projected.last().unwrap(),
         &Message::assistant_text("final answer")
     );
+    let results = tool_result_entries(&projected);
+    assert_eq!(results.len(), 1);
+    assert!(results[0].is_error, "hook failure must fail closed");
+    assert!(
+        results[0].text.contains("boom") && results[0].text.contains("failed:"),
+        "expected tool hook failure, got {}",
+        results[0].text
+    );
 
     let errors = session.take_extension_errors();
     assert!(
@@ -747,5 +757,232 @@ provider = "no_such_provider"
     assert!(
         err.to_string().contains("unknown provider"),
         "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn extension_api_version_matches_protocol() {
+    assert_eq!(loom_script::EXTENSION_API_VERSION, 1);
+    assert_eq!(
+        loom_script::EXTENSION_API_VERSION,
+        loom_protocol::EXTENSION_API_VERSION
+    );
+}
+
+const RESOURCE_SCRIPT: &str = r#"
+loom.register_skill{
+  name = "review",
+  description = "Review code",
+  instructions = "Inspect the diff carefully.",
+}
+loom.register_template{
+  name = "summarize",
+  description = "Summarize a topic",
+  template = "Summarize $1 in ${2:-one line}.",
+}
+loom.register_command{
+  name = "hello",
+  description = "Greet someone",
+  execute = function(args, ctx)
+    return "hi " .. args
+  end,
+}
+"#;
+
+#[tokio::test]
+async fn extension_resources_commands_and_metadata_flow_to_protocol() {
+    let (_dir, workspace) = make_workspace();
+    write_script(&workspace, "resources.lua", RESOURCE_SCRIPT);
+
+    let provider = Arc::new(ScriptedProvider::new(vec![]));
+    let mut session =
+        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+    assert_eq!(
+        session.resources().skill("review").unwrap().body,
+        "Inspect the diff carefully."
+    );
+    assert_eq!(
+        session
+            .resources()
+            .template("summarize")
+            .unwrap()
+            .render_args("rust"),
+        "Summarize rust in one line."
+    );
+    assert_eq!(session.run_command("hello", "ada").await.unwrap(), "hi ada");
+    assert_eq!(
+        session.run_command("summarize", "rust").await.unwrap(),
+        "Summarize rust in one line."
+    );
+    let error = session.run_command("missing", "").await.unwrap_err();
+    assert_eq!(error.kind, loom_core::ErrorKind::NotFound);
+    assert!(
+        error.message.contains("unknown command: missing"),
+        "{error}"
+    );
+    assert!(session.take_extension_errors().is_empty());
+
+    let factory = app_server_factory(workspace.clone(), test_config(), Some(provider));
+    let mut backend = factory(BackendRequest::default()).unwrap();
+    let commands = backend.list_commands(&backend.session_id()).await.unwrap();
+    let kinds: Vec<_> = commands
+        .iter()
+        .map(|command| (command.name.as_str(), command.kind))
+        .collect();
+    assert!(kinds.contains(&("hello", loom_protocol::results::CommandKind::Extension)));
+    assert!(kinds.contains(&("review", loom_protocol::results::CommandKind::Skill)));
+    assert!(kinds.contains(&("summarize", loom_protocol::results::CommandKind::Template)));
+
+    let session_id = backend.session_id();
+    assert_eq!(
+        backend
+            .run_command(&session_id, "hello", "bob")
+            .await
+            .unwrap(),
+        "hi bob"
+    );
+    assert_eq!(
+        backend
+            .run_command(&session_id, "summarize", "rust")
+            .await
+            .unwrap(),
+        "Summarize rust in one line."
+    );
+    let error = backend
+        .run_command(&session_id, "missing", "")
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, loom_core::ErrorKind::NotFound);
+
+    let (generation, extensions) = backend.list_extensions(&session_id).await.unwrap();
+    assert_eq!(generation, 1);
+    assert_eq!(extensions.len(), 1);
+    assert_eq!(extensions[0].name, "resources");
+    assert_eq!(extensions[0].version, "0.0.0");
+    assert_eq!(extensions[0].api_version.as_deref(), Some("1"));
+    assert!(
+        extensions[0]
+            .source
+            .as_deref()
+            .is_some_and(|source| source.ends_with("resources.lua")),
+        "{:?}",
+        extensions[0].source
+    );
+    assert!(!extensions[0].capabilities.is_empty());
+    assert!(extensions[0].errors.is_empty());
+}
+
+#[tokio::test]
+async fn reload_updates_extension_resources_and_dispatches_lifecycle() {
+    let (_dir, workspace) = make_workspace();
+    let v1 = format!(
+        "{RESOURCE_SCRIPT}\nloom.append_entry{{ namespace = \"life\", data = {{ stage = \"load\" }} }}\nloom.on(\"session_start\", function(ev) loom.append_entry{{ namespace = \"life\", data = {{ stage = \"start\", reason = ev.reason }} }} end)\nloom.on(\"session_shutdown\", function(ev) loom.append_entry{{ namespace = \"life\", data = {{ stage = \"shutdown\", reason = ev.reason }} }} end)\n"
+    );
+    write_script(&workspace, "resources.lua", &v1);
+    let provider = Arc::new(ScriptedProvider::new(vec![]));
+    let mut session =
+        CodingSession::new_with_provider(&workspace, test_config(), provider).unwrap();
+    assert_eq!(
+        session.resources().skill("review").unwrap().body,
+        "Inspect the diff carefully."
+    );
+
+    let v2 = v1
+        .replace("Inspect the diff carefully.", "Read every hunk.")
+        .replace("hi ", "hello ");
+    write_script(&workspace, "resources.lua", &v2);
+    assert!(session.reload_extensions());
+    assert_eq!(
+        session.resources().skill("review").unwrap().body,
+        "Read every hunk."
+    );
+    assert_eq!(
+        session.run_command("hello", "ada").await.unwrap(),
+        "hello ada"
+    );
+
+    let errors = session.take_extension_errors();
+    let entries: Vec<Value> = session
+        .load_session()
+        .unwrap()
+        .entries
+        .into_iter()
+        .filter_map(|entry| match entry.kind {
+            EntryKind::Custom { namespace, data }
+                if namespace.as_deref() == Some("extension:life") =>
+            {
+                Some(data)
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(errors.is_empty(), "errors: {errors:?}");
+    assert_eq!(
+        entries,
+        vec![
+            json!({"stage": "load"}),
+            json!({"stage": "start", "reason": "initial"}),
+            json!({"stage": "shutdown", "reason": "reload"}),
+            json!({"stage": "load"}),
+            json!({"stage": "start", "reason": "reload"}),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn extension_middleware_is_applied_to_agent_calls() {
+    let (_dir, workspace) = make_workspace();
+    write_script(
+        &workspace,
+        "middleware.lua",
+        r#"
+loom.register_tool{
+  name = "ext_echo",
+  description = "Echo text",
+  schema = { type = "object", properties = { text = { type = "string" } } },
+  execute = function(args, ctx)
+    return "echo:" .. args.text
+  end,
+}
+loom.register_middleware{
+  name = "inject",
+  model_call = function(ev)
+    return { model = "mw-model", system = "mw:" .. (ev.system or "") }
+  end,
+  tool_call = function(ev)
+    if ev.tool_name == "ext_echo" then
+      return { arguments = { text = "mw:" .. ev.arguments.text } }
+    end
+    return nil
+  end,
+}
+"#,
+    );
+
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        assistant_tool_call("call_1", "ext_echo", json!({"text": "hi"})),
+        assistant_text("done"),
+    ]));
+    let mut session =
+        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+
+    let (reason, _events) = run(&mut session, "call echo").await;
+    assert_eq!(reason, AgentEndReason::Completed);
+
+    let results = tool_result_entries(&session.project().unwrap());
+    assert_eq!(results.len(), 1);
+    assert!(!results[0].is_error);
+    assert_eq!(results[0].text, "echo:mw:hi");
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].model, "mw-model");
+    assert!(
+        requests[0]
+            .system
+            .as_deref()
+            .is_some_and(|system| system.starts_with("mw:")),
+        "middleware system rewrite missing: {:?}",
+        requests[0].system
     );
 }

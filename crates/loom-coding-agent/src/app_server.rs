@@ -8,7 +8,7 @@ use loom_core::{
     PermissionBroker, PermissionMode, UserInputBroker,
 };
 use loom_protocol::SessionUsageSummary;
-use loom_protocol::results::ModelSummary;
+use loom_protocol::results::{CommandInfo, ExtensionInfo, ModelSummary};
 use loom_session::SessionStore;
 
 use crate::config::{self, Config};
@@ -64,6 +64,10 @@ impl SessionBackend for CodingSessionBackend {
         // stay local to this call.
         let mut forward = |event: &AgentEvent| on_event(event);
         self.session.run_turn(input, cancel, &mut forward).await
+    }
+
+    fn reload_extensions(&mut self) -> bool {
+        self.session.reload_extensions()
     }
 
     async fn compact(&mut self) -> Result<bool, LoomError> {
@@ -137,6 +141,26 @@ impl SessionBackend for CodingSessionBackend {
             self.session.fork(&entry_id).await?;
         }
         Ok(())
+    }
+
+    async fn list_commands(&mut self, _session_id: &str) -> Result<Vec<CommandInfo>, LoomError> {
+        Ok(self.session.command_infos())
+    }
+
+    async fn run_command(
+        &mut self,
+        _session_id: &str,
+        name: &str,
+        arguments: &str,
+    ) -> Result<String, LoomError> {
+        self.session.run_command(name, arguments).await
+    }
+
+    async fn list_extensions(
+        &mut self,
+        _session_id: &str,
+    ) -> Result<(u64, Vec<ExtensionInfo>), LoomError> {
+        Ok(self.session.extension_infos())
     }
 
     async fn plan(&mut self, active: Option<bool>) -> Result<PlanState, LoomError> {

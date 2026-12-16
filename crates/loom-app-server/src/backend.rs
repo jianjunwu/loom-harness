@@ -130,6 +130,13 @@ pub trait SessionBackend: Send {
         Ok((0, Vec::new()))
     }
 
+    /// Reload host extensions (for example after script file changes). Returns
+    /// `true` when a new extension generation was published. Hosts may call
+    /// this before mutating operations such as `command/run`.
+    fn reload_extensions(&mut self) -> bool {
+        false
+    }
+
     /// Aggregate usage included in session snapshots when available. Called at
     /// runtime creation and after each completed turn.
     fn usage_summary(&self) -> Option<SessionUsageSummary> {

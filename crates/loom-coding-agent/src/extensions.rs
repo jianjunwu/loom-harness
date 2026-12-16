@@ -6,8 +6,11 @@ use std::sync::{Arc, Mutex};
 
 #[cfg(feature = "scripting")]
 use loom_core::PermissionMode;
-use loom_core::{HookRegistry, LoomError, ModelProvider, Tool};
+use loom_core::{HookRegistry, LoomError, Middleware, ModelProvider, Tool};
+use loom_protocol::results::{CommandInfo, CommandKind, ExtensionInfo};
 use loom_resources::ResourceSet;
+#[cfg(feature = "scripting")]
+use loom_resources::{PromptTemplate, ResourceSource, Skill};
 #[cfg(feature = "scripting")]
 use loom_session::EntryKind;
 use loom_session::SessionStore;
@@ -103,6 +106,141 @@ pub(crate) fn load_extensions(
     }
 }
 
+/// Merge extension-registered skills and templates into the resources visible
+/// to the session. Extension entries override same-named resource files; both
+/// lists stay sorted by name for deterministic prompt metadata and command
+/// listings.
+pub(crate) fn merge_extension_resources(
+    extensions: &Extensions,
+    base: &ResourceSet,
+) -> Arc<ResourceSet> {
+    #[cfg(feature = "scripting")]
+    {
+        let Some(host) = extensions.as_ref() else {
+            return Arc::new(base.clone());
+        };
+        let set = host.current();
+        let mut merged = base.clone();
+        for skill in set.skills() {
+            let entry = Skill {
+                name: skill.name.clone(),
+                description: skill.description,
+                body: skill.instructions,
+                source: ResourceSource::Project,
+                path: std::path::PathBuf::from(format!("extension:{}", skill.name)),
+            };
+            if let Some(existing) = merged
+                .skills
+                .iter_mut()
+                .find(|existing| existing.name == entry.name)
+            {
+                *existing = entry;
+            } else {
+                merged.skills.push(entry);
+            }
+        }
+        for template in set.templates() {
+            let entry = PromptTemplate {
+                name: template.name.clone(),
+                description: (!template.description.is_empty()).then_some(template.description),
+                body: template.template,
+                source: ResourceSource::Project,
+                path: std::path::PathBuf::from(format!("extension:{}", template.name)),
+            };
+            if let Some(existing) = merged
+                .templates
+                .iter_mut()
+                .find(|existing| existing.name == entry.name)
+            {
+                *existing = entry;
+            } else {
+                merged.templates.push(entry);
+            }
+        }
+        merged.skills.sort_by(|a, b| a.name.cmp(&b.name));
+        merged.templates.sort_by(|a, b| a.name.cmp(&b.name));
+        Arc::new(merged)
+    }
+    #[cfg(not(feature = "scripting"))]
+    {
+        let _ = extensions;
+        Arc::new(base.clone())
+    }
+}
+
+/// Build protocol command listings from extension commands and session
+/// resources. Extension commands take precedence over skills and templates of
+/// the same name, matching REPL slash-command resolution.
+pub(crate) fn extension_command_infos(
+    extensions: &Extensions,
+    resources: &ResourceSet,
+) -> Vec<CommandInfo> {
+    let mut commands = Vec::new();
+    #[cfg(feature = "scripting")]
+    if let Some(host) = extensions.as_ref() {
+        for command in host.current().commands() {
+            commands.push(CommandInfo {
+                name: command.name,
+                description: command.description,
+                kind: CommandKind::Extension,
+                source: None,
+                argument_hint: None,
+            });
+        }
+    }
+    #[cfg(not(feature = "scripting"))]
+    let _ = extensions;
+    for skill in &resources.skills {
+        commands.push(CommandInfo {
+            name: skill.name.clone(),
+            description: skill.description.clone(),
+            kind: CommandKind::Skill,
+            source: Some(format!("skills/{}", skill.name)),
+            argument_hint: None,
+        });
+    }
+    for template in &resources.templates {
+        commands.push(CommandInfo {
+            name: template.name.clone(),
+            description: template.description.clone().unwrap_or_default(),
+            kind: CommandKind::Template,
+            source: None,
+            argument_hint: None,
+        });
+    }
+    commands.sort_by(|a, b| a.name.cmp(&b.name));
+    commands.dedup_by(|later, first| later.name == first.name);
+    commands
+}
+
+/// Map loaded extension metadata and the host generation to protocol types.
+pub(crate) fn extension_infos(extensions: &Extensions) -> (u64, Vec<ExtensionInfo>) {
+    #[cfg(feature = "scripting")]
+    if let Some(host) = extensions.as_ref() {
+        let set = host.current();
+        let infos = set
+            .extensions()
+            .into_iter()
+            .map(|info| ExtensionInfo {
+                name: info.name,
+                version: info.version,
+                source: Some(info.source),
+                api_version: info.api_version,
+                capabilities: info.capabilities,
+                errors: info
+                    .errors
+                    .into_iter()
+                    .map(|error| error.to_string())
+                    .collect(),
+            })
+            .collect();
+        return (set.generation(), infos);
+    }
+    #[cfg(not(feature = "scripting"))]
+    let _ = extensions;
+    (0, Vec::new())
+}
+
 pub(crate) fn select_provider(
     #[cfg_attr(not(feature = "scripting"), allow(unused_variables))] extensions: &Extensions,
     config: &Config,
@@ -163,4 +301,16 @@ pub(crate) fn extension_hooks(
         let _ = extensions;
     }
     hooks
+}
+
+/// Registered extension middlewares in registration order, appended innermost
+/// after the built-in middleware chain.
+pub(crate) fn extension_middlewares(extensions: &Extensions) -> Vec<Arc<dyn Middleware>> {
+    #[cfg(feature = "scripting")]
+    if let Some(host) = extensions.as_ref() {
+        return host.current().middlewares();
+    }
+    #[cfg(not(feature = "scripting"))]
+    let _ = extensions;
+    Vec::new()
 }

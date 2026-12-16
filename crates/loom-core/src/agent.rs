@@ -328,8 +328,8 @@ impl Agent {
                 .instrument(turn_span.clone())
                 .await
                 {
-                    Ok(prompt) => prompt,
-                    Err(error) => {
+                    Ok(Ok(prompt)) => prompt,
+                    Ok(Err(error)) | Err(error) => {
                         yield AgentEvent::Error { error };
                         break 'run AgentEndReason::Error;
                     }

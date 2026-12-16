@@ -1,8 +1,13 @@
 //! Embedded Lua extension layer for loom-harness.
 //!
-//! Scripts are trusted code (there is no sandbox). Every loaded script shares a
-//! global `loom` table with the same registration surface as in-process Rust
-//! extensions:
+//! Scripts are trusted code (there is no sandbox). Each extension generation
+//! runs in its own dedicated actor: one OS thread owning a `!Send` Lua state on
+//! a current-thread tokio runtime with a `LocalSet`. Rust callers submit owned,
+//! JSON-converted messages carrying the generation id and await replies over
+//! channels, so callbacks from one generation serialize deterministically in
+//! queue order while different hosts (and generations) run independently.
+//!
+//! Every loaded script shares a global `loom` table:
 //!
 //! ```lua
 //! loom.register_tool{
@@ -10,6 +15,7 @@
 //!   description = "Echo text",
 //!   schema = { type = "object", properties = { text = { type = "string" } } },
 //!   execute = function(args, ctx)
+//!     ctx.emit_update({ progress = 50 })
 //!     return args.text
 //!   end,
 //! }
@@ -24,14 +30,12 @@
 //!
 //! loom.register_provider{
 //!   name = "mock",
-//!   stream = function(request)
-//!     return {
-//!       { type = "text_delta", index = 0, delta = "hi" },
-//!       {
-//!         type = "message",
-//!         role = "assistant",
-//!         content = { { type = "text", text = "hi" } },
-//!       },
+//!   stream = function(request, emit)
+//!     emit{ type = "text_delta", index = 0, delta = "hi" }
+//!     emit{
+//!       type = "message",
+//!       role = "assistant",
+//!       content = { { type = "text", text = "hi" } },
 //!     }
 //!   end,
 //! }
@@ -41,27 +45,60 @@
 //!     return { deny = "rm is blocked" }
 //!   end
 //! end)
+//!
+//! loom.register_skill{
+//!   name = "review",
+//!   description = "Review changes",
+//!   instructions = "Inspect the diff carefully.",
+//! }
+//!
+//! loom.register_template{
+//!   name = "summary",
+//!   description = "Summarize a topic",
+//!   template = "Summarize $1 in three bullets.",
+//! }
 //! ```
 //!
-//! # Loading and reload
+//! # Loading, capabilities, and reload
 //!
-//! [`ExtensionHost`] loads `*.lua` files (regular files only) from
-//! [`extension_dirs`]: user config `extensions/` first, then workspace
-//! `.loom/extensions`, with file names sorted within each directory. Later
-//! registrations replace earlier ones by name, so workspace scripts override
-//! user scripts. Load errors are contained in [`ExtensionSet::load_errors`].
-//! [`ExtensionHost::reload_if_changed`] fingerprints file paths, contents,
-//! lengths, and mtimes and builds a fresh Lua state (generation + 1) before
-//! swapping it in; callers holding an older [`ExtensionSet`], tool, or hook keep
-//! running against the old Lua state.
+//! [`ExtensionHost`] discovers top-level `*.lua` files and packages (directories
+//! containing `manifest.toml`) in [`extension_dirs`]: user config
+//! `extensions/` first, then workspace `.loom/extensions`, sorted within each
+//! directory, skipping symbolic links. Manifest parsing, validation, API-version
+//! range checks, and capability grants come from `loom-ext`; the host provides
+//! API version [`EXTENSION_API_VERSION`] (`1`). A package's declared `requires`
+//! entries must all be supported by the host or loading fails closed with
+//! `missing requirement: <token>` recorded as a load error. Loose scripts are
+//! user-trusted and synthesized with name = file stem, version `0.0.0`, current
+//! API version, and every capability the host supports.
+//!
+//! Runtime registration and mutation require operation tokens:
+//! `tool:register`, `command:register`, `provider:register`, `hook:register`,
+//! `middleware:register`, `skill:register`, `template:register`,
+//! `event:subscribe`, and `session:write` (for `loom.append_entry`).
+//!
+//! [`ExtensionHost::reload_if_changed`] fingerprints every regular file under
+//! the extension directories (scripts, manifests, and resources) and builds a
+//! complete new generation — new Lua state, manifest validation, capability
+//! grants, and script execution/registration — before publishing it. Reload
+//! first dispatches `session_shutdown(reload)` on the old generation while it is
+//! still current, then builds and publishes the new generation (load-time
+//! registrations and `append_entry` target the new active generation), then
+//! dispatches `session_start(reload)` on the new generation. Initial load
+//! dispatches `session_start(initial)` after publishing. Callers holding an
+//! older [`ExtensionSet`], tool, or hook keep running against that generation's
+//! actor until unreferenced; host-mutating calls and registrations from a stale
+//! generation fail with `stale extension generation`.
 //!
 //! # Tool context and results
 //!
 //! `execute(args, ctx)` receives the JSON arguments as a Lua table and a context
 //! table with `tool_call_id`, `tool_name`, `workspace`, `config_dir` (string or
-//! nil), `is_cancelled()`, and `log(message)` / `log(level, message)` (written
-//! to stderr prefixed `[extension] `). A string return becomes a text result; a
-//! table `{ error = "..." }` becomes an error result; a table
+//! nil), `is_cancelled()`, `emit_update(value)` (bridges
+//! `ToolContext::updates`), `append_entry(namespace, data)` when an
+//! [`EntrySink`] is installed, and `log(message)` / `log(level, message)`
+//! (written to stderr prefixed `[extension] `). A string return becomes a text
+//! result; a table `{ error = "..." }` becomes an error result; a table
 //! `{ content = "...", is_error = true|false }` becomes a text or error result,
 //! with non-string content rendered as text or JSON; a `content` array of
 //! content blocks (including media blocks) is preserved as structured content,
@@ -70,49 +107,74 @@
 //!
 //! # Hooks
 //!
-//! `loom.on(event, fn)` accepts `before_model_call`, `after_model_call`,
-//! `before_tool_call`, `after_tool_call`, `transform_context`, and
-//! `transform_input`. Callbacks receive an event table and run in registration
-//! order on the current (possibly already rewritten) context. Returning
-//! `nil`/`false` passes through. For single-text input, `transform_input`
-//! receives `ev.input` (string) and accepts a replacement string or
-//! `{ decision = "modify", input = "..." }`. For input containing media or
-//! multiple blocks, the event exposes `ev.content` (a content-block array
-//! table) instead of `ev.input`; a returned string collapses the input to one
-//! text block, while a bare block array or
-//! `{ decision = "modify", content = { ... } }` replaces the content blocks.
-//! `transform_context` accepts a replacement message array. `before_model_call`
-//! accepts `{ deny = "..." }` or `{ deny = true }`, and may update `model`,
-//! `params`, and `messages`. `after_model_call` accepts a replacement message
-//! table. `before_tool_call` accepts `{ deny = ... }`, may replace `arguments`
-//! and/or `tool_name`, or (with none of those keys) treats the whole returned
-//! table as replacement arguments. `after_tool_call` accepts `{ error = "..." }`,
-//! `{ content = "...", is_error = bool }`, or a full `ToolResult` JSON table.
-//! Runtime Lua errors and malformed returns are recorded in
-//! [`ExtensionSet::take_runtime_errors`] and treated as pass-through.
+//! `loom.on(event, fn)` accepts transform events (`transform_input`,
+//! `transform_context`/`context`, `convert_to_llm`, `before_provider_request`/
+//! `before_model_call`, `after_provider_response`/`after_model_call`,
+//! `before_tool_call`, `after_tool_call`, `on_system_prompt`) and lifecycle or
+//! custom notifications (`session_start`, `session_shutdown`, `agent_start`,
+//! `agent_end`, `turn_start`, `turn_end`, `model_call_start`, `model_call_end`,
+//! `tool_call_start`, `tool_call_end`, `system_prompt_assembled`, `custom`).
+//! Callbacks receive an event table and run in registration order on the
+//! current (possibly already rewritten) context. Returning `nil`/`false` passes
+//! through.
 //!
-//! # Commands and providers
+//! `context` exposes `messages`, `system_prompt = { sections, prompt }`, `tools`,
+//! and `params`; it accepts a replacement message array or a decision table.
+//! `convert_to_llm` receives `messages` and returns replacement model-visible
+//! messages for the request only. `before_provider_request` receives `model`,
+//! optional `system`, `messages`, `tools`, `params`; it accepts decision tables
+//! (`continue`/`deny`/`ask`/`modify`) and legacy `deny`, `model`, `system`,
+//! `params`, and `messages` mutations. `after_provider_response` receives the
+//! terminal `message` and accepts a replacement message or decision table.
+//! `before_tool_call` accepts `{ deny = ... }`, may replace `arguments` and/or
+//! `tool_name`, or (with none of those keys) treats the whole returned table as
+//! replacement arguments. `after_tool_call` accepts `{ error = "..." }`,
+//! `{ content = "...", is_error = bool }`, or a full `ToolResult` JSON table.
+//! `on_system_prompt` mutates `sections`.
+//!
+//! A Lua runtime error, malformed return, or malformed decision in any transform
+//! hook is fail-closed: the wrapping hook returns a `LoomError` and records the
+//! failure in [`ExtensionSet::take_runtime_errors`]. Notification/lifecycle
+//! handlers swallow errors after recording them.
+//!
+//! # Middleware, commands, providers, and registration
+//!
+//! `loom.register_middleware{ name?, model_call, tool_call, compaction,
+//! system_prompt }` registers interception-transform middleware backed by Lua
+//! callbacks; callbacks receive typed tables and return `nil` to pass through or
+//! a replacement table. Errors fail closed (model calls yield an error event,
+//! tool calls and compaction return errors, system-prompt callbacks record the
+//! error and preserve the prompt since the core method has no error channel).
+//! Full onion `next` wrapping is not provided.
 //!
 //! Command `execute(args, ctx)` receives the raw argument string and a context
-//! table with `workspace`, `config_dir`, and `log`; string/nil returns become
-//! output (`""` for nil), other values are JSON-serialized. Provider
-//! `stream(request)` receives `{ model, messages, tools, params }` as JSON-
-//! converted tables and returns an array of `ModelEvent` JSON tables; an
-//! `{ type = "error", error = "message" }` table is accepted as shorthand for a
-//! provider error event.
+//! table with `workspace`, `config_dir`, `append_entry`, and `log`;
+//! string/nil returns become output (`""` for nil), other values are
+//! JSON-serialized. Provider `stream(request, emit)` receives the same request
+//! table as model hooks. Calling `emit(event)` pushes each event immediately
+//! into the Rust stream; legacy array returns are still accepted. If `emit` was
+//! called at least once the returned array is ignored; otherwise the returned
+//! array is emitted after the callback returns. `{ type = "error", error =
+//! "message" }` is accepted as shorthand for a provider error event.
+//! `loom.register_skill` and `loom.register_template` expose skills and prompt
+//! templates through [`ExtensionSet`].
 //!
 //! # Errors
 //!
-//! Script errors never panic or crash the host. Load and registration errors
-//! are stored in [`ExtensionSet::load_errors`], and runtime errors (hook, tool,
-//! command, provider failures or malformed returns) accumulate until drained by
-//! [`ExtensionSet::take_runtime_errors`].
+//! Script errors never panic or crash the host. Load and registration errors are
+//! stored in [`ExtensionSet::load_errors`] and per-extension metadata, and
+//! runtime failures (hook, tool, middleware, command, provider, or notification
+//! errors) accumulate until drained by [`ExtensionSet::take_runtime_errors`].
 
+mod actor;
+mod command;
 mod convert;
 mod decision;
 mod hook;
 mod host;
+mod lua_api;
 mod manifest;
+mod middleware;
 mod provider;
 mod registrations;
 mod runtime;
@@ -122,10 +184,19 @@ mod tool;
 use serde::Serialize;
 
 pub use host::{
-    EntrySink, ExtensionCapabilities, ExtensionHost, ExtensionOptions, default_config_dir,
-    extension_dirs,
+    DEFAULT_CALLBACK_TIMEOUT, ExtensionCapabilities, ExtensionHost, ExtensionOptions,
+    default_config_dir, extension_dirs,
+};
+pub use loom_ext::{
+    CommandHandler, CommandInfo, EntrySink, EventKind, ExtensionManifest, Generation,
+    HostCapabilities, RegisteredCommand, RegisteredSkill, RegisteredTemplate,
+    SessionShutdownReason, SessionStartReason,
 };
 pub use set::ExtensionSet;
+
+/// Extension API version implemented by this runtime (matches
+/// `loom_ext::EXTENSION_API_VERSION`).
+pub const EXTENSION_API_VERSION: u32 = loom_ext::EXTENSION_API_VERSION;
 
 /// A contained script error, attributed to a script file or extension callback.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -149,4 +220,20 @@ impl std::error::Error for ExtensionError {}
 pub struct ExtensionCommandInfo {
     pub name: String,
     pub description: String,
+}
+
+/// Loaded extension metadata exposed for `extension/list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ExtensionInfo {
+    /// Unique extension identifier (manifest name, or file stem for loose scripts).
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    /// Script entry path or manifest path for load errors.
+    pub source: String,
+    pub api_version: Option<String>,
+    /// Effective capability grant tokens.
+    pub capabilities: Vec<String>,
+    /// Errors recorded while loading this extension.
+    pub errors: Vec<ExtensionError>,
 }

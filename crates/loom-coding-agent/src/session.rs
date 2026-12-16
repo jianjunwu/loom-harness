@@ -4,9 +4,9 @@ use std::sync::{Arc, Mutex};
 use futures::StreamExt;
 use loom_artifacts::BlobStore;
 use loom_core::{
-    Agent, AgentEndReason, AgentEvent, AgentInput, CancellationToken, ContentBlock, LoomError,
-    Message, ModelProvider, PermissionBroker, PermissionMode, ThinkingConfig, Tool, ToolDefinition,
-    Toolkit, UserInputBroker,
+    Agent, AgentEndReason, AgentEvent, AgentInput, CancellationToken, ContentBlock, ErrorKind,
+    LoomError, Message, ModelProvider, PermissionBroker, PermissionMode, ThinkingConfig, Tool,
+    ToolDefinition, Toolkit, UserInputBroker,
 };
 use loom_policy::PermissionRule;
 use loom_providers::ModelCatalog;
@@ -25,7 +25,8 @@ use crate::compaction::latest_relevant_usage;
 use crate::config::{self, Config, ResolvedModel};
 use crate::cost::{CostReport, cost_report_for};
 use crate::extensions::{
-    Extensions, extension_hooks, extension_tools, load_extensions, select_provider,
+    Extensions, extension_command_infos, extension_hooks, extension_infos, extension_middlewares,
+    extension_tools, load_extensions, merge_extension_resources, select_provider,
 };
 use crate::mcp::{McpManager, McpServerStatus};
 use crate::permission::PlanModeState;
@@ -116,7 +117,7 @@ impl CodingSession {
         let session_id = session.id;
         let session_id_shared = Arc::new(Mutex::new(session_id.clone()));
         let user_config_dir = config_dir(&workspace);
-        let resources = Arc::new(load_resources(
+        let base_resources = Arc::new(load_resources(
             &workspace,
             &user_config_dir,
             config.trust_project,
@@ -127,8 +128,9 @@ impl CodingSession {
             &workspace,
             store.clone(),
             session_id_shared.clone(),
-            &resources,
+            &base_resources,
         );
+        let resources = merge_extension_resources(&extensions, &base_resources);
         let provider = match explicit_provider {
             Some(provider) => provider,
             None => select_provider(&extensions, &config, &resolved)?,
@@ -154,6 +156,7 @@ impl CodingSession {
             mcp.tools(),
         );
         let hooks = extension_hooks(&extensions, &plan, &workspace);
+        let extension_middlewares = extension_middlewares(&extensions);
         let (agent, toolkit, system_prompt) = rebuild_agent(AgentBuild {
             workspace: &workspace,
             provider: &provider,
@@ -164,6 +167,7 @@ impl CodingSession {
             extra_groups: mcp.groups(),
             resources: &resources,
             hooks,
+            extension_middlewares: &extension_middlewares,
             config: &config,
             permission_mode: &permission_mode,
             permission_rules: &permission_rules,
@@ -252,7 +256,7 @@ impl CodingSession {
         store.load(session_id)?;
         let session_id_shared = Arc::new(Mutex::new(session_id.to_string()));
         let user_config_dir = config_dir(&workspace);
-        let resources = Arc::new(load_resources(
+        let base_resources = Arc::new(load_resources(
             &workspace,
             &user_config_dir,
             config.trust_project,
@@ -265,8 +269,9 @@ impl CodingSession {
             &workspace,
             store.clone(),
             session_id_shared.clone(),
-            &resources,
+            &base_resources,
         );
+        let resources = merge_extension_resources(&extensions, &base_resources);
         let provider = match explicit_provider {
             Some(provider) => provider,
             None => select_provider(&extensions, &config, &resolved)?,
@@ -292,6 +297,7 @@ impl CodingSession {
             mcp.tools(),
         );
         let hooks = extension_hooks(&extensions, &plan, &workspace);
+        let extension_middlewares = extension_middlewares(&extensions);
         let (agent, toolkit, _system_prompt) = rebuild_agent(AgentBuild {
             workspace: &workspace,
             provider: &provider,
@@ -302,6 +308,7 @@ impl CodingSession {
             extra_groups: mcp.groups(),
             resources: &resources,
             hooks,
+            extension_middlewares: &extension_middlewares,
             config: &config,
             permission_mode: &permission_mode,
             permission_rules: &permission_rules,
@@ -568,6 +575,12 @@ impl CodingSession {
             if !host.reload_if_changed() {
                 return false;
             }
+            let base_resources = load_resources(
+                &self.workspace,
+                &config_dir(&self.workspace),
+                self.config.trust_project,
+            );
+            self.resources = merge_extension_resources(&self.extensions, &base_resources);
             // An extension-provided provider may have changed with the reload;
             // only explicit overrides pin the provider across reloads.
             if self.provider_override.is_none()
@@ -588,6 +601,7 @@ impl CodingSession {
                 self.mcp.tools(),
             );
             let hooks = extension_hooks(&self.extensions, &self.plan, &self.workspace);
+            let extension_middlewares = extension_middlewares(&self.extensions);
             let (agent, toolkit, _system_prompt) = rebuild_agent(AgentBuild {
                 workspace: &self.workspace,
                 provider: &self.provider,
@@ -598,6 +612,7 @@ impl CodingSession {
                 extra_groups: self.mcp.groups(),
                 resources: &self.resources,
                 hooks,
+                extension_middlewares: &extension_middlewares,
                 config: &self.config,
                 permission_mode: &self.permission_mode,
                 permission_rules: &self.permission_rules,
@@ -638,6 +653,31 @@ impl CodingSession {
         }
     }
 
+    /// Protocol command listing for extension commands, skills, and templates.
+    pub fn command_infos(&self) -> Vec<loom_protocol::results::CommandInfo> {
+        extension_command_infos(&self.extensions, &self.resources)
+    }
+
+    /// Loaded extension metadata and generation for `extension/list`.
+    pub fn extension_infos(&self) -> (u64, Vec<loom_protocol::results::ExtensionInfo>) {
+        extension_infos(&self.extensions)
+    }
+
+    /// Run an extension command or render a prompt template, mapping unknown
+    /// names to `ErrorKind::NotFound`.
+    pub async fn run_command(&mut self, name: &str, args: &str) -> Result<String, LoomError> {
+        if let Some(output) = self.run_extension_command(name, args).await? {
+            return Ok(output);
+        }
+        if let Some(template) = self.resources.template(name) {
+            return Ok(template.render_args(args));
+        }
+        Err(LoomError::new(
+            ErrorKind::NotFound,
+            format!("unknown command: {name}"),
+        ))
+    }
+
     fn subagent_context(&self) -> SubagentContext {
         SubagentContext {
             workspace: self.workspace.clone(),
@@ -657,6 +697,7 @@ impl CodingSession {
 
     fn rebuild_current_agent(&mut self) {
         let hooks = extension_hooks(&self.extensions, &self.plan, &self.workspace);
+        let extension_middlewares = extension_middlewares(&self.extensions);
         let (agent, toolkit, _system_prompt) = rebuild_agent(AgentBuild {
             workspace: &self.workspace,
             provider: &self.provider,
@@ -667,6 +708,7 @@ impl CodingSession {
             extra_groups: self.mcp.groups(),
             resources: &self.resources,
             hooks,
+            extension_middlewares: &extension_middlewares,
             config: &self.config,
             permission_mode: &self.permission_mode,
             permission_rules: &self.permission_rules,
@@ -690,6 +732,7 @@ impl CodingSession {
             self.mcp.tools(),
         );
         let hooks = extension_hooks(&self.extensions, &self.plan, &self.workspace);
+        let extension_middlewares = extension_middlewares(&self.extensions);
         let (agent, toolkit, _system_prompt) = rebuild_agent(AgentBuild {
             workspace: &self.workspace,
             provider: &self.provider,
@@ -700,6 +743,7 @@ impl CodingSession {
             extra_groups: self.mcp.groups(),
             resources: &self.resources,
             hooks,
+            extension_middlewares: &extension_middlewares,
             config: &self.config,
             permission_mode: &self.permission_mode,
             permission_rules: &self.permission_rules,
@@ -949,6 +993,7 @@ impl CodingSession {
             self.mcp.tools(),
         );
         let hooks = extension_hooks(&self.extensions, &self.plan, &self.workspace);
+        let extension_middlewares = extension_middlewares(&self.extensions);
         let (agent, toolkit, system_prompt) = rebuild_agent(AgentBuild {
             workspace: &self.workspace,
             provider: &self.provider,
@@ -959,6 +1004,7 @@ impl CodingSession {
             extra_groups: self.mcp.groups(),
             resources: &self.resources,
             hooks,
+            extension_middlewares: &extension_middlewares,
             config: &self.config,
             permission_mode: &self.permission_mode,
             permission_rules: &self.permission_rules,

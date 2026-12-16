@@ -169,7 +169,7 @@ fn extension_capabilities_satisfy_mode_plan_and_skip_missing_feature() {
     write_package(
         &workspace,
         "planner",
-        "name = \"planner\"\nversion = \"0.1.0\"\nrequires = [\"mode:plan\", \"tool:read\", \"feature:scripting\"]\nentry = \"main.lua\"\n",
+        "name = \"planner\"\nversion = \"0.1.0\"\nrequires = [\"mode:plan\", \"tool:read\", \"tool:register\", \"feature:scripting\"]\nentry = \"main.lua\"\n",
         &tool_source("plan_tool", "planned"),
     );
     write_package(
