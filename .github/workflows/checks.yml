@@ -31,3 +31,17 @@ jobs:
           # only the baseline comparison, not the structural checks.
           AGENT_NOTES_ARCHIVE_BASE_REF: ${{ github.event.forced && '0' || github.event.pull_request.base.sha || github.event.before }}
         run: python tools/verify_agent_notes.py
+
+  # Rust file-size ratchet (1000 non-comment lines) + gate self-tests.
+  file-size:
+    name: File-size ratchet + tool self-tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+      - name: Check Rust file sizes
+        run: python tools/check_file_size.py
+      - name: Tool self-tests
+        run: python -m unittest discover -s tools/tests -p 'test_*.py'
