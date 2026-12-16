@@ -94,6 +94,7 @@ fn anthropic_request_mapping_full() {
             enabled: true,
             budget_tokens: None,
         }),
+        response_schema: None,
     };
     let req = request_with_system(Some("system one\n\nsystem two"), messages, tools, params);
     let body = build_anthropic_request(&req).unwrap();
@@ -206,6 +207,7 @@ fn anthropic_images_params_and_empty_message_dropping() {
             enabled: false,
             budget_tokens: Some(2048),
         }),
+        response_schema: None,
     };
     let body = build_anthropic_request(&request(messages, vec![], params)).unwrap();
 
@@ -241,6 +243,7 @@ fn anthropic_thinking_budget_override_and_no_system_when_empty() {
             enabled: true,
             budget_tokens: Some(2048),
         }),
+        response_schema: None,
     };
     let body =
         build_anthropic_request(&request(vec![Message::user("hi")], vec![], params)).unwrap();
@@ -329,6 +332,7 @@ fn openai_request_mapping_full() {
             enabled: true,
             budget_tokens: None,
         }),
+        response_schema: None,
     };
     let req = request_with_system(Some("canonical system"), messages, tools, params);
     let body = build_openai_request(&req).unwrap();

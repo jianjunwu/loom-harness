@@ -333,6 +333,7 @@ fn resolve_env_overrides_config() {
                 enabled: true,
                 budget_tokens: Some(999),
             }),
+            response_schema: None,
         },
         ..Config::default()
     };

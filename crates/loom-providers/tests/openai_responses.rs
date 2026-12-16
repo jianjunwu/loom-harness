@@ -113,6 +113,7 @@ fn responses_request_mapping_full() {
             enabled: true,
             budget_tokens: None,
         }),
+        response_schema: None,
     };
     let req = request_with_system(Some("canonical system"), messages, tools, params);
     let body = build_responses_request(&req).unwrap();

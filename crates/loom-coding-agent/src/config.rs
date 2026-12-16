@@ -501,6 +501,10 @@ fn merge_params(base: &ModelParams, overlay: &ModelParams) -> ModelParams {
         max_tokens: overlay.max_tokens.or(base.max_tokens),
         temperature: overlay.temperature.or(base.temperature),
         thinking,
+        response_schema: overlay
+            .response_schema
+            .clone()
+            .or_else(|| base.response_schema.clone()),
     }
 }
 
