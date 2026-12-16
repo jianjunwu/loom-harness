@@ -1,0 +1,37 @@
+//! Wire layer for the loom app-server protocol: JSON-RPC 2.0 envelopes, an
+//! LF-only line codec, and the serializable params, results, and streaming
+//! event types. Contains no session, provider, or transport runtime logic.
+
+pub mod codec;
+pub mod error_codes;
+pub mod events;
+pub mod jsonrpc;
+pub mod methods;
+pub mod params;
+pub mod results;
+
+pub use codec::{
+    DEFAULT_MAX_FRAME_BYTES, FrameError, is_blank, parse_frame_bytes, strip_line_ending,
+};
+#[cfg(feature = "io")]
+pub use codec::{read_frame, write_frame};
+pub use events::{MessageDelta, SessionEvent, SessionEventParams, ToolUpdate, TruncatedOutput};
+pub use jsonrpc::{
+    Incoming, JSONRPC_VERSION, Notification, Request, RequestId, Response, RpcError,
+    parse_incoming, to_line, try_to_line,
+};
+pub use params::{
+    ArtifactReadParams, AttachmentAbortParams, AttachmentBeginParams, AttachmentChunkParams,
+    AttachmentCommitParams, ClientInfo, InitializeParams, InitializeResult,
+    InteractionResolveParams, PROTOCOL_VERSION, PromptContent, ServerCapabilities, ServerInfo,
+    SessionCancelParams, SessionCompactParams, SessionCreateParams, SessionLoadParams,
+    SessionPromptParams, SessionResumeParams, SessionSubscribeParams, StreamingBehavior,
+    StreamingCapabilities,
+};
+pub use results::{
+    ActiveTurn, ArtifactReadResult, AttachmentAbortResult, AttachmentBeginResult,
+    AttachmentBeginState, AttachmentChunkResult, AttachmentCommitResult, AttachmentRef,
+    CancelStatus, CompactStatus, InteractionResolveResult, InteractionResolveStatus,
+    SessionCancelResult, SessionCompactResult, SessionIdResult, SessionLoadResult,
+    SessionPromptResult, SessionStatus, SessionSubscribeResult, Snapshot,
+};

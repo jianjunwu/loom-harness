@@ -1,0 +1,164 @@
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use loom_core::{ArtifactRef, InteractionResolution, MediaKind};
+
+/// Protocol version negotiated in `initialize`.
+pub const PROTOCOL_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientInfo {
+    pub name: String,
+    pub version: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerInfo {
+    pub name: String,
+    pub version: String,
+}
+
+/// Streaming capabilities advertised by the server; absent flags mean false.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StreamingCapabilities {
+    pub text: bool,
+    pub thinking: bool,
+    pub tool_input: bool,
+    pub tool_output: bool,
+}
+
+/// Server capabilities advertised in the `initialize` result. Unknown or
+/// missing fields deserialize to their false/empty defaults.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ServerCapabilities {
+    pub attachments: bool,
+    pub streaming: StreamingCapabilities,
+    pub media: Vec<MediaKind>,
+    pub steering: Vec<String>,
+    pub compaction_events: bool,
+    pub retry_events: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InitializeParams {
+    pub client_info: ClientInfo,
+    pub protocol_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InitializeResult {
+    pub server_info: ServerInfo,
+    pub protocol_version: u32,
+    pub capabilities: ServerCapabilities,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SessionCreateParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionLoadParams {
+    pub session_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSubscribeParams {
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_epoch: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionResumeParams {
+    pub session_id: String,
+    pub after_seq: u64,
+    pub log_epoch: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamingBehavior {
+    Steer,
+    FollowUp,
+}
+
+/// Prompt content item. Attachment items reference a committed upload; the
+/// wire `ref` field carries the full core [`ArtifactRef`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum PromptContent {
+    Text {
+        text: String,
+    },
+    Attachment {
+        #[serde(rename = "ref")]
+        attachment_ref: ArtifactRef,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionPromptParams {
+    pub session_id: String,
+    pub content: Vec<PromptContent>,
+    pub streaming_behavior: StreamingBehavior,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionCancelParams {
+    pub session_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionCompactParams {
+    pub session_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InteractionResolveParams {
+    pub interaction_id: String,
+    pub resolution: InteractionResolution,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentBeginParams {
+    pub upload_id: String,
+    pub session_id: String,
+    pub name: String,
+    pub mime: String,
+    pub total_bytes: usize,
+    pub total_chunks: usize,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentChunkParams {
+    pub upload_id: String,
+    pub chunk_index: usize,
+    pub data_base64: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentCommitParams {
+    pub upload_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentAbortParams {
+    pub upload_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactReadParams {
+    #[serde(rename = "ref")]
+    pub artifact_ref: ArtifactRef,
+    pub offset: usize,
+    pub limit: usize,
+}

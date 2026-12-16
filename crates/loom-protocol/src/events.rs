@@ -1,0 +1,186 @@
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use loom_core::event::MessageDelta as CoreMessageDelta;
+use loom_core::{
+    AgentEndReason, ArtifactRef, CompactionOutcome, CompactionTrigger, InteractionResolution,
+    LoomError, Message, PendingInteraction, RetryOutcome, Role, StopReason, ToolResult, Usage,
+};
+
+/// Envelope of the single `session/event` notification. `seq` is per-session
+/// monotonic within `log_epoch`; `timestamp` is Unix milliseconds.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionEventParams {
+    pub session_id: String,
+    pub seq: u64,
+    pub event_id: String,
+    pub timestamp: u64,
+    pub event: SessionEvent,
+}
+
+/// Content-block-indexed streaming delta for `message_delta` events. Protocol
+/// wire names differ from the core enum (`signature_delta` is exposed as
+/// `thinking_signature_delta`), so the protocol owns its own copy.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum MessageDelta {
+    TextDelta {
+        index: usize,
+        delta: String,
+    },
+    ThinkingDelta {
+        index: usize,
+        delta: String,
+    },
+    ThinkingSignatureDelta {
+        index: usize,
+        delta: String,
+    },
+    ToolCallStart {
+        index: usize,
+        id: String,
+        name: String,
+    },
+    ToolCallArgsDelta {
+        index: usize,
+        delta: String,
+    },
+    BlockEnd {
+        index: usize,
+    },
+}
+
+impl From<CoreMessageDelta> for MessageDelta {
+    fn from(delta: CoreMessageDelta) -> Self {
+        match delta {
+            CoreMessageDelta::TextDelta { index, delta } => {
+                MessageDelta::TextDelta { index, delta }
+            }
+            CoreMessageDelta::ThinkingDelta { index, delta } => {
+                MessageDelta::ThinkingDelta { index, delta }
+            }
+            CoreMessageDelta::SignatureDelta { index, delta } => {
+                MessageDelta::ThinkingSignatureDelta { index, delta }
+            }
+            CoreMessageDelta::ToolCallStart { index, id, name } => {
+                MessageDelta::ToolCallStart { index, id, name }
+            }
+            CoreMessageDelta::ToolCallArgsDelta { index, delta } => {
+                MessageDelta::ToolCallArgsDelta { index, delta }
+            }
+            CoreMessageDelta::BlockEnd { index } => MessageDelta::BlockEnd { index },
+        }
+    }
+}
+
+/// Transient tool progress payload for `tool_update` events; never persisted or
+/// replayed on resume.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ToolUpdate {
+    StdoutDelta { delta: String },
+    StderrDelta { delta: String },
+    Progress { data: Value },
+}
+
+/// Reference to a stored full output when a terminal tool result was reduced
+/// to head+tail previews on the wire.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TruncatedOutput {
+    pub total_bytes: usize,
+    #[serde(rename = "ref")]
+    pub artifact_ref: ArtifactRef,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+// Wire schema is fixed by the protocol; boxing the widest variants would
+// change the public shape for consumers constructing events directly.
+#[allow(clippy::large_enum_variant)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SessionEvent {
+    AgentStart,
+    AgentEnd {
+        reason: AgentEndReason,
+    },
+    TurnStart {
+        turn_id: String,
+        index: usize,
+    },
+    TurnEnd {
+        turn_id: String,
+        index: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<Usage>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stop_reason: Option<StopReason>,
+    },
+    MessageStart {
+        message_id: String,
+        role: Role,
+        turn_id: String,
+    },
+    MessageDelta {
+        message_id: String,
+        delta: MessageDelta,
+    },
+    MessageEnd {
+        message_id: String,
+        message: Message,
+    },
+    ToolStart {
+        tool_call_id: String,
+        tool_name: String,
+        arguments: Value,
+    },
+    ToolUpdate {
+        tool_call_id: String,
+        tool_name: String,
+        update: ToolUpdate,
+    },
+    ToolEnd {
+        tool_call_id: String,
+        tool_name: String,
+        result: ToolResult,
+        is_error: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<LoomError>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        truncated: Option<TruncatedOutput>,
+    },
+    InteractionPending {
+        interaction: PendingInteraction,
+    },
+    InteractionResolved {
+        interaction_id: String,
+        resolution: InteractionResolution,
+    },
+    RetryStart {
+        attempt: u32,
+        delay_ms: u64,
+        reason: LoomError,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status_code: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider_code: Option<String>,
+    },
+    RetryEnd {
+        attempt: u32,
+        outcome: RetryOutcome,
+    },
+    CompactionStart {
+        trigger: CompactionTrigger,
+    },
+    CompactionEnd {
+        trigger: CompactionTrigger,
+        outcome: CompactionOutcome,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<LoomError>,
+    },
+    Error {
+        error: LoomError,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_id: Option<String>,
+    },
+}

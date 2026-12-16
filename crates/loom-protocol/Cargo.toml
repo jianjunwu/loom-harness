@@ -1,0 +1,18 @@
+[package]
+name = "loom-protocol"
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = []
+io = ["dep:tokio"]
+
+[dependencies]
+loom-core = { path = "../loom-core" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { version = "1", features = ["io-util"], optional = true }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt", "io-util"] }
