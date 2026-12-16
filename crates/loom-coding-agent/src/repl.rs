@@ -118,6 +118,8 @@ pub fn usage() -> String {
     text.push_str("    /thinking [level] Show or set the thinking level\n");
     text.push_str("    /cost            Show token usage and estimated cost\n");
     text.push_str("    /plan            Show the current plan\n");
+    text.push_str("    /mcp [list]      Show MCP server status\n");
+    text.push_str("    /mcp add|remove|enable|disable|reload ... Manage MCP servers\n");
     text.push_str("    /init            Ask the model to create or update AGENTS.md\n");
     text.push_str("    /quit            Exit the REPL\n");
     text.push_str(
@@ -297,6 +299,7 @@ pub async fn handle_command(
             CommandAction::Output(format_cost_report(&report))
         }
         "init" => CommandAction::Input(INIT_PROMPT.to_string()),
+        "mcp" => CommandAction::Output(session.mcp_command(arg).await?),
         other => {
             if let Some(output) = session.run_extension_command(other, arg).await? {
                 CommandAction::Output(output)
@@ -304,7 +307,7 @@ pub async fn handle_command(
                 CommandAction::Input(template.render_args(arg))
             } else {
                 CommandAction::Output(format!(
-                    "unknown command: /{other}; commands: /model /new /sessions /fork /compact /mode /plan /init /quit; prompt templates are also available as /<name> [args]"
+                    "unknown command: /{other}; commands: /model /new /sessions /fork /compact /mode /plan /mcp /init /quit; prompt templates are also available as /<name> [args]"
                 ))
             }
         }

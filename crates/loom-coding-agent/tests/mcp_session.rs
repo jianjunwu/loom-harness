@@ -1,0 +1,445 @@
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use loom_coding_agent::config::{Config, ModelOverride};
+use loom_coding_agent::mcp::{McpServerState, user_mcp_config_path};
+use loom_coding_agent::repl::{CommandAction, handle_command, usage};
+use loom_coding_agent::session::CodingSession;
+use loom_core::{
+    AgentEndReason, AgentEvent, CancellationToken, ContentBlock, Message, ModelEvent, Role,
+    ScriptedProvider, StopReason,
+};
+use serde_json::{Value, json};
+use tempfile::tempdir;
+
+const FAKE_SERVER: &str = include_str!("fixtures/fake_mcp.py");
+
+fn test_config() -> Config {
+    let mut config = Config {
+        model: Some("test-model".to_string()),
+        provider: Some("openai".to_string()),
+        ..Config::default()
+    };
+    config.models.insert(
+        "test-model".to_string(),
+        ModelOverride {
+            provider: Some("openai".to_string()),
+            context_window: None,
+            max_output_tokens: None,
+        },
+    );
+    config
+}
+
+fn assistant_text(text: &str) -> Vec<ModelEvent> {
+    vec![ModelEvent::Message(Message::assistant_text(text))]
+}
+
+fn assistant_tool_call(id: &str, name: &str, arguments: Value) -> Vec<ModelEvent> {
+    vec![ModelEvent::Message(Message {
+        role: Role::Assistant,
+        content: vec![ContentBlock::tool_call(id, name, arguments)],
+        stop_reason: Some(StopReason::ToolUse),
+        usage: None,
+    })]
+}
+
+fn write_json(path: &Path, value: &Value) {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(path, serde_json::to_string_pretty(value).unwrap()).unwrap();
+}
+
+struct Fixture {
+    _dir: tempfile::TempDir,
+    workspace: PathBuf,
+    user_dir: PathBuf,
+    script: String,
+}
+
+fn fixture() -> Fixture {
+    let dir = tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    let user_dir = dir.path().join("user");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&user_dir).unwrap();
+    let script = user_dir.join("fake_mcp.py");
+    std::fs::write(&script, FAKE_SERVER).unwrap();
+    Fixture {
+        _dir: dir,
+        workspace,
+        user_dir,
+        script: script.to_string_lossy().into_owned(),
+    }
+}
+
+impl Fixture {
+    fn write_fake_config(&self) {
+        write_json(
+            &user_mcp_config_path(&self.user_dir),
+            &json!({"mcpServers": {"fake": {"command": "python3", "args": [self.script]}}}),
+        );
+    }
+}
+
+async fn run_turn(session: &mut CodingSession, input: &str) -> AgentEndReason {
+    session
+        .run_turn(input, CancellationToken::new(), &mut |_: &AgentEvent| {})
+        .await
+        .unwrap()
+}
+
+fn output_of(action: CommandAction) -> String {
+    match action {
+        CommandAction::Output(text) => text,
+        other => panic!("expected command output, got {other:?}"),
+    }
+}
+
+fn tool_result_texts(session: &CodingSession) -> Vec<(String, bool, String)> {
+    let mut results = Vec::new();
+    for message in session.project().unwrap() {
+        if message.role != Role::Tool {
+            continue;
+        }
+        for block in &message.content {
+            if let ContentBlock::ToolResult {
+                tool_name,
+                content,
+                is_error,
+                ..
+            } = block
+            {
+                let text = content
+                    .iter()
+                    .filter_map(|inner| match inner {
+                        ContentBlock::Text { text } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                results.push((tool_name.clone().unwrap_or_default(), *is_error, text));
+            }
+        }
+    }
+    results
+}
+
+#[tokio::test]
+async fn session_connects_mcp_before_turn_and_tool_search_exposes_it() {
+    let f = fixture();
+    f.write_fake_config();
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        assistant_tool_call("call_search", "tool_search", json!({"query": "mcp"})),
+        assistant_tool_call("call_echo", "mcp__fake__echo", json!({"text": "hi"})),
+        assistant_text("done"),
+    ]));
+    let mut session =
+        CodingSession::new_with_provider(&f.workspace, test_config(), provider.clone()).unwrap();
+    session.set_user_config_dir(f.user_dir.clone()).unwrap();
+
+    assert_eq!(
+        run_turn(&mut session, "use mcp").await,
+        AgentEndReason::Completed
+    );
+
+    let statuses = session.mcp_statuses();
+    assert_eq!(statuses.len(), 1);
+    assert_eq!(statuses[0].name, "fake");
+    assert_eq!(
+        statuses[0].state,
+        McpServerState::Connected {
+            tools: 2,
+            resources: 1
+        }
+    );
+    let group = session
+        .toolkit()
+        .groups()
+        .iter()
+        .find(|group| group.name == "mcp:fake")
+        .expect("MCP group registered in session toolkit");
+    assert!(!group.default_active);
+    assert_eq!(
+        group.description,
+        "Tools and resources from MCP server fake"
+    );
+    assert!(group.tools.contains(&"mcp__fake__echo".to_string()));
+    assert!(
+        group
+            .tools
+            .contains(&"mcp__fake__read_resource".to_string())
+    );
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 3);
+    let first_tools: Vec<String> = requests[0]
+        .tools
+        .iter()
+        .map(|tool| tool.name.clone())
+        .collect();
+    assert!(first_tools.contains(&"tool_search".to_string()));
+    assert!(!first_tools.contains(&"mcp__fake__echo".to_string()));
+    let search = requests[0]
+        .tools
+        .iter()
+        .find(|tool| tool.name == "tool_search")
+        .unwrap();
+    assert!(
+        search.description.contains("mcp:fake"),
+        "{}",
+        search.description
+    );
+    assert!(
+        search.description.contains("mcp__fake__echo"),
+        "{}",
+        search.description
+    );
+
+    let second_tools: Vec<String> = requests[1]
+        .tools
+        .iter()
+        .map(|tool| tool.name.clone())
+        .collect();
+    assert!(
+        second_tools.contains(&"mcp__fake__echo".to_string()),
+        "{second_tools:?}"
+    );
+    assert!(
+        second_tools.contains(&"mcp__fake__read_resource".to_string()),
+        "{second_tools:?}"
+    );
+
+    let results = tool_result_texts(&session);
+    assert!(
+        results.iter().any(|(name, is_error, text)| {
+            name == "mcp__fake__echo" && !is_error && text == "echo: hi"
+        }),
+        "{results:?}"
+    );
+    assert!(
+        results
+            .iter()
+            .any(|(name, is_error, _)| name == "tool_search" && !*is_error),
+        "{results:?}"
+    );
+}
+
+#[tokio::test]
+async fn first_turn_request_includes_activated_mcp_tool_and_call_returns_server_result() {
+    let f = fixture();
+    f.write_fake_config();
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        assistant_tool_call("call_echo", "mcp__fake__echo", json!({"text": "first"})),
+        assistant_text("ok"),
+    ]));
+    let mut session =
+        CodingSession::new_with_provider(&f.workspace, test_config(), provider.clone()).unwrap();
+    session.set_user_config_dir(f.user_dir.clone()).unwrap();
+    let status = session.mcp_command("list").await.unwrap();
+    assert!(
+        status.contains("fake: connected (tools: 2, resources: 1)"),
+        "{status}"
+    );
+
+    // Activation is shared with the agent's toolkit, so the very first model
+    // request of the next turn carries the MCP tool definition.
+    let activated = session
+        .toolkit()
+        .clone()
+        .activate_group("mcp:fake")
+        .unwrap();
+    assert!(activated);
+
+    assert_eq!(
+        run_turn(&mut session, "go").await,
+        AgentEndReason::Completed
+    );
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 2);
+    let echo = requests[0]
+        .tools
+        .iter()
+        .find(|tool| tool.name == "mcp__fake__echo")
+        .expect("first turn tool definitions include activated MCP tool");
+    assert_eq!(echo.description, "Echo text");
+    assert_eq!(echo.parameters["type"], "object");
+    let results = tool_result_texts(&session);
+    assert!(
+        results.iter().any(|(name, is_error, text)| {
+            name == "mcp__fake__echo" && !is_error && text == "echo: first"
+        }),
+        "{results:?}"
+    );
+}
+
+#[tokio::test]
+async fn mcp_command_reports_no_servers_hint_and_is_listed_in_usage() {
+    let f = fixture();
+    let provider = Arc::new(ScriptedProvider::new(vec![]));
+    let mut session =
+        CodingSession::new_with_provider(&f.workspace, test_config(), provider).unwrap();
+    session.set_user_config_dir(f.user_dir.clone()).unwrap();
+
+    let text = output_of(handle_command(&mut session, "/mcp").await.unwrap());
+    assert!(text.contains("no MCP servers configured"), "{text}");
+    assert!(text.contains("mcp.json"), "{text}");
+    assert!(text.contains(&f.user_dir.display().to_string()), "{text}");
+    let listed = output_of(handle_command(&mut session, "/mcp list").await.unwrap());
+    assert_eq!(listed, text);
+
+    let help = usage();
+    assert!(help.contains("/mcp"), "{help}");
+    let unknown = output_of(handle_command(&mut session, "/bogus").await.unwrap());
+    assert!(unknown.contains("/mcp"), "{unknown}");
+}
+
+#[tokio::test]
+async fn mcp_command_reports_status_and_edits_user_config() {
+    let f = fixture();
+    f.write_fake_config();
+    let provider = Arc::new(ScriptedProvider::new(vec![]));
+    let mut session =
+        CodingSession::new_with_provider(&f.workspace, test_config(), provider).unwrap();
+    session.set_user_config_dir(f.user_dir.clone()).unwrap();
+    let config_path = user_mcp_config_path(&f.user_dir);
+
+    let status = output_of(handle_command(&mut session, "/mcp").await.unwrap());
+    assert!(
+        status.contains("fake: connected (tools: 2, resources: 1)"),
+        "{status}"
+    );
+    assert!(
+        session
+            .toolkit()
+            .groups()
+            .iter()
+            .any(|g| g.name == "mcp:fake")
+    );
+
+    let disabled = output_of(
+        handle_command(&mut session, "/mcp disable fake")
+            .await
+            .unwrap(),
+    );
+    assert!(
+        disabled.contains("disabled MCP server `fake`"),
+        "{disabled}"
+    );
+    assert!(disabled.contains("fake: disabled"), "{disabled}");
+    let raw: Value = serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+    assert_eq!(raw["mcpServers"]["fake"]["disabled"], true);
+    assert_eq!(raw["mcpServers"]["fake"]["command"], "python3");
+    assert!(session.mcp_statuses()[0].disabled);
+    assert!(
+        !session
+            .toolkit()
+            .groups()
+            .iter()
+            .any(|group| group.name == "mcp:fake")
+    );
+
+    let enabled = output_of(
+        handle_command(&mut session, "/mcp enable fake")
+            .await
+            .unwrap(),
+    );
+    assert!(enabled.contains("enabled MCP server `fake`"), "{enabled}");
+    let raw: Value = serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+    assert!(raw["mcpServers"]["fake"].get("disabled").is_none());
+    assert!(
+        output_of(handle_command(&mut session, "/mcp list").await.unwrap())
+            .contains("fake: connected")
+    );
+    assert!(
+        session
+            .toolkit()
+            .groups()
+            .iter()
+            .any(|g| g.name == "mcp:fake")
+    );
+
+    let add_json = format!(r#"{{"command":"python3","args":["{}"]}}"#, f.script);
+    let added = output_of(
+        handle_command(&mut session, &format!("/mcp add other {add_json}"))
+            .await
+            .unwrap(),
+    );
+    assert!(added.contains("added MCP server `other`"), "{added}");
+    assert!(added.contains("other: connected"), "{added}");
+
+    let replaced = output_of(
+        handle_command(&mut session, &format!("/mcp add other {add_json}"))
+            .await
+            .unwrap(),
+    );
+    assert!(
+        replaced.contains("replaced MCP server `other`"),
+        "{replaced}"
+    );
+
+    let removed = output_of(
+        handle_command(&mut session, "/mcp remove other")
+            .await
+            .unwrap(),
+    );
+    assert!(removed.contains("removed MCP server `other`"), "{removed}");
+    let raw: Value = serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+    assert!(raw["mcpServers"].get("other").is_none());
+    assert_eq!(raw["mcpServers"]["fake"]["command"], "python3");
+
+    let missing_remove = handle_command(&mut session, "/mcp remove missing")
+        .await
+        .unwrap_err();
+    assert!(
+        missing_remove.message.contains("unknown MCP server"),
+        "{missing_remove}"
+    );
+
+    let missing_disable = handle_command(&mut session, "/mcp disable missing")
+        .await
+        .unwrap_err();
+    assert!(
+        missing_disable.message.contains("unknown MCP server"),
+        "{missing_disable}"
+    );
+
+    let bad_add = handle_command(&mut session, r#"/mcp add bad {"args":["x"]}"#)
+        .await
+        .unwrap_err();
+    assert_eq!(bad_add.kind, loom_core::ErrorKind::Config);
+    assert!(bad_add.message.contains("bad"), "{bad_add}");
+    assert!(bad_add.message.contains("command"), "{bad_add}");
+
+    let bad_json = handle_command(&mut session, "/mcp add bad {not json")
+        .await
+        .unwrap_err();
+    assert_eq!(bad_json.kind, loom_core::ErrorKind::Config);
+    assert!(bad_json.message.contains("bad"), "{bad_json}");
+}
+
+#[tokio::test]
+async fn mcp_command_remove_project_only_server_reports_nothing_removed() {
+    let f = fixture();
+    let mut trusted = test_config();
+    trusted.trust_project = true;
+    write_json(
+        &loom_coding_agent::mcp::project_mcp_config_path(&f.workspace),
+        &json!({"mcpServers": {"proj": {"command": "python3", "args": [f.script]}}}),
+    );
+    let provider = Arc::new(ScriptedProvider::new(vec![]));
+    let mut session = CodingSession::new_with_provider(&f.workspace, trusted, provider).unwrap();
+    session.set_user_config_dir(f.user_dir.clone()).unwrap();
+    let status = output_of(handle_command(&mut session, "/mcp").await.unwrap());
+    assert!(status.contains("proj: connected"), "{status}");
+
+    let removed = output_of(
+        handle_command(&mut session, "/mcp remove proj")
+            .await
+            .unwrap(),
+    );
+    assert!(removed.contains("nothing removed"), "{removed}");
+    assert!(removed.contains("project config"), "{removed}");
+    assert!(session.mcp_statuses()[0].name == "proj");
+}

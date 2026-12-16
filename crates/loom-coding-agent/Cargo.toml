@@ -14,6 +14,7 @@ scripting = ["dep:loom-script"]
 [dependencies]
 loom-app-server = { path = "../loom-app-server" }
 loom-core = { path = "../loom-core" }
+loom-mcp = { path = "../loom-mcp" }
 loom-policy = { path = "../loom-policy" }
 loom-protocol = { path = "../loom-protocol" }
 loom-providers = { path = "../loom-providers" }

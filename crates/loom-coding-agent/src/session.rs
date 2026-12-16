@@ -26,6 +26,7 @@ use crate::cost::{CostReport, cost_report_for};
 use crate::extensions::{
     Extensions, extension_hooks, extension_tools, load_extensions, select_provider,
 };
+use crate::mcp::{McpManager, McpServerStatus};
 use crate::permission::PlanModeState;
 use crate::prompt::system_prompt_for;
 use crate::session_build::{
@@ -59,6 +60,7 @@ pub struct CodingSession {
     user_config_path: PathBuf,
     user_input_slot: UserInputSlot,
     plan: PlanModeState,
+    mcp: McpManager,
     #[cfg_attr(not(feature = "scripting"), allow(dead_code))]
     extensions: Extensions,
     #[cfg_attr(not(feature = "scripting"), allow(dead_code))]
@@ -110,11 +112,13 @@ impl CodingSession {
         let session = store.create()?;
         let session_id = session.id;
         let session_id_shared = Arc::new(Mutex::new(session_id.clone()));
+        let user_config_dir = config_dir(&workspace);
         let resources = Arc::new(load_resources(
             &workspace,
-            &config_dir(&workspace),
+            &user_config_dir,
             config.trust_project,
         ));
+        let mcp = McpManager::new(&workspace, &user_config_dir, config.trust_project)?;
         let plan = PlanModeState::new(&workspace, &session_id);
         let extensions = load_extensions(
             &workspace,
@@ -133,6 +137,7 @@ impl CodingSession {
             plan.clone(),
             &config,
             user_input_slot.clone(),
+            mcp.tools(),
         );
         let hooks = extension_hooks(&extensions, &plan, &workspace);
         let (agent, toolkit, system_prompt) = rebuild_agent(AgentBuild {
@@ -142,6 +147,7 @@ impl CodingSession {
             store: &store,
             session_id: &session_id,
             tools: &tools,
+            extra_groups: mcp.groups(),
             resources: &resources,
             hooks,
             config: &config,
@@ -178,6 +184,7 @@ impl CodingSession {
             user_config_path,
             user_input_slot,
             plan,
+            mcp,
             extensions,
             extension_generation_reported: 0,
         })
@@ -229,11 +236,13 @@ impl CodingSession {
             Arc::new(FileSessionStore::new(sessions_dir(&workspace)));
         store.load(session_id)?;
         let session_id_shared = Arc::new(Mutex::new(session_id.to_string()));
+        let user_config_dir = config_dir(&workspace);
         let resources = Arc::new(load_resources(
             &workspace,
-            &config_dir(&workspace),
+            &user_config_dir,
             config.trust_project,
         ));
+        let mcp = McpManager::new(&workspace, &user_config_dir, config.trust_project)?;
         // Resuming starts outside plan mode; an existing plan file still shows up
         // in the system prompt via `PlanModeState::plan_contents`.
         let plan = PlanModeState::new(&workspace, session_id);
@@ -254,6 +263,7 @@ impl CodingSession {
             plan.clone(),
             &config,
             user_input_slot.clone(),
+            mcp.tools(),
         );
         let hooks = extension_hooks(&extensions, &plan, &workspace);
         let (agent, toolkit, _system_prompt) = rebuild_agent(AgentBuild {
@@ -263,6 +273,7 @@ impl CodingSession {
             store: &store,
             session_id,
             tools: &tools,
+            extra_groups: mcp.groups(),
             resources: &resources,
             hooks,
             config: &config,
@@ -292,6 +303,7 @@ impl CodingSession {
             user_config_path,
             user_input_slot,
             plan,
+            mcp,
             extensions,
             extension_generation_reported: 0,
         })
@@ -377,6 +389,27 @@ impl CodingSession {
 
     pub fn set_user_config_path(&mut self, path: PathBuf) {
         self.user_config_path = path;
+    }
+
+    /// Point MCP config loading at an explicit user config directory and
+    /// reload the manager (used by embedded hosts and tests to avoid env vars).
+    pub fn set_user_config_dir(&mut self, dir: PathBuf) -> Result<(), LoomError> {
+        self.mcp.set_user_config_dir(dir)?;
+        self.rebuild_with_mcp_tools();
+        Ok(())
+    }
+
+    pub fn mcp_statuses(&self) -> Vec<McpServerStatus> {
+        self.mcp.statuses()
+    }
+
+    /// Handle `/mcp` commands and rebuild the agent when the tool set changed.
+    pub async fn mcp_command(&mut self, arg: &str) -> Result<String, LoomError> {
+        let outcome = self.mcp.handle_command(arg).await?;
+        if outcome.changed {
+            self.rebuild_with_mcp_tools();
+        }
+        Ok(outcome.output)
     }
 
     /// Append one permission rule to the user config and rebuild the policy.
@@ -524,6 +557,7 @@ impl CodingSession {
                 self.plan.clone(),
                 &self.config,
                 self.user_input_slot.clone(),
+                self.mcp.tools(),
             );
             let hooks = extension_hooks(&self.extensions, &self.plan, &self.workspace);
             let (agent, toolkit, _system_prompt) = rebuild_agent(AgentBuild {
@@ -533,6 +567,7 @@ impl CodingSession {
                 store: &self.store,
                 session_id: &self.session_id,
                 tools: &tools,
+                extra_groups: self.mcp.groups(),
                 resources: &self.resources,
                 hooks,
                 config: &self.config,
@@ -583,6 +618,7 @@ impl CodingSession {
             store: &self.store,
             session_id: &self.session_id,
             tools: &self.tools,
+            extra_groups: self.mcp.groups(),
             resources: &self.resources,
             hooks,
             config: &self.config,
@@ -591,6 +627,38 @@ impl CodingSession {
             permission_broker: self.permission_broker.as_ref(),
             plan: &self.plan,
         });
+        self.toolkit = toolkit;
+        self.agent = agent;
+    }
+
+    fn rebuild_with_mcp_tools(&mut self) {
+        let tools = assemble_tools(
+            &self.workspace,
+            &self.resources,
+            extension_tools(&self.extensions),
+            self.plan.clone(),
+            &self.config,
+            self.user_input_slot.clone(),
+            self.mcp.tools(),
+        );
+        let hooks = extension_hooks(&self.extensions, &self.plan, &self.workspace);
+        let (agent, toolkit, _system_prompt) = rebuild_agent(AgentBuild {
+            workspace: &self.workspace,
+            provider: &self.provider,
+            resolved: &self.resolved,
+            store: &self.store,
+            session_id: &self.session_id,
+            tools: &tools,
+            extra_groups: self.mcp.groups(),
+            resources: &self.resources,
+            hooks,
+            config: &self.config,
+            permission_mode: &self.permission_mode,
+            permission_rules: &self.permission_rules,
+            permission_broker: self.permission_broker.as_ref(),
+            plan: &self.plan,
+        });
+        self.tools = tools;
         self.toolkit = toolkit;
         self.agent = agent;
     }
@@ -622,6 +690,11 @@ impl CodingSession {
         on_event: &mut F,
     ) -> Result<AgentEndReason, LoomError> {
         let input: AgentInput = input.into();
+        // MCP connections may have completed since the last turn; pick up new
+        // tools/groups before building the prompt snapshot and model request.
+        if self.mcp.ensure_ready().await {
+            self.rebuild_with_mcp_tools();
+        }
 
         let compaction_config = config::compaction_config(&self.resolved, &self.config);
         let session = self.load_session()?;
@@ -823,6 +896,7 @@ impl CodingSession {
             plan.clone(),
             &self.config,
             self.user_input_slot.clone(),
+            self.mcp.tools(),
         );
         let hooks = extension_hooks(&self.extensions, &self.plan, &self.workspace);
         let (agent, toolkit, system_prompt) = rebuild_agent(AgentBuild {
@@ -832,6 +906,7 @@ impl CodingSession {
             store: &self.store,
             session_id: &new_id,
             tools: &tools,
+            extra_groups: self.mcp.groups(),
             resources: &self.resources,
             hooks,
             config: &self.config,

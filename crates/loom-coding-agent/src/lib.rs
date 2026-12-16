@@ -7,6 +7,7 @@ pub mod config;
 pub mod context_files;
 pub mod cost;
 pub mod extensions;
+pub mod mcp;
 pub mod media;
 pub mod permission;
 pub mod prompt;

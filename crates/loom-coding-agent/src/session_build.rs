@@ -117,6 +117,7 @@ pub(crate) fn assemble_tools(
     plan: PlanModeState,
     config: &Config,
     user_input: UserInputSlot,
+    mcp_tools: &[Arc<dyn Tool>],
 ) -> Vec<Arc<dyn Tool>> {
     let mut tools = tools::builtin_tools_with_image_limit(
         workspace.to_path_buf(),
@@ -128,6 +129,9 @@ pub(crate) fn assemble_tools(
     if !resources.skills.is_empty() {
         tools.push(Arc::new(SkillTool::new(resources.clone())));
     }
+    // MCP tools are grouped by server in the toolkit, so they stay deferred
+    // until `tool_search` activates their group.
+    tools.extend(mcp_tools.iter().cloned());
     if config.tools.default_timeout_ms.is_some() || !config.tools.timeouts.is_empty() {
         tools = tools
             .into_iter()
@@ -154,6 +158,9 @@ pub(crate) struct AgentBuild<'a> {
     pub(crate) store: &'a Arc<dyn SessionStore>,
     pub(crate) session_id: &'a str,
     pub(crate) tools: &'a [Arc<dyn Tool>],
+    /// Extra deferred tool groups (for example one `mcp:<server>` group per
+    /// connected MCP server) appended after the builtin groups.
+    pub(crate) extra_groups: &'a [ToolGroup],
     pub(crate) resources: &'a Arc<ResourceSet>,
     pub(crate) hooks: HookRegistry,
     pub(crate) config: &'a Config,
@@ -164,7 +171,9 @@ pub(crate) struct AgentBuild<'a> {
 }
 
 pub(crate) fn rebuild_agent(build: AgentBuild<'_>) -> (Agent, Toolkit, SystemPrompt) {
-    let toolkit = Toolkit::new(build.tools.to_vec(), builtin_groups(&build.config.tools));
+    let mut groups = builtin_groups(&build.config.tools);
+    groups.extend(build.extra_groups.iter().cloned());
+    let toolkit = Toolkit::new(build.tools.to_vec(), groups);
     let definitions = toolkit.active_definitions();
     let system_prompt =
         system_prompt_for(build.workspace, &definitions, build.resources, build.plan);
