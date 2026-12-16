@@ -234,3 +234,170 @@ async fn fresh_install_auto_grants_without_consent() {
         .unwrap();
     assert_eq!(locked.capabilities, vec!["tool:register"]);
 }
+
+#[tokio::test]
+async fn multi_package_update_is_atomic_and_consents_to_the_union() {
+    let temp = TempDir::new().unwrap();
+    let source_a = temp.path().join("source/alpha");
+    let source_b = temp.path().join("source/beta");
+    write_package(&source_a, "alpha", "1.0.0", &["tool:register"]);
+    write_package(&source_b, "beta", "1.0.0", &["tool:register"]);
+    let manager = manager(&temp);
+    for source in [&source_a, &source_b] {
+        manager
+            .install(
+                PackageScope::User,
+                &local_spec(source),
+                &InstallOptions::new(),
+            )
+            .await
+            .unwrap();
+    }
+    write_package(
+        &source_a,
+        "alpha",
+        "1.1.0",
+        &["command:register", "tool:register"],
+    );
+    write_package(
+        &source_b,
+        "beta",
+        "1.1.0",
+        &["session:write", "tool:register"],
+    );
+    let old_lock = lock_text(&temp);
+
+    // Neither package is committed before the union of added capabilities is
+    // approved.
+    let error = manager
+        .update(PackageScope::User, None, &Consent::new())
+        .await
+        .unwrap_err();
+    match error {
+        PackageError::ConsentRequired { added } => assert_eq!(
+            added,
+            vec!["command:register".to_string(), "session:write".to_string()]
+        ),
+        other => panic!("expected ConsentRequired, got {other:?}"),
+    }
+    for name in ["alpha", "beta"] {
+        assert!(package_dir(&temp, name, "1.0.0").is_dir());
+        assert!(!package_dir(&temp, name, "1.1.0").exists());
+    }
+    assert_eq!(lock_text(&temp), old_lock);
+
+    // Approving only one package's added token still fails without changing
+    // either package.
+    let error = manager
+        .update(
+            PackageScope::User,
+            None,
+            &Consent::new().approve(["session:write"]),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(error, PackageError::ConsentRequired { .. }));
+    assert_eq!(lock_text(&temp), old_lock);
+    assert!(!package_dir(&temp, "alpha", "1.1.0").exists());
+
+    let updated = manager
+        .update(
+            PackageScope::User,
+            None,
+            &Consent::new().approve(["command:register", "session:write"]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated.len(), 2);
+    assert_eq!(updated[0].name, "alpha");
+    assert_eq!(updated[0].version, "1.1.0");
+    assert_eq!(updated[1].name, "beta");
+    assert_eq!(updated[1].version, "1.1.0");
+    for name in ["alpha", "beta"] {
+        assert!(package_dir(&temp, name, "1.1.0").is_dir());
+        assert!(!package_dir(&temp, name, "1.0.0").exists());
+    }
+}
+
+#[tokio::test]
+async fn multi_package_update_failure_leaves_all_packages_unchanged() {
+    let temp = TempDir::new().unwrap();
+    let source_a = temp.path().join("source/alpha");
+    let source_b = temp.path().join("source/beta");
+    write_package(&source_a, "alpha", "1.0.0", &["tool:register"]);
+    write_package(&source_b, "beta", "1.0.0", &["tool:register"]);
+    let manager = manager(&temp);
+    for source in [&source_a, &source_b] {
+        manager
+            .install(
+                PackageScope::User,
+                &local_spec(source),
+                &InstallOptions::new(),
+            )
+            .await
+            .unwrap();
+    }
+    write_package(&source_a, "alpha", "1.1.0", &["tool:register"]);
+    fs::write(
+        source_b.join("manifest.toml"),
+        "name = \"beta\"\nversion = \"1.1.0\"\napi_version = \"99\"\n",
+    )
+    .unwrap();
+    let old_lock = lock_text(&temp);
+
+    let error = manager
+        .update(PackageScope::User, None, &Consent::new())
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("extension API"), "{error}");
+    assert!(package_dir(&temp, "alpha", "1.0.0").is_dir());
+    assert!(!package_dir(&temp, "alpha", "1.1.0").exists());
+    assert!(package_dir(&temp, "beta", "1.0.0").is_dir());
+    assert_eq!(lock_text(&temp), old_lock);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn multi_package_update_lockfile_failure_rolls_back_directory_swaps() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = TempDir::new().unwrap();
+    let source_a = temp.path().join("source/alpha");
+    let source_b = temp.path().join("source/beta");
+    write_package(&source_a, "alpha", "1.0.0", &["tool:register"]);
+    write_package(&source_b, "beta", "1.0.0", &["tool:register"]);
+    let manager = manager(&temp);
+    for source in [&source_a, &source_b] {
+        manager
+            .install(
+                PackageScope::User,
+                &local_spec(source),
+                &InstallOptions::new(),
+            )
+            .await
+            .unwrap();
+    }
+    write_package(&source_a, "alpha", "1.1.0", &["tool:register"]);
+    write_package(&source_b, "beta", "1.1.0", &["tool:register"]);
+    let config_dir = temp.path().join("config");
+    let old_lock = lock_text(&temp);
+
+    fs::set_permissions(&config_dir, fs::Permissions::from_mode(0o555)).unwrap();
+    let result = manager
+        .update(PackageScope::User, None, &Consent::new())
+        .await;
+    fs::set_permissions(&config_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert!(
+        result.is_err(),
+        "lockfile save must fail in a read-only directory"
+    );
+    for name in ["alpha", "beta"] {
+        assert!(package_dir(&temp, name, "1.0.0").is_dir(), "{name}");
+        assert!(!package_dir(&temp, name, "1.1.0").exists(), "{name}");
+    }
+    assert_eq!(lock_text(&temp), old_lock);
+    let listed = manager.list().unwrap();
+    assert_eq!(listed.len(), 2);
+    assert!(listed.iter().all(|package| package.version == "1.0.0"));
+}

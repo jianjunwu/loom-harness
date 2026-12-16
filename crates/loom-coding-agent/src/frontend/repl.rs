@@ -353,7 +353,10 @@ pub fn is_command(line: &str) -> bool {
     line.trim().starts_with('/')
 }
 
-async fn run_ext_direct(session: &mut CodingSession, arg: &str) -> Result<String, LoomError> {
+pub(crate) async fn run_ext_direct(
+    session: &mut CodingSession,
+    arg: &str,
+) -> Result<String, LoomError> {
     let request = ext_commands::parse_repl_request(arg)
         .map_err(|message| LoomError::new(ErrorKind::InvalidRequest, message))?;
     let Some(request) = request else {

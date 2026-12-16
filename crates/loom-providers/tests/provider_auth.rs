@@ -408,6 +408,57 @@ async fn refresh_failure_returns_auth_error_without_model_request() {
 }
 
 #[tokio::test]
+async fn refresh_transient_http_failures_are_retryably_classified() {
+    for (status, expected_kind) in [
+        (503u16, ErrorKind::Upstream),
+        (429u16, ErrorKind::RateLimit),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/oauth/token"))
+            .respond_with(ResponseTemplate::new(status))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(sse_template(ANTHROPIC_SSE))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let store = Arc::new(MemoryCredentialStore::new());
+        store.insert(
+            "client-id",
+            OAuthToken {
+                access_token: "old-access-token".into(),
+                refresh_token: Some("old-refresh-token".into()),
+                expires_at_ms: Some(now_ms().saturating_sub(1_000)),
+                token_type: None,
+            },
+        );
+        let auth = ProviderAuth::oauth(
+            OAuthConfig::new(format!("{}/oauth/token", server.uri()), "client-id"),
+            store,
+        );
+        let provider = AnthropicProvider::from_api_key("ignored")
+            .with_auth(auth)
+            .with_base_url(server.uri());
+
+        let events = collect(&provider, "claude-sonnet-4-5").await;
+        assert_eq!(events.len(), 1, "{events:?}");
+        match &events[0] {
+            ModelEvent::Error(error) => {
+                assert_eq!(error.kind, expected_kind, "{error:?}");
+                assert!(error.retryable, "{error:?}");
+            }
+            other => panic!("expected error event, got {other:?}"),
+        }
+        server.verify().await;
+    }
+}
+
+#[tokio::test]
 async fn refresh_transport_failure_returns_network_error_without_model_request() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))

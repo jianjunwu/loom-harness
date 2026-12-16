@@ -23,7 +23,10 @@ pub fn parse_retry_after(value: &str) -> Option<Duration> {
     }
     if let Ok(secs) = trimmed.parse::<f64>() {
         if secs.is_finite() && secs >= 0.0 {
-            return Some(Duration::from_secs_f64(secs));
+            // Untrusted headers can carry floats far beyond `Duration`'s
+            // representable range; treat overflow as an invalid value rather
+            // than panicking inside `Duration::from_secs_f64`.
+            return Duration::try_from_secs_f64(secs).ok();
         }
         return None;
     }
@@ -52,7 +55,11 @@ fn parse_time_of_day(token: &str) -> Option<i64> {
     let hours: i64 = parts.next()?.parse().ok()?;
     let minutes: i64 = parts.next()?.parse().ok()?;
     let seconds: i64 = parts.next()?.parse().ok()?;
-    if parts.next().is_some() || hours > 23 || minutes > 59 || seconds > 60 {
+    if parts.next().is_some()
+        || !(0..=23).contains(&hours)
+        || !(0..=59).contains(&minutes)
+        || !(0..=60).contains(&seconds)
+    {
         return None;
     }
     Some(hours * 3600 + minutes * 60 + seconds)
@@ -70,7 +77,9 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
 }
 
 fn civil_to_unix(year: i64, month: i64, day: i64, time: &str) -> Option<i64> {
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || year < 1970 {
+    // Bound the year to the four-digit range HTTP dates use so the civil-date
+    // arithmetic below cannot overflow on hostile input.
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || !(1970..=9999).contains(&year) {
         return None;
     }
     let secs = parse_time_of_day(time)?;

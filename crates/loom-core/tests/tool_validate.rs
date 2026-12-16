@@ -205,3 +205,30 @@ fn external_refs_are_rejected_without_io() {
     assert_eq!(error.kind, ErrorKind::InvalidRequest);
     assert!(error.message.contains("external $ref"));
 }
+
+#[test]
+fn local_ref_siblings_are_coerced_and_validated() {
+    let schema = json!({
+        "$defs": {"base": {"type": "object", "properties": {"a": {"type": "number"}}}},
+        "$ref": "#/$defs/base",
+        "properties": {"b": {"type": "number"}}
+    });
+    let validated =
+        validate_tool_arguments("siblings", &schema, json!({"a": "1", "b": "2"})).unwrap();
+    assert_eq!(validated, json!({"a": 1, "b": 2}));
+}
+
+#[test]
+fn external_ref_strings_inside_data_keywords_are_not_schema_refs() {
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "doc": {
+                "type": "object",
+                "default": {"$ref": "https://example.invalid/spec.json"}
+            }
+        }
+    });
+    let validated = validate_tool_arguments("data", &schema, json!({"doc": {}})).unwrap();
+    assert_eq!(validated, json!({"doc": {}}));
+}

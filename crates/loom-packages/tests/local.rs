@@ -386,6 +386,11 @@ fn source_spec_parsing_and_validation() {
     assert!(SourceSpec::parse("git+").is_err());
     assert!(SourceSpec::parse("git+https://example.invalid/repo#-oops").is_err());
     assert!(SourceSpec::parse("git+https://example.invalid/repo#a b").is_err());
+    // URLs must not be usable as git options.
+    assert!(SourceSpec::parse("git+--separate-git-dir=/tmp/evil").is_err());
+    assert!(SourceSpec::parse("git+--upload-pack=evil#main").is_err());
+    assert!(SourceSpec::parse("git+https://example.invalid/repo\n#main").is_err());
+    assert!(SourceSpec::parse("git+https://example.invalid/repo\u{0}").is_err());
     assert!(SourceSpec::parse("https://example.invalid/pkg.tar.gz#other").is_err());
     assert!(SourceSpec::parse("https://example.invalid/pkg.tar.gz#sha256=xyz").is_err());
 }
@@ -395,6 +400,41 @@ fn local_with_path(path: &str) -> SourceSpec {
         spec @ SourceSpec::Local { .. } => spec,
         other => panic!("expected local path, got {other:?}"),
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn failed_lockfile_save_restores_removed_package_directory() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = TempDir::new().unwrap();
+    let source = temp.path().join("source/demo");
+    write_package(&source, "demo", "1.0.0", &["tool:register"]);
+    let manager = manager(&temp);
+    manager
+        .install(
+            PackageScope::User,
+            &local_spec(&source),
+            &InstallOptions::new(),
+        )
+        .await
+        .unwrap();
+    let config_dir = temp.path().join("config");
+    let installed = config_dir.join("packages/demo/1.0.0");
+    let lock_path = config_dir.join("packages.lock");
+    let old_lock = fs::read_to_string(&lock_path).unwrap();
+
+    fs::set_permissions(&config_dir, fs::Permissions::from_mode(0o555)).unwrap();
+    let result = manager.remove(PackageScope::User, "demo");
+    fs::set_permissions(&config_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert!(
+        result.is_err(),
+        "lockfile save must fail in a read-only directory"
+    );
+    assert!(installed.join("manifest.toml").is_file());
+    assert_eq!(fs::read_to_string(&lock_path).unwrap(), old_lock);
+    assert_eq!(manager.list().unwrap().len(), 1);
 }
 
 #[test]

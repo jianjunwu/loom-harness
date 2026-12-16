@@ -310,6 +310,19 @@ impl<'a> ExtensionApi<'a> {
     }
 
     pub fn unregister(&mut self, handle: RegistrationHandle) -> Result<(), LoomError> {
+        // A stale API must not mutate the registry even if the handle claims to
+        // belong to the active generation, and an extension may only remove its
+        // own registrations.
+        self.context.ensure_current()?;
+        if handle.extension_id != *self.context.extension_id() {
+            return Err(LoomError::new(
+                loom_core::ErrorKind::NotFound,
+                format!(
+                    "registration {} for extension `{}` was not found",
+                    handle.id, handle.extension_id
+                ),
+            ));
+        }
         self.registry.unregister(handle)
     }
 }

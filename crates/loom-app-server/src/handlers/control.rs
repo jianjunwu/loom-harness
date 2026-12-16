@@ -27,13 +27,14 @@ fn map_backend_error(error: loom_core::LoomError) -> RpcError {
     map_loom_error(error, error_codes::INTERNAL_ERROR)
 }
 
-/// Refuses control mutations while a turn is running so backend state never
-/// changes mid-turn.
+/// Refuses control mutations while a turn is running or manual compaction is
+/// in progress so backend state never changes mid-turn or mid-compaction.
 pub(super) async fn ensure_idle(
     runtime: &Arc<SessionRuntime>,
     message: &str,
 ) -> Result<(), RpcError> {
-    if runtime.shared.state.lock().await.active.is_some() {
+    let state = runtime.shared.state.lock().await;
+    if state.active.is_some() || state.compacting {
         return Err(RpcError::invalid_state(message));
     }
     Ok(())

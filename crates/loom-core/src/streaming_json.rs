@@ -97,7 +97,7 @@ impl<'a> PartialParser<'a> {
 
     fn skip_ws(&mut self) {
         while let Some(ch) = self.peek() {
-            if ch.is_whitespace() {
+            if matches!(ch, ' ' | '\t' | '\n' | '\r') {
                 self.pos += ch.len_utf8();
             } else {
                 break;
@@ -238,6 +238,11 @@ impl<'a> PartialParser<'a> {
                 return Some((out, true));
             }
             if ch != '\\' {
+                // JSON strings cannot contain raw control characters; reject
+                // them instead of completing malformed input.
+                if (ch as u32) < 0x20 {
+                    return None;
+                }
                 self.bump();
                 out.push(ch);
                 continue;
@@ -318,20 +323,25 @@ impl<'a> PartialParser<'a> {
         if !(0xD800..=0xDBFF).contains(&high) {
             match char::from_u32(u32::from(high)) {
                 Some(ch) => out.push(ch),
-                None => out.push('\u{FFFD}'),
+                None => return UnicodeEscape::Invalid,
             }
             return UnicodeEscape::Complete;
         }
         // A high surrogate only becomes a scalar after a following low
         // surrogate escape; if that escape is truncated, drop the pending
         // pair rather than inventing a replacement character mid-stream.
-        let saved = self.pos;
         if self.peek().is_none() {
             return UnicodeEscape::Incomplete;
         }
-        if self.peek() != Some('\\') || !self.rest().starts_with("\\u") {
-            out.push('\u{FFFD}');
-            return UnicodeEscape::Complete;
+        if self.peek() != Some('\\') {
+            return UnicodeEscape::Invalid;
+        }
+        if self.rest().len() == 1 || self.rest() == "\\u" {
+            self.pos = self.input.len();
+            return UnicodeEscape::Incomplete;
+        }
+        if !self.rest().starts_with("\\u") {
+            return UnicodeEscape::Invalid;
         }
         self.bump();
         self.bump();
@@ -339,21 +349,16 @@ impl<'a> PartialParser<'a> {
             None => return UnicodeEscape::Incomplete,
             Some(unit) => match unit {
                 Ok(unit) => unit,
-                Err(()) => {
-                    self.pos = saved;
-                    out.push('\u{FFFD}');
-                    return UnicodeEscape::Complete;
-                }
+                Err(()) => return UnicodeEscape::Invalid,
             },
         };
-        if (0xDC00..=0xDFFF).contains(&low) {
-            let scalar = 0x10000 + ((u32::from(high) - 0xD800) << 10) + (u32::from(low) - 0xDC00);
-            match char::from_u32(scalar) {
-                Some(ch) => out.push(ch),
-                None => out.push('\u{FFFD}'),
-            }
-        } else {
-            out.push('\u{FFFD}');
+        if !(0xDC00..=0xDFFF).contains(&low) {
+            return UnicodeEscape::Invalid;
+        }
+        let scalar = 0x10000 + ((u32::from(high) - 0xD800) << 10) + (u32::from(low) - 0xDC00);
+        match char::from_u32(scalar) {
+            Some(ch) => out.push(ch),
+            None => return UnicodeEscape::Invalid,
         }
         UnicodeEscape::Complete
     }

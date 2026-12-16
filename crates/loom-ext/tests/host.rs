@@ -107,6 +107,21 @@ fn unfinished_builder_drop_restores_previous_active_generation() {
 }
 
 #[test]
+fn dropping_finished_unpublished_snapshot_restores_previous_active_generation() {
+    let host = ExtensionHost::default();
+    let builder = host.begin_generation();
+    let snapshot = builder.finish();
+    // The finished snapshot remains usable and current until dropped.
+    assert!(host.is_current(Generation::new(1)));
+    drop(snapshot);
+    assert!(host.is_current(Generation::ZERO));
+    assert!(!host.is_current(Generation::new(1)));
+    // The abandoned generation number is not skipped.
+    let next = host.begin_generation();
+    assert_eq!(next.generation(), Generation::new(1));
+}
+
+#[test]
 fn context_append_entry_checks_capability_sink_and_namespace() {
     let sink = MemorySink::new();
     let host = HostCapabilities::new();
@@ -246,6 +261,61 @@ fn stale_api_registration_is_rejected_after_generation_advance() {
         .map(|tool| tool.name().to_string())
         .collect();
     assert_eq!(names, ["first"]);
+}
+
+#[test]
+fn api_unregister_rejects_foreign_extension_handles() {
+    let host = ExtensionHost::default();
+    let mut builder = host.begin_generation();
+    let mut api_a = builder
+        .begin_extension("a", manifest_with_requires("a", &[TOOL_REGISTER]))
+        .unwrap();
+    let handle_a = api_a.register_tool(tool("a_tool")).unwrap();
+    drop(api_a);
+    let mut api_b = builder
+        .begin_extension("b", manifest_with_requires("b", &[TOOL_REGISTER]))
+        .unwrap();
+    let error = api_b.unregister(handle_a).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::NotFound);
+    let own = api_b.register_tool(tool("b_tool")).unwrap();
+    api_b.unregister(own).unwrap();
+    drop(api_b);
+    let snapshot = builder.finish();
+    let names: Vec<_> = snapshot
+        .tools()
+        .iter()
+        .map(|tool| tool.name().to_string())
+        .collect();
+    assert_eq!(names, ["a_tool"]);
+}
+
+#[test]
+fn stale_api_cannot_unregister_with_a_current_generation_handle() {
+    let host = ExtensionHost::default();
+    let mut builder1 = host.begin_generation();
+    let mut stale_api = builder1
+        .begin_extension("ext", manifest_with_requires("ext", &[TOOL_REGISTER]))
+        .unwrap();
+    let handle = stale_api.register_tool(tool("stale_tool")).unwrap();
+    let builder2 = host.begin_generation();
+    let mut forged = handle;
+    forged.generation = builder2.generation();
+    let error = stale_api.unregister(forged).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::InvalidRequest);
+    assert!(
+        error.message.contains("stale extension generation"),
+        "{}",
+        error.message
+    );
+    drop(stale_api);
+    drop(builder2);
+    let snapshot = builder1.finish();
+    let names: Vec<_> = snapshot
+        .tools()
+        .iter()
+        .map(|tool| tool.name().to_string())
+        .collect();
+    assert_eq!(names, ["stale_tool"]);
 }
 
 #[test]

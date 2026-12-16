@@ -1112,6 +1112,7 @@ dependencies = [
  "loom-ext",
  "loom-testing",
  "mlua",
+ "ring",
  "serde",
  "serde_json",
  "tempfile",

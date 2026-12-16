@@ -98,6 +98,7 @@ pub struct SharedHooks {
     pub user_input_results: Mutex<Vec<Result<String, String>>>,
     pub compacts: Mutex<VecDeque<Result<bool, LoomError>>>,
     pub compact_calls: Mutex<usize>,
+    pub compact_gate: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
     pub usage_summary: Mutex<Option<SessionUsageSummary>>,
     pub commands: Mutex<Vec<CommandInfo>>,
     pub command_results: Mutex<VecDeque<Result<String, LoomError>>>,
@@ -334,6 +335,11 @@ impl SessionBackend for TestBackend {
 
     async fn compact(&mut self) -> Result<bool, LoomError> {
         *self.hooks.compact_calls.lock().unwrap() += 1;
+        let gate = self.hooks.compact_gate.lock().unwrap().clone();
+        if let Some((started, release)) = gate {
+            started.notify_one();
+            release.notified().await;
+        }
         self.hooks
             .compacts
             .lock()
@@ -407,6 +413,7 @@ impl TestEnv {
             user_input_results: Mutex::new(Vec::new()),
             compacts: Mutex::new(VecDeque::new()),
             compact_calls: Mutex::new(0),
+            compact_gate: Mutex::new(None),
             usage_summary: Mutex::new(None),
             commands: Mutex::new(Vec::new()),
             command_results: Mutex::new(VecDeque::new()),
@@ -468,6 +475,10 @@ impl TestEnv {
 
     pub fn push_compact(&self, result: Result<bool, LoomError>) {
         self.hooks.compacts.lock().unwrap().push_back(result);
+    }
+
+    pub fn set_compact_gate(&self, started: Arc<Notify>, release: Arc<Notify>) {
+        *self.hooks.compact_gate.lock().unwrap() = Some((started, release));
     }
 
     pub fn inputs(&self) -> Vec<AgentInput> {

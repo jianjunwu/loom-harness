@@ -180,6 +180,57 @@ async fn command_run_rejects_bad_input_and_maps_backend_errors() {
 }
 
 #[tokio::test]
+async fn command_and_extension_mutations_reject_while_compacting() {
+    let env = TestEnv::new(vec![]);
+    let (mut client, _handle) = spawn_server(&env);
+    client.initialize().await;
+    let session_id = create_session(&mut client).await;
+    let started = std::sync::Arc::new(tokio::sync::Notify::new());
+    let release = std::sync::Arc::new(tokio::sync::Notify::new());
+    env.set_compact_gate(started.clone(), release.clone());
+
+    let compact_id = client
+        .request_id("session/compact", json!({"session_id": session_id}))
+        .await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), started.notified())
+        .await
+        .expect("compaction started");
+
+    let busy_command = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        client.call_err(
+            "command/run",
+            json!({"session_id": session_id, "name": "review"}),
+        ),
+    )
+    .await
+    .expect("command/run must reject instead of waiting on the compaction lock");
+    assert_eq!(busy_command["code"], -32003);
+    assert!(env.command_runs().is_empty());
+    let busy_reload = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        client.call_err("extension/reload", json!({"session_id": session_id})),
+    )
+    .await
+    .expect("extension/reload must reject instead of waiting on the compaction lock");
+    assert_eq!(busy_reload["code"], -32003);
+    assert_eq!(env.extension_reloads(), 0);
+
+    release.notify_one();
+    let compacted = client.wait_response(compact_id).await.unwrap();
+    assert_eq!(compacted["status"], "compacted");
+    // Drain the compaction events so the response/event stream stays aligned.
+    client
+        .events_until(|params| {
+            matches!(
+                params.event,
+                loom_protocol::SessionEvent::CompactionEnd { .. }
+            )
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn command_run_requires_idle_session() {
     let env = TestEnv::new(vec![]);
     let (mut client, _handle) = spawn_server(&env);

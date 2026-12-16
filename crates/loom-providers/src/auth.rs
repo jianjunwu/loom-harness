@@ -368,10 +368,29 @@ async fn refresh_token(
         .await
         .map_err(|error| crate::errors::classify_transport_error("oauth token refresh", &error))?;
     let status = response.status();
+    let retry_after = response
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
     let body = response.text().await.map_err(|error| {
         crate::errors::classify_stream_read_error("oauth token refresh", &error)
     })?;
     if !status.is_success() {
+        // Transient token-endpoint failures (timeouts, rate limits, 5xx) must
+        // stay retryable like normal provider requests; only client errors
+        // such as `invalid_grant` are terminal auth failures.
+        if status == reqwest::StatusCode::REQUEST_TIMEOUT
+            || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+            || status.is_server_error()
+        {
+            return Err(crate::errors::classify_http_error(
+                "oauth token refresh",
+                status,
+                retry_after.as_deref(),
+                &body,
+            ));
+        }
         let message = crate::errors::format_http_error("oauth token refresh", status, &body);
         return Err(crate::errors::attach_http_status(
             LoomError::new(ErrorKind::Auth, message)

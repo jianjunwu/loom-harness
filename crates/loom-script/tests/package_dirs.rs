@@ -223,6 +223,77 @@ fn invalid_explicit_package_dirs_are_recorded_and_skipped() {
     assert_eq!(tool_names(&host), vec!["good_tool".to_string()]);
 }
 
+#[test]
+fn package_manifest_sha256_is_verified_on_load() {
+    let dir = tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    fs::create_dir_all(&workspace).unwrap();
+    let source = tool_source("checked", "ok");
+    // sha256 of the exact `source` bytes above.
+    let digest = "c781db42e6c457280728a078cca70ea70815c77333194b73ba79270e80841af0";
+
+    let mismatched = dir.path().join("mismatched");
+    write_package(
+        &mismatched,
+        &format!(
+            "name = \"mismatched\"\nversion = \"1.0.0\"\nrequires = [\"tool:register\"]\nsha256 = \"{}\"\n",
+            "0".repeat(64)
+        ),
+        "main.lua",
+        &source,
+    );
+    let matched = dir.path().join("matched");
+    write_package(
+        &matched,
+        &format!(
+            "name = \"matched\"\nversion = \"1.0.0\"\nrequires = [\"tool:register\"]\nsha256 = \"{}\"\n",
+            digest.to_ascii_uppercase()
+        ),
+        "main.lua",
+        &source,
+    );
+
+    let host = ExtensionHost::load_with_options(
+        &workspace,
+        None,
+        ExtensionOptions::default().with_package_dirs(vec![mismatched, matched]),
+    );
+    let set = host.current();
+    let errors = set.load_errors();
+    assert_eq!(tool_names(&host), vec!["checked".to_string()], "{errors:?}");
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].message.contains("sha256 mismatch"), "{errors:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_extension_roots_are_skipped_like_fingerprinting() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    fs::create_dir_all(&workspace).unwrap();
+    let real = dir.path().join("real_extensions");
+    write_file(
+        &real.join("linked.lua"),
+        &tool_source("linked_root_tool", "linked"),
+    );
+    fs::create_dir_all(workspace.join(".loom")).unwrap();
+    symlink(&real, workspace.join(".loom/extensions")).unwrap();
+    let config_dir = dir.path().join("config");
+    fs::create_dir_all(&config_dir).unwrap();
+    symlink(&real, config_dir.join("extensions")).unwrap();
+
+    let host = ExtensionHost::load_with_options(
+        &workspace,
+        Some(config_dir.clone()),
+        ExtensionOptions::default(),
+    );
+    let set = host.current();
+    assert!(set.tools().is_empty(), "{:?}", tool_names(&host));
+    assert!(set.load_errors().is_empty(), "{:?}", set.load_errors());
+}
+
 #[cfg(unix)]
 #[test]
 fn symlinked_package_directory_and_manifest_are_rejected() {

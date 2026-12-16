@@ -75,6 +75,7 @@ impl SourceSpec {
                 }
                 None => (rest.to_string(), None),
             };
+            validate_git_url(&url)?;
             return Ok(Self::Git { url, reference });
         }
         if spec.starts_with("http://") || spec.starts_with("https://") {
@@ -126,6 +127,20 @@ fn validate_git_ref(reference: &str) -> PackageResult<()> {
     {
         return Err(invalid_request(format!(
             "invalid git ref `{reference}`: refs must not start with `-` or contain whitespace"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_git_url(url: &str) -> PackageResult<()> {
+    // URLs are argv elements passed to `git clone`; reject anything that could
+    // be parsed as an option or smuggle control characters.
+    if url.is_empty()
+        || url.starts_with('-')
+        || url.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(invalid_request(format!(
+            "invalid git package source URL `{url}`: URLs must not start with `-` or contain whitespace"
         )));
     }
     Ok(())
@@ -312,6 +327,7 @@ fn clone_git(url: &str, reference: Option<&str>, staging: &Path) -> PackageResul
     clone
         .arg("clone")
         .arg("--quiet")
+        .arg("--")
         .arg(url)
         .arg(staging.as_os_str());
     git_stdout(clone, &format!("git clone of `{url}`"), ErrorKind::Upstream)?;

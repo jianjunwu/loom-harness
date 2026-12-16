@@ -70,16 +70,14 @@ pub fn ensure_scope_trusted(scope: PackageScope, project_trusted: bool) -> Packa
     Ok(())
 }
 
-/// Checks that installing `new_capabilities` over `previous` does not add
-/// unapproved capabilities. A fresh install (`previous` is `None`) is
-/// auto-granted by the caller.
-pub fn check_consent(
+/// Capability tokens newly added relative to the previously installed grant.
+/// A fresh install (`previous` is `None`) adds nothing that needs consent.
+pub(crate) fn added_capabilities(
     previous: Option<&[String]>,
     new_capabilities: &[String],
-    consent: &Consent,
-) -> PackageResult<()> {
+) -> Vec<String> {
     let Some(previous) = previous else {
-        return Ok(());
+        return Vec::new();
     };
     let previous: BTreeSet<&str> = previous.iter().map(String::as_str).collect();
     let mut added: Vec<String> = new_capabilities
@@ -89,6 +87,18 @@ pub fn check_consent(
         .collect();
     added.sort();
     added.dedup();
+    added
+}
+
+/// Checks that installing `new_capabilities` over `previous` does not add
+/// unapproved capabilities. A fresh install (`previous` is `None`) is
+/// auto-granted by the caller.
+pub fn check_consent(
+    previous: Option<&[String]>,
+    new_capabilities: &[String],
+    consent: &Consent,
+) -> PackageResult<()> {
+    let added = added_capabilities(previous, new_capabilities);
     if added.is_empty() || consent.approves(&added) {
         Ok(())
     } else {

@@ -200,3 +200,17 @@ fn finish_requires_complete_json() {
     parser.push_str(r#"{"a": 1}"#);
     assert_eq!(parser.finish().unwrap(), json!({"a": 1}));
 }
+
+#[test]
+fn malformed_strings_and_surrogates_are_not_completed() {
+    assert!(parse_partial_json("\"a\nb\"").is_none());
+    assert!(parse_partial_json("\"a\u{0001}b\"").is_none());
+    assert!(parse_partial_json(r#""\uDC00""#).is_none());
+    assert!(parse_partial_json(r#""\uD800A""#).is_none());
+    assert!(parse_partial_json("{\u{00A0}}").is_none());
+
+    // A truncated second escape after a high surrogate is an incomplete
+    // streaming prefix, not a replacement character.
+    assert_eq!(parse_partial_json(r#""\uD83D\"#), Some(json!("")));
+    assert_eq!(parse_partial_json(r#""\uD83D\u"#), Some(json!("")));
+}

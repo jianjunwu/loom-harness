@@ -80,9 +80,6 @@ fn parse_slash_command(prompt: &str) -> Option<(&str, &str)> {
         Some((name, rest)) => (name, rest.trim()),
         None => (without_slash, ""),
     };
-    if name.is_empty() {
-        return None;
-    }
     Some((name, args))
 }
 
@@ -107,7 +104,11 @@ pub async fn run_headless(
 ) -> Result<HeadlessOutcome, LoomError> {
     let session_id = session.session_id().to_string();
     if let Some((name, args)) = parse_slash_command(prompt) {
-        let output = session.run_command(name, args).await?;
+        let output = if name == "ext" {
+            super::repl::run_ext_direct(session, args).await?
+        } else {
+            session.run_command(name, args).await?
+        };
         match format {
             OutputFormat::Text => {
                 if !output.is_empty() {

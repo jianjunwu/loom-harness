@@ -160,6 +160,21 @@ fn load_package(
             format!("missing entry script: {}", entry_path.display()),
         ));
     }
+    if let Some(expected) = &manifest.sha256 {
+        let actual = sha256_file_hex(&entry_path)
+            .map_err(|message| manifest_error(&manifest_path, message))?;
+        if !actual.eq_ignore_ascii_case(expected) {
+            return Err(manifest_error(
+                &manifest_path,
+                format!(
+                    "package `{}` entry `{}` sha256 mismatch: manifest declares {}, computed {actual}",
+                    manifest.name,
+                    manifest.entry,
+                    expected.to_ascii_lowercase()
+                ),
+            ));
+        }
+    }
     let canonical_package = std::fs::canonicalize(package_dir)
         .map_err(|e| manifest_error(&manifest_path, format!("invalid package dir: {e}")))?;
     let canonical_entry = std::fs::canonicalize(&entry_path)
@@ -180,6 +195,32 @@ fn load_package(
         entry_path,
         source,
     })
+}
+
+fn sha256_file_hex(path: &Path) -> Result<String, String> {
+    use std::io::Read;
+
+    let mut file = std::fs::File::open(path)
+        .map_err(|error| format!("failed to read entry script `{}`: {error}", path.display()))?;
+    let mut context = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer).map_err(|error| {
+            format!("failed to read entry script `{}`: {error}", path.display())
+        })?;
+        if read == 0 {
+            break;
+        }
+        context.update(&buffer[..read]);
+    }
+    let digest = context.finish();
+    let mut out = String::with_capacity(digest.as_ref().len() * 2);
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    for byte in digest.as_ref() {
+        out.push(DIGITS[(byte >> 4) as usize] as char);
+        out.push(DIGITS[(byte & 0x0f) as usize] as char);
+    }
+    Ok(out)
 }
 
 fn loose_script(
@@ -234,6 +275,14 @@ pub(crate) fn discover(
     let mut plan = Vec::new();
     let mut used_ids = HashSet::new();
     for dir in extension_dirs(workspace, config_dir) {
+        // Discovery and fingerprinting must agree: a symlinked root is never
+        // followed, so edits behind it cannot silently reload code.
+        let Ok(root_meta) = std::fs::symlink_metadata(&dir) else {
+            continue;
+        };
+        if root_meta.file_type().is_symlink() {
+            continue;
+        }
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };

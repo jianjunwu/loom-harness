@@ -230,9 +230,11 @@ impl ExtensionRegistry {
 
     /// Freezes the registry into an immutable snapshot for `generation`.
     pub fn into_snapshot(self, generation: Generation) -> ExtensionSnapshot {
+        let clock = Some(self.clock);
         let state = self.registrations;
         ExtensionSnapshot {
             generation,
+            clock,
             extensions: self.extensions,
             tools: active_values(state.tools),
             commands: active_values(state.commands),
@@ -426,6 +428,10 @@ impl ExtensionRegistry {
 /// callers, though writes from their contexts fail the stale-generation guard.
 pub struct ExtensionSnapshot {
     pub(crate) generation: Generation,
+    /// Unpublished snapshots keep their generation active while alive and
+    /// restore the published generation on drop; published snapshots are a
+    /// no-op because active already equals published.
+    clock: Option<Arc<GenerationClock>>,
     pub(crate) extensions: Vec<RegisteredExtension>,
     pub(crate) tools: Vec<Arc<dyn Tool>>,
     pub(crate) commands: Vec<RegisteredCommandEntry>,
@@ -441,10 +447,19 @@ pub struct ExtensionSnapshot {
 /// Alias matching the extension-set naming used by hosts.
 pub type ExtensionSet = ExtensionSnapshot;
 
+impl Drop for ExtensionSnapshot {
+    fn drop(&mut self) {
+        if let Some(clock) = &self.clock {
+            clock.abandon_generation(self.generation);
+        }
+    }
+}
+
 impl ExtensionSnapshot {
     pub fn empty(generation: Generation) -> Self {
         Self {
             generation,
+            clock: None,
             extensions: Vec::new(),
             tools: Vec::new(),
             commands: Vec::new(),

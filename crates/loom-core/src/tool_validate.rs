@@ -91,13 +91,15 @@ fn coerce_value(schema: &Value, value: Value, root: &Value, depth: usize) -> Val
     let Some(object) = schema.as_object() else {
         return value;
     };
-    if let Some(reference) = object.get("$ref").and_then(Value::as_str) {
-        if let Some(target) = resolve_local_ref(root, reference) {
-            return coerce_value(target, value, root, depth - 1);
-        }
-        return value;
-    }
     let mut value = value;
+    if let Some(reference) = object.get("$ref").and_then(Value::as_str) {
+        let Some(target) = resolve_local_ref(root, reference) else {
+            return value;
+        };
+        // Sibling keywords next to `$ref` are also part of the schema, so
+        // apply the referenced schema and then continue with the siblings.
+        value = coerce_value(target, value, root, depth - 1);
+    }
     if let Some(all_of) = object.get("allOf").and_then(Value::as_array) {
         for sub_schema in all_of {
             value = coerce_value(sub_schema, value, root, depth - 1);
@@ -231,9 +233,34 @@ fn external_ref(value: &Value) -> Option<&str> {
                     return Some(reference);
                 }
             }
-            map.values().find_map(external_ref)
+            for (key, child) in map {
+                match key.as_str() {
+                    // These keywords hold literal instance data, not schemas;
+                    // a `$ref`-shaped object inside them is not a reference.
+                    "default" | "const" | "enum" | "examples" => continue,
+                    "properties" | "$defs" | "definitions" | "patternProperties"
+                    | "dependentSchemas" | "dependencies" => {
+                        if let Some(found) = external_ref_schema_map(child) {
+                            return Some(found);
+                        }
+                    }
+                    _ => {
+                        if let Some(found) = external_ref(child) {
+                            return Some(found);
+                        }
+                    }
+                }
+            }
+            None
         }
         Value::Array(items) => items.iter().find_map(external_ref),
         _ => None,
+    }
+}
+
+fn external_ref_schema_map(value: &Value) -> Option<&str> {
+    match value {
+        Value::Object(map) => map.values().find_map(external_ref),
+        _ => external_ref(value),
     }
 }

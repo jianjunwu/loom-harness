@@ -439,6 +439,55 @@ async fn slash_command_runs_template_and_skill_without_model_request() {
     );
 }
 
+#[tokio::test]
+async fn slash_command_routes_ext_and_empty_names_without_model_request() {
+    let (_dir, ws) = workspace();
+    let (mut session, provider) = session_with(&ws, trusted_config(), vec![]);
+
+    let mut out = Vec::new();
+    let outcome = run_headless(
+        &mut session,
+        "/ext list --project",
+        OutputFormat::Text,
+        &mut out,
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome.end_reason, AgentEndReason::Completed);
+    assert_eq!(outcome.final_text, "no packages installed");
+    assert_eq!(String::from_utf8(out).unwrap(), "no packages installed\n");
+
+    let mut out = Vec::new();
+    run_headless(&mut session, "/ext", OutputFormat::Json, &mut out)
+        .await
+        .unwrap();
+    let value: Value = serde_json::from_str(String::from_utf8(out).unwrap().trim_end()).unwrap();
+    assert_eq!(value["type"], "command_result");
+    assert_eq!(value["name"], "ext");
+    assert!(
+        value["output"].as_str().unwrap().contains("/ext list"),
+        "{value}"
+    );
+
+    for prompt in ["/", "/ list"] {
+        let mut out = Vec::new();
+        let error = run_headless(&mut session, prompt, OutputFormat::Text, &mut out)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.kind,
+            loom_core::ErrorKind::NotFound,
+            "{prompt}: {error}"
+        );
+        assert!(out.is_empty());
+    }
+    assert!(provider.requests().is_empty());
+    assert!(
+        session.project().unwrap().is_empty(),
+        "slash command failures must not append user messages"
+    );
+}
+
 #[cfg(feature = "scripting")]
 #[tokio::test]
 async fn slash_command_runs_lua_extension_command_without_model_request() {
