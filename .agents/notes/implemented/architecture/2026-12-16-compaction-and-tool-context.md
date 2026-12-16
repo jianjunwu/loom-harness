@@ -1,0 +1,209 @@
+# Agent Note: Compaction and tool context
+
+Status: implemented
+
+## Problem
+
+Long agent sessions overflow model context windows, large tool outputs crowd
+out conversation history, and fixed tool loadouts make every tool schema and
+description visible even when a task needs only a subset. The v2 framework
+needs a shared compaction mechanism, output-budget and artifact contracts,
+on-demand tool groups, and metadata-first skill loading. This note is a
+subsystem record of the
+[loom-harness v2 architecture](2026-12-16-loom-harness-v2.md).
+
+## Decision
+
+### Core compaction middleware
+
+`crates/loom-core/src/compaction.rs` owns loop-level compaction control:
+
+- `CompactionTrigger` is `Threshold { estimated_tokens }` or
+  `Overflow { attempt }`. `CompactionHandler` asynchronously returns
+  `Result<Option<Vec<Message>>, LoomError>` for a trigger; `None` means no
+  compaction was available.
+- `estimate_request_tokens(&ModelRequest)` estimates chars/4 over the system
+  prompt, message text/thinking/tool calls/tool results/hints/custom blocks
+  (images count as zero).
+- `CompactionMiddleware` wraps `model_call`. Defaults are one overflow retry
+  and proactive checks enabled, configurable with
+  `with_max_overflow_retries` / `with_check_before_call`.
+  - Before calling the model it invokes the handler with `Threshold`; if the
+    handler returns messages they replace the request messages; an error or
+    `None` leaves the request unchanged.
+  - It inspects only the first event of the downstream stream. If it is an
+    error where `LoomError::is_context_overflow()` is true and attempts remain,
+    the handler is called with `Overflow { attempt }`; replacement messages
+    update the request and the model call is retried. `Ok(None)` or handler
+    error yields the original error.
+  - Once any non-error first event is yielded, the remainder of the stream is
+    forwarded without retrying so a partial assistant response is never
+    replayed.
+- Overflow classification lives in `error.rs`: the explicit
+  `LoomError::ContextOverflow` variant plus `is_context_overflow()`, which
+  also recognizes provider error messages containing indicators such as
+  `context_length_exceeded`, maximum context length phrases, `too many
+  tokens`, `prompt is too long`, and `request too large`.
+
+### Session compaction v2
+
+`crates/loom-session/src/compaction.rs` keeps message summarization as a
+session data transform:
+
+- `needs_compaction_with_usage(messages, config, last_input_tokens)` prefers
+  effective provider-reported prompt tokens (`Usage::prompt_tokens()`, i.e.
+  input plus cache read/creation; the OpenAI adapter normalizes its inclusive
+  `prompt_tokens` by subtracting cached tokens) over the character estimate; a
+  zero `context_window` disables compaction. `CompactionConfig` carries
+  `context_window`, `reserve_ratio` (default 0.2), and `keep_turns` (default
+  2).
+- Planning keeps the last `keep_turns` user-initiated turns verbatim and
+  summarizes older turns (`plan_compaction`, forced variant). Partial
+  compaction (`plan_partial_compaction`) summarizes the fewest oldest whole
+  turns needed to reach a target, always at least one older turn and never the
+  newest protected turns.
+- `CompactionOptions` controls `force`, summarizer `instructions`, and
+  `partial_target_tokens`. `Summarizer` exposes `summarize` and
+  `summarize_with_instructions`.
+- `compact_session_with_options` appends a `Compaction` entry with the
+  summary, `replaces_up_to`, `tokens_before`, and inclusive
+  `first_kept_entry_id`; empty summaries are rejected with a session error.
+- `microcompact_messages` deterministically truncates oversized tool results
+  in older turns in memory (protecting the last `keep_turns` turns and
+  preserving the newest results) without writing a session entry.
+- Branch helpers: `append_branch_summary`,
+  `branch_since` (messages after an ancestor under projection/compaction
+  rules), and `summarize_branch`.
+
+### Coding-agent compaction handler
+
+`crates/loom-coding-agent/src/compaction.rs` adapts session compaction to the
+core middleware:
+
+- `CodingCompactionHandler` implements `CompactionHandler`. For `Threshold` it
+  loads the session, reads `latest_relevant_usage` (the latest `Usage` since
+  the last `Compaction`; a compaction resets it), skips when the latest
+  transcript boundary is a compaction with no assistant reply yet
+  (`has_unattempted_compaction`), applies `needs_compaction_with_usage`, then
+  force-compacts. For `Overflow` it force-compacts and returns the projected
+  messages.
+- `ProviderSummarizer` builds a plain summarization `ModelRequest` with a
+  dedicated system prompt and renders the transcript (including thinking,
+  tool calls, tool results, hints, custom blocks) as text.
+- `CodingSession::run_turn` also proactively calls `needs_compaction_with_usage`
+  before a turn and force-compacts when triggered.
+- The agent builder always installs `CompactionMiddleware` with this handler.
+
+### Output budget and artifact store
+
+`crates/loom-core/src/output.rs` defines `OutputBudgetConfig { max_output_chars }`,
+`Artifact { tool_call_id, tool_name, content }`, `ArtifactRef { id, location,
+bytes }`, and async `ArtifactStore::store`. `apply_output_budget`:
+
+- keeps a result unchanged when its budgeted blocks total at most the cap;
+- otherwise truncates `Text` and `Hint` blocks head-first on character
+  boundaries while preserving non-text blocks (`Custom` consumes budget;
+  images, thinking, and tool calls count zero);
+- stores the original result through the configured store (or records the
+  store error as note text) and appends a truncation note naming shown/total
+  chars and the artifact id, location, and size; without a store the note
+  omits artifact details.
+
+`crates/loom-coding-agent/src/artifacts.rs` implements `FileArtifactStore`:
+lazily creates its root directory, serializes each artifact as JSON to
+`{id}.json`, and returns an `ArtifactRef`. The coding agent enables it under
+`.loom/artifacts` only when `output_budget_chars` is configured and positive.
+
+### Toolkit, tool groups, and `tool_search`
+
+`crates/loom-core/src/toolkit.rs` implements dynamic visibility:
+
+- `ToolGroup { name, description, tools, default_active }` declares named tool
+  sets; `Toolkit::new(tools, groups)` keeps ungrouped tools always active and
+  auto-adds a `ToolSearchTool` named `tool_search` when groups exist and none
+  was supplied.
+- `Toolkit` reports `groups`, `active_tools`, `active_definitions`,
+  `is_tool_active`, `active_groups`, group metadata, and activation methods;
+  unknown group names return `LoomError::Config`.
+- `ToolSearchTool` uses `ExecutionMode::Sequential` because it mutates shared
+  activation state. It matches the lowercase query as a substring against
+  group name/description and tool name/description, activates matching groups,
+  and reports matched groups and newly activated tools (or available groups
+  when nothing matched). The agent snapshots active tools once per tool batch,
+  so new tools appear on the next model turn.
+- The coding agent defines builtin groups `files`, `search`, `shell`, and
+  `planning` (all default-active) and passes the toolkit to the agent; active
+  definitions feed the system prompt and provider tool list.
+
+### Resources, skills, and prompt templates
+
+`crates/loom-resources` provides:
+
+- `load_resources(workspace, config_dir, project_trusted)` reads user skills
+  from `config_dir/skills/<name>/SKILL.md` (frontmatter requires `name` and
+  `description`, name is a single token without whitespace or slashes) and
+  templates from `config_dir/prompts/*.md`. Project resources under
+  `workspace/.loom/skills` and `workspace/.loom/prompts` load only when
+  `project_trusted` is true; project entries override user entries by name.
+  Symbolic links in resource directories (skill dirs, `SKILL.md`, templates)
+  are rejected with collected errors. `trust_project` itself comes only from
+  the user config layer; project config cannot grant it. Malformed resources
+  become collected `ResourceError`s; `ResourceSet` is sorted (deterministic)
+  and exposes `skills_metadata_body()` and `is_empty` (based on
+  skills/templates only).
+- Skill metadata is injected into the system prompt as `- name: description`
+  lines; `SkillTool` (tool name `skill`, schema `{ name }`) loads the full body
+  by name and errors on unknown names.
+- `PromptTemplate::render` replaces `{{key}}` placeholders from a map and
+  leaves unmatched placeholders.
+- The coding agent loads resources with `config_dir` and `config.trust_project`;
+  it appends `SkillTool` only when skills exist and exposes skill names to
+  extension capabilities.
+
+## Verification
+
+- Core: `crates/loom-core/tests/compaction_middleware.rs`,
+  `output_budget.rs`, and `toolkit.rs`.
+- Session: `crates/loom-session/tests/compaction_v2.rs`, `microcompact.rs`,
+  and `branch_summary.rs`.
+- Resources: `crates/loom-resources/tests/resources.rs` and `skill_tool.rs`.
+- Coding agent: session and integration tests exercise compaction wiring,
+  toolkit groups, artifacts, and skills. All fixtures are offline.
+
+## Alternatives considered
+
+**Put compaction algorithms in core or the app.** Rejected: trigger/overflow
+loop control belongs in a core middleware, summarization belongs in
+`loom-session`, and the app supplies the handler and summarizer.
+
+**Keep the system prompt in the transcript with pi-style section diff events.**
+Rejected: request-time assembly with change-driven `PromptSnapshot` entries
+avoids session bloat and keeps prompt state out of the model-visible chain.
+
+**Implement output truncation in the app.** Rejected: truncation and
+artifact-reference formatting are part of the tool-result contract consumed by
+the loop; only the `ArtifactStore` I/O stays app-provided.
+
+**Keep all tools always visible, or expose only a static allowlist.** Rejected:
+grouped on-demand activation with `tool_search` keeps the prompt small while
+letting the model discover related tools; ungrouped tools stay always active.
+
+**Inject full skill bodies into the system prompt.** Rejected: metadata-first
+loading with a `Skill` tool keeps the prompt compact and loads bodies only when
+needed; project resources stay trust-gated.
+
+## Consequences
+
+- Compaction is testable in isolation: session algorithms are pure data
+  transforms, while retry behavior (including no retry after partial output)
+  is covered as middleware behavior.
+- Two proactive triggers exist (middleware threshold check and coding-agent
+  pre-turn usage check); both are idempotent and guard against re-summarizing
+  a freshly compacted transcript.
+- Large tool outputs survive as files on disk when the app configures a budget
+  and artifact store, instead of being lost to truncation.
+- On-demand tool activation is visible one turn later by design; tools that
+  mutate group state must be sequential, and mutating workspace tools still
+  declare sequential execution explicitly.
+- Resource loading is deterministic and non-fatal on malformed files, with
+  trust gating protecting project-local skills and templates.

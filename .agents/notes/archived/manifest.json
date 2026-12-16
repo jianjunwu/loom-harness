@@ -1,4 +1,6 @@
 {
   "version": 1,
-  "files": {}
+  "files": {
+    "architecture/2026-12-16-loom-harness-architecture.md": "sha256:099828117b792bf6c8f2655b13ba4f39677cf581c73e27517ecf9db52d819bd2"
+  }
 }

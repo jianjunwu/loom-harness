@@ -1,6 +1,7 @@
 # Agent Note: loom-harness core architecture
 
 Status: implemented
+Archived: 2026-12-16
 
 ## Problem
 
