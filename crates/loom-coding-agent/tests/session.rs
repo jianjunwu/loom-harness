@@ -1,0 +1,709 @@
+use std::path::Path;
+use std::sync::Arc;
+
+use loom_coding_agent::config::{
+    CompactionSettings, Config, FALLBACK_CONTEXT_WINDOW, ModelOverride,
+};
+use loom_coding_agent::session::{
+    CodingSession, ProviderSummarizer, SESSIONS_SUBDIR, build_system_prompt, render_transcript,
+    sessions_dir,
+};
+use loom_core::{
+    AgentEndReason, AgentEvent, CancellationToken, ContentBlock, LoomError, Message, ModelEvent,
+    ModelParams, Role, ScriptedProvider, ToolDefinition,
+};
+use loom_session::{EntryKind, FileSessionStore, SessionStore, Summarizer};
+use serde_json::{Value, json};
+use tempfile::tempdir;
+
+fn test_config() -> Config {
+    let mut config = Config {
+        model: Some("test-model".to_string()),
+        provider: Some("openai".to_string()),
+        ..Config::default()
+    };
+    config.models.insert(
+        "test-model".to_string(),
+        ModelOverride {
+            provider: Some("openai".to_string()),
+            context_window: None,
+            max_output_tokens: None,
+        },
+    );
+    config
+}
+
+fn assistant_text(text: &str) -> Vec<ModelEvent> {
+    vec![ModelEvent::Message(Message::assistant(vec![
+        ContentBlock::text(text),
+    ]))]
+}
+
+fn assistant_tool_call(id: &str, name: &str, arguments: Value) -> Vec<ModelEvent> {
+    vec![ModelEvent::Message(Message::assistant(vec![
+        ContentBlock::tool_call(id, name, arguments),
+    ]))]
+}
+
+fn text_of(message: &Message) -> String {
+    message
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn canonical(path: &Path) -> std::path::PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn make_workspace() -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    (dir, workspace)
+}
+
+async fn run(session: &mut CodingSession, input: &str) -> (AgentEndReason, Vec<AgentEvent>) {
+    let cancel = CancellationToken::new();
+    let mut events = Vec::new();
+    let reason = session
+        .run_turn(input, cancel, &mut |event| events.push(event.clone()))
+        .await
+        .unwrap();
+    (reason, events)
+}
+
+#[tokio::test]
+async fn new_with_provider_creates_session_with_system_and_model_change() {
+    let (_dir, workspace) = make_workspace();
+    let provider = Arc::new(ScriptedProvider::new(vec![]));
+    let session =
+        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+
+    assert_eq!(session.workspace(), workspace.as_path());
+    assert_eq!(session.model(), "test-model");
+    assert_eq!(session.provider_name(), "openai");
+    assert_eq!(session.info().id, "test-model");
+    assert_eq!(session.info().provider, "openai");
+    assert_eq!(session.info().context_window, FALLBACK_CONTEXT_WINDOW);
+
+    let path = workspace
+        .join(SESSIONS_SUBDIR)
+        .join(format!("{}.jsonl", session.session_id()));
+    assert!(path.exists(), "expected session file at {}", path.display());
+
+    let loaded = session.load_session().unwrap();
+    assert_eq!(loaded.entries.len(), 2);
+    match &loaded.entries[0].kind {
+        EntryKind::Message { message } => {
+            assert_eq!(message.role, Role::System);
+            let prompt = text_of(message);
+            assert!(prompt.contains(&canonical(&workspace).display().to_string()));
+            for tool in ["read", "write", "edit", "bash", "glob", "grep"] {
+                assert!(prompt.contains(&format!("- {tool}: ")), "missing {tool}");
+            }
+        }
+        other => panic!("expected system message, got {other:?}"),
+    }
+    match &loaded.entries[1].kind {
+        EntryKind::ModelChange { model, provider } => {
+            assert_eq!(model, "test-model");
+            assert_eq!(provider.as_deref(), Some("openai"));
+        }
+        other => panic!("expected model change, got {other:?}"),
+    }
+
+    let projected = session.project().unwrap();
+    assert_eq!(projected.len(), 1);
+    assert_eq!(projected[0].role, Role::System);
+    match &loaded.entries[0].kind {
+        EntryKind::Message { message } => assert_eq!(&projected[0], message),
+        other => panic!("expected message, got {other:?}"),
+    }
+    assert!(provider.requests().is_empty());
+    assert_eq!(session.sessions().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn run_turn_tool_call_flow_persists_and_projects() {
+    let (_dir, workspace) = make_workspace();
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        assistant_tool_call(
+            "call_1",
+            "write",
+            json!({"path": "hello.txt", "content": "hi"}),
+        ),
+        assistant_text("done"),
+    ]));
+    let mut session =
+        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+
+    let (reason, events) = run(&mut session, "write hello").await;
+    assert_eq!(reason, AgentEndReason::Completed);
+
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("hello.txt")).unwrap(),
+        "hi"
+    );
+
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AgentEvent::ToolExecutionStart { tool_name, .. } if tool_name == "write"
+    )));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AgentEvent::ToolExecutionEnd {
+            tool_name,
+            is_error: false,
+            ..
+        } if tool_name == "write"
+    )));
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, AgentEvent::MessageEnd { .. }))
+            .count(),
+        2
+    );
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AgentEvent::AgentEnd {
+            reason: AgentEndReason::Completed
+        }
+    )));
+
+    let projected = session.project().unwrap();
+    assert_eq!(projected.len(), 5);
+    assert_eq!(projected[0].role, Role::System);
+    assert_eq!(projected[1], Message::user("write hello"));
+    assert_eq!(projected[2].role, Role::Assistant);
+    assert!(matches!(
+        &projected[2].content[0],
+        ContentBlock::ToolCall { id, name, .. } if id == "call_1" && name == "write"
+    ));
+    assert_eq!(projected[3].role, Role::Tool);
+    match &projected[3].content[0] {
+        ContentBlock::ToolResult {
+            tool_call_id,
+            content,
+            is_error,
+            ..
+        } => {
+            assert_eq!(tool_call_id, "call_1");
+            assert!(!is_error);
+            assert!(!content.is_empty());
+        }
+        other => panic!("expected tool result, got {other:?}"),
+    }
+    assert_eq!(projected[4], Message::assistant_text("done"));
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].messages[0].role, Role::System);
+    let last = requests[0].messages.last().unwrap();
+    assert_eq!(last.role, Role::User);
+    assert_eq!(text_of(last), "write hello");
+    assert!(
+        requests[1]
+            .messages
+            .iter()
+            .any(|message| message.role == Role::Tool)
+    );
+    assert!(requests[0].tools.iter().any(|tool| tool.name == "write"));
+}
+
+#[tokio::test]
+async fn run_turn_drains_steering_at_turn_end() {
+    let (_dir, workspace) = make_workspace();
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        assistant_text("first"),
+        assistant_text("second"),
+    ]));
+    let mut session =
+        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+    let handle = session.steering_handle();
+    handle.steer("steered");
+
+    let (reason, _events) = run(&mut session, "original").await;
+    assert_eq!(reason, AgentEndReason::Completed);
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 2);
+    let last = requests[1].messages.last().unwrap();
+    assert_eq!(last.role, Role::User);
+    assert_eq!(text_of(last), "steered");
+
+    let projected = session.project().unwrap();
+    assert_eq!(projected.len(), 5);
+    assert_eq!(projected[1], Message::user("original"));
+    assert_eq!(projected[2], Message::assistant_text("first"));
+    assert_eq!(projected[3], Message::user("steered"));
+    assert_eq!(projected[4], Message::assistant_text("second"));
+}
+
+#[tokio::test]
+async fn compact_forced_summarizes_and_projects() {
+    let (_dir, workspace) = make_workspace();
+    let mut config = test_config();
+    config.compaction = Some(CompactionSettings {
+        reserve_ratio: None,
+        keep_turns: Some(1),
+    });
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        assistant_text("one"),
+        assistant_text("two"),
+        assistant_text("summary text"),
+        assistant_text("three"),
+    ]));
+    let mut session =
+        CodingSession::new_with_provider(&workspace, config, provider.clone()).unwrap();
+
+    assert_eq!(run(&mut session, "u1").await.0, AgentEndReason::Completed);
+    assert_eq!(run(&mut session, "u2").await.0, AgentEndReason::Completed);
+    assert_eq!(
+        session.project().unwrap().len(),
+        5,
+        "expected system + 2 turns before compaction"
+    );
+
+    let entry = session
+        .compact(true)
+        .await
+        .unwrap()
+        .expect("expected a compaction entry");
+    match &entry.kind {
+        EntryKind::Compaction { summary, .. } => assert_eq!(summary, "summary text"),
+        other => panic!("expected compaction entry, got {other:?}"),
+    }
+
+    let projected = session.project().unwrap();
+    assert_eq!(projected.len(), 4);
+    assert_eq!(projected[0].role, Role::System);
+    assert_eq!(
+        projected[1],
+        Message::user("[compaction summary]\nsummary text")
+    );
+    assert_eq!(projected[2], Message::user("u2"));
+    assert_eq!(projected[3], Message::assistant_text("two"));
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 3);
+    let summarizer_request = &requests[2];
+    assert_eq!(summarizer_request.model, "test-model");
+    assert_eq!(summarizer_request.messages[0].role, Role::System);
+    assert!(text_of(&summarizer_request.messages[0]).contains("summarize"));
+    assert_eq!(summarizer_request.messages[1].role, Role::User);
+    let transcript = text_of(&summarizer_request.messages[1]);
+    assert!(transcript.contains("[user]\nu1"));
+    assert!(transcript.contains("[assistant]\none"));
+
+    let (reason, _events) = run(&mut session, "u3").await;
+    assert_eq!(reason, AgentEndReason::Completed);
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 4);
+    assert_eq!(requests[3].messages[0].role, Role::System);
+    assert_eq!(
+        requests[3].messages[1],
+        Message::user("[compaction summary]\nsummary text")
+    );
+    assert_eq!(text_of(requests[3].messages.last().unwrap()), "u3");
+    let projected = session.project().unwrap();
+    assert_eq!(projected.len(), 6);
+    assert_eq!(projected[5], Message::assistant_text("three"));
+
+    // Nothing left to compact when forced with a single kept turn? There are 3 turns
+    // now, so a second forced compaction is still possible; a fresh session with one
+    // turn returns None.
+    let provider = Arc::new(ScriptedProvider::new(vec![assistant_text("only")]));
+    let mut single = CodingSession::new_with_provider(&workspace, test_config(), provider).unwrap();
+    assert_eq!(run(&mut single, "solo").await.0, AgentEndReason::Completed);
+    assert!(single.compact(true).await.unwrap().is_none());
+    assert!(single.compact(false).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn run_turn_auto_compacts_before_model_request() {
+    let (_dir, workspace) = make_workspace();
+    let mut config = test_config();
+    config.models.get_mut("test-model").unwrap().context_window = Some(10);
+    config.compaction = Some(CompactionSettings {
+        reserve_ratio: None,
+        keep_turns: Some(1),
+    });
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        assistant_text("summary text"),
+        assistant_text("final answer"),
+    ]));
+    let mut session =
+        CodingSession::new_with_provider(&workspace, config, provider.clone()).unwrap();
+
+    // Seed two completed turns directly in the store (beyond the kept turns).
+    let store = FileSessionStore::new(sessions_dir(&workspace));
+    let id = session.session_id().to_string();
+    for message in [
+        Message::user("u1"),
+        Message::assistant_text("a1"),
+        Message::user("u2"),
+        Message::assistant_text("a2"),
+    ] {
+        store.append(&id, EntryKind::Message { message }).unwrap();
+    }
+    assert_eq!(session.project().unwrap().len(), 5);
+
+    let (reason, _events) = run(&mut session, "u3").await;
+    assert_eq!(reason, AgentEndReason::Completed);
+
+    let loaded = session.load_session().unwrap();
+    assert!(
+        loaded.entries.iter().any(|entry| matches!(
+            &entry.kind,
+            EntryKind::Compaction { summary, .. } if summary == "summary text"
+        )),
+        "expected compaction entry in session"
+    );
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].messages[0].role, Role::System);
+    assert!(text_of(&requests[0].messages[0]).contains("summarize"));
+    assert_eq!(requests[1].messages[0].role, Role::System);
+    assert_eq!(
+        requests[1].messages[1],
+        Message::user("[compaction summary]\nsummary text")
+    );
+    assert_eq!(text_of(requests[1].messages.last().unwrap()), "u3");
+
+    let projected = session.project().unwrap();
+    assert_eq!(projected.len(), 6);
+    assert_eq!(
+        projected[1],
+        Message::user("[compaction summary]\nsummary text")
+    );
+    assert_eq!(projected[2], Message::user("u2"));
+    assert_eq!(projected[3], Message::assistant_text("a2"));
+    assert_eq!(projected[4], Message::user("u3"));
+    assert_eq!(projected[5], Message::assistant_text("final answer"));
+}
+
+#[tokio::test]
+async fn switch_model_updates_state_and_persists_model_change() {
+    let (_dir, workspace) = make_workspace();
+    let provider = Arc::new(ScriptedProvider::new(vec![assistant_text("ok")]));
+    let mut session =
+        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+
+    session.switch_model("mock-other").unwrap();
+    assert_eq!(session.model(), "mock-other");
+    assert_eq!(session.provider_name(), "openai");
+    let loaded = session.load_session().unwrap();
+    match &loaded.entries.last().unwrap().kind {
+        EntryKind::ModelChange { model, provider } => {
+            assert_eq!(model, "mock-other");
+            assert_eq!(provider.as_deref(), Some("openai"));
+        }
+        other => panic!("expected model change, got {other:?}"),
+    }
+
+    let (reason, _events) = run(&mut session, "hello").await;
+    assert_eq!(reason, AgentEndReason::Completed);
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].model, "mock-other");
+
+    session.switch_model("gpt-4o").unwrap();
+    assert_eq!(session.model(), "gpt-4o");
+    assert_eq!(session.provider_name(), "openai");
+    assert_eq!(session.info().id, "gpt-4o");
+    assert_eq!(session.info().context_window, 128_000);
+}
+
+#[tokio::test]
+async fn switch_model_failure_leaves_state_unchanged() {
+    let (_dir, workspace) = make_workspace();
+    let mut config = test_config();
+    // Provider is inferable only from the model override, so an unknown model
+    // cannot be resolved.
+    config.provider = None;
+    let provider = Arc::new(ScriptedProvider::new(vec![]));
+    let mut session =
+        CodingSession::new_with_provider(&workspace, config, provider.clone()).unwrap();
+    let before = session.load_session().unwrap().entries.len();
+
+    let err = session.switch_model("totally-unknown-model").unwrap_err();
+    assert!(matches!(err, LoomError::Config(_)));
+    assert_eq!(session.model(), "test-model");
+    assert_eq!(session.load_session().unwrap().entries.len(), before);
+}
+
+#[tokio::test]
+async fn fork_switches_leaf_and_branches() {
+    let (_dir, workspace) = make_workspace();
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        assistant_text("one"),
+        assistant_text("two"),
+        assistant_text("branch"),
+    ]));
+    let mut session =
+        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+
+    assert_eq!(
+        run(&mut session, "first").await.0,
+        AgentEndReason::Completed
+    );
+    assert_eq!(
+        run(&mut session, "second").await.0,
+        AgentEndReason::Completed
+    );
+
+    let loaded_before = session.load_session().unwrap();
+    let old_leaf = loaded_before.leaf.clone().unwrap();
+    let first_user_id = loaded_before
+        .entries
+        .iter()
+        .find_map(|entry| match &entry.kind {
+            EntryKind::Message { message } if message.role == Role::User => Some(entry.id.clone()),
+            _ => None,
+        })
+        .unwrap();
+
+    session.fork(&first_user_id).unwrap();
+    assert_eq!(
+        session.load_session().unwrap().leaf.as_deref(),
+        Some(first_user_id.as_str())
+    );
+    let projected = session.project().unwrap();
+    assert_eq!(projected.len(), 2);
+    assert_eq!(projected[0].role, Role::System);
+    assert_eq!(projected[1], Message::user("first"));
+
+    assert_eq!(
+        run(&mut session, "branched").await.0,
+        AgentEndReason::Completed
+    );
+    let branched = session.project().unwrap();
+    assert_eq!(branched.len(), 4);
+    assert_eq!(branched[0].role, Role::System);
+    assert_eq!(branched[1], Message::user("first"));
+    assert_eq!(branched[2], Message::user("branched"));
+    assert_eq!(branched[3], Message::assistant_text("branch"));
+
+    let reloaded = session.load_session().unwrap();
+    let original = reloaded.project_at(&old_leaf).unwrap();
+    assert_eq!(original.len(), 5);
+    assert_eq!(original[0].role, Role::System);
+    assert_eq!(original[1], Message::user("first"));
+    assert_eq!(original[2], Message::assistant_text("one"));
+    assert_eq!(original[3], Message::user("second"));
+    assert_eq!(original[4], Message::assistant_text("two"));
+}
+
+#[tokio::test]
+async fn new_session_creates_fresh_session_and_keeps_old() {
+    let (_dir, workspace) = make_workspace();
+    let provider = Arc::new(ScriptedProvider::new(vec![assistant_text("hello")]));
+    let mut session =
+        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+    assert_eq!(
+        run(&mut session, "first").await.0,
+        AgentEndReason::Completed
+    );
+
+    let old_id = session.session_id().to_string();
+    let old_path = workspace
+        .join(SESSIONS_SUBDIR)
+        .join(format!("{old_id}.jsonl"));
+    let old_contents = std::fs::read_to_string(&old_path).unwrap();
+
+    let new_id = session.new_session().unwrap();
+    assert_ne!(new_id, old_id);
+    assert_eq!(session.session_id(), new_id);
+    assert_eq!(std::fs::read_to_string(&old_path).unwrap(), old_contents);
+
+    let new_path = workspace
+        .join(SESSIONS_SUBDIR)
+        .join(format!("{new_id}.jsonl"));
+    assert!(new_path.exists());
+
+    let projected = session.project().unwrap();
+    assert_eq!(projected.len(), 1);
+    assert_eq!(projected[0].role, Role::System);
+    let loaded_new = session.load_session().unwrap();
+    assert_eq!(loaded_new.entries.len(), 2);
+    assert!(matches!(
+        loaded_new.entries[1].kind,
+        EntryKind::ModelChange { .. }
+    ));
+
+    let sessions = session.sessions().unwrap();
+    assert_eq!(sessions.len(), 2);
+    assert!(sessions.iter().any(|summary| summary.id == old_id));
+    assert!(sessions.iter().any(|summary| summary.id == new_id));
+}
+
+#[tokio::test]
+async fn resume_with_provider_continues_session() {
+    let (_dir, workspace) = make_workspace();
+    let provider1 = Arc::new(ScriptedProvider::new(vec![assistant_text("first")]));
+    let mut session =
+        CodingSession::new_with_provider(&workspace, test_config(), provider1).unwrap();
+    assert_eq!(
+        run(&mut session, "hello").await.0,
+        AgentEndReason::Completed
+    );
+    let id = session.session_id().to_string();
+    let before = session.project().unwrap();
+    drop(session);
+
+    let provider2 = Arc::new(ScriptedProvider::new(vec![assistant_text("second")]));
+    let mut resumed =
+        CodingSession::resume_with_provider(&workspace, test_config(), &id, provider2.clone())
+            .unwrap();
+    assert_eq!(resumed.session_id(), id);
+    assert_eq!(resumed.project().unwrap(), before);
+
+    assert_eq!(
+        run(&mut resumed, "again").await.0,
+        AgentEndReason::Completed
+    );
+    let requests = provider2.requests();
+    assert_eq!(requests.len(), 1);
+    let messages = &requests[0].messages;
+    assert_eq!(messages[0].role, Role::System);
+    assert_eq!(messages[1], Message::user("hello"));
+    assert_eq!(messages[2], Message::assistant_text("first"));
+    assert_eq!(messages[3], Message::user("again"));
+
+    let after = resumed.project().unwrap();
+    assert_eq!(after.len(), 5);
+    assert_eq!(after[1], Message::user("hello"));
+    assert_eq!(after[2], Message::assistant_text("first"));
+    assert_eq!(after[3], Message::user("again"));
+    assert_eq!(after[4], Message::assistant_text("second"));
+}
+
+#[tokio::test]
+async fn resume_missing_session_returns_session_error() {
+    let (_dir, workspace) = make_workspace();
+    let provider = Arc::new(ScriptedProvider::new(vec![]));
+    let err = match CodingSession::resume_with_provider(
+        &workspace,
+        test_config(),
+        "does-not-exist",
+        provider,
+    ) {
+        Ok(_) => panic!("expected resume to fail"),
+        Err(err) => err,
+    };
+    assert!(matches!(err, LoomError::Session(_)));
+}
+
+#[test]
+fn system_prompt_is_deterministic_and_lists_tools() {
+    let definitions = vec![ToolDefinition {
+        name: "read".to_string(),
+        description: "Read a file".to_string(),
+        parameters: json!({}),
+    }];
+    let a = build_system_prompt(Path::new("/tmp/ws"), &definitions);
+    let b = build_system_prompt(Path::new("/tmp/ws"), &definitions);
+    assert_eq!(a, b);
+    assert!(a.contains("# Role"));
+    assert!(a.contains("loom"));
+    assert!(a.contains("# Workspace"));
+    assert!(a.contains("/tmp/ws"));
+    assert!(a.contains("# Tools"));
+    assert!(a.contains("- read: Read a file"));
+    assert!(a.contains("# Guidelines"));
+}
+
+#[test]
+fn render_transcript_formats_blocks() {
+    let messages = vec![
+        Message::user("hello"),
+        Message::new(
+            Role::Assistant,
+            vec![
+                ContentBlock::thinking("hmm"),
+                ContentBlock::tool_call("c1", "read", json!({"path": "a.txt"})),
+            ],
+        ),
+        Message::tool_results(vec![ContentBlock::tool_result(
+            "c1",
+            Some("read".to_string()),
+            vec![ContentBlock::text("contents")],
+            true,
+        )]),
+    ];
+    let transcript = render_transcript(&messages);
+    assert!(transcript.contains("[user]\nhello"));
+    assert!(
+        transcript
+            .contains("[assistant]\n[thinking] hmm\ntool_call read(c1): {\"path\":\"a.txt\"}")
+    );
+    assert!(transcript.contains("[tool]\ntool_result c1 [error]: contents"));
+    assert_eq!(
+        render_transcript(&[Message::user("a"), Message::user("b")]),
+        "[user]\na\n\n[user]\nb"
+    );
+}
+
+#[tokio::test]
+async fn provider_summarizer_sends_transcript_and_collects_text() {
+    let provider = Arc::new(ScriptedProvider::new(vec![vec![
+        ModelEvent::TextDelta {
+            delta: "ignored".to_string(),
+        },
+        ModelEvent::Message(Message::assistant(vec![
+            ContentBlock::text("the "),
+            ContentBlock::text("summary"),
+        ])),
+    ]]));
+    let summarizer =
+        ProviderSummarizer::new(provider.clone(), "test-model", ModelParams::default());
+    let summary = summarizer.summarize(&[Message::user("hi")]).await.unwrap();
+    assert_eq!(summary, "the summary");
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].model, "test-model");
+    assert_eq!(requests[0].messages[0].role, Role::System);
+    assert!(text_of(&requests[0].messages[0]).contains("summarize"));
+    assert_eq!(requests[0].messages[1], Message::user("[user]\nhi"));
+    assert!(requests[0].tools.is_empty());
+}
+
+fn summarizer_with(responses: Vec<Vec<ModelEvent>>) -> ProviderSummarizer {
+    let provider = Arc::new(ScriptedProvider::new(responses));
+    ProviderSummarizer::new(provider, "test-model", ModelParams::default())
+}
+
+#[tokio::test]
+async fn provider_summarizer_errors() {
+    let summarizer = summarizer_with(vec![vec![ModelEvent::Error(LoomError::provider("boom"))]]);
+    let err = summarizer
+        .summarize(&[Message::user("hi")])
+        .await
+        .unwrap_err();
+    assert_eq!(err, LoomError::provider("boom"));
+
+    let summarizer = summarizer_with(vec![vec![]]);
+    let err = summarizer
+        .summarize(&[Message::user("hi")])
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        LoomError::provider("summarizer stream ended without a message")
+    );
+
+    let summarizer = summarizer_with(vec![assistant_text("   ")]);
+    let err = summarizer
+        .summarize(&[Message::user("hi")])
+        .await
+        .unwrap_err();
+    assert_eq!(err, LoomError::provider("summarizer returned no text"));
+}

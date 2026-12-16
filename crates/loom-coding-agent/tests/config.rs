@@ -1,0 +1,485 @@
+use std::collections::BTreeMap;
+
+use loom_coding_agent::config::{
+    Config, DEFAULT_MODEL, FALLBACK_CONTEXT_WINDOW, FALLBACK_MAX_OUTPUT_TOKENS, ModelOverride,
+    build_catalog, build_provider, compaction_config, infer_provider_from_id,
+    resolve_model_with_env,
+};
+use loom_core::{LoomError, ModelParams, ThinkingConfig};
+use loom_providers::{ModelCatalog, ModelInfo};
+
+const FULL_TOML: &str = r#"
+model = "claude-sonnet-4-5"
+provider = "anthropic"
+base_url = "https://example.invalid"
+
+[params]
+max_tokens = 8192
+temperature = 0.2
+
+[params.thinking]
+enabled = true
+budget_tokens = 2048
+
+[models."my-model"]
+provider = "openai"
+context_window = 128000
+max_output_tokens = 8192
+
+[compaction]
+reserve_ratio = 0.25
+keep_turns = 3
+"#;
+
+fn test_config(toml_str: &str) -> Config {
+    toml::from_str(toml_str).expect("valid config TOML")
+}
+
+fn no_env(_: &str) -> Option<String> {
+    None
+}
+
+#[test]
+fn parse_full_toml() {
+    let config = test_config(FULL_TOML);
+    assert_eq!(config.model.as_deref(), Some("claude-sonnet-4-5"));
+    assert_eq!(config.provider.as_deref(), Some("anthropic"));
+    assert_eq!(config.base_url.as_deref(), Some("https://example.invalid"));
+    assert_eq!(config.params.max_tokens, Some(8192));
+    assert_eq!(config.params.temperature, Some(0.2));
+    let thinking = config.params.thinking.clone().expect("thinking");
+    assert!(thinking.enabled);
+    assert_eq!(thinking.budget_tokens, Some(2048));
+
+    let model = config.models.get("my-model").expect("my-model");
+    assert_eq!(model.provider.as_deref(), Some("openai"));
+    assert_eq!(model.context_window, Some(128_000));
+    assert_eq!(model.max_output_tokens, Some(8192));
+
+    let compaction = config.compaction.clone().expect("compaction");
+    assert_eq!(compaction.reserve_ratio, Some(0.25));
+    assert_eq!(compaction.keep_turns, Some(3));
+}
+
+#[test]
+fn parse_partial_and_empty_toml_default() {
+    let empty = test_config("");
+    assert!(empty.model.is_none());
+    assert!(empty.provider.is_none());
+    assert!(empty.base_url.is_none());
+    assert_eq!(empty.params, ModelParams::default());
+    assert!(empty.models.is_empty());
+    assert!(empty.compaction.is_none());
+
+    let partial = test_config("model = \"gpt-4o\"\n");
+    assert_eq!(partial.model.as_deref(), Some("gpt-4o"));
+    assert!(partial.provider.is_none());
+    assert!(partial.params.max_tokens.is_none());
+    assert!(partial.models.is_empty());
+    assert!(partial.compaction.is_none());
+}
+
+#[test]
+fn load_paths_layering() {
+    let dir = tempfile::tempdir().unwrap();
+    let user_path = dir.path().join("user.toml");
+    let project_path = dir.path().join("project.toml");
+
+    std::fs::write(
+        &user_path,
+        r#"
+model = "a"
+base_url = "https://user.invalid"
+
+[params]
+max_tokens = 1024
+
+[models."m1"]
+provider = "anthropic"
+context_window = 1000
+max_output_tokens = 100
+
+[models."m2"]
+provider = "openai"
+context_window = 2000
+
+[compaction]
+reserve_ratio = 0.1
+keep_turns = 5
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        &project_path,
+        r#"
+model = "b"
+
+[models."m1"]
+context_window = 4000
+
+[compaction]
+keep_turns = 1
+"#,
+    )
+    .unwrap();
+
+    let config = Config::load_paths(Some(&project_path), Some(&user_path)).unwrap();
+    assert_eq!(config.model.as_deref(), Some("b"));
+    assert_eq!(config.base_url.as_deref(), Some("https://user.invalid"));
+    assert_eq!(config.params.max_tokens, Some(1024));
+
+    let m1 = config.models.get("m1").expect("m1");
+    assert_eq!(m1.provider.as_deref(), Some("anthropic"));
+    assert_eq!(m1.context_window, Some(4000));
+    assert_eq!(m1.max_output_tokens, Some(100));
+
+    let m2 = config.models.get("m2").expect("m2");
+    assert_eq!(m2.provider.as_deref(), Some("openai"));
+    assert_eq!(m2.context_window, Some(2000));
+
+    let compaction = config.compaction.as_ref().expect("compaction");
+    assert_eq!(compaction.reserve_ratio, Some(0.1));
+    assert_eq!(compaction.keep_turns, Some(1));
+}
+
+#[test]
+fn load_paths_only_user_and_only_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let user_path = dir.path().join("user.toml");
+    let project_path = dir.path().join("project.toml");
+    std::fs::write(&user_path, "model = \"user-model\"\n").unwrap();
+    std::fs::write(&project_path, "provider = \"openai\"\n").unwrap();
+
+    let with_project = Config::load_paths(Some(&project_path), None).unwrap();
+    assert_eq!(with_project.provider.as_deref(), Some("openai"));
+    assert!(with_project.model.is_none());
+
+    let with_user = Config::load_paths(None, Some(&user_path)).unwrap();
+    assert_eq!(with_user.model.as_deref(), Some("user-model"));
+    assert!(with_user.provider.is_none());
+
+    let both = Config::load_paths(Some(&project_path), Some(&user_path)).unwrap();
+    assert_eq!(both.model.as_deref(), Some("user-model"));
+    assert_eq!(both.provider.as_deref(), Some("openai"));
+}
+
+#[test]
+fn missing_files_default_and_invalid_toml_errors_with_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing_user = dir.path().join("nope-user.toml");
+    let missing_project = dir.path().join("nope-project.toml");
+    let config = Config::load_paths(Some(&missing_project), Some(&missing_user)).unwrap();
+    assert!(config.model.is_none());
+    assert!(config.provider.is_none());
+    assert!(config.params.max_tokens.is_none());
+    assert!(config.models.is_empty());
+    assert!(config.compaction.is_none());
+
+    assert!(Config::load_file(&missing_project).unwrap().is_none());
+
+    let bad_path = dir.path().join("bad.toml");
+    std::fs::write(&bad_path, "this is not valid toml = = =").unwrap();
+    let error = Config::load_file(&bad_path).unwrap_err();
+    assert!(matches!(error, LoomError::Config(_)));
+    let rendered = error.to_string();
+    assert!(
+        rendered.contains(&bad_path.display().to_string()),
+        "error display should include path: {rendered}"
+    );
+}
+
+#[test]
+fn config_paths() {
+    let cwd = std::path::Path::new("/tmp/some-project");
+    assert_eq!(
+        Config::project_config_path(cwd),
+        std::path::PathBuf::from("/tmp/some-project/.loom/config.toml")
+    );
+    let user = Config::user_config_path();
+    if let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        let expected = std::path::PathBuf::from(home)
+            .join(".config")
+            .join("loom")
+            .join("config.toml");
+        assert_eq!(user, Some(expected));
+    }
+}
+
+#[test]
+fn build_catalog_builtin_known_and_unknown() {
+    let mut models = BTreeMap::new();
+    models.insert(
+        "claude-sonnet-4-5".to_string(),
+        ModelOverride {
+            provider: None,
+            context_window: Some(300_000),
+            max_output_tokens: None,
+        },
+    );
+    models.insert(
+        "my-custom".to_string(),
+        ModelOverride {
+            provider: Some("openai".to_string()),
+            context_window: Some(64_000),
+            max_output_tokens: Some(2048),
+        },
+    );
+    models.insert(
+        "claude-custom".to_string(),
+        ModelOverride {
+            provider: None,
+            context_window: None,
+            max_output_tokens: None,
+        },
+    );
+    let config = Config {
+        models,
+        ..Config::default()
+    };
+
+    let catalog = build_catalog(&config);
+    let builtin = catalog.get("gpt-4o").expect("builtin gpt-4o");
+    assert_eq!(builtin.provider, "openai");
+
+    let overridden = catalog.get("claude-sonnet-4-5").expect("overridden");
+    assert_eq!(overridden.provider, "anthropic");
+    assert_eq!(overridden.context_window, 300_000);
+    assert_eq!(overridden.max_output_tokens, 64_000);
+
+    let custom = catalog.get("my-custom").expect("custom");
+    assert_eq!(custom.provider, "openai");
+    assert_eq!(custom.context_window, 64_000);
+    assert_eq!(custom.max_output_tokens, 2048);
+
+    // Unknown model with inferred provider and fallbacks.
+    let inferred = catalog.get("claude-custom").expect("claude-custom");
+    assert_eq!(inferred.provider, "anthropic");
+    assert_eq!(inferred.context_window, FALLBACK_CONTEXT_WINDOW);
+    assert_eq!(inferred.max_output_tokens, FALLBACK_MAX_OUTPUT_TOKENS);
+
+    // Unknown model without provider or inferable prefix.
+    let mut models2 = BTreeMap::new();
+    models2.insert("mystery-model".to_string(), ModelOverride::default());
+    let catalog2 = build_catalog(&Config {
+        models: models2,
+        ..Config::default()
+    });
+    let mystery = catalog2.get("mystery-model").expect("mystery");
+    assert_eq!(mystery.provider, "unknown");
+    assert_eq!(mystery.context_window, FALLBACK_CONTEXT_WINDOW);
+    assert_eq!(mystery.max_output_tokens, FALLBACK_MAX_OUTPUT_TOKENS);
+}
+
+#[test]
+fn infer_provider_cases() {
+    assert_eq!(
+        infer_provider_from_id("claude-sonnet-4-5").as_deref(),
+        Some("anthropic")
+    );
+    assert_eq!(
+        infer_provider_from_id("claude-x").as_deref(),
+        Some("anthropic")
+    );
+    assert_eq!(infer_provider_from_id("gpt-4o").as_deref(), Some("openai"));
+    assert_eq!(
+        infer_provider_from_id("o1-preview").as_deref(),
+        Some("openai")
+    );
+    assert_eq!(infer_provider_from_id("o3-mini").as_deref(), Some("openai"));
+    assert_eq!(infer_provider_from_id("o4-mini").as_deref(), Some("openai"));
+    assert_eq!(
+        infer_provider_from_id("chatgpt-4o-latest").as_deref(),
+        Some("openai")
+    );
+    assert_eq!(infer_provider_from_id("llama-3"), None);
+    assert_eq!(infer_provider_from_id("gemini-pro"), None);
+    assert_eq!(infer_provider_from_id(""), None);
+}
+
+#[test]
+fn resolve_env_overrides_config() {
+    let config = Config {
+        model: Some("gpt-4o".to_string()),
+        provider: Some("openai".to_string()),
+        base_url: Some("https://config.invalid".to_string()),
+        params: ModelParams {
+            max_tokens: Some(123),
+            temperature: Some(0.5),
+            thinking: Some(ThinkingConfig {
+                enabled: true,
+                budget_tokens: Some(999),
+            }),
+        },
+        ..Config::default()
+    };
+    let catalog = ModelCatalog::builtin();
+    let env = |key: &str| match key {
+        "LOOM_MODEL" => Some("claude-sonnet-4-5".to_string()),
+        "LOOM_PROVIDER" => Some("anthropic".to_string()),
+        "LOOM_BASE_URL" => Some("https://env.invalid".to_string()),
+        _ => None,
+    };
+
+    let resolved = resolve_model_with_env(&config, &catalog, &env).unwrap();
+    assert_eq!(resolved.model, "claude-sonnet-4-5");
+    assert_eq!(resolved.provider, "anthropic");
+    assert_eq!(resolved.base_url.as_deref(), Some("https://env.invalid"));
+    assert_eq!(resolved.params.max_tokens, Some(123));
+    assert_eq!(resolved.params.temperature, Some(0.5));
+    assert_eq!(resolved.params.thinking, config.params.thinking);
+    assert_eq!(resolved.info.id, "claude-sonnet-4-5");
+    assert_eq!(resolved.info.provider, "anthropic");
+    assert_eq!(resolved.info.context_window, 200_000);
+    assert_eq!(resolved.info.max_output_tokens, 64_000);
+}
+
+#[test]
+fn resolve_empty_env_ignored_and_config_model_fallback() {
+    let config = Config {
+        model: Some("gpt-4o".to_string()),
+        ..Config::default()
+    };
+    let catalog = ModelCatalog::builtin();
+    let env = |key: &str| match key {
+        "LOOM_MODEL" => Some("   ".to_string()),
+        "LOOM_PROVIDER" => Some(String::new()),
+        "LOOM_BASE_URL" => Some(String::new()),
+        _ => None,
+    };
+    let resolved = resolve_model_with_env(&config, &catalog, &env).unwrap();
+    assert_eq!(resolved.model, "gpt-4o");
+    // Provider inferred from catalog entry.
+    assert_eq!(resolved.provider, "openai");
+    assert!(resolved.base_url.is_none());
+
+    // No config model -> DEFAULT_MODEL.
+    let resolved_default = resolve_model_with_env(&Config::default(), &catalog, &no_env).unwrap();
+    assert_eq!(resolved_default.model, DEFAULT_MODEL);
+    assert_eq!(resolved_default.provider, "anthropic");
+    assert_eq!(resolved_default.info.id, DEFAULT_MODEL);
+}
+
+#[test]
+fn resolve_provider_prefix_and_unknown_errors() {
+    let catalog = ModelCatalog::new();
+
+    // Prefix inference for claude-x.
+    let config = Config {
+        model: Some("claude-x".to_string()),
+        ..Config::default()
+    };
+    let resolved = resolve_model_with_env(&config, &catalog, &no_env).unwrap();
+    assert_eq!(resolved.provider, "anthropic");
+    assert_eq!(resolved.info.id, "claude-x");
+    assert_eq!(resolved.info.provider, "anthropic");
+    assert_eq!(resolved.info.context_window, FALLBACK_CONTEXT_WINDOW);
+    assert_eq!(resolved.info.max_output_tokens, FALLBACK_MAX_OUTPUT_TOKENS);
+
+    // Unknown model, no provider -> Config error.
+    let unknown = Config {
+        model: Some("mystery".to_string()),
+        ..Config::default()
+    };
+    let error = resolve_model_with_env(&unknown, &catalog, &no_env).unwrap_err();
+    assert!(matches!(error, LoomError::Config(_)));
+    assert!(error.to_string().contains("mystery"));
+
+    // Unknown model with override provider in config.models.
+    let mut config = Config {
+        model: Some("mystery".to_string()),
+        ..Config::default()
+    };
+    config.models.insert(
+        "mystery".to_string(),
+        ModelOverride {
+            provider: Some("openai".to_string()),
+            context_window: Some(32_000),
+            max_output_tokens: Some(1024),
+        },
+    );
+    let catalog = build_catalog(&config);
+    let resolved = resolve_model_with_env(&config, &catalog, &no_env).unwrap();
+    assert_eq!(resolved.provider, "openai");
+    assert_eq!(resolved.info.provider, "openai");
+    assert_eq!(resolved.info.context_window, 32_000);
+    assert_eq!(resolved.info.max_output_tokens, 1024);
+
+    // Catalog entry source for provider (not just config.provider).
+    let config = Config {
+        model: Some("gpt-4o".to_string()),
+        ..Config::default()
+    };
+    let catalog = ModelCatalog::builtin();
+    let resolved = resolve_model_with_env(&config, &catalog, &no_env).unwrap();
+    assert_eq!(resolved.provider, "openai");
+    assert_eq!(
+        resolved.info,
+        ModelInfo {
+            id: "gpt-4o".to_string(),
+            provider: "openai".to_string(),
+            context_window: 128_000,
+            max_output_tokens: 16_384,
+        }
+    );
+}
+
+#[test]
+fn build_provider_unknown_provider_errors() {
+    let catalog = ModelCatalog::new();
+    let resolved = loom_coding_agent::config::ResolvedModel {
+        model: "mystery".to_string(),
+        provider: "frobnicate".to_string(),
+        base_url: None,
+        params: ModelParams::default(),
+        info: ModelInfo {
+            id: "mystery".to_string(),
+            provider: "frobnicate".to_string(),
+            context_window: 1,
+            max_output_tokens: 1,
+        },
+    };
+    let error = match build_provider(&resolved) {
+        Ok(_) => panic!("expected error for unknown provider"),
+        Err(error) => error,
+    };
+    assert!(matches!(error, LoomError::Config(_)));
+    assert!(
+        error.to_string().contains("unknown provider"),
+        "unexpected error: {error}"
+    );
+    let _ = &catalog;
+}
+
+#[test]
+fn compaction_config_defaults_and_overrides() {
+    let catalog = ModelCatalog::builtin();
+    let resolved = resolve_model_with_env(
+        &Config {
+            model: Some("gpt-4o".to_string()),
+            ..Config::default()
+        },
+        &catalog,
+        &no_env,
+    )
+    .unwrap();
+
+    let defaults = compaction_config(&resolved, &Config::default());
+    assert_eq!(defaults.context_window, 128_000);
+    assert_eq!(defaults.reserve_ratio, 0.2);
+    assert_eq!(defaults.keep_turns, 2);
+
+    let config = Config {
+        compaction: Some(loom_coding_agent::config::CompactionSettings {
+            reserve_ratio: Some(0.35),
+            keep_turns: Some(4),
+        }),
+        ..Config::default()
+    };
+    let overridden = compaction_config(&resolved, &config);
+    assert_eq!(overridden.context_window, 128_000);
+    assert_eq!(overridden.reserve_ratio, 0.35);
+    assert_eq!(overridden.keep_turns, 4);
+}

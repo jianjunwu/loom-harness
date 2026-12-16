@@ -1,0 +1,27 @@
+[package]
+name = "loom-coding-agent"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "loom"
+path = "src/main.rs"
+
+[dependencies]
+loom-core = { path = "../loom-core" }
+loom-providers = { path = "../loom-providers" }
+loom-session = { path = "../loom-session" }
+async-trait = "0.1"
+futures = "0.3"
+futures-timer = "3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+schemars = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "io-util", "signal", "process", "sync", "time"] }
+toml = "0.8"
+regex = "1"
+glob = "0.3"
+
+[dev-dependencies]
+tempfile = "3"

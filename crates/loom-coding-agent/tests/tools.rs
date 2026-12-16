@@ -1,0 +1,467 @@
+use std::fs;
+use std::time::{Duration, Instant};
+
+use loom_coding_agent::tools::{
+    BashTool, EditTool, GlobTool, GrepTool, ReadTool, WriteTool, builtin_tools,
+};
+use loom_core::{CancellationToken, ContentBlock, ExecutionMode, Tool, ToolContext, ToolResult};
+use serde_json::json;
+use tempfile::tempdir;
+
+fn ctx(name: &str) -> ToolContext {
+    ToolContext {
+        call_id: "1".into(),
+        tool_name: name.into(),
+        cancel: CancellationToken::new(),
+    }
+}
+
+fn text_of(result: &ToolResult) -> String {
+    result
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[tokio::test]
+async fn read_numbers_lines() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("a.txt"), "alpha\nbeta\ngamma\n").unwrap();
+    let tool = ReadTool::new(dir.path());
+    let result = tool.execute(json!({"path": "a.txt"}), ctx("read")).await;
+    assert!(!result.is_error);
+    assert_eq!(text_of(&result), "1: alpha\n2: beta\n3: gamma");
+}
+
+#[tokio::test]
+async fn read_offset_limit_and_truncation_note() {
+    let dir = tempdir().unwrap();
+    let content = (1..=5)
+        .map(|i| format!("line{i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(dir.path().join("a.txt"), content).unwrap();
+    let tool = ReadTool::new(dir.path());
+
+    let result = tool
+        .execute(
+            json!({"path": "a.txt", "offset": 2, "limit": 2}),
+            ctx("read"),
+        )
+        .await;
+    assert!(!result.is_error);
+    assert_eq!(text_of(&result), "2: line2\n3: line3\n... (2 more lines)");
+
+    let result = tool
+        .execute(json!({"path": "a.txt", "offset": 4}), ctx("read"))
+        .await;
+    assert!(!result.is_error);
+    assert_eq!(text_of(&result), "4: line4\n5: line5");
+}
+
+#[tokio::test]
+async fn read_missing_file_and_directory_errors() {
+    let dir = tempdir().unwrap();
+    let tool = ReadTool::new(dir.path());
+
+    let result = tool
+        .execute(json!({"path": "missing.txt"}), ctx("read"))
+        .await;
+    assert!(result.is_error);
+    let text = text_of(&result);
+    assert!(text.contains("failed to read missing.txt"), "got: {text}");
+
+    let result = tool.execute(json!({"path": "."}), ctx("read")).await;
+    assert!(result.is_error);
+    assert!(text_of(&result).starts_with("failed to read ."));
+}
+
+#[tokio::test]
+async fn write_creates_nested_parent_dirs() {
+    let dir = tempdir().unwrap();
+    let tool = WriteTool::new(dir.path());
+    let result = tool
+        .execute(
+            json!({"path": "nested/dir/file.txt", "content": "hello"}),
+            ctx("write"),
+        )
+        .await;
+    assert!(!result.is_error);
+    assert_eq!(text_of(&result), "wrote 5 bytes to nested/dir/file.txt");
+    let written = fs::read_to_string(dir.path().join("nested/dir/file.txt")).unwrap();
+    assert_eq!(written, "hello");
+}
+
+#[tokio::test]
+async fn write_absolute_path() {
+    let workspace = tempdir().unwrap();
+    let other = tempdir().unwrap();
+    let absolute = other.path().join("abs.txt");
+    let absolute_str = absolute.to_str().unwrap().to_string();
+    let tool = WriteTool::new(workspace.path());
+    let result = tool
+        .execute(
+            json!({"path": absolute_str, "content": "abc"}),
+            ctx("write"),
+        )
+        .await;
+    assert!(!result.is_error);
+    assert_eq!(text_of(&result), format!("wrote 3 bytes to {absolute_str}"));
+    assert_eq!(fs::read_to_string(&absolute).unwrap(), "abc");
+}
+
+#[tokio::test]
+async fn edit_replaces_single_occurrence() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("a.txt");
+    fs::write(&file, "hello world\nhello there\n").unwrap();
+    let tool = EditTool::new(dir.path());
+    let result = tool
+        .execute(
+            json!({"path": "a.txt", "old_string": "world", "new_string": "rust"}),
+            ctx("edit"),
+        )
+        .await;
+    assert!(!result.is_error);
+    assert_eq!(text_of(&result), "edited a.txt (1 replacement(s))");
+    assert_eq!(
+        fs::read_to_string(&file).unwrap(),
+        "hello rust\nhello there\n"
+    );
+}
+
+#[tokio::test]
+async fn edit_replace_all() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("a.txt");
+    fs::write(&file, "a a a").unwrap();
+    let tool = EditTool::new(dir.path());
+    let result = tool
+        .execute(
+            json!({
+                "path": "a.txt",
+                "old_string": "a",
+                "new_string": "b",
+                "replace_all": true
+            }),
+            ctx("edit"),
+        )
+        .await;
+    assert!(!result.is_error);
+    assert_eq!(text_of(&result), "edited a.txt (3 replacement(s))");
+    assert_eq!(fs::read_to_string(&file).unwrap(), "b b b");
+}
+
+#[tokio::test]
+async fn edit_rejects_multiple_occurrences_without_replace_all() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("a.txt");
+    fs::write(&file, "one two one").unwrap();
+    let tool = EditTool::new(dir.path());
+    let result = tool
+        .execute(
+            json!({"path": "a.txt", "old_string": "one", "new_string": "x"}),
+            ctx("edit"),
+        )
+        .await;
+    assert!(result.is_error);
+    let text = text_of(&result);
+    assert!(
+        text.contains("old_string appears 2 times in a.txt"),
+        "got: {text}"
+    );
+    assert_eq!(fs::read_to_string(&file).unwrap(), "one two one");
+}
+
+#[tokio::test]
+async fn edit_errors_for_not_found_identical_and_empty() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("a.txt");
+    fs::write(&file, "one two one").unwrap();
+    let tool = EditTool::new(dir.path());
+
+    let result = tool
+        .execute(
+            json!({"path": "a.txt", "old_string": "three", "new_string": "x"}),
+            ctx("edit"),
+        )
+        .await;
+    assert!(result.is_error);
+    assert_eq!(text_of(&result), "old_string not found in a.txt");
+
+    let result = tool
+        .execute(
+            json!({"path": "a.txt", "old_string": "one", "new_string": "one"}),
+            ctx("edit"),
+        )
+        .await;
+    assert!(result.is_error);
+    assert_eq!(text_of(&result), "old_string and new_string are identical");
+
+    let result = tool
+        .execute(
+            json!({"path": "a.txt", "old_string": "", "new_string": "x"}),
+            ctx("edit"),
+        )
+        .await;
+    assert!(result.is_error);
+    assert_eq!(text_of(&result), "old_string must not be empty");
+}
+
+#[tokio::test]
+async fn bash_echoes_stdout() {
+    let dir = tempdir().unwrap();
+    let tool = BashTool::new(dir.path());
+    let result = tool
+        .execute(json!({"command": "echo hello"}), ctx("bash"))
+        .await;
+    assert!(!result.is_error);
+    assert_eq!(text_of(&result), "hello");
+}
+
+#[tokio::test]
+async fn bash_reports_nonzero_exit() {
+    let dir = tempdir().unwrap();
+    let tool = BashTool::new(dir.path());
+    let result = tool
+        .execute(json!({"command": "echo boom; exit 3"}), ctx("bash"))
+        .await;
+    assert!(result.is_error);
+    let text = text_of(&result);
+    assert!(text.contains("boom"), "got: {text}");
+    assert!(text.contains("(exit code 3)"), "got: {text}");
+}
+
+#[tokio::test]
+async fn bash_captures_stderr_after_stdout() {
+    let dir = tempdir().unwrap();
+    let tool = BashTool::new(dir.path());
+    let result = tool
+        .execute(json!({"command": "echo out; echo err >&2"}), ctx("bash"))
+        .await;
+    assert!(!result.is_error);
+    assert_eq!(text_of(&result), "out\nerr");
+}
+
+#[tokio::test]
+async fn bash_timeout_kills_command() {
+    let dir = tempdir().unwrap();
+    let tool = BashTool::new(dir.path());
+    let start = Instant::now();
+    let result = tool
+        .execute(json!({"command": "sleep 5", "timeout": 0}), ctx("bash"))
+        .await;
+    assert!(result.is_error);
+    let text = text_of(&result);
+    assert!(text.contains("timed out"), "got: {text}");
+    assert!(start.elapsed() < Duration::from_secs(3));
+}
+
+#[tokio::test]
+async fn bash_cancelled_token_aborts_quickly() {
+    let dir = tempdir().unwrap();
+    let tool = BashTool::new(dir.path());
+    let context = ctx("bash");
+    context.cancel.cancel();
+    let start = Instant::now();
+    let result = tool.execute(json!({"command": "sleep 5"}), context).await;
+    assert!(result.is_error);
+    let text = text_of(&result);
+    assert!(text.contains("cancelled"), "got: {text}");
+    assert!(start.elapsed() < Duration::from_secs(3));
+}
+
+#[tokio::test]
+async fn bash_runs_in_workspace_root() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("marker.txt"), "yes").unwrap();
+    let tool = BashTool::new(dir.path());
+    let result = tool
+        .execute(
+            json!({"command": "test -f marker.txt && echo yes"}),
+            ctx("bash"),
+        )
+        .await;
+    assert!(!result.is_error);
+    assert_eq!(text_of(&result), "yes");
+}
+
+#[tokio::test]
+async fn glob_matches_files_sorted_and_relative_to_root() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("b.rs"), "").unwrap();
+    fs::write(dir.path().join("a.rs"), "").unwrap();
+    fs::write(dir.path().join("c.txt"), "").unwrap();
+    fs::create_dir(dir.path().join("sub")).unwrap();
+    let tool = GlobTool::new(dir.path());
+    let result = tool.execute(json!({"pattern": "*.rs"}), ctx("glob")).await;
+    assert!(!result.is_error);
+    assert_eq!(text_of(&result), "a.rs\nb.rs");
+}
+
+#[tokio::test]
+async fn glob_path_option_and_recursive_pattern() {
+    let dir = tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("sub")).unwrap();
+    fs::write(dir.path().join("sub/one.rs"), "").unwrap();
+    fs::write(dir.path().join("root.rs"), "").unwrap();
+    let tool = GlobTool::new(dir.path());
+
+    let result = tool
+        .execute(json!({"pattern": "*.rs", "path": "sub"}), ctx("glob"))
+        .await;
+    assert!(!result.is_error);
+    assert_eq!(text_of(&result), "sub/one.rs");
+
+    let result = tool
+        .execute(json!({"pattern": "**/*.rs"}), ctx("glob"))
+        .await;
+    assert!(!result.is_error);
+    let text = text_of(&result);
+    assert!(text.contains("sub/one.rs"), "got: {text}");
+}
+
+#[tokio::test]
+async fn glob_no_matches() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("a.rs"), "").unwrap();
+    let tool = GlobTool::new(dir.path());
+    let result = tool.execute(json!({"pattern": "*.zzz"}), ctx("glob")).await;
+    assert!(!result.is_error);
+    assert_eq!(text_of(&result), "no matches");
+}
+
+#[tokio::test]
+async fn grep_finds_matches_with_line_numbers_and_relative_paths() {
+    let dir = tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("src")).unwrap();
+    fs::write(dir.path().join("src/a.rs"), "fn main() {}\nlet x = 42;\n").unwrap();
+    fs::write(dir.path().join("src/b.rs"), "let y = 42;\n").unwrap();
+    let tool = GrepTool::new(dir.path());
+    let result = tool.execute(json!({"pattern": "42"}), ctx("grep")).await;
+    assert!(!result.is_error);
+    assert_eq!(
+        text_of(&result),
+        "src/a.rs:2: let x = 42;\nsrc/b.rs:1: let y = 42;"
+    );
+}
+
+#[tokio::test]
+async fn grep_supports_regex() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("a.rs"),
+        "fn foo() {}\nlet x = 1;\nfn bar() {}\n",
+    )
+    .unwrap();
+    let tool = GrepTool::new(dir.path());
+    let result = tool
+        .execute(json!({"pattern": "fn\\s+\\w+"}), ctx("grep"))
+        .await;
+    assert!(!result.is_error);
+    assert_eq!(text_of(&result), "a.rs:1: fn foo() {}\na.rs:3: fn bar() {}");
+}
+
+#[tokio::test]
+async fn grep_glob_filter_and_single_file_path() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("a.rs"), "needle\n").unwrap();
+    fs::write(dir.path().join("b.txt"), "needle\n").unwrap();
+    let tool = GrepTool::new(dir.path());
+
+    let result = tool
+        .execute(json!({"pattern": "needle", "glob": "*.rs"}), ctx("grep"))
+        .await;
+    assert!(!result.is_error);
+    assert_eq!(text_of(&result), "a.rs:1: needle");
+
+    let result = tool
+        .execute(json!({"pattern": "needle", "path": "b.txt"}), ctx("grep"))
+        .await;
+    assert!(!result.is_error);
+    assert_eq!(text_of(&result), "b.txt:1: needle");
+}
+
+#[tokio::test]
+async fn grep_no_matches_and_invalid_regex() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("a.rs"), "hello\n").unwrap();
+    let tool = GrepTool::new(dir.path());
+
+    let result = tool
+        .execute(json!({"pattern": "zzznotfound"}), ctx("grep"))
+        .await;
+    assert!(!result.is_error);
+    assert_eq!(text_of(&result), "no matches");
+
+    let result = tool.execute(json!({"pattern": "("}), ctx("grep")).await;
+    assert!(result.is_error);
+    let text = text_of(&result);
+    assert!(text.contains("invalid regex"), "got: {text}");
+}
+
+#[tokio::test]
+async fn grep_skips_git_target_and_node_modules() {
+    let dir = tempdir().unwrap();
+    for skipped in [".git", "target", "node_modules"] {
+        fs::create_dir_all(dir.path().join(skipped)).unwrap();
+        fs::write(dir.path().join(skipped).join("config.txt"), "needle\n").unwrap();
+    }
+    fs::write(dir.path().join("main.rs"), "needle\n").unwrap();
+    let tool = GrepTool::new(dir.path());
+    let result = tool
+        .execute(json!({"pattern": "needle"}), ctx("grep"))
+        .await;
+    assert!(!result.is_error);
+    let text = text_of(&result);
+    assert_eq!(text, "main.rs:1: needle");
+}
+
+#[test]
+fn builtin_tools_have_expected_names_modes_and_specs() {
+    let tools = builtin_tools("/tmp/loom-workspace");
+    assert_eq!(tools.len(), 6);
+    let names: Vec<&str> = tools.iter().map(|tool| tool.name()).collect();
+    assert_eq!(names, ["read", "write", "edit", "bash", "glob", "grep"]);
+    let expected_modes = [
+        ExecutionMode::Parallel,
+        ExecutionMode::Sequential,
+        ExecutionMode::Sequential,
+        ExecutionMode::Sequential,
+        ExecutionMode::Parallel,
+        ExecutionMode::Parallel,
+    ];
+    let expected_required = [
+        json!(["path"]),
+        json!(["path", "content"]),
+        json!(["path", "old_string", "new_string"]),
+        json!(["command"]),
+        json!(["pattern"]),
+        json!(["pattern"]),
+    ];
+    for ((tool, mode), required) in tools.iter().zip(expected_modes).zip(expected_required) {
+        let spec = tool.spec();
+        assert_eq!(tool.execution_mode(), mode, "tool {}", tool.name());
+        assert_eq!(spec.execution_mode, mode, "tool {}", tool.name());
+        assert_eq!(spec.timeout, None, "tool {}", tool.name());
+        assert!(!spec.description.is_empty(), "tool {}", tool.name());
+        assert!(spec.parameters.is_object(), "tool {}", tool.name());
+        assert_eq!(spec.parameters["type"], "object", "tool {}", tool.name());
+        assert!(
+            spec.parameters["properties"].is_object(),
+            "tool {}",
+            tool.name()
+        );
+        assert_eq!(
+            spec.parameters["required"],
+            required,
+            "tool {}",
+            tool.name()
+        );
+    }
+}

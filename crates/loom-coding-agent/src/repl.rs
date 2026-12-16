@@ -1,0 +1,308 @@
+use std::cell::RefCell;
+use std::io::{BufRead, Write};
+use std::rc::Rc;
+
+use futures::StreamExt;
+use loom_core::{CancellationToken, LoomError};
+use loom_session::EntryKind;
+
+use crate::render::Renderer;
+use crate::session::CodingSession;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CliArgs {
+    pub resume: Option<String>,
+    pub help: bool,
+    pub version: bool,
+}
+
+const MISSING_RESUME_VALUE: &str = "--resume requires a session id\nusage: loom [--resume <id>]";
+
+/// Parse CLI args (without argv[0]): supports `--resume <id>`, `--resume=<id>`,
+/// `-h`/`--help`, `-V`/`--version`.
+pub fn parse_cli_args(args: &[String]) -> Result<CliArgs, String> {
+    let mut parsed = CliArgs {
+        resume: None,
+        help: false,
+        version: false,
+    };
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        match arg.as_str() {
+            "-h" | "--help" => parsed.help = true,
+            "-V" | "--version" => parsed.version = true,
+            "--resume" => {
+                let Some(value) = args.get(index + 1) else {
+                    return Err(MISSING_RESUME_VALUE.to_string());
+                };
+                if value.is_empty() || value.starts_with('-') {
+                    return Err(MISSING_RESUME_VALUE.to_string());
+                }
+                parsed.resume = Some(value.clone());
+                index += 1;
+            }
+            other if other.starts_with("--resume=") => {
+                let value = &other["--resume=".len()..];
+                if value.is_empty() {
+                    return Err(MISSING_RESUME_VALUE.to_string());
+                }
+                parsed.resume = Some(value.to_string());
+            }
+            other if other.starts_with('-') && other != "-" => {
+                return Err(format!(
+                    "unknown option `{other}`\nusage: loom [--resume <id>]"
+                ));
+            }
+            other => {
+                return Err(format!(
+                    "unexpected argument `{other}`\nusage: loom [--resume <id>]"
+                ));
+            }
+        }
+        index += 1;
+    }
+    Ok(parsed)
+}
+
+pub fn usage() -> String {
+    let mut text = String::new();
+    text.push_str("loom — line-based coding agent REPL\n\n");
+    text.push_str("USAGE:\n");
+    text.push_str("    loom [--resume <id>]\n");
+    text.push_str("    loom -h | --help\n");
+    text.push_str("    loom -V | --version\n\n");
+    text.push_str("OPTIONS:\n");
+    text.push_str("    --resume <id>    Resume an existing session by id\n");
+    text.push_str("    -h, --help       Show this help\n");
+    text.push_str("    -V, --version    Show version\n\n");
+    text.push_str("SLASH COMMANDS:\n");
+    text.push_str("    /model [id]      Show or switch the model\n");
+    text.push_str("    /new             Start a new session\n");
+    text.push_str("    /sessions        List sessions\n");
+    text.push_str("    /fork <entry-id> Fork the session at an entry\n");
+    text.push_str("    /compact         Compact the session history\n");
+    text.push_str("    /quit            Exit the REPL\n\n");
+    text.push_str("CONFIG:\n");
+    text.push_str("    .loom/config.toml\n");
+    text.push_str("    ~/.config/loom/config.toml\n");
+    text
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommandAction {
+    Output(String),
+    Quit,
+}
+
+/// A trimmed line starts with `/`.
+pub fn is_command(line: &str) -> bool {
+    line.trim().starts_with('/')
+}
+
+/// Handle one slash command line (e.g. "/model gpt-4o").
+pub async fn handle_command(
+    session: &mut CodingSession,
+    line: &str,
+) -> Result<CommandAction, LoomError> {
+    let trimmed = line.trim();
+    let without_slash = trimmed.strip_prefix('/').unwrap_or(trimmed);
+    let (name, arg) = match without_slash.split_once(char::is_whitespace) {
+        Some((name, rest)) => (name, rest.trim()),
+        None => (without_slash, ""),
+    };
+
+    let action = match name {
+        "quit" => CommandAction::Quit,
+        "model" => {
+            if arg.is_empty() {
+                CommandAction::Output(format!(
+                    "model: {} ({})",
+                    session.model(),
+                    session.provider_name()
+                ))
+            } else {
+                session.switch_model(arg)?;
+                CommandAction::Output(format!(
+                    "model switched to {arg} ({})",
+                    session.provider_name()
+                ))
+            }
+        }
+        "new" => {
+            let id = session.new_session()?;
+            CommandAction::Output(format!("new session: {id}"))
+        }
+        "sessions" => {
+            let sessions = session.sessions()?;
+            if sessions.is_empty() {
+                CommandAction::Output("no sessions".to_string())
+            } else {
+                let current = session.session_id();
+                let lines = sessions
+                    .iter()
+                    .map(|summary| {
+                        let prefix = if summary.id == current { "*" } else { " " };
+                        let leaf = summary.leaf.as_deref().unwrap_or("none");
+                        format!(
+                            "{prefix} {}  messages={} entries={} leaf={leaf}",
+                            summary.id, summary.message_count, summary.entry_count
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                CommandAction::Output(lines.join("\n"))
+            }
+        }
+        "fork" => {
+            if arg.is_empty() {
+                CommandAction::Output("usage: /fork <entry-id>".to_string())
+            } else {
+                session.fork(arg)?;
+                CommandAction::Output(format!("forked at {arg} (current leaf)"))
+            }
+        }
+        "compact" => match session.compact(true).await? {
+            Some(entry) => {
+                let summary = match &entry.kind {
+                    EntryKind::Compaction { summary, .. } => summary.as_str(),
+                    _ => "",
+                };
+                let preview: String = summary.chars().take(80).collect();
+                CommandAction::Output(format!("compacted session: {preview}"))
+            }
+            None => CommandAction::Output("nothing to compact".to_string()),
+        },
+        other => CommandAction::Output(format!(
+            "unknown command: /{other}; commands: /model /new /sessions /fork /compact /quit"
+        )),
+    };
+    Ok(action)
+}
+
+/// Writer wrapper that shares a writer across the REPL loop and the renderer.
+struct SharedWriter<W: Write>(Rc<RefCell<W>>);
+
+impl<W: Write> Write for SharedWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.borrow_mut().write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.borrow_mut().flush()
+    }
+}
+
+fn write_out<W: Write>(out: &Rc<RefCell<W>>, text: &str) {
+    let mut guard = out.borrow_mut();
+    let _ = guard.write_all(text.as_bytes());
+    let _ = guard.flush();
+}
+
+fn writeln_out<W: Write>(out: &Rc<RefCell<W>>, text: &str) {
+    let mut guard = out.borrow_mut();
+    let _ = guard.write_all(text.as_bytes());
+    let _ = guard.write_all(b"\n");
+    let _ = guard.flush();
+}
+
+/// Interactive line REPL reading from stdin.
+pub async fn run_repl(session: CodingSession) -> Result<(), LoomError> {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    std::thread::spawn(move || {
+        let stdin = std::io::stdin();
+        for line in stdin.lock().lines() {
+            match line {
+                Ok(line) => {
+                    if tx.send(line).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    let lines = futures::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|line| (line, rx))
+    });
+    run_repl_with_lines(session, lines, std::io::stdout()).await
+}
+
+/// Testable REPL loop driven by a stream of input lines and a writer.
+pub async fn run_repl_with_lines<W: Write>(
+    mut session: CodingSession,
+    lines: impl futures::Stream<Item = String>,
+    out: W,
+) -> Result<(), LoomError> {
+    let mut lines = std::pin::pin!(lines);
+    let out = Rc::new(RefCell::new(out));
+
+    writeln_out(
+        &out,
+        &format!(
+            "loom — session {} — model {} ({})  (/quit to exit)",
+            session.session_id(),
+            session.model(),
+            session.provider_name()
+        ),
+    );
+
+    loop {
+        write_out(&out, "> ");
+        let Some(line) = lines.next().await else {
+            write_out(&out, "\n");
+            break;
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if is_command(trimmed) {
+            match handle_command(&mut session, trimmed).await {
+                Ok(CommandAction::Output(text)) => writeln_out(&out, &text),
+                Ok(CommandAction::Quit) => break,
+                Err(error) => writeln_out(&out, &format!("error: {error}")),
+            }
+            continue;
+        }
+
+        let input = trimmed.to_string();
+        let turn_result = {
+            let cancel = CancellationToken::new();
+            let steer = session.steering_handle();
+            let mut renderer = Renderer::new(SharedWriter(Rc::clone(&out)));
+            let mut on_event = |event: &loom_core::AgentEvent| renderer.render(event);
+            let turn_fut = session.run_turn(input, cancel.clone(), &mut on_event);
+            futures::pin_mut!(turn_fut);
+            let mut lines_open = true;
+            loop {
+                tokio::select! {
+                    result = &mut turn_fut => break result,
+                    maybe_line = lines.next(), if lines_open => {
+                        match maybe_line {
+                            Some(line) => {
+                                let trimmed = line.trim();
+                                if trimmed == "/quit" {
+                                    cancel.cancel();
+                                } else if !trimmed.is_empty() {
+                                    steer.steer(trimmed);
+                                    writeln_out(&out, "(queued steering input)");
+                                }
+                            }
+                            None => {
+                                lines_open = false;
+                            }
+                        }
+                    }
+                    _ = tokio::signal::ctrl_c() => {
+                        cancel.cancel();
+                        writeln_out(&out, "\n[cancelling...]");
+                    }
+                }
+            }
+        };
+        if let Err(error) = turn_result {
+            writeln_out(&out, &format!("error: {error}"));
+        }
+    }
+    Ok(())
+}

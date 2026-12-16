@@ -78,6 +78,23 @@ pub fn plan_compaction(
     session: &Session,
     config: &CompactionConfig,
 ) -> Result<Option<CompactionPlan>, LoomError> {
+    plan_compaction_with(session, config, false)
+}
+
+/// Like [`plan_compaction`], but plans even when the estimated token count is
+/// below the threshold (used by an explicit `/compact` command).
+pub fn plan_compaction_forced(
+    session: &Session,
+    config: &CompactionConfig,
+) -> Result<Option<CompactionPlan>, LoomError> {
+    plan_compaction_with(session, config, true)
+}
+
+fn plan_compaction_with(
+    session: &Session,
+    config: &CompactionConfig,
+    force: bool,
+) -> Result<Option<CompactionPlan>, LoomError> {
     let path = session.current_path()?;
     let effective = effective_messages(&path)?;
 
@@ -92,7 +109,7 @@ pub fn plan_compaction(
         .iter()
         .map(|(_, message)| message.clone())
         .collect();
-    if !needs_compaction(&projected, config) {
+    if !force && !needs_compaction(&projected, config) {
         return Ok(None);
     }
 
@@ -173,8 +190,29 @@ pub async fn compact_session(
     config: &CompactionConfig,
     summarizer: &dyn Summarizer,
 ) -> Result<Option<SessionEntry>, LoomError> {
+    compact_session_with(store, session_id, config, summarizer, false).await
+}
+
+/// Like [`compact_session`], but compacts whenever there are turns to
+/// summarize regardless of the token threshold.
+pub async fn compact_session_forced(
+    store: &dyn SessionStore,
+    session_id: &str,
+    config: &CompactionConfig,
+    summarizer: &dyn Summarizer,
+) -> Result<Option<SessionEntry>, LoomError> {
+    compact_session_with(store, session_id, config, summarizer, true).await
+}
+
+pub async fn compact_session_with(
+    store: &dyn SessionStore,
+    session_id: &str,
+    config: &CompactionConfig,
+    summarizer: &dyn Summarizer,
+    force: bool,
+) -> Result<Option<SessionEntry>, LoomError> {
     let session = store.load(session_id)?;
-    let Some(plan) = plan_compaction(&session, config)? else {
+    let Some(plan) = plan_compaction_with(&session, config, force)? else {
         return Ok(None);
     };
     let projected = session.project()?;

@@ -7,7 +7,8 @@ use futures::executor::block_on;
 use loom_core::{ContentBlock, LoomError, Message, Role};
 use loom_session::{
     CompactionConfig, EntryKind, FileSessionStore, Session, SessionEntry, SessionStore, Summarizer,
-    compact_session, estimate_message_tokens, estimate_tokens, needs_compaction, plan_compaction,
+    compact_session, compact_session_forced, estimate_message_tokens, estimate_tokens,
+    needs_compaction, plan_compaction, plan_compaction_forced,
 };
 use serde_json::json;
 
@@ -514,4 +515,40 @@ fn second_compaction_includes_synthetic_summary() {
             Message::assistant_text(padded("a3")),
         ]
     );
+}
+
+#[test]
+fn forced_compaction_ignores_threshold() {
+    let tmp = TempDir::new();
+    let store = FileSessionStore::new(tmp.path().join("sessions"));
+    let (id, entries) = setup_three_turns(&store);
+
+    let config = CompactionConfig {
+        context_window: 1_000_000,
+        reserve_ratio: 0.2,
+        keep_turns: 1,
+    };
+    let session = store.load(&id).unwrap();
+    assert!(plan_compaction(&session, &config).unwrap().is_none());
+    let plan = plan_compaction_forced(&session, &config).unwrap().unwrap();
+    assert_eq!(plan.replaces_up_to, entries[4].id);
+
+    let too_few_turns = CompactionConfig {
+        keep_turns: 3,
+        ..config.clone()
+    };
+    assert!(
+        plan_compaction_forced(&session, &too_few_turns)
+            .unwrap()
+            .is_none()
+    );
+
+    let summarizer = MockSummarizer::new("FORCED");
+    let entry = block_on(compact_session_forced(&store, &id, &config, &summarizer))
+        .unwrap()
+        .unwrap();
+    match entry.kind {
+        EntryKind::Compaction { summary, .. } => assert_eq!(summary, "FORCED"),
+        other => panic!("expected compaction entry, got {other:?}"),
+    }
 }

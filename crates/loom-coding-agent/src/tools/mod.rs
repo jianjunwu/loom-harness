@@ -1,0 +1,54 @@
+//! Built-in coding tools bound to a workspace root.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use loom_core::Tool;
+
+pub mod bash;
+pub mod edit;
+pub mod glob_tool;
+pub mod grep;
+pub mod read;
+pub mod write;
+
+pub use bash::BashTool;
+pub use edit::EditTool;
+pub use glob_tool::GlobTool;
+pub use grep::GrepTool;
+pub use read::ReadTool;
+pub use write::WriteTool;
+
+/// All six built-in tools bound to a workspace root, in order: read, write,
+/// edit, bash, glob, grep.
+pub fn builtin_tools(root: impl Into<PathBuf>) -> Vec<Arc<dyn Tool>> {
+    let root = root.into();
+    vec![
+        Arc::new(ReadTool::new(root.clone())),
+        Arc::new(WriteTool::new(root.clone())),
+        Arc::new(EditTool::new(root.clone())),
+        Arc::new(BashTool::new(root.clone())),
+        Arc::new(GlobTool::new(root.clone())),
+        Arc::new(GrepTool::new(root)),
+    ]
+}
+
+/// Resolve a user-supplied path: relative paths join `root`, absolute paths
+/// are used as-is.
+pub(crate) fn resolve_path(root: &Path, path: &str) -> PathBuf {
+    let candidate = Path::new(path);
+    if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        root.join(candidate)
+    }
+}
+
+/// Render a path relative to the workspace root when it lies under it, else
+/// display it as-is.
+pub(crate) fn display_path(root: &Path, path: &Path) -> String {
+    match path.strip_prefix(root) {
+        Ok(relative) => relative.display().to_string(),
+        Err(_) => path.display().to_string(),
+    }
+}
