@@ -23,25 +23,30 @@ pub fn dangerous_command_reason(arguments: &Value) -> Option<String> {
     if is_recursive_rm_matching(&segments, is_system_dir_target) {
         return Some("recursive removal of system directory".to_string());
     }
-    if pipes_download_into_shell(&items) {
+    if pipes_download_into_shell(&items)
+        || downloads_via_process_substitution(&cleaned, &tokens)
+    {
         return Some("pipes downloaded content into a shell".to_string());
     }
-    if is_sudo_command(&tokens, &normalized) {
+    if is_sudo_command(&segments) {
         return Some("privilege escalation via sudo".to_string());
     }
-    if tokens.iter().any(|t| t.starts_with("mkfs")) {
+    if segments.iter().any(|segment| {
+        command_name(segment).is_some_and(is_mkfs_command)
+    }) {
         return Some("filesystem formatting".to_string());
     }
-    if tokens.iter().any(|t| t.starts_with("dd")) && tokens.iter().any(|t| t.starts_with("if=")) {
+    if segments.iter().any(|segment| {
+        command_name(segment) == Some("dd")
+            && segment.iter().any(|token| token.starts_with("if="))
+    }) {
         return Some("raw disk write with dd".to_string());
     }
-    if lower.contains(":(){") {
+    let compact: String = lower.chars().filter(|ch| !ch.is_whitespace()).collect();
+    if compact.contains(":(){") && compact.contains(":|:&") {
         return Some("fork bomb".to_string());
     }
-    if normalized.contains("> /dev/sd")
-        || normalized.contains(">/dev/sd")
-        || normalized.contains("of=/dev/sd")
-    {
+    if writes_raw_block_device(&normalized) {
         return Some("write to raw block device".to_string());
     }
     if is_recursive_chmod_777_root(&segments) {
@@ -196,21 +201,29 @@ fn is_root_or_home_target(token: &str) -> bool {
     matches!(
         token,
         "/" | "/*"
+            | "//"
+            | "//*"
+            | "/."
+            | "/./"
+            | "/./*"
             | "~"
             | "~/"
             | "~/*"
+            | "~root"
+            | "~root/"
+            | "~root/*"
             | "$home"
             | "$home/"
             | "$home/*"
             | "${home}"
             | "${home}/"
             | "${home}/*"
-            | "/."
     )
 }
 
-const SYSTEM_DIR_PREFIXES: [&str; 10] = [
-    "/etc", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/boot", "/dev", "/proc", "/sys",
+const SYSTEM_DIR_PREFIXES: [&str; 13] = [
+    "/etc", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/boot", "/dev", "/proc", "/sys", "/var",
+    "/opt", "/root",
 ];
 
 fn is_system_dir_target(token: &str) -> bool {
@@ -222,16 +235,58 @@ fn is_system_dir_target(token: &str) -> bool {
     })
 }
 
+fn command_name<'a>(segment: &'a [&'a str]) -> Option<&'a str> {
+    skip_command_prefix(segment).first().map(|token| basename(token))
+}
+
+/// Arguments after a shell's `-c` flag when the segment invokes a shell with
+/// an inline command string (quotes are already stripped by the caller).
+fn shell_c_payload<'a>(rest: &'a [&'a str]) -> Option<&'a [&'a str]> {
+    for (index, token) in rest.iter().enumerate() {
+        if *token == "--" {
+            return None;
+        }
+        if token.starts_with("--") {
+            continue;
+        }
+        if token.starts_with('-') && token.len() > 1 {
+            if token[1..].contains('c') {
+                return Some(&rest[index + 1..]);
+            }
+        } else {
+            return None;
+        }
+    }
+    None
+}
+
+fn rm_arguments<'a>(segment: &'a [&'a str], depth: usize) -> Option<&'a [&'a str]> {
+    if depth == 0 {
+        return None;
+    }
+    let resolved = skip_command_prefix(segment);
+    let (first, rest) = resolved.split_first()?;
+    let name = basename(first);
+    if name == "rm" {
+        return Some(rest);
+    }
+    if is_shell_name(name)
+        && let Some(payload) = shell_c_payload(rest)
+    {
+        return rm_arguments(payload, depth - 1);
+    }
+    None
+}
+
 fn is_recursive_rm_matching(segments: &[Vec<&str>], target_matches: impl Fn(&str) -> bool) -> bool {
     segments.iter().any(|segment| {
-        let has_rm = segment.iter().any(|t| basename(t) == "rm");
-        if !has_rm {
+        let Some(args) = rm_arguments(segment, 4) else {
             return false;
-        }
-        let has_recursive_flag = segment.iter().any(|t| is_recursive_flag(t));
-        let has_target = segment
+        };
+        let has_recursive_flag = args.iter().any(|t| is_recursive_flag(t));
+        let has_target = args
             .iter()
-            .any(|t| !t.starts_with('-') && basename(t) != "rm" && target_matches(t));
+            .any(|t| !t.starts_with('-') && target_matches(t));
         has_recursive_flag && has_target
     })
 }
@@ -251,8 +306,88 @@ fn is_recursive_flag(token: &str) -> bool {
         .is_some_and(|shorts| shorts.chars().any(|ch| ch.eq_ignore_ascii_case(&'r')))
 }
 
-fn is_sudo_command(tokens: &[&str], normalized: &str) -> bool {
-    tokens.first() == Some(&"sudo") || normalized.contains(" sudo ")
+fn is_mkfs_command(name: &str) -> bool {
+    name == "mkfs" || name.starts_with("mkfs.")
+}
+
+fn is_sudo_command(segments: &[Vec<&str>]) -> bool {
+    fn segment_uses_sudo(segment: &[&str], depth: usize) -> bool {
+        if depth == 0 {
+            return false;
+        }
+        let resolved = skip_prefix(segment, false);
+        let Some((first, rest)) = resolved.split_first() else {
+            return false;
+        };
+        let name = basename(first);
+        if name == "sudo" {
+            return true;
+        }
+        is_shell_name(name)
+            && shell_c_payload(rest).is_some_and(|payload| segment_uses_sudo(payload, depth - 1))
+    }
+    segments
+        .iter()
+        .any(|segment| segment_uses_sudo(segment, 4))
+}
+
+fn raw_device_name(token: &str) -> Option<&str> {
+    let rest = token.strip_prefix("/dev/")?;
+    let name = rest.trim_start_matches('/');
+    const PREFIXES: [&str; 10] = [
+        "sd", "hd", "vd", "xvd", "nvme", "disk", "rdisk", "mmcblk", "loop", "sr",
+    ];
+    PREFIXES
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+        .then_some(name)
+}
+
+fn writes_raw_block_device(normalized: &str) -> bool {
+    let mut redirect = false;
+    for token in normalized.split_whitespace() {
+        if let Some(target) = token.strip_prefix("of=") {
+            if raw_device_name(target).is_some() {
+                return true;
+            }
+        }
+        if let Some(index) = token.find('>') {
+            let after = &token[index + 1..];
+            if let Some(slash) = after.find('/')
+                && raw_device_name(&after[slash..]).is_some()
+            {
+                return true;
+            }
+            redirect = true;
+            continue;
+        }
+        if redirect && raw_device_name(token).is_some() {
+            return true;
+        }
+        redirect = false;
+    }
+    false
+}
+
+fn downloads_via_process_substitution(cleaned: &str, tokens: &[&str]) -> bool {
+    let invokes_shell = tokens.first().is_some_and(|token| {
+        let name = basename(token);
+        is_shell_name(name) || name == "source" || name == "."
+    });
+    if !invokes_shell {
+        return false;
+    }
+    let mut rest = cleaned;
+    while let Some(start) = rest.find("<(") {
+        let after = &rest[start + 2..];
+        let inner = after.split(')').next().unwrap_or("");
+        let inner_tokens: Vec<&str> = inner.split_whitespace().collect();
+        if is_download_command(&inner_tokens) {
+            return true;
+        }
+        rest = &after[inner.len()..];
+    }
+    false
 }
 
 const SHELL_NAMES: [&str; 7] = ["sh", "bash", "zsh", "dash", "ksh", "fish", "ash"];
@@ -295,8 +430,22 @@ fn chain_downloads_into_shell(chain: &[Vec<&str>]) -> bool {
         if is_download_command(command) {
             seen_download = true;
         }
+        if let Some(payload) = nested_shell_payload(command)
+            && pipes_download_into_shell(&shell_items(payload))
+        {
+            return true;
+        }
     }
     false
+}
+
+fn nested_shell_payload<'a>(command: &'a [&'a str]) -> Option<&'a str> {
+    let resolved = skip_command_prefix(command);
+    let (first, rest) = resolved.split_first()?;
+    if !is_shell_name(basename(first)) {
+        return None;
+    }
+    shell_c_payload(rest)?.first().copied()
 }
 
 fn is_download_command(command: &[&str]) -> bool {
@@ -340,6 +489,10 @@ fn is_env_assignment(token: &str) -> bool {
 /// Skips wrappers (`env`, `sudo`, `nice`, `xargs`) and their options so the
 /// real command name is inspected for download and shell detection.
 fn skip_command_prefix<'s, 'a>(command: &'s [&'a str]) -> &'s [&'a str] {
+    skip_prefix(command, true)
+}
+
+fn skip_prefix<'s, 'a>(command: &'s [&'a str], skip_sudo: bool) -> &'s [&'a str] {
     let mut index = 0;
     while index < command.len() {
         let token = command[index];
@@ -356,7 +509,7 @@ fn skip_command_prefix<'s, 'a>(command: &'s [&'a str]) -> &'s [&'a str] {
                     &["-u", "-c", "-s", "--unset", "--chdir", "--split-string"],
                 );
             }
-            "sudo" => {
+            "sudo" if skip_sudo => {
                 index = skip_wrapper_options(
                     command,
                     index + 1,
@@ -385,6 +538,7 @@ fn skip_command_prefix<'s, 'a>(command: &'s [&'a str]) -> &'s [&'a str] {
                     ],
                 );
             }
+            "sudo" => return &command[index..],
             "nice" => {
                 index = skip_wrapper_options(command, index + 1, &["-n", "--adjustment"]);
             }
@@ -475,5 +629,5 @@ fn is_mode_777(token: &str) -> bool {
 }
 
 fn is_chmod_root_target(token: &str) -> bool {
-    matches!(token, "/" | "/*")
+    is_root_or_home_target(token) || is_system_dir_target(token)
 }
