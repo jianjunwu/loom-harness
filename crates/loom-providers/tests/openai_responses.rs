@@ -652,3 +652,98 @@ fn responses_request_without_response_schema_has_no_text_format() {
     let body = build_responses_request(&request(vec![Message::user("hello")])).unwrap();
     assert!(body.get("text").is_none());
 }
+
+#[tokio::test]
+async fn responses_buffers_tool_args_until_tool_call_start() {
+    let server = MockServer::start().await;
+    let sse = r#"data: {"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc_1","delta":"{\"path\":"}
+
+data: {"type":"response.output_item.added","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"read","arguments":""}}
+
+data: {"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc_1","delta":"\"a.txt\"}"}
+
+data: {"type":"response.completed","response":{"status":"completed","output":[{"id":"fc_1","type":"function_call","call_id":"call_1","name":"read","arguments":"{\"path\":\"a.txt\"}"}],"usage":{"input_tokens":4,"output_tokens":2}}}
+
+"#;
+    Mock::given(method("POST"))
+        .and(path("/responses"))
+        .respond_with(sse_template(sse))
+        .mount(&server)
+        .await;
+    let provider = OpenAiResponsesProvider::from_api_key("test-key").with_base_url(server.uri());
+    let events: Vec<ModelEvent> = provider.stream(stream_request("gpt-4.1")).collect().await;
+
+    let start_pos = events
+        .iter()
+        .position(|event| matches!(event, ModelEvent::ToolCallStart { index: 0, .. }))
+        .expect("ToolCallStart emitted");
+    let delta_positions: Vec<usize> = events
+        .iter()
+        .enumerate()
+        .filter_map(|(pos, event)| {
+            matches!(event, ModelEvent::ToolCallArgsDelta { index: 0, .. }).then_some(pos)
+        })
+        .collect();
+    assert!(!delta_positions.is_empty(), "args deltas must be forwarded: {events:?}");
+    assert!(
+        delta_positions.iter().all(|pos| *pos > start_pos),
+        "args deltas must follow ToolCallStart: {events:?}"
+    );
+    let streamed: String = events
+        .iter()
+        .filter_map(|event| match event {
+            ModelEvent::ToolCallArgsDelta { index: 0, delta } => Some(delta.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(streamed, "{\"path\":\"a.txt\"}");
+    let message = events
+        .iter()
+        .find_map(|event| match event {
+            ModelEvent::Message(message) => Some(message),
+            _ => None,
+        })
+        .expect("terminal message");
+    assert!(matches!(
+        &message.content[0],
+        ContentBlock::ToolCall { arguments, .. } if arguments == &json!({"path": "a.txt"})
+    ));
+}
+
+#[tokio::test]
+async fn responses_canonical_tool_args_override_non_prefix_streamed_args() {
+    let server = MockServer::start().await;
+    let sse = r#"data: {"type":"response.output_item.added","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"read","arguments":""}}
+
+data: {"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc_1","delta":"{bad"}
+
+data: {"type":"response.completed","response":{"status":"completed","output":[{"id":"fc_1","type":"function_call","call_id":"call_1","name":"read","arguments":"{\"path\":\"a.txt\"}"}],"usage":{"input_tokens":4,"output_tokens":2}}}
+
+"#;
+    Mock::given(method("POST"))
+        .and(path("/responses"))
+        .respond_with(sse_template(sse))
+        .mount(&server)
+        .await;
+    let provider = OpenAiResponsesProvider::from_api_key("test-key").with_base_url(server.uri());
+    let events: Vec<ModelEvent> = provider.stream(stream_request("gpt-4.1")).collect().await;
+
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, ModelEvent::Error(_))),
+        "canonical args must not fail validation: {events:?}"
+    );
+    let message = events
+        .iter()
+        .find_map(|event| match event {
+            ModelEvent::Message(message) => Some(message),
+            _ => None,
+        })
+        .expect("terminal message");
+    assert_eq!(message.stop_reason, Some(StopReason::ToolUse));
+    assert!(matches!(
+        &message.content[0],
+        ContentBlock::ToolCall { arguments, .. } if arguments == &json!({"path": "a.txt"})
+    ));
+}

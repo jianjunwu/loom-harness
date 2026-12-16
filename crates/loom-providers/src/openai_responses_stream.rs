@@ -319,6 +319,15 @@ impl ResponsesState {
                 id: entry.call_id.clone(),
                 name: entry.name.clone(),
             });
+            // Args that arrived before the call identity was known are
+            // buffered; flush them only after ToolCallStart.
+            if !entry.args_emitted && !entry.arguments.is_empty() {
+                entry.args_emitted = true;
+                events.push(ModelEvent::ToolCallArgsDelta {
+                    index,
+                    delta: entry.arguments.clone(),
+                });
+            }
         }
     }
 
@@ -333,11 +342,13 @@ impl ResponsesState {
             return;
         };
         entry.arguments.push_str(delta);
-        entry.args_emitted = true;
-        events.push(ModelEvent::ToolCallArgsDelta {
-            index,
-            delta: delta.to_string(),
-        });
+        if entry.start_emitted {
+            entry.args_emitted = true;
+            events.push(ModelEvent::ToolCallArgsDelta {
+                index,
+                delta: delta.to_string(),
+            });
+        }
     }
 
     fn sync_tool_args(
@@ -360,7 +371,7 @@ impl ResponsesState {
         }
         if entry.arguments.is_empty() {
             entry.arguments = arguments.to_string();
-            if !entry.args_emitted {
+            if entry.start_emitted && !entry.args_emitted {
                 entry.args_emitted = true;
                 events.push(ModelEvent::ToolCallArgsDelta {
                     index,
@@ -373,11 +384,13 @@ impl ResponsesState {
             && !rest.is_empty()
         {
             entry.arguments.push_str(rest);
-            entry.args_emitted = true;
-            events.push(ModelEvent::ToolCallArgsDelta {
-                index,
-                delta: rest.to_string(),
-            });
+            if entry.start_emitted {
+                entry.args_emitted = true;
+                events.push(ModelEvent::ToolCallArgsDelta {
+                    index,
+                    delta: rest.to_string(),
+                });
+            }
         } else {
             entry.arguments = arguments.to_string();
         }
@@ -429,9 +442,9 @@ impl ResponsesState {
         if !name.is_empty() {
             entry.name = name.to_string();
         }
-        if !arguments.is_empty()
-            && (entry.arguments.is_empty() || arguments.starts_with(entry.arguments.as_str()))
-        {
+        // Canonical completed-response arguments are authoritative even when
+        // interim streamed deltas were not a prefix of them.
+        if !arguments.is_empty() {
             entry.arguments = arguments.to_string();
         }
     }
