@@ -1,0 +1,87 @@
+//! Runtime extension contracts and registry for loom-harness.
+//!
+//! This crate is the single extension API shared by Rust built-in extensions
+//! and the Lua bridge. It is pure contracts and ordered registries: no
+//! filesystem, network, executor, or scripting runtime dependencies. Host
+//! applications discover packages, read files, and own persistence through the
+//! [`EntrySink`] trait.
+//!
+//! # Manifests and capabilities
+//!
+//! [`parse_manifest_toml`] validates a TOML manifest from a string. Unknown
+//! top-level keys are tolerated; missing required fields, wrong types, unsafe
+//! relative paths, malformed versions, invalid hashes, malformed capability
+//! tokens, and incompatible API version ranges fail with structured
+//! [`loom_core::LoomError`] values. An omitted `api_version` means exactly
+//! [`EXTENSION_API_VERSION`].
+//!
+//! Every extension declares `requires` capability tokens (`category:value`).
+//! [`CapabilityGrant::from_manifest`] checks each token against
+//! [`HostCapabilities`] and fails closed with `missing requirement: <token>`
+//! when the host does not support it. At call time each registration method on
+//! [`ExtensionApi`] requires its operation token (for example
+//! [`TOOL_REGISTER`] or [`SESSION_WRITE`]); a missing token returns a
+//! permission error and registers nothing.
+//!
+//! # Registration and snapshots
+//!
+//! [`ExtensionHost`] owns an immutable [`ExtensionSnapshot`] per generation.
+//! [`ExtensionHost::begin_generation`] activates the next generation and yields
+//! an [`ExtensionBuilder`]; [`ExtensionHost::publish`] swaps a finished
+//! snapshot atomically. Registration order is load order then registration
+//! order within each extension. Tools, commands, providers, skills, and
+//! templates override earlier registrations by name (last wins, ordered by the
+//! winning registration); hooks, middleware, and event handlers append in
+//! registration order. Unregistering a winner removes it without re-revealing
+//! overridden entries.
+//!
+//! Contexts and registration handles carry their generation. Once a newer
+//! generation is active, `append_entry`, registration calls, and `unregister`
+//! on older handles fail with an error containing `stale extension
+//! generation`. Old snapshots remain usable for in-flight reads and dispatch.
+//!
+//! # Event ordering and errors
+//!
+//! [`notify_event`] invokes matching [`EventHandler`]s in registration order
+//! and logs/swallows errors so every handler runs; [`dispatch_event`] is the
+//! strict variant that stops at the first error. [`run_session_start`] and
+//! [`run_session_shutdown`] call extension lifecycle hooks in load order and
+//! then notify the corresponding event handlers. Transform-style behavior is
+//! not part of this crate: hooks and middleware are returned as core
+//! [`loom_core::HookRegistry`] / [`loom_core::MiddlewareRegistry`] composition
+//! helpers so core fail-closed semantics (first non-`Continue` hook decision
+//! wins) remain authoritative.
+
+mod api;
+mod capability;
+mod context;
+mod event;
+mod host;
+mod lock;
+mod manifest;
+mod registry;
+
+pub use api::{
+    CommandHandler, CommandInfo, Extension, ExtensionApi, ExtensionId, RegisteredCommand,
+    RegisteredSkill, RegisteredTemplate, RegistrationHandle, RegistrationId,
+};
+pub use capability::{
+    COMMAND_REGISTER, CapabilityGrant, CapabilitySet, EVENT_SUBSCRIBE, HOOK_REGISTER,
+    HostCapabilities, MIDDLEWARE_REGISTER, PROVIDER_REGISTER, RESOURCE_REGISTER, SESSION_WRITE,
+    SKILL_REGISTER, STANDARD_CAPABILITIES, TEMPLATE_REGISTER, TOOL_REGISTER,
+    validate_capability_token,
+};
+pub use context::{CommandContext, EntrySink, ExtensionContext, GenerationClock};
+pub use event::{
+    EventHandler, EventKind, ExtensionEvent, Generation, SessionShutdownReason, SessionStartReason,
+};
+pub use host::{
+    ExtensionBuilder, ExtensionHost, GenerationHost, dispatch_event, notify_event,
+    run_session_shutdown, run_session_start,
+};
+pub use manifest::{
+    ApiVersionRange, DEFAULT_ENTRY, EXTENSION_API_VERSION, ExtensionManifest, parse_manifest_toml,
+};
+pub use registry::{
+    ExtensionError, ExtensionInfo, ExtensionRegistry, ExtensionSet, ExtensionSnapshot,
+};

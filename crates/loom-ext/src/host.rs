@@ -1,0 +1,409 @@
+//! Generation host, extension builder, and event dispatch helpers.
+//!
+//! [`ExtensionHost`] swaps complete [`ExtensionSnapshot`] generations
+//! atomically. A new generation is assembled by an [`ExtensionBuilder`]
+//! obtained from [`ExtensionHost::begin_generation`]; the previous snapshot
+//! remains readable by in-flight callers until [`ExtensionHost::publish`]
+//! swaps it in. Contexts and registration handles from older generations fail
+//! writes with `stale extension generation`.
+
+use std::fmt;
+use std::sync::{Arc, RwLock};
+
+use loom_core::{ErrorKind, LoomError};
+
+use crate::api::{Extension, ExtensionApi, ExtensionId};
+use crate::capability::{CapabilityGrant, HostCapabilities};
+use crate::context::{EntrySink, ExtensionContext, GenerationClock};
+use crate::event::{ExtensionEvent, Generation, SessionShutdownReason, SessionStartReason};
+use crate::manifest::{EXTENSION_API_VERSION, ExtensionManifest};
+use crate::registry::{ExtensionError, ExtensionInfo, ExtensionRegistry, ExtensionSnapshot};
+
+/// Owns the current published [`ExtensionSnapshot`] and its generation clock.
+/// Pure in-memory state; loading files and scripting runtimes belong to the
+/// host application and the Lua bridge.
+pub struct ExtensionHost {
+    clock: Arc<GenerationClock>,
+    snapshot: RwLock<Arc<ExtensionSnapshot>>,
+    host_capabilities: HostCapabilities,
+    entry_sink: Option<Arc<dyn EntrySink>>,
+}
+
+/// Alternative name for [`ExtensionHost`] emphasizing generation ownership.
+pub type GenerationHost = ExtensionHost;
+
+impl Default for ExtensionHost {
+    fn default() -> Self {
+        Self::new(HostCapabilities::default())
+    }
+}
+
+impl ExtensionHost {
+    pub fn new(host_capabilities: HostCapabilities) -> Self {
+        Self {
+            clock: Arc::new(GenerationClock::new(Generation::ZERO)),
+            snapshot: RwLock::new(Arc::new(ExtensionSnapshot::empty(Generation::ZERO))),
+            host_capabilities,
+            entry_sink: None,
+        }
+    }
+
+    pub fn with_entry_sink(mut self, sink: Arc<dyn EntrySink>) -> Self {
+        self.entry_sink = Some(sink);
+        self
+    }
+
+    pub fn host_capabilities(&self) -> &HostCapabilities {
+        &self.host_capabilities
+    }
+
+    pub fn entry_sink(&self) -> Option<Arc<dyn EntrySink>> {
+        self.entry_sink.clone()
+    }
+
+    /// Currently published snapshot. Clones the `Arc`; old snapshots remain
+    /// valid after later publishes.
+    pub fn current(&self) -> Arc<ExtensionSnapshot> {
+        self.snapshot
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    /// Published snapshot generation.
+    pub fn generation(&self) -> Generation {
+        self.current().generation()
+    }
+
+    /// True when `generation` is the active generation whose handles and
+    /// contexts may write. During an in-progress build the new generation is
+    /// active before publication; abandoning the build restores the previous
+    /// active generation.
+    pub fn is_current(&self, generation: Generation) -> bool {
+        self.clock.is_active(generation)
+    }
+
+    /// Starts building the next generation. Dropping the builder without
+    /// finishing or publishing restores the previous active generation.
+    pub fn begin_generation(&self) -> ExtensionBuilder<'_> {
+        let generation = self.clock.begin_generation();
+        ExtensionBuilder {
+            host: self,
+            generation,
+            registry: Some(ExtensionRegistry::new(Arc::clone(&self.clock))),
+            handed_off: false,
+        }
+    }
+
+    /// Atomically publishes a finished snapshot. The snapshot generation must
+    /// be the active generation and newer than the published one.
+    pub fn publish(
+        &self,
+        snapshot: ExtensionSnapshot,
+    ) -> Result<Arc<ExtensionSnapshot>, LoomError> {
+        let generation = snapshot.generation();
+        let snapshot = Arc::new(snapshot);
+        let mut current = self
+            .snapshot
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        self.clock.confirm_publish(generation)?;
+        *current = Arc::clone(&snapshot);
+        Ok(snapshot)
+    }
+}
+
+impl fmt::Debug for ExtensionHost {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExtensionHost")
+            .field("generation", &self.generation())
+            .field("host_capabilities", &self.host_capabilities)
+            .field("has_entry_sink", &self.entry_sink.is_some())
+            .finish()
+    }
+}
+
+/// Assembles the registrations of one generation before publication.
+pub struct ExtensionBuilder<'a> {
+    host: &'a ExtensionHost,
+    generation: Generation,
+    registry: Option<ExtensionRegistry>,
+    handed_off: bool,
+}
+
+impl<'a> ExtensionBuilder<'a> {
+    pub fn generation(&self) -> Generation {
+        self.generation
+    }
+
+    pub fn host_capabilities(&self) -> &HostCapabilities {
+        self.host.host_capabilities()
+    }
+
+    fn registry_ref(&self) -> &ExtensionRegistry {
+        self.registry
+            .as_ref()
+            .expect("extension builder already finished")
+    }
+
+    fn registry_mut(&mut self) -> &mut ExtensionRegistry {
+        self.registry
+            .as_mut()
+            .expect("extension builder already finished")
+    }
+
+    fn validate_new_extension(
+        &self,
+        id: &ExtensionId,
+        manifest: &ExtensionManifest,
+    ) -> Result<(), LoomError> {
+        if id.as_str().trim().is_empty() {
+            return Err(LoomError::new(
+                ErrorKind::InvalidRequest,
+                "extension id must not be empty",
+            ));
+        }
+        if self.registry_ref().has_extension(id) {
+            return Err(LoomError::new(
+                ErrorKind::InvalidRequest,
+                format!("duplicate extension id `{id}`"),
+            ));
+        }
+        manifest.validate()?;
+        manifest.check_api_version(EXTENSION_API_VERSION)?;
+        Ok(())
+    }
+
+    fn prepare_context(
+        &self,
+        id: &ExtensionId,
+        manifest: &ExtensionManifest,
+    ) -> Result<(ExtensionContext, ExtensionInfo), LoomError> {
+        let grant = CapabilityGrant::from_manifest(manifest, self.host.host_capabilities())?;
+        let context = ExtensionContext::new(
+            id.clone(),
+            self.generation,
+            grant,
+            Arc::clone(&self.host.clock),
+        );
+        let context = match &self.host.entry_sink {
+            Some(sink) => context.with_entry_sink(Arc::clone(sink)),
+            None => context,
+        };
+        let info = ExtensionInfo {
+            id: id.clone(),
+            name: manifest.name.clone(),
+            version: manifest.version.clone(),
+            generation: self.generation,
+        };
+        Ok((context, info))
+    }
+
+    /// Validates the extension, derives its capability grant, runs
+    /// `setup(&mut api)`, and commits its registrations. On failure all
+    /// registrations made during setup are rolled back and the extension is
+    /// not added.
+    pub async fn add_extension(
+        &mut self,
+        id: impl Into<ExtensionId>,
+        manifest: ExtensionManifest,
+        mut extension: impl Extension + 'static,
+    ) -> Result<(), LoomError> {
+        let id = id.into();
+        self.validate_new_extension(&id, &manifest)?;
+        let (context, info) = self.prepare_context(&id, &manifest)?;
+        let backup = self.registry_ref().backup_registrations();
+        let result = {
+            let registry = self.registry_mut();
+            let mut api = ExtensionApi::new(registry, context.clone());
+            extension.setup(&mut api).await
+        };
+        if let Err(error) = result {
+            self.registry_mut().restore_registrations(backup);
+            return Err(error);
+        }
+        self.registry_mut()
+            .add_extension_record(info, context, Some(Box::new(extension)));
+        Ok(())
+    }
+
+    /// Like [`Self::add_extension`], but records validation or setup failures
+    /// as a contained [`ExtensionError`] and returns `false` instead of
+    /// failing the build.
+    pub async fn add_extension_contained(
+        &mut self,
+        id: impl Into<ExtensionId>,
+        manifest: ExtensionManifest,
+        extension: impl Extension + 'static,
+    ) -> bool {
+        let id = id.into();
+        match self.add_extension(id.clone(), manifest, extension).await {
+            Ok(()) => true,
+            Err(error) => {
+                self.record_error(ExtensionError::for_extension(id, error.to_string()));
+                false
+            }
+        }
+    }
+
+    /// Low-level path: validates the extension and returns a capability-checked
+    /// API for direct registrations without an [`Extension`] trait object.
+    /// Registrations are committed as they are made.
+    pub fn begin_extension(
+        &mut self,
+        id: impl Into<ExtensionId>,
+        manifest: ExtensionManifest,
+    ) -> Result<ExtensionApi<'_>, LoomError> {
+        let id = id.into();
+        self.validate_new_extension(&id, &manifest)?;
+        let (context, info) = self.prepare_context(&id, &manifest)?;
+        self.registry_mut()
+            .add_extension_record(info, context.clone(), None);
+        let registry = self.registry_mut();
+        Ok(ExtensionApi::new(registry, context))
+    }
+
+    pub fn unregister(&mut self, handle: crate::api::RegistrationHandle) -> Result<(), LoomError> {
+        self.registry_mut().unregister(handle)
+    }
+
+    pub fn record_error(&mut self, error: ExtensionError) {
+        self.registry_mut().record_error(error);
+    }
+
+    /// Finishes the generation. The caller normally passes the result to
+    /// [`ExtensionHost::publish`].
+    pub fn finish(mut self) -> ExtensionSnapshot {
+        self.handed_off = true;
+        let registry = self
+            .registry
+            .take()
+            .expect("extension builder finished twice");
+        registry.into_snapshot(self.generation)
+    }
+
+    /// Alias for [`Self::finish`].
+    pub fn build(self) -> ExtensionSnapshot {
+        self.finish()
+    }
+
+    /// Finishes and atomically publishes in one step.
+    pub fn publish(self) -> Result<Arc<ExtensionSnapshot>, LoomError> {
+        let host = self.host;
+        let snapshot = self.finish();
+        host.publish(snapshot)
+    }
+}
+
+impl Drop for ExtensionBuilder<'_> {
+    fn drop(&mut self) {
+        if !self.handed_off {
+            self.host.clock.abandon_generation(self.generation);
+        }
+    }
+}
+
+impl fmt::Debug for ExtensionBuilder<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExtensionBuilder")
+            .field("generation", &self.generation)
+            .field("handed_off", &self.handed_off)
+            .finish()
+    }
+}
+
+/// Strict dispatch: calls matching handlers in registration order and stops
+/// at the first error.
+pub async fn dispatch_event(
+    snapshot: &ExtensionSnapshot,
+    event: &ExtensionEvent,
+) -> Result<(), LoomError> {
+    for entry in snapshot.handlers_matching(event.kind()) {
+        entry.handler.handle(event, &entry.context).await?;
+    }
+    Ok(())
+}
+
+/// Notification dispatch: calls matching handlers in registration order,
+/// logging and swallowing errors so every handler runs. Always returns `Ok`.
+pub async fn notify_event(
+    snapshot: &ExtensionSnapshot,
+    event: &ExtensionEvent,
+) -> Result<(), LoomError> {
+    for entry in snapshot.handlers_matching(event.kind()) {
+        if let Err(error) = entry.handler.handle(event, &entry.context).await {
+            tracing::warn!(
+                extension = %entry.context.extension_id(),
+                event = event.kind().as_str(),
+                error = %error,
+                "extension event handler failed"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Runs `Extension::session_start` for each loaded extension in load order,
+/// then notifies `session_start` event handlers. Callback and handler errors
+/// are logged and swallowed.
+pub async fn run_session_start(
+    snapshot: &ExtensionSnapshot,
+    reason: SessionStartReason,
+) -> Result<(), LoomError> {
+    for entry in snapshot.extension_entries() {
+        if let Some(extension) = &entry.extension {
+            let mut extension = extension.lock().await;
+            if let Err(error) = extension.session_start(&entry.context).await {
+                tracing::warn!(
+                    extension = %entry.info.id,
+                    error = %error,
+                    "extension session_start failed"
+                );
+            }
+        }
+    }
+    notify_event(snapshot, &ExtensionEvent::SessionStart { reason }).await
+}
+
+/// Runs `Extension::session_shutdown` for each loaded extension in load order,
+/// then notifies `session_shutdown` event handlers. Callback and handler
+/// errors are logged and swallowed.
+pub async fn run_session_shutdown(
+    snapshot: &ExtensionSnapshot,
+    reason: SessionShutdownReason,
+) -> Result<(), LoomError> {
+    for entry in snapshot.extension_entries() {
+        if let Some(extension) = &entry.extension {
+            let mut extension = extension.lock().await;
+            if let Err(error) = extension.session_shutdown(reason, &entry.context).await {
+                tracing::warn!(
+                    extension = %entry.info.id,
+                    error = %error,
+                    "extension session_shutdown failed"
+                );
+            }
+        }
+    }
+    notify_event(snapshot, &ExtensionEvent::SessionShutdown { reason }).await
+}
+
+impl ExtensionSnapshot {
+    pub async fn dispatch_event(&self, event: &ExtensionEvent) -> Result<(), LoomError> {
+        dispatch_event(self, event).await
+    }
+
+    pub async fn notify_event(&self, event: &ExtensionEvent) -> Result<(), LoomError> {
+        notify_event(self, event).await
+    }
+
+    pub async fn run_session_start(&self, reason: SessionStartReason) -> Result<(), LoomError> {
+        run_session_start(self, reason).await
+    }
+
+    pub async fn run_session_shutdown(
+        &self,
+        reason: SessionShutdownReason,
+    ) -> Result<(), LoomError> {
+        run_session_shutdown(self, reason).await
+    }
+}

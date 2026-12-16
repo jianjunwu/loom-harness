@@ -1,0 +1,378 @@
+//! Extension manifest parsing and validation.
+//!
+//! Manifests are TOML documents parsed from strings; this crate performs no
+//! file I/O. Unknown top-level keys are tolerated so manifests written for a
+//! newer host still parse on an older one, while malformed types, missing
+//! required fields, and invalid values are errors.
+
+use std::fmt;
+
+use loom_core::LoomError;
+use serde::{Deserialize, Serialize};
+
+use crate::capability::CapabilitySet;
+
+/// Extension API version implemented by this host.
+pub const EXTENSION_API_VERSION: u32 = 1;
+
+/// Default entry script path when the manifest omits `entry`.
+pub const DEFAULT_ENTRY: &str = "main.lua";
+
+/// Declarative metadata for one extension package.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtensionManifest {
+    pub name: String,
+    pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_version: Option<String>,
+    #[serde(default = "default_entry")]
+    pub entry: String,
+    #[serde(default)]
+    pub requires: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub skills: Vec<String>,
+    #[serde(default)]
+    pub prompts: Vec<String>,
+}
+
+fn default_entry() -> String {
+    DEFAULT_ENTRY.to_string()
+}
+
+#[derive(Deserialize)]
+struct RawManifest {
+    name: Option<String>,
+    version: Option<String>,
+    api_version: Option<String>,
+    entry: Option<String>,
+    #[serde(default)]
+    requires: Vec<String>,
+    sha256: Option<String>,
+    description: Option<String>,
+    #[serde(default)]
+    skills: Vec<String>,
+    #[serde(default)]
+    prompts: Vec<String>,
+}
+
+fn manifest_error(message: impl Into<String>) -> LoomError {
+    LoomError::config(format!("invalid extension manifest: {}", message.into()))
+}
+
+/// Parses and validates a TOML manifest string.
+pub fn parse_manifest_toml(source: &str) -> Result<ExtensionManifest, LoomError> {
+    let raw: RawManifest = toml::from_str(source)
+        .map_err(|error| manifest_error(format!("failed to parse TOML: {error}")))?;
+    let name = raw
+        .name
+        .ok_or_else(|| manifest_error("missing required field `name`"))?;
+    let version = raw
+        .version
+        .ok_or_else(|| manifest_error("missing required field `version`"))?;
+    let manifest = ExtensionManifest {
+        name,
+        version,
+        api_version: raw.api_version,
+        entry: raw.entry.unwrap_or_else(default_entry),
+        requires: raw.requires,
+        sha256: raw.sha256,
+        description: raw.description,
+        skills: raw.skills,
+        prompts: raw.prompts,
+    };
+    manifest.validate()?;
+    Ok(manifest)
+}
+
+impl ExtensionManifest {
+    /// Validates all fields. Parsed manifests are already validated; this is
+    /// also called when a manifest is constructed programmatically.
+    pub fn validate(&self) -> Result<(), LoomError> {
+        validate_name(&self.name)?;
+        validate_version(&self.version)?;
+        if let Some(api_version) = &self.api_version {
+            ApiVersionRange::parse(api_version).map_err(|error| {
+                manifest_error(format!("field `api_version`: {}", error.message))
+            })?;
+        }
+        if self.entry.is_empty() {
+            return Err(manifest_error("field `entry` must not be empty"));
+        }
+        validate_relative_path("entry", &self.entry)?;
+        CapabilitySet::from_tokens(self.requires.iter().map(String::as_str))
+            .map_err(|error| manifest_error(format!("field `requires`: {}", error.message)))?;
+        if let Some(sha256) = &self.sha256 {
+            validate_sha256(sha256)?;
+        }
+        for skill in &self.skills {
+            validate_relative_path("skills", skill)?;
+        }
+        for prompt in &self.prompts {
+            validate_relative_path("prompts", prompt)?;
+        }
+        Ok(())
+    }
+
+    /// Effective API version range. An omitted `api_version` means exactly the
+    /// host API version compiled into this crate.
+    pub fn api_version_range(&self) -> Result<ApiVersionRange, LoomError> {
+        match &self.api_version {
+            Some(range) => ApiVersionRange::parse(range),
+            None => Ok(ApiVersionRange::exact(EXTENSION_API_VERSION)),
+        }
+    }
+
+    /// Fails closed when the manifest's API range does not include `host`.
+    pub fn check_api_version(&self, host: u32) -> Result<(), LoomError> {
+        let range = self.api_version_range()?;
+        if range.is_compatible(host) {
+            Ok(())
+        } else {
+            Err(LoomError::config(format!(
+                "extension `{}` requires extension API {range}, host provides {host}",
+                self.name
+            )))
+        }
+    }
+}
+
+fn validate_name(name: &str) -> Result<(), LoomError> {
+    if name.is_empty() {
+        return Err(manifest_error("field `name` must not be empty"));
+    }
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(manifest_error(format!(
+            "field `name` `{name}` contains unsupported characters; allowed characters are ASCII letters, digits, `-`, and `_`"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_version(version: &str) -> Result<(), LoomError> {
+    let invalid = || {
+        manifest_error(format!(
+            "field `version` must be semver-like MAJOR.MINOR.PATCH with optional -prerelease/+build, got `{version}`"
+        ))
+    };
+    if version.is_empty() {
+        return Err(invalid());
+    }
+    let (without_build, build) = match version.split_once('+') {
+        Some((core, build)) => (core, Some(build)),
+        None => (version, None),
+    };
+    if let Some(build) = build
+        && !valid_identifiers(build)
+    {
+        return Err(invalid());
+    }
+    let core = match without_build.split_once('-') {
+        Some((core, prerelease)) => {
+            if !valid_identifiers(prerelease) {
+                return Err(invalid());
+            }
+            core
+        }
+        None => without_build,
+    };
+    let mut parts = core.split('.');
+    let (Some(major), Some(minor), Some(patch), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(invalid());
+    };
+    for part in [major, minor, patch] {
+        if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(invalid());
+        }
+    }
+    Ok(())
+}
+
+fn valid_identifiers(value: &str) -> bool {
+    !value.is_empty()
+        && value.split('.').all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
+}
+
+fn validate_sha256(value: &str) -> Result<(), LoomError> {
+    if value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(manifest_error(format!(
+            "field `sha256` must be a 64-character hexadecimal string, got `{value}`"
+        )));
+    }
+    Ok(())
+}
+
+/// Lexical relative-path guard used for package-relative file references.
+/// Rejects absolute paths, Windows drive prefixes, empty segments, and `..`.
+fn validate_relative_path(field: &str, value: &str) -> Result<(), LoomError> {
+    let fail = |reason: &str| {
+        manifest_error(format!(
+            "field `{field}` has invalid relative path `{value}`: {reason}"
+        ))
+    };
+    if value.is_empty() {
+        return Err(fail("path must not be empty"));
+    }
+    if value.contains('\0') {
+        return Err(fail("path must not contain NUL"));
+    }
+    if value.starts_with('/') || value.starts_with('\\') {
+        return Err(fail("path must be relative"));
+    }
+    let bytes = value.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Err(fail("path must be relative"));
+    }
+    let mut has_normal = false;
+    for part in value.split(['/', '\\']) {
+        match part {
+            "" => return Err(fail("path must not contain empty segments")),
+            "." => {}
+            ".." => return Err(fail("path must not contain `..`")),
+            _ => has_normal = true,
+        }
+    }
+    if !has_normal {
+        return Err(fail("path must name a file"));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VersionOp {
+    Ge,
+    Gt,
+    Le,
+    Lt,
+    Eq,
+}
+
+impl VersionOp {
+    fn symbol(self) -> &'static str {
+        match self {
+            Self::Ge => ">=",
+            Self::Gt => ">",
+            Self::Le => "<=",
+            Self::Lt => "<",
+            Self::Eq => "=",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Comparator {
+    op: VersionOp,
+    version: u32,
+}
+
+impl Comparator {
+    fn matches(&self, host: u32) -> bool {
+        match self.op {
+            VersionOp::Ge => host >= self.version,
+            VersionOp::Gt => host > self.version,
+            VersionOp::Le => host <= self.version,
+            VersionOp::Lt => host < self.version,
+            VersionOp::Eq => host == self.version,
+        }
+    }
+}
+
+impl fmt::Display for Comparator {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}{}", self.op.symbol(), self.version)
+    }
+}
+
+/// Integer host API version range: an exact version (`"1"` or `"=1"`) or
+/// comma-separated comparators (`">=1,<2"`) with optional whitespace. All
+/// comparators must match.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApiVersionRange {
+    comparators: Vec<Comparator>,
+}
+
+impl ApiVersionRange {
+    pub fn exact(version: u32) -> Self {
+        Self {
+            comparators: vec![Comparator {
+                op: VersionOp::Eq,
+                version,
+            }],
+        }
+    }
+
+    pub fn parse(input: &str) -> Result<Self, LoomError> {
+        let trimmed = input.trim();
+        if trimmed.is_empty() {
+            return Err(api_version_error(input, "range must not be empty"));
+        }
+        let mut comparators = Vec::new();
+        for part in trimmed.split(',') {
+            let part = part.trim();
+            if part.is_empty() {
+                return Err(api_version_error(input, "empty comparator"));
+            }
+            let (op, operand) = if let Some(rest) = part.strip_prefix(">=") {
+                (VersionOp::Ge, rest)
+            } else if let Some(rest) = part.strip_prefix("<=") {
+                (VersionOp::Le, rest)
+            } else if let Some(rest) = part.strip_prefix('>') {
+                (VersionOp::Gt, rest)
+            } else if let Some(rest) = part.strip_prefix('<') {
+                (VersionOp::Lt, rest)
+            } else if let Some(rest) = part.strip_prefix('=') {
+                (VersionOp::Eq, rest)
+            } else {
+                (VersionOp::Eq, part)
+            };
+            let operand = operand.trim();
+            if operand.is_empty() || !operand.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(api_version_error(
+                    input,
+                    format!("invalid version operand in `{part}`"),
+                ));
+            }
+            let version = operand.parse::<u32>().map_err(|_| {
+                api_version_error(input, format!("version operand out of range in `{part}`"))
+            })?;
+            comparators.push(Comparator { op, version });
+        }
+        Ok(Self { comparators })
+    }
+
+    pub fn is_compatible(&self, host: u32) -> bool {
+        self.comparators.iter().all(|item| item.matches(host))
+    }
+}
+
+fn api_version_error(input: &str, reason: impl Into<String>) -> LoomError {
+    LoomError::config(format!(
+        "invalid api_version range `{input}`: {}",
+        reason.into()
+    ))
+}
+
+impl fmt::Display for ApiVersionRange {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (index, comparator) in self.comparators.iter().enumerate() {
+            if index > 0 {
+                f.write_str(",")?;
+            }
+            write!(f, "{comparator}")?;
+        }
+        Ok(())
+    }
+}
