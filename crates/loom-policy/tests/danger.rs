@@ -87,6 +87,30 @@ fn flags_sudo() {
 }
 
 #[test]
+fn flags_commands_with_operators_attached_without_spaces() {
+    assert_eq!(
+        reason_for("ls;sudo id").as_deref(),
+        Some("privilege escalation via sudo")
+    );
+    assert_eq!(
+        reason_for("ls|sudo id").as_deref(),
+        Some("privilege escalation via sudo")
+    );
+    assert_eq!(
+        reason_for("rm -rf /&&echo hi").as_deref(),
+        Some("recursive removal of root or home")
+    );
+    assert_eq!(
+        reason_for("echo hi||rm -rf /").as_deref(),
+        Some("recursive removal of root or home")
+    );
+    assert_eq!(
+        reason_for("true&&rm -rf /etc").as_deref(),
+        Some("recursive removal of system directory")
+    );
+}
+
+#[test]
 fn flags_mkfs() {
     assert_eq!(
         reason_for("mkfs.ext4 /dev/sda1").as_deref(),

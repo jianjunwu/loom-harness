@@ -90,11 +90,21 @@ fn match_star(
             end += 1;
         }
         if end < pattern.len() && pattern[end] == '/' {
-            // `**/` matches zero or more whole segments: either skip the token
-            // entirely (including its slash) or consume one character and try
-            // again from the same token so the slash can be crossed later.
-            return match_at(pattern, text, end + 1, ti, mode, memo)
-                || (ti < text.len() && match_at(pattern, text, pi, ti + 1, mode, memo));
+            // `**/` matches zero or more whole segments. Either skip the token
+            // entirely (including its slash) or consume one whole segment up
+            // to and including the next `/`, so the following pattern element
+            // always starts at a segment boundary rather than mid-segment.
+            if match_at(pattern, text, end + 1, ti, mode, memo) {
+                return true;
+            }
+            let mut pos = ti;
+            while pos < text.len() {
+                if text[pos] == '/' {
+                    return match_at(pattern, text, pi, pos + 1, mode, memo);
+                }
+                pos += 1;
+            }
+            return false;
         }
         // Trailing or embedded `**` matches any sequence including `/`.
         return match_at(pattern, text, end, ti, mode, memo)
@@ -106,4 +116,40 @@ fn match_star(
         || (ti < text.len()
             && (mode == GlobMode::Command || text[ti] != '/')
             && match_at(pattern, text, pi, ti + 1, mode, memo))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{GlobMode, glob_match};
+
+    #[test]
+    fn double_star_slash_aligns_to_segment_boundaries() {
+        assert!(!glob_match("**/foo", "barfoo", GlobMode::Path));
+        assert!(
+            !glob_match("src/**/foo.rs", "src/notfoo.rs", GlobMode::Path),
+            "**/ must not start inside a segment"
+        );
+        assert!(
+            !glob_match("src/**/tests/**", "src/notests/file.rs", GlobMode::Path),
+            "**/ must not match a suffix of a segment"
+        );
+        assert!(glob_match("**/foo", "foo", GlobMode::Path));
+        assert!(glob_match("**/foo", "a/b/foo", GlobMode::Path));
+        assert!(glob_match("src/**/foo.rs", "src/foo.rs", GlobMode::Path));
+        assert!(glob_match(
+            "src/**/foo.rs",
+            "src/a/b/foo.rs",
+            GlobMode::Path
+        ));
+        assert!(glob_match(
+            "src/**/tests/**",
+            "src/tests/file.rs",
+            GlobMode::Path
+        ));
+        assert!(glob_match(
+            "src/**/tests/**",
+            "src/a/tests/b/file.rs",
+            GlobMode::Path
+        ));
+    }
 }

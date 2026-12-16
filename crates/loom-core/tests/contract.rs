@@ -220,9 +220,9 @@ fn agent_event_serde_roundtrip_and_tags() {
     assert_eq!(v["error"]["kind"], "tool_error");
     assert_eq!(v["error"]["message"], "oops");
     let v = serde_json::to_value(AgentEvent::Custom(json!({"x": 1}))).unwrap();
-    assert_eq!(v, json!({"type": "custom", "x": 1}));
+    assert_eq!(v, json!({"type": "custom", "value": {"x": 1}}));
     let v = serde_json::to_value(AgentEvent::Custom(Value::Null)).unwrap();
-    assert_eq!(v["type"], "custom");
+    assert_eq!(v, json!({"type": "custom", "value": null}));
 
     // LoomError constructors.
     let err = LoomError::session("s");

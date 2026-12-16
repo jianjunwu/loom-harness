@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use loom_core::{
-    ContentBlock, LoomError, MediaKind, MediaSource, Message, ModelEvent, ModelProvider,
+    ContentBlock, ErrorKind, LoomError, MediaKind, MediaSource, Message, ModelEvent, ModelProvider,
     ModelRequest, ModelStream, Role, StopReason, Usage,
 };
 use serde_json::{Map, Value, json};
@@ -13,8 +13,8 @@ use crate::images::{OPENAI_MEDIA_LIMITS, validate_request_media};
 use crate::params::{insert_openai_tool_choice, insert_stop_openai, insert_top_p, merge_extra};
 use crate::shared::{
     NextOutcome, join_text_blocks, join_text_blocks_iter, json_f32, media_kind_label,
-    next_stream_or_cancel, outbound_blocks, provider_error_from_message, stream_protocol_error,
-    unsupported_media,
+    next_stream_or_cancel, outbound_blocks, provider_error_from_message, reasoning_effort,
+    stream_protocol_error, unsupported_media,
 };
 use crate::sse::SseDecoder;
 
@@ -126,10 +126,12 @@ impl ModelProvider for OpenAiProvider {
                 &client,
                 AuthStyle::Bearer,
                 &[("content-type", "application/json")],
+                &cancel,
             )
             .await
             {
                 Ok(headers) => headers,
+                Err(error) if error.kind == ErrorKind::Cancelled => return,
                 Err(error) => {
                     yield ModelEvent::Error(error);
                     return;
@@ -250,6 +252,16 @@ pub fn build_openai_request(request: &ModelRequest) -> Result<Value, LoomError> 
     insert_top_p(&mut body, request.params.top_p);
     insert_stop_openai(&mut body, request.params.stop.as_deref());
     insert_openai_tool_choice(&mut body, request.params.tool_choice.as_ref());
+    if let Some(thinking) = &request.params.thinking
+        && thinking.enabled
+    {
+        // Chat completions expose a single reasoning-effort lever; derive it
+        // from the configured thinking budget.
+        body.insert(
+            "reasoning_effort".into(),
+            json!(reasoning_effort(thinking.budget_tokens)),
+        );
+    }
     if let Some(schema) = &request.params.response_schema {
         // Strict mode is left off so schemas with optional fields stay valid.
         body.insert(
@@ -494,13 +506,22 @@ struct OpenAiToolCallState {
     start_emitted: bool,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum OpenAiBlockKind {
+    Thinking,
+    Text,
+    Tool(usize),
+}
+
 #[derive(Debug, Default)]
 struct OpenAiState {
     text: String,
     thinking: String,
     /// Block indices are assigned by first appearance so streamed deltas line
-    /// up with the blocks emitted in the final `Message`.
+    /// up with the blocks emitted in the final `Message`; `blocks` records the
+    /// kind occupying each assigned index so final content follows that order.
     block_count: usize,
+    blocks: Vec<OpenAiBlockKind>,
     thinking_block: Option<usize>,
     text_block: Option<usize>,
     tool_blocks: BTreeMap<usize, usize>,
@@ -509,6 +530,7 @@ struct OpenAiState {
     input_tokens: u64,
     output_tokens: u64,
     cache_read_input_tokens: Option<u64>,
+    cache_creation_input_tokens: Option<u64>,
     model: String,
 }
 
@@ -520,6 +542,7 @@ impl OpenAiState {
             let index = self.block_count;
             self.block_count += 1;
             self.thinking_block = Some(index);
+            self.blocks.push(OpenAiBlockKind::Thinking);
             index
         }
     }
@@ -531,6 +554,7 @@ impl OpenAiState {
             let index = self.block_count;
             self.block_count += 1;
             self.text_block = Some(index);
+            self.blocks.push(OpenAiBlockKind::Text);
             index
         }
     }
@@ -542,6 +566,7 @@ impl OpenAiState {
             let index = self.block_count;
             self.block_count += 1;
             self.tool_blocks.insert(tool_index, index);
+            self.blocks.push(OpenAiBlockKind::Tool(tool_index));
             index
         }
     }
@@ -551,42 +576,53 @@ impl OpenAiState {
             input_tokens: self.input_tokens,
             output_tokens: self.output_tokens,
             cache_read_input_tokens: self.cache_read_input_tokens,
-            cache_creation_input_tokens: None,
+            cache_creation_input_tokens: self.cache_creation_input_tokens,
         }
     }
 
     fn finalize(&self) -> Vec<ModelEvent> {
         let mut content = Vec::new();
-        if !self.thinking.is_empty() {
-            content.push(ContentBlock::Thinking {
-                thinking: self.thinking.clone(),
-                signature: None,
-            });
-        }
-        if !self.text.is_empty() {
-            content.push(ContentBlock::Text {
-                text: self.text.clone(),
-            });
-        }
-        for tool_call in self.tool_calls.values() {
-            let trimmed = tool_call.arguments.trim();
-            let arguments = if trimmed.is_empty() {
-                json!({})
-            } else {
-                match serde_json::from_str::<Value>(trimmed) {
-                    Ok(value) => value,
-                    Err(error) => {
-                        return vec![ModelEvent::Error(stream_protocol_error(format!(
-                            "invalid tool arguments JSON: {error}"
-                        )))];
+        for kind in &self.blocks {
+            match *kind {
+                OpenAiBlockKind::Thinking => {
+                    if !self.thinking.is_empty() {
+                        content.push(ContentBlock::Thinking {
+                            thinking: self.thinking.clone(),
+                            signature: None,
+                        });
                     }
                 }
-            };
-            content.push(ContentBlock::ToolCall {
-                id: tool_call.id.clone(),
-                name: tool_call.name.clone(),
-                arguments,
-            });
+                OpenAiBlockKind::Text => {
+                    if !self.text.is_empty() {
+                        content.push(ContentBlock::Text {
+                            text: self.text.clone(),
+                        });
+                    }
+                }
+                OpenAiBlockKind::Tool(tool_index) => {
+                    let Some(tool_call) = self.tool_calls.get(&tool_index) else {
+                        continue;
+                    };
+                    let trimmed = tool_call.arguments.trim();
+                    let arguments = if trimmed.is_empty() {
+                        json!({})
+                    } else {
+                        match serde_json::from_str::<Value>(trimmed) {
+                            Ok(value) => value,
+                            Err(error) => {
+                                return vec![ModelEvent::Error(stream_protocol_error(format!(
+                                    "invalid tool arguments JSON: {error}"
+                                )))];
+                            }
+                        }
+                    };
+                    content.push(ContentBlock::ToolCall {
+                        id: tool_call.id.clone(),
+                        name: tool_call.name.clone(),
+                        arguments,
+                    });
+                }
+            }
         }
         vec![ModelEvent::Message(Message {
             role: Role::Assistant,
@@ -647,18 +683,28 @@ fn handle_openai_payload(payload: &str, state: &mut OpenAiState) -> Vec<ModelEve
     }
 
     if let Some(usage) = value.get("usage").filter(|usage| usage.is_object()) {
-        let cached = usage
-            .get("prompt_tokens_details")
+        let prompt_details = usage.get("prompt_tokens_details");
+        let cached = prompt_details
             .and_then(|details| details.get("cached_tokens"))
+            .and_then(Value::as_u64)
+            .or_else(|| usage.get("prompt_cache_hit_tokens").and_then(Value::as_u64))
+            .or_else(|| usage.get("cached_tokens").and_then(Value::as_u64));
+        let cache_write = prompt_details
+            .and_then(|details| details.get("cache_write_tokens"))
             .and_then(Value::as_u64);
         if let Some(cached) = cached {
             state.cache_read_input_tokens = Some(cached);
         }
+        if let Some(cache_write) = cache_write {
+            state.cache_creation_input_tokens = Some(cache_write);
+        }
         if let Some(prompt_tokens) = usage.get("prompt_tokens").and_then(Value::as_u64) {
-            // OpenAI's prompt_tokens includes cached tokens; normalize to the
-            // Anthropic-style exclusive convention so context and cost math add
-            // cache reads back without double counting.
-            state.input_tokens = prompt_tokens.saturating_sub(cached.unwrap_or(0));
+            // OpenAI's prompt_tokens includes cached and cache-write tokens;
+            // normalize to the Anthropic-style exclusive convention so context
+            // and cost math add both back without double counting.
+            state.input_tokens = prompt_tokens
+                .saturating_sub(cached.unwrap_or(0))
+                .saturating_sub(cache_write.unwrap_or(0));
         }
         if let Some(value) = usage.get("completion_tokens").and_then(Value::as_u64) {
             state.output_tokens = value;
@@ -669,9 +715,17 @@ fn handle_openai_payload(payload: &str, state: &mut OpenAiState) -> Vec<ModelEve
     if let Some(choices) = value.get("choices").and_then(Value::as_array) {
         for choice in choices {
             if let Some(delta) = choice.get("delta").filter(|delta| delta.is_object()) {
-                if let Some(reasoning) = delta.get("reasoning_content").and_then(Value::as_str)
-                    && !reasoning.is_empty()
-                {
+                // Compatible providers disagree on the reasoning field name;
+                // use the first non-empty one so duplicated fields don't repeat.
+                let reasoning = ["reasoning_content", "reasoning", "reasoning_text"]
+                    .into_iter()
+                    .find_map(|field| {
+                        delta
+                            .get(field)
+                            .and_then(Value::as_str)
+                            .filter(|value| !value.is_empty())
+                    });
+                if let Some(reasoning) = reasoning {
                     let index = state.thinking_block();
                     state.thinking.push_str(reasoning);
                     events.push(ModelEvent::ThinkingDelta {

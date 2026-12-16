@@ -166,6 +166,84 @@ fn path_glob_star_stays_in_segment_and_double_star_crosses_segments() {
 }
 
 #[test]
+fn path_double_star_slash_requires_segment_boundaries() {
+    let allow_foo = PolicyEngine::new(PermissionMode::new(PermissionMode::DEFAULT))
+        .with_rule(PermissionRule::new("write", PermissionDecision::allow()).with_path("**/foo"));
+    assert_eq!(
+        allow_foo.evaluate(&request(
+            "default",
+            "write",
+            json!({ "path": "nested/foo" }),
+            false
+        )),
+        PermissionDecision::allow()
+    );
+    assert_eq!(
+        allow_foo.evaluate(&request(
+            "default",
+            "write",
+            json!({ "path": "barfoo" }),
+            false
+        )),
+        PermissionDecision::ask("tool `write` requires approval")
+    );
+
+    let allow_foo_rs = PolicyEngine::new(PermissionMode::new(PermissionMode::DEFAULT)).with_rule(
+        PermissionRule::new("write", PermissionDecision::allow()).with_path("src/**/foo.rs"),
+    );
+    assert_eq!(
+        allow_foo_rs.evaluate(&request(
+            "default",
+            "write",
+            json!({ "path": "src/foo.rs" }),
+            false
+        )),
+        PermissionDecision::allow()
+    );
+    assert_eq!(
+        allow_foo_rs.evaluate(&request(
+            "default",
+            "write",
+            json!({ "path": "src/a/b/foo.rs" }),
+            false
+        )),
+        PermissionDecision::allow()
+    );
+    assert_eq!(
+        allow_foo_rs.evaluate(&request(
+            "default",
+            "write",
+            json!({ "path": "src/notfoo.rs" }),
+            false
+        )),
+        PermissionDecision::ask("tool `write` requires approval")
+    );
+
+    let deny_tests = PolicyEngine::new(PermissionMode::new(PermissionMode::DEFAULT)).with_rule(
+        PermissionRule::new("write", PermissionDecision::deny("no test writes"))
+            .with_path("src/**/tests/**"),
+    );
+    assert_eq!(
+        deny_tests.evaluate(&request(
+            "default",
+            "write",
+            json!({ "path": "src/tests/a.rs" }),
+            false
+        )),
+        PermissionDecision::deny("no test writes")
+    );
+    assert_eq!(
+        deny_tests.evaluate(&request(
+            "default",
+            "write",
+            json!({ "path": "src/notests/file.rs" }),
+            false
+        )),
+        PermissionDecision::ask("tool `write` requires approval")
+    );
+}
+
+#[test]
 fn path_glob_question_mark_does_not_cross_slash() {
     let engine = PolicyEngine::new(PermissionMode::new(PermissionMode::DEFAULT))
         .with_rule(PermissionRule::new("write", PermissionDecision::allow()).with_path("a?b"))
@@ -509,6 +587,30 @@ fn dangerous_command_escalation_is_unchanged_with_glob_rules() {
             false
         )),
         PermissionDecision::deny("dangerous command: recursive removal of root or home")
+    );
+}
+
+#[test]
+fn dangerous_commands_with_attached_operators_still_ask() {
+    let engine = PolicyEngine::new(PermissionMode::new(PermissionMode::DEFAULT))
+        .with_rule(PermissionRule::new("bash", PermissionDecision::allow()).with_command("*"));
+    assert_eq!(
+        engine.evaluate(&request(
+            "default",
+            "bash",
+            json!({ "command": "ls;sudo id" }),
+            false
+        )),
+        PermissionDecision::ask("dangerous command: privilege escalation via sudo")
+    );
+    assert_eq!(
+        engine.evaluate(&request(
+            "default",
+            "bash",
+            json!({ "command": "rm -rf /&&echo hi" }),
+            false
+        )),
+        PermissionDecision::ask("dangerous command: recursive removal of root or home")
     );
 }
 

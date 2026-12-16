@@ -60,13 +60,118 @@ fn spawn_reader<R: AsyncRead + Unpin + Send + 'static>(
     });
 }
 
-fn flush_pending(ctx: &ToolContext, pending: &mut Vec<u8>, kind: &str) {
-    if pending.is_empty() {
+/// Incremental UTF-8 decoder for streamed tool output: bytes are decoded as
+/// soon as a complete scalar value is available, while an incomplete trailing
+/// multi-byte sequence stays buffered across coalescing flushes. Lossy
+/// replacement is applied only when the stream ends.
+struct Utf8Decoder {
+    bytes: Vec<u8>,
+    text: String,
+}
+
+impl Utf8Decoder {
+    fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            text: String::new(),
+        }
+    }
+
+    fn push(&mut self, chunk: &[u8]) {
+        self.bytes.extend_from_slice(chunk);
+        self.decode_valid();
+    }
+
+    fn buffered_len(&self) -> usize {
+        self.bytes.len() + self.text.len()
+    }
+
+    fn decode_valid(&mut self) {
+        let mut consumed = 0usize;
+        loop {
+            if consumed >= self.bytes.len() {
+                break;
+            }
+            match std::str::from_utf8(&self.bytes[consumed..]) {
+                Ok(valid) => {
+                    self.text.push_str(valid);
+                    consumed = self.bytes.len();
+                    break;
+                }
+                Err(err) => {
+                    let valid_up_to = err.valid_up_to();
+                    if valid_up_to > 0 {
+                        let valid =
+                            std::str::from_utf8(&self.bytes[consumed..consumed + valid_up_to])
+                                .expect("valid_up_to prefix is valid UTF-8");
+                        self.text.push_str(valid);
+                    }
+                    consumed += valid_up_to;
+                    match err.error_len() {
+                        Some(invalid_len) => {
+                            self.text.push('\u{FFFD}');
+                            consumed += invalid_len;
+                        }
+                        None => break,
+                    }
+                }
+            }
+        }
+        if consumed > 0 {
+            self.bytes.drain(..consumed);
+        }
+    }
+
+    fn finish(&mut self) {
+        self.decode_valid();
+        if !self.bytes.is_empty() {
+            self.text.push_str(&String::from_utf8_lossy(&self.bytes));
+            self.bytes.clear();
+        }
+    }
+
+    fn take_text(&mut self) -> String {
+        std::mem::take(&mut self.text)
+    }
+}
+
+fn flush_pending(ctx: &ToolContext, decoder: &mut Utf8Decoder, kind: &str) {
+    decoder.decode_valid();
+    let delta = decoder.take_text();
+    if delta.is_empty() {
         return;
     }
-    let delta = String::from_utf8_lossy(pending).into_owned();
-    pending.clear();
     ctx.emit_update(serde_json::json!({"kind": kind, "delta": delta}));
+}
+
+fn flush_pending_final(ctx: &ToolContext, decoder: &mut Utf8Decoder, kind: &str) {
+    decoder.finish();
+    let delta = decoder.take_text();
+    if delta.is_empty() {
+        return;
+    }
+    ctx.emit_update(serde_json::json!({"kind": kind, "delta": delta}));
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AbortReason {
+    Timeout,
+    Cancelled,
+}
+
+async fn terminate_child(child: &mut tokio::process::Child, pid: Option<u32>) {
+    #[cfg(unix)]
+    if let Some(pid) = pid {
+        // Negative pid signals the whole process group created with
+        // `process_group(0)`, so descendants that keep pipes open die too.
+        unsafe {
+            libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
+    let _ = child.start_kill();
+    let _ = child.wait().await;
 }
 
 fn build_text(stdout_bytes: &[u8], stderr_bytes: &[u8]) -> String {
@@ -126,10 +231,13 @@ impl Tool for BashTool {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        #[cfg(unix)]
+        command.process_group(0);
         let mut child = match command.spawn() {
             Ok(child) => child,
             Err(err) => return ToolResult::error(format!("failed to run command: {err}")),
         };
+        let pid = child.id();
 
         let (tx, mut rx) = mpsc::unbounded_channel::<(u8, Vec<u8>)>();
         if let Some(stdout) = child.stdout.take() {
@@ -144,10 +252,11 @@ impl Tool for BashTool {
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut stdout_bytes: Vec<u8> = Vec::new();
         let mut stderr_bytes: Vec<u8> = Vec::new();
-        let mut pending_out: Vec<u8> = Vec::new();
-        let mut pending_err: Vec<u8> = Vec::new();
+        let mut out_decoder = Utf8Decoder::new();
+        let mut err_decoder = Utf8Decoder::new();
         let mut readers_open = true;
         let mut exit: Option<std::io::Result<std::process::ExitStatus>> = None;
+        let mut abort: Option<AbortReason> = None;
         let timeout_secs = args.timeout;
         let timeout_fut = async {
             match timeout_secs {
@@ -158,53 +267,61 @@ impl Tool for BashTool {
         tokio::pin!(timeout_fut);
 
         loop {
-            if !readers_open && exit.is_some() {
+            if abort.is_some() || (!readers_open && exit.is_some()) {
                 break;
             }
             tokio::select! {
                 chunk = rx.recv(), if readers_open => match chunk {
                     Some((0, bytes)) => {
                         stdout_bytes.extend_from_slice(&bytes);
-                        pending_out.extend_from_slice(&bytes);
-                        if pending_out.len() >= FLUSH_THRESHOLD_BYTES {
-                            flush_pending(&ctx, &mut pending_out, STDOUT_KIND);
+                        out_decoder.push(&bytes);
+                        if out_decoder.buffered_len() >= FLUSH_THRESHOLD_BYTES {
+                            flush_pending(&ctx, &mut out_decoder, STDOUT_KIND);
                         }
                     }
                     Some((1, bytes)) => {
                         stderr_bytes.extend_from_slice(&bytes);
-                        pending_err.extend_from_slice(&bytes);
-                        if pending_err.len() >= FLUSH_THRESHOLD_BYTES {
-                            flush_pending(&ctx, &mut pending_err, STDERR_KIND);
+                        err_decoder.push(&bytes);
+                        if err_decoder.buffered_len() >= FLUSH_THRESHOLD_BYTES {
+                            flush_pending(&ctx, &mut err_decoder, STDERR_KIND);
                         }
                     }
                     Some(_) => {}
                     None => {
                         readers_open = false;
-                        flush_pending(&ctx, &mut pending_out, STDOUT_KIND);
-                        flush_pending(&ctx, &mut pending_err, STDERR_KIND);
+                        flush_pending_final(&ctx, &mut out_decoder, STDOUT_KIND);
+                        flush_pending_final(&ctx, &mut err_decoder, STDERR_KIND);
                     }
                 },
                 status = child.wait(), if exit.is_none() => {
                     exit = Some(status);
                 }
                 _ = ticker.tick() => {
-                    flush_pending(&ctx, &mut pending_out, STDOUT_KIND);
-                    flush_pending(&ctx, &mut pending_err, STDERR_KIND);
+                    flush_pending(&ctx, &mut out_decoder, STDOUT_KIND);
+                    flush_pending(&ctx, &mut err_decoder, STDERR_KIND);
                 }
                 _ = &mut timeout_fut => {
-                    return ToolResult::error(format!(
-                        "command timed out after {}s",
-                        timeout_secs.unwrap_or_default()
-                    ));
+                    abort = Some(AbortReason::Timeout);
                 }
                 _ = ctx.cancel.cancelled() => {
-                    return ToolResult::error("command cancelled");
+                    abort = Some(AbortReason::Cancelled);
                 }
             }
         }
 
-        flush_pending(&ctx, &mut pending_out, STDOUT_KIND);
-        flush_pending(&ctx, &mut pending_err, STDERR_KIND);
+        if let Some(reason) = abort {
+            terminate_child(&mut child, pid).await;
+            return match reason {
+                AbortReason::Timeout => ToolResult::error(format!(
+                    "command timed out after {}s",
+                    timeout_secs.unwrap_or_default()
+                )),
+                AbortReason::Cancelled => ToolResult::error("command cancelled"),
+            };
+        }
+
+        flush_pending_final(&ctx, &mut out_decoder, STDOUT_KIND);
+        flush_pending_final(&ctx, &mut err_decoder, STDERR_KIND);
 
         let status = match exit {
             Some(Ok(status)) => status,

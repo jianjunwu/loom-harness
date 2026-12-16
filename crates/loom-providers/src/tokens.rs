@@ -10,6 +10,7 @@ use crate::anthropic::{ANTHROPIC_VERSION, AnthropicProvider, build_anthropic_req
 use crate::auth::{AuthStyle, apply_headers, request_headers};
 use crate::catalog::ModelInfo;
 use crate::errors::{classify_http_error, classify_stream_read_error, classify_transport_error};
+use crate::shared::race_cancel;
 
 pub const IMAGE_TOKEN_ESTIMATE: usize = 1200;
 pub const AUDIO_TOKEN_ESTIMATE: usize = 2000;
@@ -112,6 +113,7 @@ impl AnthropicProvider {
             object.remove("max_tokens");
             object.remove("temperature");
         }
+        let cancel = &request.cancel;
         let headers = request_headers(
             &self.auth,
             &self.client,
@@ -120,27 +122,36 @@ impl AnthropicProvider {
                 ("anthropic-version", ANTHROPIC_VERSION),
                 ("content-type", "application/json"),
             ],
+            cancel,
         )
         .await?;
         let url = format!(
             "{}/v1/messages/count_tokens",
             self.base_url.trim_end_matches('/')
         );
-        let response = apply_headers(self.client.post(&url), &headers)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|error| classify_transport_error("anthropic count_tokens", &error))?;
+        let response = match race_cancel(
+            apply_headers(self.client.post(&url), &headers)
+                .json(&body)
+                .send(),
+            cancel,
+        )
+        .await
+        {
+            Ok(result) => result
+                .map_err(|error| classify_transport_error("anthropic count_tokens", &error))?,
+            Err(()) => return Err(LoomError::cancel()),
+        };
         let status = response.status();
         let retry_after = response
             .headers()
             .get(reqwest::header::RETRY_AFTER)
             .and_then(|value| value.to_str().ok())
             .map(str::to_string);
-        let text = response
-            .text()
-            .await
-            .map_err(|error| classify_stream_read_error("anthropic count_tokens", &error))?;
+        let text = match race_cancel(response.text(), cancel).await {
+            Ok(result) => result
+                .map_err(|error| classify_stream_read_error("anthropic count_tokens", &error))?,
+            Err(()) => return Err(LoomError::cancel()),
+        };
         if !status.is_success() {
             return Err(classify_http_error(
                 "anthropic count_tokens",

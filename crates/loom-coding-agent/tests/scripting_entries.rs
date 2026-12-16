@@ -15,6 +15,7 @@ fn test_config() -> Config {
     Config {
         model: Some("test-model".to_string()),
         provider: Some("anthropic".to_string()),
+        trust_project: true,
         ..Config::default()
     }
 }

@@ -90,6 +90,12 @@ where
 
     let mut attempt_context = context;
     let mut attempt_input: AgentInput = input.into();
+    let original_input = if attempt_input.is_empty() {
+        None
+    } else {
+        Some(attempt_input.to_user_message())
+    };
+    let mut original_input_recorded = false;
 
     for attempt in 0..MAX_ATTEMPTS {
         if cancel.is_cancelled() {
@@ -98,6 +104,7 @@ where
         *captured.lock().unwrap_or_else(|e| e.into_inner()) = None;
 
         let mut collected_messages: Vec<Message> = Vec::new();
+        let mut pending_tool_results: Vec<ContentBlock> = Vec::new();
         let mut captured_answer: Option<Value> = None;
         let mut end_reason: Option<AgentEndReason> = None;
         let mut run_error: Option<LoomError> = None;
@@ -108,17 +115,37 @@ where
                 return Err(LoomError::cancel());
             }
             match event {
-                AgentEvent::MessageEnd { message } => collected_messages.push(message),
-                AgentEvent::ToolExecutionEnd { tool_name, .. }
-                    if tool_name == FINAL_ANSWER_TOOL =>
-                {
-                    let args = captured.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                    if let Some(args) = args {
-                        captured_answer = Some(args);
-                        // Drop the stream early: the tool already recorded the
-                        // answer, no further model turn is needed.
-                        break;
+                AgentEvent::MessageEnd { message } => {
+                    // Core groups each tool batch into one Role::Tool message
+                    // that follows the assistant message carrying its calls.
+                    if !pending_tool_results.is_empty() {
+                        collected_messages.push(Message::tool_results(std::mem::take(
+                            &mut pending_tool_results,
+                        )));
                     }
+                    collected_messages.push(message);
+                }
+                AgentEvent::ToolExecutionEnd {
+                    tool_call_id,
+                    tool_name,
+                    result,
+                    ..
+                } => {
+                    if tool_name == FINAL_ANSWER_TOOL {
+                        let args = captured.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                        if let Some(args) = args {
+                            captured_answer = Some(args);
+                            // Drop the stream early: the tool already recorded
+                            // the answer, no further model turn is needed.
+                            break;
+                        }
+                    }
+                    pending_tool_results.push(ContentBlock::tool_result(
+                        tool_call_id,
+                        Some(tool_name),
+                        result.content,
+                        result.is_error,
+                    ));
                 }
                 AgentEvent::Error { error } => {
                     run_error = Some(error);
@@ -132,6 +159,11 @@ where
             }
         }
         drop(stream);
+        if !pending_tool_results.is_empty() {
+            collected_messages.push(Message::tool_results(std::mem::take(
+                &mut pending_tool_results,
+            )));
+        }
 
         if cancel.is_cancelled() {
             return Err(LoomError::cancel());
@@ -185,6 +217,12 @@ where
                         ),
                     ));
                 }
+                if !original_input_recorded {
+                    if let Some(message) = &original_input {
+                        attempt_context.push(message.clone());
+                    }
+                    original_input_recorded = true;
+                }
                 attempt_context.extend(collected_messages);
                 attempt_context.push(Message::user(format!(
                     "Your previous answer did not match the required JSON schema: {error}. \
@@ -224,33 +262,44 @@ fn last_assistant_text(messages: &[Message]) -> Option<String> {
     })
 }
 
-/// Accepts raw JSON, a fenced code block (` ```json ... ``` `), or JSON embedded
-/// in surrounding prose between the first `{` and last `}`.
+/// Accepts raw JSON, fenced code blocks anywhere in the text (any or no
+/// language tag, objects or arrays), or JSON embedded in surrounding prose
+/// between the first `{` and last `}`. Every strategy is tried before
+/// returning an error.
 fn parse_candidate(text: &str) -> Result<Value, String> {
     let trimmed = text.trim();
-    if let Some(fenced) = extract_fenced(trimmed) {
-        return serde_json::from_str::<Value>(fenced)
-            .map_err(|error| format!("response is not valid JSON: {error}"));
-    }
-    if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
-        return Ok(value);
-    }
-    if let (Some(start), Some(end)) = (trimmed.find('{'), trimmed.rfind('}'))
-        && start < end
-    {
-        let slice = &trimmed[start..=end];
-        if let Ok(value) = serde_json::from_str::<Value>(slice) {
+    let raw_error = match serde_json::from_str::<Value>(trimmed) {
+        Ok(value) => return Ok(value),
+        Err(error) => error,
+    };
+    for block in fenced_blocks(trimmed) {
+        if let Ok(value) = serde_json::from_str::<Value>(block) {
             return Ok(value);
         }
     }
-    serde_json::from_str::<Value>(trimmed)
-        .map_err(|error| format!("response is not valid JSON: {error}"))
+    if let (Some(start), Some(end)) = (trimmed.find('{'), trimmed.rfind('}'))
+        && start < end
+        && let Ok(value) = serde_json::from_str::<Value>(&trimmed[start..=end])
+    {
+        return Ok(value);
+    }
+    Err(format!("response is not valid JSON: {raw_error}"))
 }
 
-fn extract_fenced(text: &str) -> Option<&str> {
-    let rest = text.strip_prefix("```")?;
-    let newline = rest.find('\n')?;
-    let body = &rest[newline + 1..];
-    let end = body.rfind("```")?;
-    Some(body[..end].trim())
+fn fenced_blocks(text: &str) -> Vec<&str> {
+    let mut blocks = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("```") {
+        let after_fence = &rest[start + 3..];
+        let Some(newline) = after_fence.find('\n') else {
+            break;
+        };
+        let body = &after_fence[newline + 1..];
+        let Some(close) = body.find("```") else {
+            break;
+        };
+        blocks.push(body[..close].trim());
+        rest = &body[close + 3..];
+    }
+    blocks
 }

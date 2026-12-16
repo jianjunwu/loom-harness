@@ -293,6 +293,44 @@ fn cancel_during_backoff_ends_with_cancelled() {
 }
 
 #[test]
+fn cancel_during_retry_backoff_ends_agent_cancelled_without_error_event() {
+    let provider = Arc::new(ScriptedProvider::new(vec![vec![ModelEvent::Error(
+        LoomError::provider("transient"),
+    )]]));
+    let agent = Agent::builder(provider, "m")
+        .middleware(Arc::new(RetryMiddleware::new(
+            RetryConfig::new(3, Duration::from_secs(5), Duration::from_secs(5)).with_jitter(false),
+        )))
+        .build();
+    let cancel = CancellationToken::new();
+    let mut run = agent.run(vec![], "hi", cancel.clone());
+    loop {
+        match block_on(run.next()) {
+            Some(AgentEvent::RetryStart {
+                attempt, delay_ms, ..
+            }) => {
+                assert_eq!(attempt, 1);
+                assert_eq!(delay_ms, 5000);
+                cancel.cancel();
+                break;
+            }
+            Some(AgentEvent::AgentEnd { .. }) => panic!("run ended before retry backoff"),
+            Some(_) => {}
+            None => panic!("run ended prematurely"),
+        }
+    }
+
+    let rest: Vec<AgentEvent> = block_on(run.collect());
+    assert_eq!(
+        rest,
+        vec![AgentEvent::AgentEnd {
+            reason: AgentEndReason::Cancelled
+        }],
+        "cancellation during backoff must end cancelled without a terminal error"
+    );
+}
+
+#[test]
 fn backoff_delay_exponential_clamping_and_retry_after() {
     let config =
         RetryConfig::new(3, Duration::from_millis(500), Duration::from_secs(30)).with_jitter(false);

@@ -11,9 +11,10 @@ use loom_core::{
 };
 
 use crate::media::resolve_messages;
+use loom_session::compaction::compact_session_with_options_and_cancel;
 use loom_session::{
     CompactionConfig, CompactionOptions, EntryKind, Session, SessionStore, Summarizer,
-    compact_session_with_options, needs_compaction_with_usage,
+    needs_compaction_with_usage,
 };
 
 /// Usage reported after the last compaction on the current path. Usage entries
@@ -81,22 +82,29 @@ impl CodingCompactionHandler {
         &self.config
     }
 
-    async fn compact_forced(&self) -> Result<Option<Vec<Message>>, LoomError> {
+    async fn compact_forced(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<Option<Vec<Message>>, LoomError> {
         let options = CompactionOptions {
             force: true,
             instructions: None,
             partial_target_tokens: None,
         };
-        let entry = compact_session_with_options(
+        let entry = compact_session_with_options_and_cancel(
             self.store.as_ref(),
             &self.session_id,
             &self.config,
             self.summarizer.as_ref(),
             &options,
+            cancel,
         )
         .await?;
         if entry.is_none() {
             return Ok(None);
+        }
+        if cancel.is_cancelled() {
+            return Err(LoomError::cancel());
         }
         let session = self.store.load(&self.session_id)?;
         let mut messages = session.project()?;
@@ -111,6 +119,23 @@ pub struct ProviderSummarizer {
     provider: Arc<dyn ModelProvider>,
     model: String,
     params: ModelParams,
+    cancel: Option<CancellationToken>,
+}
+
+/// Summarization is a plain text completion: tool selection, structured
+/// output, stop sequences, and provider-specific extras from the main agent
+/// request can break or truncate it, so only sampling controls pass through.
+fn summarizer_params(params: &ModelParams) -> ModelParams {
+    ModelParams {
+        max_tokens: params.max_tokens,
+        temperature: params.temperature,
+        thinking: params.thinking.clone(),
+        response_schema: None,
+        top_p: params.top_p,
+        stop: None,
+        tool_choice: None,
+        extra: None,
+    }
 }
 
 impl ProviderSummarizer {
@@ -123,25 +148,42 @@ impl ProviderSummarizer {
             provider,
             model: model.into(),
             params,
+            cancel: None,
         }
     }
-}
 
-#[async_trait]
-impl Summarizer for ProviderSummarizer {
-    async fn summarize(&self, messages: &[Message]) -> Result<String, LoomError> {
+    /// Attach a cancellation token used by the plain `summarize` entry point,
+    /// such as branch summaries that do not accept an explicit token.
+    pub fn with_cancel(mut self, cancel: CancellationToken) -> Self {
+        self.cancel = Some(cancel);
+        self
+    }
+
+    async fn summarize_inner(
+        &self,
+        messages: &[Message],
+        cancel: &CancellationToken,
+    ) -> Result<String, LoomError> {
+        if cancel.is_cancelled() {
+            return Err(LoomError::cancel());
+        }
         let request = ModelRequest {
             model: self.model.clone(),
             system: Some(SUMMARIZER_SYSTEM_PROMPT.to_string()),
             messages: vec![Message::user(render_transcript(messages))],
             tools: Vec::new(),
-            params: self.params.clone(),
-            cancel: CancellationToken::new(),
+            params: summarizer_params(&self.params),
+            cancel: cancel.clone(),
         };
         let mut stream = self.provider.stream(request);
-        while let Some(event) = stream.next().await {
+        loop {
+            let event = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(LoomError::cancel()),
+                event = stream.next() => event,
+            };
             match event {
-                ModelEvent::Message(message) => {
+                Some(ModelEvent::Message(message)) => {
                     let text: String = message
                         .content
                         .iter()
@@ -155,13 +197,40 @@ impl Summarizer for ProviderSummarizer {
                     }
                     return Ok(text);
                 }
-                ModelEvent::Error(error) => return Err(error),
-                _ => {}
+                Some(ModelEvent::Error(error)) => return Err(error),
+                Some(_) => {}
+                None => {
+                    return Err(LoomError::provider(
+                        "summarizer stream ended without a message",
+                    ));
+                }
             }
         }
-        Err(LoomError::provider(
-            "summarizer stream ended without a message",
-        ))
+    }
+}
+
+#[async_trait]
+impl Summarizer for ProviderSummarizer {
+    async fn summarize(&self, messages: &[Message]) -> Result<String, LoomError> {
+        let cancel = self.cancel.clone().unwrap_or_default();
+        self.summarize_inner(messages, &cancel).await
+    }
+
+    async fn summarize_with_cancel(
+        &self,
+        messages: &[Message],
+        cancel: &CancellationToken,
+    ) -> Result<String, LoomError> {
+        self.summarize_inner(messages, cancel).await
+    }
+
+    async fn summarize_with_instructions_and_cancel(
+        &self,
+        messages: &[Message],
+        _instructions: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> Result<String, LoomError> {
+        self.summarize_inner(messages, cancel).await
     }
 }
 
@@ -231,6 +300,18 @@ fn render_block(block: &ContentBlock) -> String {
 #[async_trait]
 impl CompactionHandler for CodingCompactionHandler {
     async fn compact(&self, trigger: CompactionTrigger) -> Result<Option<Vec<Message>>, LoomError> {
+        self.compact_with_cancel(trigger, &CancellationToken::new())
+            .await
+    }
+
+    async fn compact_with_cancel(
+        &self,
+        trigger: CompactionTrigger,
+        cancel: &CancellationToken,
+    ) -> Result<Option<Vec<Message>>, LoomError> {
+        if cancel.is_cancelled() {
+            return Err(LoomError::cancel());
+        }
         match trigger {
             CompactionTrigger::Threshold { .. } => {
                 let session = self.store.load(&self.session_id)?;
@@ -246,10 +327,10 @@ impl CompactionHandler for CodingCompactionHandler {
                 ) {
                     return Ok(None);
                 }
-                self.compact_forced().await
+                self.compact_forced(cancel).await
             }
-            CompactionTrigger::Overflow { .. } => self.compact_forced().await,
-            CompactionTrigger::Manual => self.compact_forced().await,
+            CompactionTrigger::Overflow { .. } => self.compact_forced(cancel).await,
+            CompactionTrigger::Manual => self.compact_forced(cancel).await,
         }
     }
 }

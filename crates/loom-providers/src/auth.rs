@@ -11,8 +11,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
+use futures::future::Either;
 use futures::lock::Mutex as AsyncMutex;
-use loom_core::{ErrorKind, ErrorPhase, LoomError};
+use loom_core::{CancellationToken, ErrorKind, ErrorPhase, LoomError};
 use serde::{Deserialize, Serialize};
 
 /// Refresh an OAuth token when it expires within this skew window.
@@ -277,8 +278,20 @@ pub(crate) async fn request_headers(
     client: &reqwest::Client,
     style: AuthStyle,
     defaults: &[(&str, &str)],
+    cancel: &CancellationToken,
 ) -> Result<Vec<(String, String)>, LoomError> {
-    let mut headers = auth.resolve_headers(client, style).await?;
+    if cancel.is_cancelled() {
+        return Err(LoomError::cancel());
+    }
+    // Header resolution may perform an OAuth refresh (network round trip plus
+    // body read); race it against cancellation so a cancelled turn does not
+    // wait for the token endpoint.
+    let resolve_fut = Box::pin(auth.resolve_headers(client, style));
+    let cancel_fut = Box::pin(cancel.cancelled());
+    let mut headers = match futures::future::select(resolve_fut, cancel_fut).await {
+        Either::Left((result, _)) => result?,
+        Either::Right(_) => return Err(LoomError::cancel()),
+    };
     for (name, value) in defaults {
         ensure_header(&mut headers, name, value);
     }

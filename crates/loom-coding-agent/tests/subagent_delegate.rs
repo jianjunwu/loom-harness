@@ -484,6 +484,217 @@ max_turns = 2
 }
 
 #[tokio::test]
+async fn delegate_worktree_handles_relative_workspace_path() {
+    let cwd = std::env::current_dir().unwrap();
+    let base = cwd.join("target");
+    std::fs::create_dir_all(&base).unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("subagent-relative-")
+        .tempdir_in(&base)
+        .unwrap();
+    let workspace = dir.path().join("repo");
+    std::fs::create_dir_all(&workspace).unwrap();
+    git(&workspace, &["init", "-q"]);
+    git(&workspace, &["config", "user.email", "test@example.com"]);
+    git(&workspace, &["config", "user.name", "Test User"]);
+    std::fs::write(workspace.join("README.txt"), "seed").unwrap();
+    git(&workspace, &["add", "README.txt"]);
+    git(&workspace, &["commit", "-q", "-m", "init"]);
+
+    let relative = workspace.strip_prefix(&cwd).unwrap().to_path_buf();
+    assert!(relative.is_relative());
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        assistant_calls(vec![(
+            "call_delegate",
+            "delegate",
+            json!({"prompt": "write", "worktree": true}),
+        )]),
+        assistant_calls(vec![(
+            "call_write",
+            "write",
+            json!({"path": "new.txt", "content": "hi"}),
+        )]),
+        assistant_text("wrote"),
+        assistant_text("done"),
+    ]));
+    let mut session =
+        CodingSession::new_with_provider(&relative, test_config(), provider.clone()).unwrap();
+
+    assert_eq!(
+        run(&mut session, "delegate in worktree").await,
+        AgentEndReason::Completed
+    );
+    let results = projected_tool_results(&session);
+    assert_eq!(results.len(), 1);
+    assert!(!results[0].is_error, "{}", results[0].text);
+    assert!(results[0].text.contains("wrote"), "{}", results[0].text);
+    assert!(results[0].text.contains("new.txt"), "{}", results[0].text);
+    let child_id = child_session_id(&results[0].text);
+    let worktree_file = workspace
+        .join(".loom")
+        .join("worktrees")
+        .join(&child_id)
+        .join("new.txt");
+    assert!(worktree_file.exists(), "{}", worktree_file.display());
+    assert_eq!(std::fs::read_to_string(&worktree_file).unwrap(), "hi");
+    assert!(runtime_worktree_registered(&workspace, &child_id));
+    let expected_worktree = workspace.join(".loom").join("worktrees").join(&child_id);
+    let expected_canonical = std::fs::canonicalize(&expected_worktree).unwrap();
+    let registered = worktree_list_paths(&workspace);
+    assert!(
+        registered
+            .iter()
+            .any(|path| std::fs::canonicalize(path).ok() == Some(expected_canonical.clone())),
+        "expected registered worktree {} in {registered:?}",
+        expected_worktree.display()
+    );
+    let nested = workspace
+        .join(&relative)
+        .join(".loom")
+        .join("worktrees")
+        .join(&child_id);
+    assert!(!nested.exists(), "nested worktree at {}", nested.display());
+}
+
+fn worktree_list_paths(workspace: &Path) -> Vec<std::path::PathBuf> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(workspace)
+        .args(["worktree", "list", "--porcelain"])
+        .output()
+        .expect("git runs");
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| line.strip_prefix("worktree ").map(std::path::PathBuf::from))
+        .collect()
+}
+
+#[tokio::test]
+async fn delegate_worktree_reports_staging_failure_warning() {
+    let dir = tempdir().unwrap();
+    let workspace = dir.path().join("repo");
+    std::fs::create_dir_all(&workspace).unwrap();
+    git(&workspace, &["init", "-q"]);
+    git(&workspace, &["config", "user.email", "test@example.com"]);
+    git(&workspace, &["config", "user.name", "Test User"]);
+    std::fs::write(workspace.join("README.txt"), "seed").unwrap();
+    git(&workspace, &["add", "README.txt"]);
+    git(&workspace, &["commit", "-q", "-m", "init"]);
+
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        assistant_calls(vec![(
+            "call_delegate",
+            "delegate",
+            json!({"prompt": "lock", "worktree": true}),
+        )]),
+        assistant_calls(vec![(
+            "call_lock",
+            "bash",
+            json!({"command": r#"touch "$(git rev-parse --git-path index).lock""#}),
+        )]),
+        assistant_text("locked"),
+        assistant_text("done"),
+    ]));
+    let mut session =
+        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+
+    assert_eq!(
+        run(&mut session, "delegate in worktree").await,
+        AgentEndReason::Completed
+    );
+    let results = projected_tool_results(&session);
+    assert_eq!(results.len(), 1);
+    assert!(!results[0].is_error, "{}", results[0].text);
+    assert!(results[0].text.contains("locked"), "{}", results[0].text);
+    assert!(
+        results[0].text.contains("warning: git add -A failed"),
+        "{}",
+        results[0].text
+    );
+    assert!(
+        results[0].text.contains("--- subagent diff ---"),
+        "{}",
+        results[0].text
+    );
+}
+
+#[tokio::test]
+async fn delegate_keeps_last_non_empty_assistant_text() {
+    let (_dir, workspace) = make_workspace();
+    std::fs::write(workspace.join("README.txt"), "seed").unwrap();
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        assistant_calls(vec![(
+            "call_delegate",
+            "delegate",
+            json!({"prompt": "work"}),
+        )]),
+        vec![ModelEvent::Message(Message {
+            provider: None,
+            model: None,
+            role: Role::Assistant,
+            content: vec![
+                ContentBlock::text("useful answer"),
+                ContentBlock::tool_call("call_read", "read", json!({"path": "README.txt"})),
+            ],
+            stop_reason: Some(StopReason::ToolUse),
+            usage: Some(Usage::default()),
+        })],
+        assistant_text(""),
+        assistant_text("parent done"),
+    ]));
+    let mut session =
+        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+
+    assert_eq!(
+        run(&mut session, "delegate work").await,
+        AgentEndReason::Completed
+    );
+    let results = projected_tool_results(&session);
+    assert_eq!(results.len(), 1);
+    assert!(!results[0].is_error, "{}", results[0].text);
+    assert!(
+        results[0].text.contains("useful answer"),
+        "{}",
+        results[0].text
+    );
+}
+
+#[tokio::test]
+async fn delegate_model_change_records_logical_provider() {
+    let (_dir, workspace) = make_workspace();
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        assistant_calls(vec![(
+            "call_delegate",
+            "delegate",
+            json!({"prompt": "check"}),
+        )]),
+        assistant_text("child done"),
+        assistant_text("parent done"),
+    ]));
+    let mut session =
+        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+
+    assert_eq!(
+        run(&mut session, "delegate").await,
+        AgentEndReason::Completed
+    );
+    let results = projected_tool_results(&session);
+    assert_eq!(results.len(), 1);
+    assert!(!results[0].is_error, "{}", results[0].text);
+    let child_id = child_session_id(&results[0].text);
+    let child = session.store().load(&child_id).unwrap();
+    let provider_name = child
+        .entries
+        .iter()
+        .find_map(|entry| match &entry.kind {
+            EntryKind::ModelChange { provider, .. } => provider.clone(),
+            _ => None,
+        })
+        .expect("child session has a model change entry");
+    assert_eq!(provider_name, "openai");
+}
+
+#[tokio::test]
 async fn empty_delegate_prompt_returns_tool_error_without_child_session() {
     let (_dir, workspace) = make_workspace();
     let provider = Arc::new(ScriptedProvider::new(vec![

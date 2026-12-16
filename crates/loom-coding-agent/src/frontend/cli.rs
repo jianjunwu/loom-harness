@@ -42,20 +42,12 @@ fn resolve_headless_provider(
     requested_model: Option<&str>,
 ) -> Result<Arc<dyn ModelProvider>, LoomError> {
     let catalog = config::build_catalog(config);
-    if let Some(model) = requested_model {
-        if catalog.get(model).is_none() {
-            return Err(LoomError::new(
-                ErrorKind::InvalidRequest,
-                format!("unknown model: {model}"),
-            ));
-        }
-        config.model = Some(model.to_string());
-        let resolved = config::resolve_model_with_env(config, &catalog, &|_| None)?;
-        return config::build_provider_with_config(config, &resolved);
-    }
-    let resolved =
-        config::resolve_model_with_env(config, &catalog, &|key| std::env::var(key).ok())?;
-    config.model = Some(resolved.model.clone());
+    let resolved = crate::session::resolve_requested_model_with_env(
+        config,
+        &catalog,
+        requested_model,
+        &|key| std::env::var(key).ok(),
+    )?;
     config::build_provider_with_config(config, &resolved)
 }
 
@@ -124,9 +116,31 @@ pub async fn run(args: Vec<String>) -> i32 {
         };
     }
 
+    let mut config = match Config::load(&workspace) {
+        Ok(config) => config,
+        Err(error) => return fail(error),
+    };
+    if let Some(model) = &parsed.model {
+        config.model = Some(model.clone());
+    }
+    if let Some(mode) = &parsed.permission_mode {
+        config.permission_mode = Some(mode.clone());
+    }
+    let catalog = config::build_catalog(&config);
+    let resolved = match crate::session::resolve_requested_model_with_env(
+        &mut config,
+        &catalog,
+        parsed.model.as_deref(),
+        &|key| std::env::var(key).ok(),
+    ) {
+        Ok(resolved) => resolved,
+        Err(error) => return fail(error),
+    };
     let session = match &parsed.resume {
-        Some(id) => CodingSession::resume(&workspace, id),
-        None => CodingSession::new(&workspace),
+        Some(id) => {
+            CodingSession::resume_with_config_and_resolved(&workspace, config, id, resolved)
+        }
+        None => CodingSession::new_with_config_and_resolved(&workspace, config, resolved),
     };
     let session = match session {
         Ok(session) => session,
@@ -152,6 +166,15 @@ async fn run_print(workspace: PathBuf, parsed: CliArgs, prompt: String) -> i32 {
     }
     let command_only = prompt.trim_start().starts_with('/');
     let provider: Arc<dyn ModelProvider> = if command_only {
+        let catalog = config::build_catalog(&config);
+        if let Err(error) = crate::session::resolve_requested_model_with_env(
+            &mut config,
+            &catalog,
+            parsed.model.as_deref(),
+            &|key| std::env::var(key).ok(),
+        ) {
+            return fail(error);
+        }
         Arc::new(CommandOnlyProvider)
     } else {
         match resolve_headless_provider(&mut config, parsed.model.as_deref()) {

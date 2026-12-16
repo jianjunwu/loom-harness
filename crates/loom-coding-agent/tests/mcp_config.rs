@@ -1,4 +1,10 @@
 use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
 
 use loom_coding_agent::mcp::{
     FileOAuthTokenStore, McpManager, McpServerConfig, McpServerState, add_user_server,
@@ -392,4 +398,329 @@ fn file_oauth_token_store_roundtrips_and_clears() {
     assert_eq!(store.load("other"), None);
     let error = store.save("other", &token).unwrap_err();
     assert_eq!(error.kind, ErrorKind::Config);
+}
+
+#[test]
+fn file_oauth_token_store_binds_tokens_to_endpoint() {
+    let dir = tempdir().unwrap();
+    let store = FileOAuthTokenStore::for_config_dir(dir.path());
+    let token = OAuthToken {
+        access_token: "endpoint-token".to_string(),
+        refresh_token: None,
+        expires_at: None,
+        token_type: Some("Bearer".to_string()),
+    };
+    store
+        .save_for_endpoint("shared", "https://a.example/mcp", &token)
+        .unwrap();
+    assert_eq!(
+        store.load_for_endpoint("shared", "https://a.example/mcp"),
+        Some(token.clone())
+    );
+    assert_eq!(
+        store.load_for_endpoint("shared", "https://b.example/mcp"),
+        None
+    );
+    let raw: Value = serde_json::from_str(&std::fs::read_to_string(store.path()).unwrap()).unwrap();
+    assert_eq!(raw["shared"]["access_token"], "endpoint-token");
+    assert_eq!(raw["shared"]["endpoint"], "https://a.example/mcp");
+
+    // A legacy entry without a bound endpoint is never returned for a URL.
+    store.save("legacy", &token).unwrap();
+    assert_eq!(store.load("legacy"), Some(token.clone()));
+    assert_eq!(
+        store.load_for_endpoint("legacy", "https://a.example/mcp"),
+        None
+    );
+}
+
+#[test]
+fn mcp_url_requires_https_or_loopback_http() {
+    let dir = tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let path = user_mcp_config_path(dir.path());
+    for bad in [
+        "http://example.com/mcp",
+        "http://localhost.evil.com/mcp",
+        "ws://localhost/mcp",
+        "ftp://localhost/mcp",
+        "not-a-url",
+    ] {
+        write_json(&path, &json!({"mcpServers": {"bad": {"url": bad}}}));
+        let error = load_mcp_config(&workspace, dir.path(), false).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Config, "url {bad}");
+        assert!(error.message.contains("bad"), "{}", error.message);
+        assert!(
+            error.message.contains("https") || error.message.contains("url"),
+            "{}",
+            error.message
+        );
+    }
+    for good in [
+        "https://example.com/mcp",
+        "http://localhost:8080/mcp",
+        "http://127.0.0.1:9000/mcp",
+        "http://[::1]:9000/mcp",
+    ] {
+        write_json(&path, &json!({"mcpServers": {"good": {"url": good}}}));
+        assert!(
+            load_mcp_config(&workspace, dir.path(), false).is_ok(),
+            "url {good} should be accepted"
+        );
+    }
+    let error = validate_server_config(
+        &path,
+        "manual",
+        &McpServerConfig::url("http://plain.example/mcp"),
+    )
+    .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Config);
+    assert!(error.message.contains("manual"));
+    assert!(
+        add_user_server(
+            &path,
+            "added",
+            &McpServerConfig::url("http://plain.example/mcp")
+        )
+        .is_err()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn file_oauth_token_store_writes_private_file_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempdir().unwrap();
+    let store = FileOAuthTokenStore::for_config_dir(dir.path());
+    let token = OAuthToken {
+        access_token: "secret".to_string(),
+        refresh_token: None,
+        expires_at: None,
+        token_type: None,
+    };
+    store.save("srv", &token).unwrap();
+    let mode = std::fs::metadata(store.path())
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600, "mcp-auth.json must be private, got {mode:o}");
+
+    std::fs::set_permissions(store.path(), std::fs::Permissions::from_mode(0o644)).unwrap();
+    store.save("other", &token).unwrap();
+    let mode = std::fs::metadata(store.path())
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        mode, 0o600,
+        "rewritten mcp-auth.json must be private, got {mode:o}"
+    );
+}
+
+fn read_http_request(stream: &mut TcpStream) -> (String, Option<String>, Value) {
+    let mut buf = Vec::new();
+    let mut temp = [0u8; 4096];
+    let header_end = loop {
+        let read = stream.read(&mut temp).expect("read headers");
+        assert!(read > 0, "client closed before headers");
+        buf.extend_from_slice(&temp[..read]);
+        if let Some(pos) = buf.windows(4).position(|window| window == b"\r\n\r\n") {
+            break pos + 4;
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+    let path = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .unwrap_or("/")
+        .to_string();
+    let authorization = head.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.eq_ignore_ascii_case("authorization")
+            .then(|| value.trim().to_string())
+    });
+    let content_length = head
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            if name.eq_ignore_ascii_case("content-length") {
+                value.trim().parse::<usize>().ok()
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0);
+    while buf.len() < header_end + content_length {
+        let read = stream.read(&mut temp).expect("read body");
+        assert!(read > 0, "client closed before body");
+        buf.extend_from_slice(&temp[..read]);
+    }
+    let body: Value =
+        serde_json::from_slice(&buf[header_end..header_end + content_length]).unwrap();
+    (path, authorization, body)
+}
+
+fn write_http_response(stream: &mut TcpStream, status: &str, body: Option<&Value>) {
+    let payload = body.map(|value| value.to_string()).unwrap_or_default();
+    let status_line = match status {
+        "200" => "HTTP/1.1 200 OK",
+        "202" => "HTTP/1.1 202 Accepted",
+        _ => "HTTP/1.1 400 Bad Request",
+    };
+    if payload.is_empty() {
+        write!(
+            stream,
+            "{status_line}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+    } else {
+        write!(
+            stream,
+            "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            payload.len(),
+            payload
+        )
+        .unwrap();
+    }
+    stream.flush().unwrap();
+}
+
+fn spawn_mcp_http_server() -> (
+    String,
+    Arc<Mutex<Vec<(String, Option<String>)>>>,
+    Arc<AtomicBool>,
+    thread::JoinHandle<()>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let log_server = log.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_server = stop.clone();
+    let handle = thread::spawn(move || {
+        while !stop_server.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    let (path, authorization, body) = read_http_request(&mut stream);
+                    log_server.lock().unwrap().push((path, authorization));
+                    let method = body["method"].as_str().unwrap_or("");
+                    match method {
+                        "initialize" => {
+                            let id = body.get("id").cloned().unwrap_or(Value::Null);
+                            write_http_response(
+                                &mut stream,
+                                "200",
+                                Some(&json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "protocolVersion": "2025-06-18",
+                                        "capabilities": {"tools": {}, "resources": {}},
+                                        "serverInfo": {"name": "auth-test", "version": "1.0.0"}
+                                    }
+                                })),
+                            );
+                        }
+                        "notifications/initialized" => {
+                            write_http_response(&mut stream, "202", None);
+                        }
+                        "tools/list" => {
+                            let id = body.get("id").cloned().unwrap_or(Value::Null);
+                            write_http_response(
+                                &mut stream,
+                                "200",
+                                Some(&json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {"tools": [{"name": "echo", "inputSchema": {"type": "object"}}]}
+                                })),
+                            );
+                        }
+                        "resources/list" => {
+                            let id = body.get("id").cloned().unwrap_or(Value::Null);
+                            write_http_response(
+                                &mut stream,
+                                "200",
+                                Some(&json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {"resources": []}
+                                })),
+                            );
+                        }
+                        _ => write_http_response(&mut stream, "400", None),
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("accept failed: {error}"),
+            }
+        }
+    });
+    (format!("http://{addr}"), log, stop, handle)
+}
+
+#[tokio::test]
+async fn project_override_does_not_reuse_user_token_for_another_url() {
+    let dir = tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let user_dir = dir.path().join("user");
+    std::fs::create_dir_all(&user_dir).unwrap();
+    let (base, log, stop, handle) = spawn_mcp_http_server();
+    let url_a = format!("{base}/a");
+    let url_b = format!("{base}/b");
+    write_json(
+        &user_mcp_config_path(&user_dir),
+        &json!({"mcpServers": {"shared": {"url": url_a}}}),
+    );
+    write_json(
+        &project_mcp_config_path(&workspace),
+        &json!({"mcpServers": {"shared": {"url": url_b}}}),
+    );
+    let store = FileOAuthTokenStore::for_config_dir(&user_dir);
+    let token = OAuthToken {
+        access_token: "secret-token".to_string(),
+        refresh_token: None,
+        expires_at: None,
+        token_type: Some("Bearer".to_string()),
+    };
+    store.save_for_endpoint("shared", &url_a, &token).unwrap();
+
+    // Trusted project config overrides the same server name with url B.
+    let mut trusted =
+        McpManager::new_with_timeout(&workspace, &user_dir, true, Duration::from_secs(5)).unwrap();
+    assert!(trusted.ensure_ready().await);
+    // Untrusted config keeps the user's url A.
+    let mut untrusted =
+        McpManager::new_with_timeout(&workspace, &user_dir, false, Duration::from_secs(5)).unwrap();
+    assert!(untrusted.ensure_ready().await);
+
+    stop.store(true, Ordering::SeqCst);
+    handle.join().unwrap();
+    let entries = log.lock().unwrap().clone();
+    let b_requests: Vec<_> = entries.iter().filter(|(path, _)| path == "/b").collect();
+    let a_requests: Vec<_> = entries.iter().filter(|(path, _)| path == "/a").collect();
+    assert!(!b_requests.is_empty(), "{entries:?}");
+    assert!(!a_requests.is_empty(), "{entries:?}");
+    for (_, authorization) in &b_requests {
+        assert_eq!(
+            authorization.as_deref(),
+            None,
+            "url B must never receive the token stored for url A"
+        );
+    }
+    for (_, authorization) in &a_requests {
+        assert_eq!(authorization.as_deref(), Some("Bearer secret-token"));
+    }
 }

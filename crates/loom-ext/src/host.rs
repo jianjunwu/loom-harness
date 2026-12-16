@@ -26,6 +26,7 @@ pub struct ExtensionHost {
     clock: Arc<GenerationClock>,
     snapshot: RwLock<Arc<ExtensionSnapshot>>,
     host_capabilities: HostCapabilities,
+    active_capabilities: RwLock<HostCapabilities>,
     entry_sink: Option<Arc<dyn EntrySink>>,
 }
 
@@ -43,6 +44,7 @@ impl ExtensionHost {
         Self {
             clock: Arc::new(GenerationClock::new(Generation::ZERO)),
             snapshot: RwLock::new(Arc::new(ExtensionSnapshot::empty(Generation::ZERO))),
+            active_capabilities: RwLock::new(host_capabilities.clone()),
             host_capabilities,
             entry_sink: None,
         }
@@ -55,6 +57,22 @@ impl ExtensionHost {
 
     pub fn host_capabilities(&self) -> &HostCapabilities {
         &self.host_capabilities
+    }
+
+    /// Replaces the capabilities used to validate extensions added to future
+    /// generations. Existing generations keep the grants they were built with.
+    pub fn set_host_capabilities(&self, capabilities: HostCapabilities) {
+        *self
+            .active_capabilities
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = capabilities;
+    }
+
+    fn effective_host_capabilities(&self) -> HostCapabilities {
+        self.active_capabilities
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
     }
 
     pub fn entry_sink(&self) -> Option<Arc<dyn EntrySink>> {
@@ -179,7 +197,8 @@ impl<'a> ExtensionBuilder<'a> {
         id: &ExtensionId,
         manifest: &ExtensionManifest,
     ) -> Result<(ExtensionContext, ExtensionInfo), LoomError> {
-        let grant = CapabilityGrant::from_manifest(manifest, self.host.host_capabilities())?;
+        let capabilities = self.host.effective_host_capabilities();
+        let grant = CapabilityGrant::from_manifest(manifest, &capabilities)?;
         let context = ExtensionContext::new(
             id.clone(),
             self.generation,

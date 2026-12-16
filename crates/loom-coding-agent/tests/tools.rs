@@ -67,6 +67,63 @@ async fn read_offset_limit_and_truncation_note() {
 }
 
 #[tokio::test]
+async fn read_offset_beyond_end_of_file_errors() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("a.txt"), "alpha\nbeta\ngamma\n").unwrap();
+    let tool = ReadTool::new(dir.path());
+
+    let result = tool
+        .execute(json!({"path": "a.txt", "offset": 10}), ctx("read"))
+        .await;
+    assert!(result.is_error);
+    let text = text_of(&result);
+    assert!(text.contains("beyond end of file"), "got: {text}");
+    assert!(text.contains("3 lines"), "got: {text}");
+
+    let last = tool
+        .execute(json!({"path": "a.txt", "offset": 3}), ctx("read"))
+        .await;
+    assert!(!last.is_error);
+    assert_eq!(text_of(&last), "3: gamma");
+}
+
+#[tokio::test]
+async fn read_truncates_oversized_content_at_byte_budget() {
+    use loom_coding_agent::tools::read::DEFAULT_MAX_BYTES;
+
+    let dir = tempdir().unwrap();
+    let huge_line = "a".repeat(DEFAULT_MAX_BYTES * 3);
+    fs::write(dir.path().join("huge.txt"), &huge_line).unwrap();
+    let tool = ReadTool::new(dir.path());
+    let result = tool.execute(json!({"path": "huge.txt"}), ctx("read")).await;
+    assert!(!result.is_error, "{result:?}");
+    let text = text_of(&result);
+    assert!(text.len() < huge_line.len(), "output must be bounded");
+    assert!(text.contains("truncated"), "got: {text}");
+    assert!(
+        text.starts_with("1: aaa"),
+        "got: {}",
+        &text[..text.len().min(40)]
+    );
+
+    let many: String = (0..400).map(|_| format!("{}\n", "b".repeat(500))).collect();
+    fs::write(dir.path().join("many.txt"), &many).unwrap();
+    let result = tool.execute(json!({"path": "many.txt"}), ctx("read")).await;
+    assert!(!result.is_error, "{result:?}");
+    let text = text_of(&result);
+    assert!(text.len() < many.len(), "output must be bounded");
+    assert!(
+        text.contains("truncated"),
+        "got tail: {}",
+        &text[text.len().saturating_sub(200)..]
+    );
+    assert!(
+        text.contains("offset="),
+        "continuation hint missing: {text}"
+    );
+}
+
+#[tokio::test]
 async fn read_missing_file_and_directory_errors() {
     let dir = tempdir().unwrap();
     let tool = ReadTool::new(dir.path());
@@ -181,6 +238,69 @@ async fn edit_rejects_multiple_occurrences_without_replace_all() {
 }
 
 #[tokio::test]
+async fn edit_matches_normalized_crlf_and_preserves_line_endings() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("crlf.txt");
+    fs::write(&file, "a\r\nb\r\n").unwrap();
+    let tool = EditTool::new(dir.path());
+    let result = tool
+        .execute(
+            json!({"path": "crlf.txt", "old_string": "a\nb", "new_string": "a\nB"}),
+            ctx("edit"),
+        )
+        .await;
+    assert!(!result.is_error, "{result:?}");
+    assert_eq!(fs::read_to_string(&file).unwrap(), "a\r\nB\r\n");
+}
+
+#[tokio::test]
+async fn edit_preserves_utf8_bom_and_crlf() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("bom.txt");
+    fs::write(&file, "\u{feff}alpha\r\nbeta\r\n").unwrap();
+    let tool = EditTool::new(dir.path());
+    let result = tool
+        .execute(
+            json!({"path": "bom.txt", "old_string": "alpha\nbeta", "new_string": "gamma"}),
+            ctx("edit"),
+        )
+        .await;
+    assert!(!result.is_error, "{result:?}");
+    assert_eq!(fs::read_to_string(&file).unwrap(), "\u{feff}gamma\r\n");
+}
+
+#[tokio::test]
+async fn edit_replace_all_normalizes_crlf_matches() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("multi.txt");
+    fs::write(&file, "a\r\nb\r\na\r\nb\r\n").unwrap();
+    let tool = EditTool::new(dir.path());
+
+    let result = tool
+        .execute(
+            json!({"path": "multi.txt", "old_string": "a\nb", "new_string": "x"}),
+            ctx("edit"),
+        )
+        .await;
+    assert!(result.is_error);
+    assert!(text_of(&result).contains("old_string appears 2 times"));
+
+    let result = tool
+        .execute(
+            json!({
+                "path": "multi.txt",
+                "old_string": "a\nb",
+                "new_string": "x",
+                "replace_all": true
+            }),
+            ctx("edit"),
+        )
+        .await;
+    assert!(!result.is_error, "{result:?}");
+    assert_eq!(fs::read_to_string(&file).unwrap(), "x\r\nx\r\n");
+}
+
+#[tokio::test]
 async fn edit_errors_for_not_found_identical_and_empty() {
     let dir = tempdir().unwrap();
     let file = dir.path().join("a.txt");
@@ -262,6 +382,45 @@ async fn bash_timeout_kills_command() {
     let text = text_of(&result);
     assert!(text.contains("timed out"), "got: {text}");
     assert!(start.elapsed() < Duration::from_secs(3));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_timeout_kills_descendant_process_group() {
+    let dir = tempdir().unwrap();
+    let tool = BashTool::new(dir.path());
+    let result = tool
+        .execute(
+            json!({
+                "command": "sh -c 'sleep 30 & echo $! > child.pid; wait'",
+                "timeout": 1
+            }),
+            ctx("bash"),
+        )
+        .await;
+    assert!(result.is_error);
+    let text = text_of(&result);
+    assert!(text.contains("timed out"), "got: {text}");
+
+    let pid: i32 = fs::read_to_string(dir.path().join("child.pid"))
+        .expect("child pid file")
+        .trim()
+        .parse()
+        .expect("numeric pid");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let alive = unsafe { libc::kill(pid, 0) } == 0;
+        if !alive {
+            break;
+        }
+        if Instant::now() >= deadline {
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+            panic!("descendant process {pid} survived the timeout");
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 #[tokio::test]

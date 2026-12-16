@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use futures::future::Either;
 use tracing::Instrument;
@@ -68,6 +68,11 @@ async fn await_broker(
     request: &PermissionRequest,
     cancel: &CancellationToken,
 ) -> BrokerOutcome {
+    // `select` is left-biased; an already-cancelled token must win over a
+    // broker future that is ready immediately.
+    if cancel.is_cancelled() {
+        return BrokerOutcome::Cancelled;
+    }
     let approval = broker.request_approval(request);
     futures::pin_mut!(approval);
     let cancel_fut = cancel.cancelled();
@@ -154,6 +159,9 @@ pub(crate) async fn preflight_tool_call(
         ..
     } = exec;
     let tool_cancel = cancel.child_token();
+    if tool_cancel.is_cancelled() {
+        return PreflightOutcome::Cancelled;
+    }
     let mut ctx = ToolCallContext {
         call_id,
         tool_name,
@@ -178,9 +186,16 @@ pub(crate) async fn preflight_tool_call(
     }
     let original_name = ctx.tool_name.clone();
     let original_arguments = ctx.arguments.clone();
+    if tool_cancel.is_cancelled() {
+        return PreflightOutcome::Cancelled;
+    }
 
     // (3) Sequentially gate in source order so approvals cannot race.
-    match guard_hook(hooks.before_tool_call(&mut ctx)).await {
+    let hook_result = guard_hook(hooks.before_tool_call(&mut ctx)).await;
+    if tool_cancel.is_cancelled() || cancel.is_cancelled() {
+        return PreflightOutcome::Cancelled;
+    }
+    let hook_ask = match hook_result {
         Err(error) => {
             return PreflightOutcome::Result {
                 result: ToolResult::with_error(error.clone(), format!("tool hook error: {error}")),
@@ -191,27 +206,14 @@ pub(crate) async fn preflight_tool_call(
                 result: denied(&reason),
             };
         }
-        Ok(HookDecision::Ask(reason)) => {
-            let is_read_only = tools
-                .iter()
-                .find(|tool| tool.name() == ctx.tool_name)
-                .is_some_and(|tool| tool.is_read_only());
-            let request = permission_request(&ctx, config, is_read_only);
-            let Some(broker) = &config.permission_broker else {
-                return PreflightOutcome::Result {
-                    result: approval_required(&reason),
-                };
-            };
-            if let Err(outcome) = broker_decision(broker, &request, &tool_cancel).await {
-                return outcome;
-            }
-        }
-        Ok(HookDecision::Continue) => {}
-    }
+        Ok(HookDecision::Ask(reason)) => Some(reason),
+        Ok(HookDecision::Continue) => None,
+    };
 
     // A hook may rewrite the tool name or arguments. Resolve the effective
     // tool and validate again when either changed so the tool body still only
-    // sees schema-valid arguments.
+    // sees schema-valid arguments and approval prompts observe the effective
+    // call rather than a rewrite that would have been rejected.
     let effective_tool = if ctx.tool_name == original_name {
         initial_tool
     } else {
@@ -235,7 +237,23 @@ pub(crate) async fn preflight_tool_call(
         return PreflightOutcome::Result { result };
     }
 
+    if tool_cancel.is_cancelled() || cancel.is_cancelled() {
+        return PreflightOutcome::Cancelled;
+    }
     let request = permission_request(&ctx, config, effective_tool.is_read_only());
+    if let Some(reason) = hook_ask {
+        let Some(broker) = &config.permission_broker else {
+            return PreflightOutcome::Result {
+                result: approval_required(&reason),
+            };
+        };
+        if let Err(outcome) = broker_decision(broker, &request, &tool_cancel).await {
+            return outcome;
+        }
+        if tool_cancel.is_cancelled() || cancel.is_cancelled() {
+            return PreflightOutcome::Cancelled;
+        }
+    }
     let decision = match &config.permission_policy {
         Some(policy) => policy.evaluate(&request),
         None => PermissionDecision::Allow,
@@ -302,8 +320,14 @@ async fn execute_tool_call_inner(
         ..
     } = &exec;
     let tool_cancel = ctx.cancel.clone();
+    if cancel.is_cancelled() || tool_cancel.is_cancelled() {
+        return ToolOutcome::Cancelled;
+    }
     let mut result;
     let mut finished = false;
+    // Set when the executor itself cancels the child token to stop a body
+    // after a timeout or panic; that is not an external cancellation.
+    let mut child_cancelled_by_executor = false;
 
     let timeout = tool.timeout();
     let call = ToolCallContext {
@@ -313,17 +337,49 @@ async fn execute_tool_call_inner(
         cancel: tool_cancel.clone(),
     };
     let updates_for_call = updates.clone();
+    let body_cancel = tool_cancel.clone();
+    let parent_cancel = (*cancel).clone();
+    // Shared across the middleware onion so after_tool_call can tell whether
+    // the body actually returned and which context it executed with.
+    #[derive(Default)]
+    struct BodyState {
+        ran: bool,
+        executed_call: Option<ToolCallContext>,
+        cancelled_before_body: bool,
+    }
+    let body_state = Arc::new(Mutex::new(BodyState::default()));
+    let body_state_for_call = body_state.clone();
     // Timeout and cancellation race the whole middleware onion,
     // not just the inner tool call.
     let exec_fut = middlewares.run_tool_call(call, move |call| {
         Box::pin(async move {
+            // A synchronous body future is ready immediately; never enter it
+            // once cancellation has been requested.
+            if call.cancel.is_cancelled()
+                || body_cancel.is_cancelled()
+                || parent_cancel.is_cancelled()
+            {
+                body_state_for_call
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .cancelled_before_body = true;
+                return ToolResult::error_kind(ErrorKind::Cancelled, "tool call cancelled");
+            }
+            let executed_call = call.clone();
             let tool_ctx = ToolContext {
                 call_id: call.call_id,
                 tool_name: call.tool_name,
                 cancel: call.cancel,
                 updates: updates_for_call,
             };
-            tool.execute(call.arguments, tool_ctx).await
+            let result = tool.execute(call.arguments, tool_ctx).await;
+            let mut state = body_state_for_call
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            state.ran = true;
+            state.executed_call = Some(executed_call);
+            drop(state);
+            result
         })
     });
     let guarded_exec = guarded(crate::error::ErrorPhase::Tool, "tool", exec_fut);
@@ -347,10 +403,14 @@ async fn execute_tool_call_inner(
                     finished = true;
                 }
                 Either::Left((Either::Left((Err(error), _)), _)) => {
+                    child_cancelled_by_executor = true;
                     tool_cancel.cancel();
                     result = ToolResult::with_error(error.clone(), error.message.clone());
                 }
                 Either::Left((Either::Right((_, _)), _)) => {
+                    // Cancelling the child token stops the body; this is a
+                    // timeout result, not an external cancellation.
+                    child_cancelled_by_executor = true;
                     tool_cancel.cancel();
                     result = ToolResult::error_kind(
                         ErrorKind::ToolTimeout,
@@ -369,14 +429,35 @@ async fn execute_tool_call_inner(
                 finished = true;
             }
             Either::Left((Err(error), _)) => {
+                child_cancelled_by_executor = true;
                 tool_cancel.cancel();
                 result = ToolResult::with_error(error.clone(), error.message.clone());
             }
         },
     }
 
-    if finished {
-        match guard_hook(hooks.after_tool_call(&ctx, &mut result)).await {
+    let (body_ran, executed_call, cancelled_before_body) = {
+        let state = body_state.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            state.ran,
+            state.executed_call.clone(),
+            state.cancelled_before_body,
+        )
+    };
+    if cancelled_before_body
+        || cancel.is_cancelled()
+        || (!child_cancelled_by_executor && tool_cancel.is_cancelled())
+    {
+        // Cancellation may race a ready body or be requested by the body
+        // itself; cancelled calls end as cancelled and never run after hooks.
+        return ToolOutcome::Cancelled;
+    }
+
+    if finished && body_ran {
+        // Hooks observe the context the body executed with, including any
+        // middleware rewrite, and never run for short-circuited calls.
+        let after_call = executed_call.as_ref().unwrap_or(&ctx);
+        match guard_hook(hooks.after_tool_call(after_call, &mut result)).await {
             Ok(()) => {}
             Err(e) => {
                 result = ToolResult::with_error(e.clone(), format!("tool hook error: {e}"));

@@ -271,3 +271,47 @@ async fn stdio_reports_non_json_stdout_as_error() {
         "unexpected error: {err}"
     );
 }
+
+#[tokio::test]
+async fn stdio_idle_notifications_arrive_without_an_inflight_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("idle.py");
+    fs::write(
+        &script,
+        r#"
+import json
+import sys
+import time
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    if mid is None:
+        continue
+    result = {"protocolVersion": "2025-06-18", "serverInfo": {"name": "idle", "version": "1.0"}}
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": result}) + "\n")
+    sys.stdout.flush()
+    time.sleep(0.05)
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/tools/list_changed", "params": {"reason": "idle"}}) + "\n")
+    sys.stdout.flush()
+    time.sleep(5)
+"#,
+    )
+    .unwrap();
+    let config = StdioConfig::new("python3", vec![script.to_string_lossy().into_owned()]);
+    let client = McpClient::connect_stdio(config).await.unwrap();
+    let mut notifications = client
+        .take_notifications()
+        .expect("stdio transport exposes notification stream");
+    let notification = tokio::time::timeout(Duration::from_millis(500), notifications.recv())
+        .await
+        .expect("idle notification should arrive without a request")
+        .expect("notification channel open");
+    assert_eq!(notification.method, "notifications/tools/list_changed");
+    assert_eq!(notification.params, json!({"reason": "idle"}));
+    drop(client);
+    drop(dir);
+}

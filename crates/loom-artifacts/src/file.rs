@@ -34,6 +34,10 @@ fn io_error(message: String) -> LoomError {
     LoomError::new(ErrorKind::Internal, message).with_phase(ErrorPhase::Session)
 }
 
+fn blob_not_found(id: &str) -> LoomError {
+    LoomError::new(ErrorKind::NotFound, format!("blob not found: {id}"))
+}
+
 /// Content-addressed blob store under `<workspace>/.loom/blobs/<sha256>`.
 /// Files are written lazily so sessions without attachments or truncation
 /// leave no blob directory.
@@ -93,6 +97,20 @@ impl BlobStore for FileBlobStore {
         })
     }
 
+    async fn len(&self, artifact: &ArtifactRef) -> Result<u64, LoomError> {
+        let Some(path) = self.blob_path(&artifact.id) else {
+            return Err(blob_not_found(&artifact.id));
+        };
+        let metadata = fs::metadata(&path).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                blob_not_found(&artifact.id)
+            } else {
+                io_error(format!("failed to stat blob `{}`: {err}", path.display()))
+            }
+        })?;
+        Ok(metadata.len())
+    }
+
     async fn read(
         &self,
         artifact: &ArtifactRef,
@@ -100,17 +118,11 @@ impl BlobStore for FileBlobStore {
         limit: usize,
     ) -> Result<Vec<u8>, LoomError> {
         let Some(path) = self.blob_path(&artifact.id) else {
-            return Err(LoomError::new(
-                ErrorKind::NotFound,
-                format!("blob not found: {}", artifact.id),
-            ));
+            return Err(blob_not_found(&artifact.id));
         };
         let mut file = File::open(&path).map_err(|err| {
             if err.kind() == std::io::ErrorKind::NotFound {
-                LoomError::new(
-                    ErrorKind::NotFound,
-                    format!("blob not found: {}", artifact.id),
-                )
+                blob_not_found(&artifact.id)
             } else {
                 io_error(format!("failed to open blob `{}`: {err}", path.display()))
             }

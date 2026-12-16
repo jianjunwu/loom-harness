@@ -44,7 +44,7 @@ pub(super) async fn get_registered(
 /// Builds a runtime around a backend, optionally resolving stale pending
 /// interactions inherited from a previous process before the snapshot is
 /// served (no historical events are emitted for those resolutions).
-fn create_runtime(
+async fn create_runtime(
     state: &ConnectionState,
     mut backend: Box<dyn SessionBackend>,
     load_stale: bool,
@@ -56,6 +56,9 @@ fn create_runtime(
     if load_stale {
         resolve_stale_pending(store.as_ref(), &session_id)?;
     }
+    let commands = backend.list_commands(&session_id).await;
+    let extensions = backend.list_extensions(&session_id).await;
+    let models = backend.models();
     let shared = Arc::new(RuntimeShared::with_journal_and_usage(
         session_id,
         store,
@@ -65,6 +68,12 @@ fn create_runtime(
         state.config.journal_dir.as_deref(),
         usage,
     )?);
+    {
+        let mut runtime_state = shared.state.lock().await;
+        runtime_state.commands = Some(commands);
+        runtime_state.extensions = Some(extensions);
+        runtime_state.models = Some(models);
+    }
     let broker = Arc::new(ProtocolPermissionBroker::new(shared.clone()));
     backend.set_permission_broker(Some(broker.clone()));
     backend.set_user_input_broker(Some(broker));
@@ -89,7 +98,9 @@ pub(super) async fn load_or_get(
         model: None,
     })
     .map_err(map_session_error)?;
-    let runtime = create_runtime(state, backend, true).map_err(map_session_error)?;
+    let runtime = create_runtime(state, backend, true)
+        .await
+        .map_err(map_session_error)?;
     let actual_id = runtime.shared.session_id.clone();
     sessions.insert(actual_id, runtime.clone());
     Ok(runtime)
@@ -105,7 +116,9 @@ pub(super) async fn create(
         model: params.model,
     })
     .map_err(|error| map_loom_error(error, error_codes::INTERNAL_ERROR))?;
-    let runtime = create_runtime(state, backend, false).map_err(map_session_error)?;
+    let runtime = create_runtime(state, backend, false)
+        .await
+        .map_err(map_session_error)?;
     let session_id = runtime.shared.session_id.clone();
     state
         .sessions

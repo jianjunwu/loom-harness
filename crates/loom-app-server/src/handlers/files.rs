@@ -63,6 +63,16 @@ pub(super) async fn artifact_read(
     request: &Request,
 ) -> Result<Value, RpcError> {
     let params: ArtifactReadParams = parse_params(request)?;
+    // The stored blob length is authoritative; the client-supplied
+    // ref.bytes is ignored so spoofed values cannot skew total_bytes or
+    // pagination offsets.
+    let total_bytes = state
+        .config
+        .blob_store
+        .len(&params.artifact_ref)
+        .await
+        .map_err(storage_error)?;
+    let total_bytes = usize::try_from(total_bytes).unwrap_or(usize::MAX);
     let limit = params.limit.min(state.config.max_artifact_read_bytes);
     let bytes = state
         .config
@@ -70,7 +80,6 @@ pub(super) async fn artifact_read(
         .read(&params.artifact_ref, params.offset, limit)
         .await
         .map_err(storage_error)?;
-    let total_bytes = params.artifact_ref.bytes;
     let end = params.offset.saturating_add(bytes.len());
     let next_offset = if end < total_bytes { Some(end) } else { None };
     to_value(ArtifactReadResult {

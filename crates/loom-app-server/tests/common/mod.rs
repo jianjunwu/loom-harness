@@ -50,6 +50,17 @@ impl BlobStore for MemoryBlobStore {
         })
     }
 
+    async fn len(&self, artifact: &ArtifactRef) -> Result<u64, LoomError> {
+        let blobs = self.blobs.lock().unwrap();
+        let data = blobs.get(&artifact.id).ok_or_else(|| {
+            LoomError::new(
+                ErrorKind::NotFound,
+                format!("artifact not found: {}", artifact.id),
+            )
+        })?;
+        Ok(data.len() as u64)
+    }
+
     async fn read(
         &self,
         artifact: &ArtifactRef,

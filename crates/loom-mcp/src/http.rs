@@ -14,8 +14,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::transport::{
-    DEFAULT_REQUEST_TIMEOUT_MS, ProgressSink, Transport, dispatch_progress, initialize_params,
-    parse_response, progress_token, response_matches, rpc_notification, rpc_request, truncate,
+    DEFAULT_REQUEST_TIMEOUT_MS, PROTOCOL_VERSION, ProgressSink, Transport, dispatch_progress,
+    initialize_params, parse_response, progress_token, response_matches, rpc_notification,
+    rpc_request, truncate,
 };
 
 const SESSION_HEADER: &str = "mcp-session-id";
@@ -42,6 +43,23 @@ pub trait OAuthTokenStore: Send + Sync {
     fn clear(&self, _server: &str) -> Result<(), LoomError> {
         Ok(())
     }
+
+    /// Load a token only when it was stored for `endpoint` (the server URL).
+    /// Stores that do not bind tokens to an endpoint delegate to [`Self::load`].
+    fn load_for_endpoint(&self, server: &str, _endpoint: &str) -> Option<OAuthToken> {
+        self.load(server)
+    }
+
+    /// Persist a token bound to `endpoint`. Stores that do not bind tokens to
+    /// an endpoint delegate to [`Self::save`].
+    fn save_for_endpoint(
+        &self,
+        server: &str,
+        _endpoint: &str,
+        token: &OAuthToken,
+    ) -> Result<(), LoomError> {
+        self.save(server, token)
+    }
 }
 
 #[derive(Clone)]
@@ -51,8 +69,8 @@ pub struct OAuthConfig {
 }
 
 impl OAuthConfig {
-    fn authorization_header(&self) -> Option<String> {
-        let token = self.store.load(&self.server)?;
+    fn authorization_header(&self, endpoint: &str) -> Option<String> {
+        let token = self.store.load_for_endpoint(&self.server, endpoint)?;
         let scheme = match token.token_type.as_deref().map(str::trim) {
             Some(kind) if kind.eq_ignore_ascii_case("bearer") => kind,
             _ => "Bearer",
@@ -201,6 +219,8 @@ pub struct HttpTransport {
     oauth: Option<OAuthConfig>,
     headers: Vec<(String, String)>,
     session_id: Mutex<Option<String>>,
+    request_timeout: Mutex<Duration>,
+    protocol_version: Mutex<Option<String>>,
     next_id: AtomicU64,
     reconnect: ReconnectConfig,
     initialized: AtomicBool,
@@ -208,20 +228,43 @@ pub struct HttpTransport {
 
 impl HttpTransport {
     pub fn new(config: HttpConfig) -> Self {
-        let client = Client::builder()
-            .timeout(config.request_timeout)
-            .build()
-            .unwrap_or_else(|_| Client::new());
+        // The timeout is applied per request so `McpClient::with_request_timeout`
+        // can raise or lower it after construction; baking it into the client
+        // would keep a short timeout in force forever.
+        let client = Client::builder().build().unwrap_or_else(|_| Client::new());
         Self {
             endpoint: config.url,
             client,
             oauth: config.oauth,
             headers: config.headers,
             session_id: Mutex::new(None),
+            request_timeout: Mutex::new(config.request_timeout),
+            protocol_version: Mutex::new(None),
             next_id: AtomicU64::new(1),
             reconnect: config.reconnect,
             initialized: AtomicBool::new(false),
         }
+    }
+
+    fn request_timeout(&self) -> Duration {
+        *self
+            .request_timeout
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn protocol_version(&self) -> Option<String> {
+        self.protocol_version
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn set_protocol_version(&self, version: Option<String>) {
+        *self
+            .protocol_version
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = version;
     }
 
     fn session_id(&self) -> Option<String> {
@@ -246,6 +289,11 @@ impl HttpTransport {
     }
 
     fn build_headers(&self) -> Result<Vec<(HeaderName, HeaderValue)>, LoomError> {
+        let protocol_version = self
+            .protocol_version()
+            .unwrap_or_else(|| PROTOCOL_VERSION.to_string());
+        let protocol_value = HeaderValue::from_str(&protocol_version)
+            .map_err(|e| config_error(format!("invalid mcp protocol version header value: {e}")))?;
         let mut headers = vec![
             (CONTENT_TYPE, HeaderValue::from_static("application/json")),
             (
@@ -253,10 +301,10 @@ impl HttpTransport {
                 HeaderValue::from_static("application/json, text/event-stream"),
             ),
             // MCP streamable HTTP requires the negotiated protocol version on
-            // post-initialize requests; the client only speaks this revision.
+            // post-initialize requests, falling back to the client revision.
             (
                 HeaderName::from_static("mcp-protocol-version"),
-                HeaderValue::from_static("2025-06-18"),
+                protocol_value,
             ),
         ];
         if let Some(session_id) = self.session_id() {
@@ -274,7 +322,7 @@ impl HttpTransport {
         if let Some(authorization) = self
             .oauth
             .as_ref()
-            .and_then(OAuthConfig::authorization_header)
+            .and_then(|oauth| oauth.authorization_header(&self.endpoint))
         {
             let value = HeaderValue::from_str(&authorization)
                 .map_err(|e| config_error(format!("invalid mcp OAuth token header value: {e}")))?;
@@ -284,7 +332,10 @@ impl HttpTransport {
     }
 
     async fn send(&self, payload: &Value) -> Result<Response, LoomError> {
-        let mut request = self.client.post(&self.endpoint);
+        let mut request = self
+            .client
+            .post(&self.endpoint)
+            .timeout(self.request_timeout());
         for (name, value) in self.build_headers()? {
             request = request.header(name, value);
         }
@@ -336,12 +387,7 @@ impl HttpTransport {
             .is_some_and(|value| value.to_ascii_lowercase().contains("text/event-stream"));
 
         let result = if is_sse {
-            let bytes = response
-                .bytes()
-                .await
-                .map_err(|e| transport_error("mcp http stream read failed", &e))?;
-            let body = String::from_utf8_lossy(&bytes);
-            parse_sse_response(&body, id, token.as_ref(), sink.as_ref())?
+            read_sse_response(response, id, token.as_ref(), sink.as_ref()).await?
         } else {
             let body = response
                 .text()
@@ -353,6 +399,13 @@ impl HttpTransport {
         };
         if method == "initialize" {
             self.initialized.store(true, Ordering::SeqCst);
+            let negotiated = result
+                .get("protocolVersion")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|version| !version.is_empty())
+                .map(str::to_string);
+            self.set_protocol_version(negotiated);
         }
         Ok(result)
     }
@@ -384,9 +437,10 @@ impl HttpTransport {
     }
 
     async fn reinitialize_once(&self) -> Result<(), LoomError> {
-        // The old session is gone; drop its header so initialize starts a new
-        // session instead of being rejected with the stale id.
+        // The old session is gone; drop its header and negotiated protocol
+        // version so initialize starts a fresh handshake.
         self.clear_session_id();
+        self.set_protocol_version(None);
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let params = initialize_params();
         self.send_rpc_request(id, "initialize", &params, None)
@@ -462,34 +516,50 @@ impl Transport for HttpTransport {
         self.send(&payload).await?;
         Ok(())
     }
+
+    fn set_request_timeout(&self, timeout: Duration) {
+        *self
+            .request_timeout
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = timeout;
+    }
 }
 
-/// Extract the response for `id` from a minimal SSE stream: `data:` lines are
-/// accumulated until a blank line, then parsed as one JSON message. Matching
-/// progress notifications are forwarded to `sink`; other server notifications
+/// Read a minimal SSE stream incrementally so progress notifications are
+/// forwarded as chunks arrive and the matching response returns without
+/// waiting for the server to close the stream. `data:` lines are accumulated
+/// until a blank line, then parsed as one JSON message; other notifications
 /// and comments are skipped.
-fn parse_sse_response(
-    body: &str,
+async fn read_sse_response(
+    mut response: Response,
     id: u64,
     token: Option<&Value>,
     sink: Option<&ProgressSink>,
 ) -> Result<Value, LoomError> {
     let mut data_lines: Vec<String> = Vec::new();
-    for line in body.lines() {
-        if line.is_empty() {
-            if let Some(result) = dispatch_sse_event(&mut data_lines, id, token, sink)? {
+    let mut pending: Vec<u8> = Vec::new();
+    loop {
+        let chunk = response
+            .chunk()
+            .await
+            .map_err(|e| transport_error("mcp http stream read failed", &e))?;
+        let Some(chunk) = chunk else {
+            break;
+        };
+        pending.extend_from_slice(&chunk);
+        while let Some(newline) = pending.iter().position(|byte| *byte == b'\n') {
+            let line: Vec<u8> = pending.drain(..=newline).collect();
+            let line = sse_line_text(&line[..line.len() - 1]);
+            if let Some(result) = feed_sse_line(&line, &mut data_lines, id, token, sink)? {
                 return Ok(result);
             }
-            continue;
         }
-        if line.starts_with(':') {
-            continue;
+    }
+    if !pending.is_empty() {
+        let line = sse_line_text(&pending);
+        if let Some(result) = feed_sse_line(&line, &mut data_lines, id, token, sink)? {
+            return Ok(result);
         }
-        if let Some(rest) = line.strip_prefix("data:") {
-            let rest = rest.strip_prefix(' ').unwrap_or(rest);
-            data_lines.push(rest.to_string());
-        }
-        // `event:`, `id:` and `retry:` fields do not affect the payload.
     }
     if let Some(result) = dispatch_sse_event(&mut data_lines, id, token, sink)? {
         return Ok(result);
@@ -499,6 +569,32 @@ fn parse_sse_response(
         "mcp http stream ended without response",
     )
     .with_phase(ErrorPhase::Protocol))
+}
+
+fn sse_line_text(line: &[u8]) -> String {
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    String::from_utf8_lossy(line).into_owned()
+}
+
+fn feed_sse_line(
+    line: &str,
+    data_lines: &mut Vec<String>,
+    id: u64,
+    token: Option<&Value>,
+    sink: Option<&ProgressSink>,
+) -> Result<Option<Value>, LoomError> {
+    if line.is_empty() {
+        return dispatch_sse_event(data_lines, id, token, sink);
+    }
+    if line.starts_with(':') {
+        return Ok(None);
+    }
+    if let Some(rest) = line.strip_prefix("data:") {
+        let rest = rest.strip_prefix(' ').unwrap_or(rest);
+        data_lines.push(rest.to_string());
+    }
+    // `event:`, `id:` and `retry:` fields do not affect the payload.
+    Ok(None)
 }
 
 fn dispatch_sse_event(

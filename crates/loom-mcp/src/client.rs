@@ -101,6 +101,7 @@ impl McpClient {
         transport: Arc<dyn Transport>,
         request_timeout: Duration,
     ) -> Result<Self, LoomError> {
+        transport.set_request_timeout(request_timeout);
         let result = request_with_timeout(
             transport.as_ref(),
             "initialize",
@@ -145,6 +146,7 @@ impl McpClient {
 
     pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
         self.request_timeout = timeout;
+        self.transport.set_request_timeout(timeout);
         self
     }
 

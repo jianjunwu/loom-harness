@@ -9,6 +9,7 @@ pub mod catalog;
 pub mod images;
 pub mod openai;
 pub mod openai_responses;
+mod openai_responses_stream;
 pub mod retry_after;
 pub mod sse;
 pub mod tokens;

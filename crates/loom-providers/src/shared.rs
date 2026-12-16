@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::pin::Pin;
 
 use futures::future::Either;
@@ -92,6 +93,35 @@ where
         Either::Left((Some(item), _)) => NextOutcome::Item(item),
         Either::Left((None, _)) => NextOutcome::Eof,
         Either::Right(_) => NextOutcome::Cancelled,
+    }
+}
+
+/// Await a one-shot future while racing it against cancellation. `Err(())`
+/// means the token was cancelled before the future completed.
+pub(crate) async fn race_cancel<F: Future>(
+    future: F,
+    cancel: &CancellationToken,
+) -> Result<F::Output, ()> {
+    if cancel.is_cancelled() {
+        return Err(());
+    }
+    let future = Box::pin(future);
+    let cancel_fut = cancel.cancelled();
+    futures::pin_mut!(cancel_fut);
+    match futures::future::select(future, cancel_fut).await {
+        Either::Left((output, _)) => Ok(output),
+        Either::Right(_) => Err(()),
+    }
+}
+
+/// Map a thinking budget to the provider reasoning-effort vocabulary used by
+/// the OpenAI adapters. A missing budget keeps the historical "medium" value.
+pub(crate) fn reasoning_effort(budget_tokens: Option<u32>) -> &'static str {
+    match budget_tokens {
+        None => "medium",
+        Some(0..=1024) => "low",
+        Some(1025..=4096) => "medium",
+        Some(_) => "high",
     }
 }
 

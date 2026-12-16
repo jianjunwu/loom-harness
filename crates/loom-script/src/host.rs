@@ -112,6 +112,10 @@ pub struct ExtensionOptions {
     /// Explicit installed package directories loaded after the default script
     /// directories, in order. Later registrations override earlier ones.
     pub package_dirs: Vec<PathBuf>,
+    /// Whether `<workspace>/.loom/extensions` is a trusted extension source.
+    /// Coding agents pass their project trust flag; the default keeps the
+    /// historical library behavior for trusted workspaces.
+    pub workspace_trusted: bool,
 }
 
 impl Default for ExtensionOptions {
@@ -122,6 +126,7 @@ impl Default for ExtensionOptions {
             host_capabilities: None,
             callback_timeout: DEFAULT_CALLBACK_TIMEOUT,
             package_dirs: Vec::new(),
+            workspace_trusted: true,
         }
     }
 }
@@ -151,10 +156,25 @@ impl ExtensionOptions {
         self.package_dirs = package_dirs;
         self
     }
+
+    /// Controls whether workspace `.loom/extensions` is scanned and watched.
+    /// Untrusted projects only load user-config extensions and explicit package
+    /// directories.
+    pub fn with_workspace_trusted(mut self, workspace_trusted: bool) -> Self {
+        self.workspace_trusted = workspace_trusted;
+        self
+    }
 }
 
-/// Returns `$HOME/.config/loom`, or `None` when `HOME` is unset or empty.
+/// Returns a trimmed non-empty `LOOM_CONFIG_DIR`, then `$HOME/.config/loom`,
+/// or `None` when neither is set.
 pub fn default_config_dir() -> Option<PathBuf> {
+    if let Ok(dir) = std::env::var("LOOM_CONFIG_DIR") {
+        let trimmed = dir.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
     let home = std::env::var_os("HOME")?;
     if home.is_empty() {
         return None;
@@ -162,15 +182,25 @@ pub fn default_config_dir() -> Option<PathBuf> {
     Some(PathBuf::from(home).join(".config").join("loom"))
 }
 
-/// Script directories in load order: user config extensions, then workspace
-/// `.loom/extensions`. Missing directories are skipped while loading.
-pub fn extension_dirs(workspace: &Path, config_dir: Option<&Path>) -> Vec<PathBuf> {
+pub(crate) fn extension_dirs_with_trust(
+    workspace: &Path,
+    config_dir: Option<&Path>,
+    workspace_trusted: bool,
+) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(config_dir) = config_dir {
         dirs.push(config_dir.join("extensions"));
     }
-    dirs.push(workspace.join(".loom").join("extensions"));
+    if workspace_trusted {
+        dirs.push(workspace.join(".loom").join("extensions"));
+    }
     dirs
+}
+
+/// Script directories in load order: user config extensions, then workspace
+/// `.loom/extensions`. Missing directories are skipped while loading.
+pub fn extension_dirs(workspace: &Path, config_dir: Option<&Path>) -> Vec<PathBuf> {
+    extension_dirs_with_trust(workspace, config_dir, true)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -570,14 +600,15 @@ fn build_generation(
 struct HostState {
     current: Arc<ExtensionSet>,
     fingerprint: Fingerprint,
+    package_dirs: Vec<PathBuf>,
+    host_capabilities: HostCapabilities,
 }
 
 /// Owns the current [`ExtensionSet`] and reloads scripts when files change.
 pub struct ExtensionHost {
     workspace: PathBuf,
     config_dir: Option<PathBuf>,
-    package_dirs: Vec<PathBuf>,
-    host_capabilities: HostCapabilities,
+    workspace_trusted: bool,
     callback_timeout: Duration,
     loom_host: LoomExtensionHost,
     state: RwLock<HostState>,
@@ -608,16 +639,19 @@ impl ExtensionHost {
         if let Some(sink) = &options.entry_sink {
             loom_host = loom_host.with_entry_sink(Arc::clone(sink));
         }
+        let workspace_trusted = options.workspace_trusted;
         let plan = discover(
             &workspace,
             config_dir.as_deref(),
             &options.package_dirs,
             &host_capabilities,
+            workspace_trusted,
         );
         let fingerprint = fingerprint(&fingerprint_files(
             &workspace,
             config_dir.as_deref(),
             &options.package_dirs,
+            workspace_trusted,
         ));
         let built = build_generation(
             &loom_host,
@@ -638,13 +672,14 @@ impl ExtensionHost {
         Self {
             workspace,
             config_dir,
-            package_dirs: options.package_dirs,
-            host_capabilities,
+            workspace_trusted,
             callback_timeout: options.callback_timeout,
             loom_host,
             state: RwLock::new(HostState {
                 current: set,
                 fingerprint,
+                package_dirs: options.package_dirs,
+                host_capabilities,
             }),
         }
     }
@@ -657,8 +692,12 @@ impl ExtensionHost {
             .clone()
     }
 
-    pub fn host_capabilities(&self) -> &HostCapabilities {
-        &self.host_capabilities
+    pub fn host_capabilities(&self) -> HostCapabilities {
+        self.state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .host_capabilities
+            .clone()
     }
 
     /// Dispatches `session_start` lifecycle events to the current generation.
@@ -676,40 +715,95 @@ impl ExtensionHost {
     /// Rebuilds and swaps the extension set only when script or resource files
     /// changed.
     pub fn reload_if_changed(&self) -> bool {
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        let package_dirs = state.package_dirs.clone();
+        let host_capabilities = state.host_capabilities.clone();
         let plan = discover(
             &self.workspace,
             self.config_dir.as_deref(),
-            &self.package_dirs,
-            &self.host_capabilities,
+            &package_dirs,
+            &host_capabilities,
+            self.workspace_trusted,
         );
         let fingerprint = fingerprint(&fingerprint_files(
             &self.workspace,
             self.config_dir.as_deref(),
-            &self.package_dirs,
+            &package_dirs,
+            self.workspace_trusted,
         ));
-        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
         if state.fingerprint == fingerprint {
             return false;
         }
-        self.swap_locked(&mut state, plan, fingerprint);
+        self.swap_locked(
+            &mut state,
+            plan,
+            fingerprint,
+            package_dirs,
+            host_capabilities,
+        );
         true
     }
 
     /// Unconditionally builds a fresh extension set and swaps it in.
     pub fn reload(&self) -> Arc<ExtensionSet> {
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        let package_dirs = state.package_dirs.clone();
+        let host_capabilities = state.host_capabilities.clone();
         let plan = discover(
             &self.workspace,
             self.config_dir.as_deref(),
-            &self.package_dirs,
-            &self.host_capabilities,
+            &package_dirs,
+            &host_capabilities,
+            self.workspace_trusted,
         );
         let fingerprint = fingerprint(&fingerprint_files(
             &self.workspace,
             self.config_dir.as_deref(),
-            &self.package_dirs,
+            &package_dirs,
+            self.workspace_trusted,
         ));
+        self.swap_locked(
+            &mut state,
+            plan,
+            fingerprint,
+            package_dirs,
+            host_capabilities,
+        )
+    }
+
+    /// Rebuilds the host for a changed installed package set while preserving
+    /// the documented reload lifecycle: the outgoing generation receives
+    /// `session_shutdown(reload)` while still current, the new generation is
+    /// built and published with the new package directories and host
+    /// capabilities, and finally receives `session_start(reload)`.
+    pub fn reload_with_package_dirs(
+        &self,
+        package_dirs: Vec<PathBuf>,
+        host_capabilities: Option<HostCapabilities>,
+    ) -> Arc<ExtensionSet> {
         let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
-        self.swap_locked(&mut state, plan, fingerprint)
+        let host_capabilities =
+            host_capabilities.unwrap_or_else(|| state.host_capabilities.clone());
+        let plan = discover(
+            &self.workspace,
+            self.config_dir.as_deref(),
+            &package_dirs,
+            &host_capabilities,
+            self.workspace_trusted,
+        );
+        let fingerprint = fingerprint(&fingerprint_files(
+            &self.workspace,
+            self.config_dir.as_deref(),
+            &package_dirs,
+            self.workspace_trusted,
+        ));
+        self.swap_locked(
+            &mut state,
+            plan,
+            fingerprint,
+            package_dirs,
+            host_capabilities,
+        )
     }
 
     fn swap_locked(
@@ -717,6 +811,8 @@ impl ExtensionHost {
         state: &mut HostState,
         plan: Vec<LoadPlanItem>,
         fingerprint: Fingerprint,
+        package_dirs: Vec<PathBuf>,
+        host_capabilities: HostCapabilities,
     ) -> Arc<ExtensionSet> {
         // Shut down the outgoing generation while it is still current so its
         // handlers may append session entries.
@@ -724,6 +820,10 @@ impl ExtensionHost {
         let _ = futures::executor::block_on(
             old_snapshot.run_session_shutdown(SessionShutdownReason::Reload),
         );
+        // Capability changes for a new package set apply only to the incoming
+        // generation, after the outgoing generation finished shutting down.
+        self.loom_host
+            .set_host_capabilities(host_capabilities.clone());
         let built = build_generation(
             &self.loom_host,
             &self.workspace,
@@ -741,6 +841,8 @@ impl ExtensionHost {
         let _ = futures::executor::block_on(snapshot.run_session_start(SessionStartReason::Reload));
         state.current = Arc::clone(&set);
         state.fingerprint = fingerprint;
+        state.package_dirs = package_dirs;
+        state.host_capabilities = host_capabilities;
         set
     }
 }

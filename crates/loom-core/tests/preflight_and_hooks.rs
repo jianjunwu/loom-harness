@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -7,9 +8,9 @@ use serde_json::{Value, json};
 
 use loom_core::{
     Agent, AgentEndReason, AgentEvent, CancellationToken, ContentBlock, ErrorKind, ExecutionMode,
-    Hook, HookDecision, LoomError, Message, ModelEvent, PermissionBroker, PermissionDecision,
-    PermissionPolicy, PermissionRequest, StopReason, Tool, ToolCallContext, ToolContext,
-    ToolResult,
+    Hook, HookDecision, HookEvent, LoomError, Message, ModelEvent, PermissionBroker,
+    PermissionDecision, PermissionPolicy, PermissionRequest, StopReason, Tool, ToolCallContext,
+    ToolContext, ToolResult,
 };
 use loom_testing::ScriptedProvider;
 
@@ -670,4 +671,164 @@ fn after_tool_call_rewrite_is_stored_in_sequential_batch() {
 #[test]
 fn after_tool_call_rewrite_is_stored_in_parallel_batch() {
     assert_rewritten_results_persist(false);
+}
+
+struct CancelOnEventHook {
+    event: &'static str,
+    cancel: CancellationToken,
+    after_calls: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl Hook for CancelOnEventHook {
+    async fn before_tool_call(
+        &self,
+        _call: &mut ToolCallContext,
+    ) -> Result<HookDecision, LoomError> {
+        if self.event == "before_tool_call" {
+            self.cancel.cancel();
+        }
+        Ok(HookDecision::Continue)
+    }
+
+    async fn after_tool_call(
+        &self,
+        _call: &ToolCallContext,
+        _result: &mut ToolResult,
+    ) -> Result<(), LoomError> {
+        self.after_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    async fn on_event(&self, event: &HookEvent) -> Result<(), LoomError> {
+        let matches = match event {
+            HookEvent::ToolCallStart { .. } => self.event == "tool_call_start",
+            HookEvent::ToolCallEnd { .. } => self.event == "tool_call_end",
+            _ => false,
+        };
+        if matches {
+            self.cancel.cancel();
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn cancel_from_tool_call_start_hook_prevents_sync_tool_execution() {
+    let (tool, executed) = SchemaTool::new("calc", calc_schema());
+    let cancel = CancellationToken::new();
+    let after_calls = Arc::new(AtomicUsize::new(0));
+    let agent = Agent::builder(
+        call_provider("c1", "calc", json!({"count": 1, "enabled": true})),
+        "m",
+    )
+    .tool(tool)
+    .hook(Arc::new(CancelOnEventHook {
+        event: "tool_call_start",
+        cancel: cancel.clone(),
+        after_calls: after_calls.clone(),
+    }))
+    .build();
+
+    let events = block_on(agent.run(vec![], "go", cancel).collect::<Vec<_>>());
+
+    assert!(executed.lock().unwrap().is_empty());
+    assert_eq!(after_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        events.last(),
+        Some(&AgentEvent::AgentEnd {
+            reason: AgentEndReason::Cancelled
+        })
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, AgentEvent::ToolExecutionEnd { .. }))
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, AgentEvent::Error { .. }))
+    );
+}
+
+#[test]
+fn cancel_from_before_tool_call_hook_prevents_sync_tool_execution() {
+    let (tool, executed) = SchemaTool::new("calc", calc_schema());
+    let cancel = CancellationToken::new();
+    let after_calls = Arc::new(AtomicUsize::new(0));
+    let agent = Agent::builder(
+        call_provider("c1", "calc", json!({"count": 1, "enabled": true})),
+        "m",
+    )
+    .tool(tool)
+    .hook(Arc::new(CancelOnEventHook {
+        event: "before_tool_call",
+        cancel: cancel.clone(),
+        after_calls: after_calls.clone(),
+    }))
+    .build();
+
+    let events = block_on(agent.run(vec![], "go", cancel).collect::<Vec<_>>());
+
+    assert!(executed.lock().unwrap().is_empty());
+    assert_eq!(after_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        events.last(),
+        Some(&AgentEvent::AgentEnd {
+            reason: AgentEndReason::Cancelled
+        })
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, AgentEvent::ToolExecutionEnd { .. }))
+    );
+}
+
+#[test]
+fn sequential_batch_stops_after_cancellation_without_later_tool_end() {
+    let (a, a_executed) = SchemaTool::new("a", json!({"type": "object"}));
+    let (b, b_executed) = SchemaTool::new("b", json!({"type": "object"}));
+    let a = a.sequential();
+    let provider = Arc::new(ScriptedProvider::new(vec![vec![ModelEvent::Message(
+        Message::assistant(vec![
+            ContentBlock::tool_call("c1", "a", json!({})),
+            ContentBlock::tool_call("c2", "b", json!({})),
+        ]),
+    )]]));
+    let cancel = CancellationToken::new();
+    let agent = Agent::builder(provider, "m")
+        .tool(a)
+        .tool(b)
+        .hook(Arc::new(CancelOnEventHook {
+            event: "tool_call_end",
+            cancel: cancel.clone(),
+            after_calls: Arc::new(AtomicUsize::new(0)),
+        }))
+        .build();
+
+    let events = block_on(agent.run(vec![], "go", cancel).collect::<Vec<_>>());
+
+    assert_eq!(a_executed.lock().unwrap().len(), 1);
+    assert!(b_executed.lock().unwrap().is_empty());
+    let ends: Vec<String> = events
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::ToolExecutionEnd { tool_call_id, .. } => Some(tool_call_id.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ends, vec!["c1".to_string()]);
+    assert_eq!(
+        events.last(),
+        Some(&AgentEvent::AgentEnd {
+            reason: AgentEndReason::Cancelled
+        })
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, AgentEvent::Error { .. }))
+    );
 }

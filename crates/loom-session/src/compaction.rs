@@ -1,6 +1,9 @@
+use std::future::Future;
+use std::task::Poll;
+
 use async_trait::async_trait;
 use loom_compaction::{CHARS_PER_TOKEN_ESTIMATE, media_token_estimate};
-use loom_core::{ContentBlock, LoomError, Message, Role};
+use loom_core::{CancellationToken, ContentBlock, LoomError, Message, Role};
 
 use crate::entry::{EntryId, EntryKind, SessionEntry};
 use crate::session::{Session, effective_messages};
@@ -258,6 +261,23 @@ pub fn plan_partial_compaction(
     })
 }
 
+/// Race a fallible future against cancellation, polling cancellation first so
+/// an already-cancelled token wins even when the future is also ready.
+async fn race_cancel<T>(
+    future: impl Future<Output = Result<T, LoomError>>,
+    cancel: &CancellationToken,
+) -> Result<T, LoomError> {
+    let mut future = std::pin::pin!(future);
+    let mut cancelled = std::pin::pin!(cancel.cancelled());
+    std::future::poll_fn(|cx| {
+        if cancelled.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Err(LoomError::cancel()));
+        }
+        future.as_mut().poll(cx)
+    })
+    .await
+}
+
 #[async_trait]
 pub trait Summarizer: Send + Sync {
     async fn summarize(&self, messages: &[Message]) -> Result<String, LoomError>;
@@ -268,6 +288,36 @@ pub trait Summarizer: Send + Sync {
         _instructions: Option<&str>,
     ) -> Result<String, LoomError> {
         self.summarize(messages).await
+    }
+
+    /// Cancellation-aware summarization. Implementations that do not override
+    /// this still return promptly because the default races the future against
+    /// the token.
+    async fn summarize_with_cancel(
+        &self,
+        messages: &[Message],
+        cancel: &CancellationToken,
+    ) -> Result<String, LoomError> {
+        if cancel.is_cancelled() {
+            return Err(LoomError::cancel());
+        }
+        race_cancel(self.summarize(messages), cancel).await
+    }
+
+    async fn summarize_with_instructions_and_cancel(
+        &self,
+        messages: &[Message],
+        instructions: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> Result<String, LoomError> {
+        if cancel.is_cancelled() {
+            return Err(LoomError::cancel());
+        }
+        race_cancel(
+            self.summarize_with_instructions(messages, instructions),
+            cancel,
+        )
+        .await
     }
 }
 
@@ -333,6 +383,31 @@ pub async fn compact_session_with_options(
     summarizer: &dyn Summarizer,
     options: &CompactionOptions,
 ) -> Result<Option<SessionEntry>, LoomError> {
+    compact_session_with_options_and_cancel(
+        store,
+        session_id,
+        config,
+        summarizer,
+        options,
+        &CancellationToken::new(),
+    )
+    .await
+}
+
+/// Cancellation-aware variant of [`compact_session_with_options`]: aborts
+/// planning and summarization promptly and never appends a compaction entry
+/// after the token is cancelled.
+pub async fn compact_session_with_options_and_cancel(
+    store: &dyn SessionStore,
+    session_id: &str,
+    config: &CompactionConfig,
+    summarizer: &dyn Summarizer,
+    options: &CompactionOptions,
+    cancel: &CancellationToken,
+) -> Result<Option<SessionEntry>, LoomError> {
+    if cancel.is_cancelled() {
+        return Err(LoomError::cancel());
+    }
     let session = store.load(session_id)?;
     let plan = match options.partial_target_tokens {
         Some(target_tokens) => plan_partial_compaction(&session, config, target_tokens)?,
@@ -343,9 +418,18 @@ pub async fn compact_session_with_options(
     };
     let projected = session.project()?;
     let tokens_before = estimate_tokens(&projected);
-    let summary = summarizer
-        .summarize_with_instructions(&plan.messages_to_summarize, options.instructions.as_deref())
-        .await?;
+    let summary = race_cancel(
+        summarizer.summarize_with_instructions_and_cancel(
+            &plan.messages_to_summarize,
+            options.instructions.as_deref(),
+            cancel,
+        ),
+        cancel,
+    )
+    .await?;
+    if cancel.is_cancelled() {
+        return Err(LoomError::cancel());
+    }
     if summary.trim().is_empty() {
         return Err(LoomError::session("summarizer returned an empty summary"));
     }

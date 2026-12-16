@@ -239,6 +239,43 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliArgs, String> {
     Ok(parsed)
 }
 
+/// Slash commands shown in usage text and the unknown-command hint, in
+/// display order. Deriving both from one table keeps help in sync with the
+/// command dispatcher.
+const SLASH_COMMAND_HELP: &[(&str, &str)] = &[
+    ("/model [id]", "Show or switch the model"),
+    ("/new", "Start a new session"),
+    ("/sessions", "List sessions"),
+    ("/fork <entry-id>", "Fork the session at an entry"),
+    ("/compact", "Compact the session history"),
+    ("/mode [name]", "Show or set the permission mode"),
+    ("/thinking [level]", "Show or set the thinking level"),
+    ("/cost", "Show token usage and estimated cost"),
+    ("/plan", "Show the current plan"),
+    ("/mcp [list]", "Show MCP server status"),
+    (
+        "/mcp add|remove|enable|disable|reload ...",
+        "Manage MCP servers",
+    ),
+    ("/init", "Ask the model to create or update AGENTS.md"),
+    (
+        "/ext list|search|install|remove|update ...",
+        "Manage extension packages",
+    ),
+    ("/quit", "Exit the REPL"),
+];
+
+fn command_names() -> String {
+    let mut names: Vec<&str> = Vec::new();
+    for (usage, _) in SLASH_COMMAND_HELP {
+        let name = usage.split_whitespace().next().unwrap_or(usage);
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names.join(" ")
+}
+
 pub fn usage() -> String {
     let mut text = String::new();
     text.push_str("loom — line-based coding agent REPL\n\n");
@@ -284,20 +321,9 @@ pub fn usage() -> String {
     text.push_str("    skill, or prompt template) without a model request; json mode emits\n");
     text.push_str("    one command_result line.\n\n");
     text.push_str("SLASH COMMANDS:\n");
-    text.push_str("    /model [id]      Show or switch the model\n");
-    text.push_str("    /new             Start a new session\n");
-    text.push_str("    /sessions        List sessions\n");
-    text.push_str("    /fork <entry-id> Fork the session at an entry\n");
-    text.push_str("    /compact         Compact the session history\n");
-    text.push_str("    /mode [name]     Show or set the permission mode\n");
-    text.push_str("    /thinking [level] Show or set the thinking level\n");
-    text.push_str("    /cost            Show token usage and estimated cost\n");
-    text.push_str("    /plan            Show the current plan\n");
-    text.push_str("    /mcp [list]      Show MCP server status\n");
-    text.push_str("    /mcp add|remove|enable|disable|reload ... Manage MCP servers\n");
-    text.push_str("    /init            Ask the model to create or update AGENTS.md\n");
-    text.push_str("    /ext list|search|install|remove|update ... Manage extension packages\n");
-    text.push_str("    /quit            Exit the REPL\n");
+    for (usage, description) in SLASH_COMMAND_HELP {
+        text.push_str(&format!("    {usage:<44}{description}\n"));
+    }
     text.push_str(
         "    /<name> [args]   Run a prompt template from prompts/ with positional args\n\n",
     );
@@ -577,7 +603,8 @@ pub async fn handle_command(
                 CommandAction::Input(template.render_args(arg))
             } else {
                 CommandAction::Output(format!(
-                    "unknown command: /{other}; commands: /model /new /sessions /fork /compact /mode /plan /mcp /init /quit; prompt templates are also available as /<name> [args]"
+                    "unknown command: /{other}; commands: {}; prompt templates are also available as /<name> [args]",
+                    command_names()
                 ))
             }
         }

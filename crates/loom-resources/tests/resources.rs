@@ -462,6 +462,71 @@ fn resource_error_display_formats_path_and_message() {
 
 #[cfg(unix)]
 #[test]
+fn symlinked_top_level_resource_directories_are_rejected() {
+    use std::os::unix::fs::symlink;
+
+    let temp = TempDir::new("symlink-dir");
+    temp.write(
+        "outside/skills/secret/SKILL.md",
+        &skill_file("secret", "Secret skill", "outside body"),
+    );
+    temp.write("outside/prompts/secret.md", "outside template");
+    temp.write(
+        "outside/project-skills/secret/SKILL.md",
+        &skill_file("project-secret", "Secret skill", "outside body"),
+    );
+    fs::create_dir_all(temp.path().join("config")).unwrap();
+    symlink(
+        temp.path().join("outside/skills"),
+        temp.path().join("config/skills"),
+    )
+    .unwrap();
+    symlink(
+        temp.path().join("outside/prompts"),
+        temp.path().join("config/prompts"),
+    )
+    .unwrap();
+    fs::create_dir_all(temp.path().join("ws/.loom")).unwrap();
+    symlink(
+        temp.path().join("outside/project-skills"),
+        temp.path().join("ws/.loom/skills"),
+    )
+    .unwrap();
+    symlink(
+        temp.path().join("outside/prompts"),
+        temp.path().join("ws/.loom/prompts"),
+    )
+    .unwrap();
+
+    let set = load_resources(&temp.path().join("ws"), &temp.path().join("config"), true);
+    assert!(set.skills.is_empty(), "skills: {:?}", set.skills);
+    assert!(set.templates.is_empty(), "templates: {:?}", set.templates);
+    for suffix in [
+        "config/skills",
+        "config/prompts",
+        "ws/.loom/skills",
+        "ws/.loom/prompts",
+    ] {
+        let error = set
+            .errors
+            .iter()
+            .find(|err| err.path.ends_with(suffix))
+            .unwrap_or_else(|| {
+                panic!(
+                    "missing symlink directory error for {suffix}: {:?}",
+                    set.errors
+                )
+            });
+        assert!(
+            error.message.contains("symbolic links are not allowed"),
+            "{suffix}: {}",
+            error.message
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn symlinks_in_resource_directories_are_rejected() {
     use std::os::unix::fs::symlink;
 

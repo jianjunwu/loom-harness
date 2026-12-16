@@ -493,7 +493,7 @@ fn agent_event_all_variants_serialize_and_roundtrip() {
         ),
         (
             AgentEvent::Custom(json!({"source": "app", "count": 2})),
-            json!({"type": "custom", "source": "app", "count": 2}),
+            json!({"type": "custom", "value": {"source": "app", "count": 2}}),
         ),
         (
             AgentEvent::Custom(json!("plain")),
@@ -520,4 +520,31 @@ fn agent_event_all_variants_serialize_and_roundtrip() {
         false,
     );
     assert!(serde_json::to_value(&block).unwrap().get("type").is_some());
+}
+
+#[test]
+fn custom_event_payload_is_wrapped_and_roundtrips_arbitrary_json() {
+    let payloads = [
+        json!({"value": 1}),
+        json!({"type": "kind", "x": 1}),
+        json!({"source": "app", "count": 2}),
+        json!({}),
+        json!([1, "two", {"three": 3}]),
+        json!("plain"),
+        json!(42),
+        json!(true),
+        serde_json::Value::Null,
+    ];
+    for payload in payloads {
+        let event = AgentEvent::Custom(payload.clone());
+        let encoded = serde_json::to_value(&event).unwrap();
+        assert_eq!(encoded["type"], json!("custom"));
+        assert_eq!(
+            encoded.get("value"),
+            Some(&payload),
+            "payload must be wrapped under value: {encoded}"
+        );
+        let decoded: AgentEvent = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, event, "roundtrip failed for payload {payload}");
+    }
 }

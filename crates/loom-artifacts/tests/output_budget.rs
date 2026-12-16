@@ -50,6 +50,20 @@ impl BlobStore for MemoryStore {
         Ok(reference)
     }
 
+    async fn len(&self, artifact: &ArtifactRef) -> Result<u64, LoomError> {
+        let index = artifact
+            .id
+            .strip_prefix("art-")
+            .and_then(|n| n.parse::<usize>().ok())
+            .and_then(|n| n.checked_sub(1))
+            .ok_or_else(|| LoomError::session("bad artifact id"))?;
+        let blobs = self.blobs.lock().unwrap();
+        let blob = blobs
+            .get(index)
+            .ok_or_else(|| LoomError::session("missing artifact"))?;
+        Ok(blob.len() as u64)
+    }
+
     async fn read(
         &self,
         artifact: &ArtifactRef,
@@ -77,6 +91,10 @@ struct FailingStore;
 #[async_trait]
 impl BlobStore for FailingStore {
     async fn put(&self, _bytes: Vec<u8>) -> Result<ArtifactRef, LoomError> {
+        Err(LoomError::session("disk full"))
+    }
+
+    async fn len(&self, _artifact: &ArtifactRef) -> Result<u64, LoomError> {
         Err(LoomError::session("disk full"))
     }
 
@@ -289,6 +307,120 @@ fn custom_blocks_are_kept_and_count_toward_budget() {
     );
 }
 
+#[test]
+fn single_custom_over_budget_is_dropped_with_accurate_note() {
+    let store = MemoryStore::default();
+    let result = ToolResult {
+        content: vec![ContentBlock::custom("citation", json!({"a": 1}))],
+        is_error: false,
+        error: None,
+    };
+    let out = block_on(apply_output_budget(
+        result,
+        "c1",
+        "custom",
+        10,
+        Some(&store),
+    ));
+    // "citation" = 8 chars + `{"a":1}` = 7 chars => 15 chars, over the cap.
+    assert_eq!(out.content.len(), 1);
+    let note = match &out.content[0] {
+        ContentBlock::Text { text } => text.clone(),
+        other => panic!("expected truncation note, got {other:?}"),
+    };
+    let reference = store.refs.lock().unwrap()[0].clone();
+    assert_eq!(
+        note,
+        format!(
+            "\n[output truncated: showing 0 of 15 chars; full output stored as artifact art-1 at memory://art-1 ({} bytes)]",
+            reference.bytes
+        )
+    );
+}
+
+#[test]
+fn oversized_custom_dropped_in_mixed_blocks_keeps_retained_chars_within_budget() {
+    let result = ToolResult {
+        content: vec![
+            ContentBlock::text("aaa"),
+            ContentBlock::custom("citation", json!({"a": 1})),
+            ContentBlock::text("0123456789"),
+        ],
+        is_error: false,
+        error: None,
+    };
+    let out = block_on(apply_output_budget(result, "c1", "mixed", 10, None));
+    assert_eq!(
+        out.content,
+        vec![
+            ContentBlock::text("aaa"),
+            ContentBlock::text("0123456"),
+            ContentBlock::text("\n[output truncated: showing 10 of 28 chars]"),
+        ]
+    );
+}
+
+#[test]
+fn custom_at_cap_is_unchanged_without_artifact() {
+    let store = MemoryStore::default();
+    let result = ToolResult {
+        content: vec![
+            ContentBlock::text("abc"),
+            ContentBlock::custom("citation", json!({"a": 1})),
+        ],
+        is_error: false,
+        error: None,
+    };
+    // "abc" = 3 chars + custom 15 chars => exactly the 18-char cap.
+    let out = block_on(apply_output_budget(
+        result.clone(),
+        "c1",
+        "custom",
+        18,
+        Some(&store),
+    ));
+    assert_eq!(out, result);
+    assert!(store.blobs.lock().unwrap().is_empty());
+}
+
+#[test]
+fn nested_oversized_custom_block_is_dropped_and_counted() {
+    let result = ToolResult {
+        content: vec![
+            ContentBlock::text("ab"),
+            ContentBlock::tool_result(
+                "nested-call",
+                Some("inner".to_string()),
+                vec![
+                    ContentBlock::custom("citation", json!({"a": 1})),
+                    ContentBlock::text("cdefghijkl"),
+                ],
+                false,
+            ),
+        ],
+        is_error: false,
+        error: None,
+    };
+    let out = block_on(apply_output_budget(result, "c1", "outer", 10, None));
+    assert_eq!(out.content.len(), 3);
+    assert_eq!(out.content[0], ContentBlock::text("ab"));
+    match &out.content[1] {
+        ContentBlock::ToolResult {
+            tool_call_id,
+            content,
+            ..
+        } => {
+            assert_eq!(tool_call_id, "nested-call");
+            assert_eq!(content, &vec![ContentBlock::text("cdefghij")]);
+        }
+        other => panic!("expected nested tool result, got {other:?}"),
+    }
+    assert_eq!(
+        out.content[2],
+        ContentBlock::text("\n[output truncated: showing 10 of 27 chars]")
+    );
+}
+
 struct BigTool;
 
 #[async_trait]
@@ -393,6 +525,10 @@ impl BlobStore for ShaStore {
         Ok(reference)
     }
 
+    async fn len(&self, artifact: &ArtifactRef) -> Result<u64, LoomError> {
+        self.inner.len(artifact).await
+    }
+
     async fn read(
         &self,
         artifact: &ArtifactRef,
@@ -486,4 +622,37 @@ fn media_only_result_is_free_under_budget() {
     ));
     assert_eq!(out, original);
     assert!(store.blobs.lock().unwrap().is_empty());
+}
+
+#[test]
+fn file_blob_store_len_reports_stored_size_and_maps_missing_to_not_found() {
+    let root = std::env::temp_dir().join(format!("loom-artifacts-len-{}", uuid::Uuid::new_v4()));
+    let store = loom_artifacts::FileBlobStore::new(root.clone());
+    let reference = block_on(store.put(b"hello".to_vec())).unwrap();
+    assert_eq!(block_on(store.len(&reference)).unwrap(), 5);
+    // A client-spoofed ref.bytes does not change the reported size.
+    let spoofed = ArtifactRef {
+        bytes: 999,
+        ..reference.clone()
+    };
+    assert_eq!(block_on(store.len(&spoofed)).unwrap(), 5);
+
+    let missing = ArtifactRef {
+        id: "0".repeat(64),
+        location: String::new(),
+        bytes: 99,
+        sha256: None,
+    };
+    let error = block_on(store.len(&missing)).unwrap_err();
+    assert_eq!(error.kind, loom_core::ErrorKind::NotFound);
+
+    let invalid = ArtifactRef {
+        id: "../escape".to_string(),
+        location: String::new(),
+        bytes: 99,
+        sha256: None,
+    };
+    let error = block_on(store.len(&invalid)).unwrap_err();
+    assert_eq!(error.kind, loom_core::ErrorKind::NotFound);
+    std::fs::remove_dir_all(root).ok();
 }

@@ -934,6 +934,7 @@ dependencies = [
  "futures",
  "futures-timer",
  "glob",
+ "libc",
  "loom-app-server",
  "loom-artifacts",
  "loom-compaction",

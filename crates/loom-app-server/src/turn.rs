@@ -45,7 +45,22 @@ async fn run_turn_task(
     index: Arc<AtomicUsize>,
 ) {
     let shared = runtime.shared.clone();
+    if shared.is_deleted() {
+        return;
+    }
     let mut backend = runtime.backend.lock().await;
+    if shared.is_deleted() {
+        return;
+    }
+    let commands = backend.list_commands(&shared.session_id).await;
+    let extensions = backend.list_extensions(&shared.session_id).await;
+    let models = backend.models();
+    {
+        let mut state = shared.state.lock().await;
+        state.commands = Some(commands);
+        state.extensions = Some(extensions);
+        state.models = Some(models);
+    }
     let steer = backend.steering_handle();
     {
         let mut state = shared.state.lock().await;
@@ -91,6 +106,10 @@ async fn run_turn_task(
             }
         }
     };
+    if shared.is_deleted() {
+        drop(backend);
+        return;
+    }
     if let Err(error) = &result {
         for event in translator.fail(error.clone()) {
             shared.emit(event).await;
@@ -101,29 +120,37 @@ async fn run_turn_task(
     // concurrent prompt cannot start a second turn in the gap.
     let next = {
         let mut state = shared.state.lock().await;
-        state.usage = usage;
-        let is_current = state
-            .active
-            .as_ref()
-            .is_some_and(|active| active.turn_id == turn_id);
-        if is_current {
-            if let Some(queued) = state.follow_ups.pop_front() {
-                let active = ActiveTurnState::new(queued.turn_id.clone());
-                let next_cancel = active.cancel.clone();
-                let next_index = active.index.clone();
-                state.active = Some(active);
-                Some((queued.turn_id, queued.input, next_cancel, next_index))
+        if shared.is_deleted() {
+            state.active = None;
+            state.follow_ups.clear();
+            None
+        } else {
+            state.usage = usage;
+            let is_current = state
+                .active
+                .as_ref()
+                .is_some_and(|active| active.turn_id == turn_id);
+            if is_current {
+                if let Some(queued) = state.follow_ups.pop_front() {
+                    let active = ActiveTurnState::new(queued.turn_id.clone());
+                    let next_cancel = active.cancel.clone();
+                    let next_index = active.index.clone();
+                    state.active = Some(active);
+                    Some((queued.turn_id, queued.input, next_cancel, next_index))
+                } else {
+                    state.active = None;
+                    None
+                }
             } else {
-                state.active = None;
                 None
             }
-        } else {
-            None
         }
     };
     let _ = crate::broker::resolve_all_pending(&shared, "cancelled").await;
     drop(backend);
-    if let Some((next_turn_id, next_input, next_cancel, next_index)) = next {
+    if let Some((next_turn_id, next_input, next_cancel, next_index)) = next
+        && !shared.is_deleted()
+    {
         emit_user_message(&shared, &next_turn_id, &next_input).await;
         spawn_turn(runtime, next_turn_id, next_input, next_cancel, next_index);
     }

@@ -574,18 +574,10 @@ impl Serialize for AgentEvent {
             }
             AgentEvent::Custom(value) => {
                 map.insert("type".into(), "custom".into());
-                match value {
-                    Value::Object(inner) => {
-                        for (k, v) in inner {
-                            if k != "type" {
-                                map.insert(k.clone(), v.clone());
-                            }
-                        }
-                    }
-                    other => {
-                        map.insert("value".into(), other.clone());
-                    }
-                }
+                // Always wrap the payload so objects containing `type` or
+                // `value` cannot collide with the envelope or be mistaken for
+                // a scalar during deserialization.
+                map.insert("value".into(), value.clone());
             }
         }
         map.serialize(serializer)
@@ -667,6 +659,7 @@ impl<'de> Deserialize<'de> for AgentEvent {
                         map.remove("value").unwrap_or(Value::Null),
                     ))
                 } else {
+                    // Tolerate the legacy flattened object shape on decode.
                     Ok(AgentEvent::Custom(Value::Object(map)))
                 }
             }

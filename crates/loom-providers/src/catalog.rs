@@ -314,6 +314,16 @@ impl ModelCatalog {
             .map_err(|error| crate::errors::classify_transport_error("catalog", &error))?;
         let status = response.status();
         if status == reqwest::StatusCode::NOT_MODIFIED {
+            // RFC 9110 allows 304 responses to carry refreshed validators; keep
+            // them so the next conditional request sends the latest values.
+            if let Some(etag) = header_string(response.headers(), reqwest::header::ETAG) {
+                cache_state.etag = Some(etag);
+            }
+            if let Some(last_modified) =
+                header_string(response.headers(), reqwest::header::LAST_MODIFIED)
+            {
+                cache_state.last_modified = Some(last_modified);
+            }
             cache_state.fetched_at_ms = Some(now_ms());
             return Ok(CatalogRefreshOutcome::NotModified);
         }

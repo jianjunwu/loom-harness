@@ -111,11 +111,9 @@ pub async fn run_headless(
         };
         match format {
             OutputFormat::Text => {
-                if !output.is_empty() {
-                    out.write_all(output.as_bytes()).map_err(write_error)?;
-                    if !output.ends_with('\n') {
-                        out.write_all(b"\n").map_err(write_error)?;
-                    }
+                out.write_all(output.as_bytes()).map_err(write_error)?;
+                if !output.ends_with('\n') {
+                    out.write_all(b"\n").map_err(write_error)?;
                 }
                 out.flush().map_err(write_error)?;
             }

@@ -1,13 +1,13 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use loom_core::{ErrorKind, ErrorPhase, LoomError};
+use loom_core::{ContentBlock, ErrorKind, ErrorPhase, LoomError};
 use loom_mcp::{
     HttpConfig, HttpTransport, McpClient, OAuthToken, OAuthTokenStore, ProgressSink, Transport,
 };
 use serde_json::{Value, json};
 use wiremock::matchers::{body_partial_json, header, method, path};
-use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 fn json_response(id: u64, result: Value) -> ResponseTemplate {
     ResponseTemplate::new(200).set_body_json(json!({
@@ -506,4 +506,128 @@ async fn http_without_session_header_omits_it_and_maps_rpc_errors() {
         assert_eq!(header_str(req, "mcp-session-id"), None);
         assert_eq!(header_str(req, "x-custom"), Some("yes"));
     }
+}
+
+struct TimeoutHandler;
+
+impl Respond for TimeoutHandler {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        let body = body_json(request);
+        let id = body["id"].as_u64().unwrap_or(0);
+        match body["method"].as_str().unwrap_or("") {
+            "initialize" => json_response(id, initialize_result()),
+            "notifications/initialized" => ResponseTemplate::new(202),
+            "tools/call" => json_response(
+                id,
+                json!({"content": [{"type": "text", "text": "slow ok"}], "isError": false}),
+            )
+            .set_delay(Duration::from_millis(200)),
+            _ => ResponseTemplate::new(400).set_body_string("unexpected method"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn http_with_request_timeout_applies_raised_and_lowered_timeouts() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/mcp"))
+        .respond_with(TimeoutHandler)
+        .mount(&server)
+        .await;
+    let config = HttpConfig::new(format!("{}/mcp", server.uri()))
+        .with_request_timeout(Duration::from_millis(50));
+    let client = McpClient::connect_http(config).await.unwrap();
+    let client = client.with_request_timeout(Duration::from_secs(1));
+    assert_eq!(client.request_timeout(), Duration::from_secs(1));
+    let started = Instant::now();
+    let result = client.call_tool("echo", json!({})).await.unwrap();
+    assert_eq!(result.content, vec![ContentBlock::text("slow ok")]);
+    assert!(
+        started.elapsed() >= Duration::from_millis(150),
+        "request should wait for the delayed response, took {:?}",
+        started.elapsed()
+    );
+
+    let client = client.with_request_timeout(Duration::from_millis(50));
+    let err = client.call_tool("echo", json!({})).await.unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Timeout);
+    assert!(err.retryable);
+    assert_eq!(err.phase, Some(ErrorPhase::Transport));
+}
+
+struct ProtocolHeaderHandler {
+    log: Arc<Mutex<Vec<(String, Option<String>)>>>,
+    negotiated: Option<&'static str>,
+}
+
+impl Respond for ProtocolHeaderHandler {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        let body = body_json(request);
+        let method = body["method"].as_str().unwrap_or("").to_string();
+        let id = body["id"].as_u64().unwrap_or(0);
+        self.log.lock().unwrap().push((
+            method.clone(),
+            header_str(request, "mcp-protocol-version").map(str::to_string),
+        ));
+        match method.as_str() {
+            "initialize" => {
+                let mut result = initialize_result();
+                if let Some(version) = self.negotiated {
+                    result["protocolVersion"] = json!(version);
+                } else {
+                    result.as_object_mut().unwrap().remove("protocolVersion");
+                }
+                json_response(id, result)
+            }
+            "notifications/initialized" => ResponseTemplate::new(202),
+            "tools/list" => json_response(id, json!({"tools": [{"name": "echo"}]})),
+            _ => ResponseTemplate::new(400),
+        }
+    }
+}
+
+#[tokio::test]
+async fn http_uses_server_negotiated_protocol_version_header() {
+    let server = MockServer::start().await;
+    let log = Arc::new(Mutex::new(Vec::new()));
+    Mock::given(method("POST"))
+        .respond_with(ProtocolHeaderHandler {
+            log: log.clone(),
+            negotiated: Some("2099-01-01"),
+        })
+        .mount(&server)
+        .await;
+    let client = McpClient::connect_http(HttpConfig::new(format!("{}/mcp", server.uri())))
+        .await
+        .unwrap();
+    client.list_tools().await.unwrap();
+    let log = log.lock().unwrap().clone();
+    assert_eq!(
+        log.iter()
+            .map(|(method, _)| method.as_str())
+            .collect::<Vec<_>>(),
+        vec!["initialize", "notifications/initialized", "tools/list"]
+    );
+    assert_eq!(log[0].1.as_deref(), Some("2025-06-18"));
+    assert_eq!(log[2].1.as_deref(), Some("2099-01-01"));
+}
+
+#[tokio::test]
+async fn http_protocol_version_header_falls_back_to_default_when_absent() {
+    let server = MockServer::start().await;
+    let log = Arc::new(Mutex::new(Vec::new()));
+    Mock::given(method("POST"))
+        .respond_with(ProtocolHeaderHandler {
+            log: log.clone(),
+            negotiated: None,
+        })
+        .mount(&server)
+        .await;
+    let client = McpClient::connect_http(HttpConfig::new(format!("{}/mcp", server.uri())))
+        .await
+        .unwrap();
+    client.list_tools().await.unwrap();
+    let log = log.lock().unwrap().clone();
+    assert_eq!(log[2].1.as_deref(), Some("2025-06-18"));
 }

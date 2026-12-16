@@ -126,6 +126,10 @@ pub(crate) fn run_tool_batch(
 
         let mut prepared: Vec<PreparedCall> = Vec::with_capacity(tool_calls.len());
         for call in &tool_calls {
+            if exec.cancel.is_cancelled() {
+                yield ToolBatchEvent::Cancelled;
+                return;
+            }
             yield ToolBatchEvent::Event(AgentEvent::ToolExecutionStart {
                 tool_call_id: call.id.clone(),
                 tool_name: call.name.clone(),
@@ -180,6 +184,10 @@ pub(crate) fn run_tool_batch(
         if sequential {
             let mut blocks = Vec::with_capacity(prepared.len());
             for item in prepared {
+                if exec.cancel.is_cancelled() {
+                    yield ToolBatchEvent::Cancelled;
+                    return;
+                }
                 let PreparedCall { call, state } = item;
                 match state {
                     PreparedState::Result(result) => {
@@ -256,6 +264,10 @@ pub(crate) fn run_tool_batch(
                                 return;
                             }
                             ToolOutcome::Done { result } => {
+                                if exec.cancel.is_cancelled() {
+                                    yield ToolBatchEvent::Cancelled;
+                                    return;
+                                }
                                 yield ToolBatchEvent::Event(AgentEvent::ToolExecutionEnd {
                                     tool_call_id: call.id.clone(),
                                     tool_name: call.name.clone(),

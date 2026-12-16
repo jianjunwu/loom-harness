@@ -488,6 +488,21 @@ async fn slash_command_routes_ext_and_empty_names_without_model_request() {
     );
 }
 
+#[tokio::test]
+async fn slash_command_text_mode_prints_newline_for_empty_output() {
+    let (_dir, ws) = workspace();
+    write_workspace_resource(&ws, "prompts/empty.md", "---\ndescription: Empty\n---\n");
+    let (mut session, provider) = session_with(&ws, trusted_config(), vec![]);
+    let mut out = Vec::new();
+    let outcome = run_headless(&mut session, "/empty", OutputFormat::Text, &mut out)
+        .await
+        .unwrap();
+    assert_eq!(outcome.end_reason, AgentEndReason::Completed);
+    assert_eq!(outcome.final_text, "");
+    assert_eq!(String::from_utf8(out).unwrap(), "\n");
+    assert!(provider.requests().is_empty());
+}
+
 #[cfg(feature = "scripting")]
 #[tokio::test]
 async fn slash_command_runs_lua_extension_command_without_model_request() {

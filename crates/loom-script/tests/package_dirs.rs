@@ -1,9 +1,13 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
-use loom_core::{CancellationToken, ContentBlock, ToolContext};
-use loom_script::{ExtensionHost, ExtensionOptions, HostCapabilities};
-use serde_json::json;
+use loom_core::{CancellationToken, ContentBlock, LoomError, ToolContext};
+use loom_script::{
+    EntrySink, ExtensionHost, ExtensionOptions, HostCapabilities, SessionShutdownReason,
+    SessionStartReason,
+};
+use serde_json::{Value, json};
 use tempfile::tempdir;
 
 fn tool_source(name: &str, output: &str) -> String {
@@ -339,4 +343,125 @@ fn symlinked_package_directory_and_manifest_are_rejected() {
             .all(|error| error.message.contains("must not be a symbolic link")),
         "{errors:?}"
     );
+}
+
+#[derive(Default)]
+struct LifecycleSink {
+    entries: Mutex<Vec<(String, Value)>>,
+}
+
+impl LifecycleSink {
+    fn entries(&self) -> Vec<(String, Value)> {
+        self.entries.lock().unwrap().clone()
+    }
+
+    fn stages(&self) -> Vec<String> {
+        self.entries()
+            .iter()
+            .map(|(_, data)| data["stage"].as_str().unwrap_or("").to_string())
+            .collect()
+    }
+}
+
+impl EntrySink for LifecycleSink {
+    fn append_entry(&self, namespace: &str, data: Value) -> Result<String, LoomError> {
+        let mut entries = self.entries.lock().unwrap();
+        entries.push((namespace.to_string(), data));
+        Ok(format!("entry-{}", entries.len()))
+    }
+}
+
+fn lifecycle_script(prefix: &str, tool_name: &str) -> String {
+    format!(
+        r#"
+loom.append_entry{{ namespace = "life", data = {{ stage = "{prefix}_load" }} }}
+loom.on("session_start", function(ev)
+  loom.append_entry{{ namespace = "life", data = {{
+    stage = "{prefix}_start", reason = ev.reason,
+  }} }}
+end)
+loom.on("session_shutdown", function(ev)
+  loom.append_entry{{ namespace = "life", data = {{
+    stage = "{prefix}_shutdown", reason = ev.reason,
+  }} }}
+end)
+loom.register_tool{{
+  name = "{tool_name}",
+  execute = function() return "{prefix}" end,
+}}
+"#
+    )
+}
+
+#[test]
+fn reload_with_package_dirs_runs_reload_lifecycle_on_old_and_new_generations() {
+    let dir = tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    write_file(
+        &workspace.join(".loom/extensions/life.lua"),
+        &lifecycle_script("ws", "ws_tool"),
+    );
+    let pkg = dir.path().join("pkg/pkg/1.0.0");
+    write_package(
+        &pkg,
+        "name = \"pkg\"\nversion = \"1.0.0\"\nrequires = [\"session:write\", \"event:subscribe\", \"hook:register\", \"tool:register\"]\n",
+        "main.lua",
+        &lifecycle_script("pkg", "pkg_tool"),
+    );
+    let sink = Arc::new(LifecycleSink::default());
+    let sink_dyn: Arc<dyn EntrySink> = sink.clone();
+    let host = ExtensionHost::load_with_options(
+        &workspace,
+        None,
+        ExtensionOptions::default().with_entry_sink(sink_dyn),
+    );
+    assert_eq!(host.current().generation(), 1);
+    assert_eq!(sink.stages(), vec!["ws_load", "ws_start"]);
+    let initial = sink.entries();
+    assert_eq!(initial[1].1["reason"], json!("initial"));
+
+    // Installing a package directory is a reload: old shutdown(reload) runs
+    // before the new generation's scripts load, then new start(reload).
+    host.reload_with_package_dirs(vec![pkg.clone()], None);
+    assert_eq!(host.current().generation(), 2);
+    assert_eq!(
+        sink.stages(),
+        vec![
+            "ws_load",
+            "ws_start",
+            "ws_shutdown",
+            "ws_load",
+            "pkg_load",
+            "ws_start",
+            "pkg_start",
+        ]
+    );
+    let entries = sink.entries();
+    assert_eq!(entries[2].1["reason"], json!("reload"));
+    assert_eq!(entries[5].1["reason"], json!("reload"));
+    assert_eq!(entries[6].1["reason"], json!("reload"));
+    let names = tool_names(&host);
+    assert!(names.contains(&"ws_tool".to_string()), "{names:?}");
+    assert!(names.contains(&"pkg_tool".to_string()), "{names:?}");
+
+    // Removing the package repeats the same reload ordering.
+    host.reload_with_package_dirs(Vec::new(), None);
+    assert_eq!(host.current().generation(), 3);
+    assert_eq!(
+        sink.stages()[7..],
+        ["ws_shutdown", "pkg_shutdown", "ws_load", "ws_start",]
+    );
+    let entries = sink.entries();
+    assert_eq!(entries[7].1["reason"], json!("reload"));
+    assert_eq!(entries[8].1["reason"], json!("reload"));
+    assert_eq!(entries[10].1["reason"], json!("reload"));
+    assert_eq!(tool_names(&host), vec!["ws_tool".to_string()]);
+
+    // Manual lifecycle dispatch still distinguishes reload and initial reasons.
+    host.session_start(SessionStartReason::Initial).unwrap();
+    host.session_shutdown(SessionShutdownReason::Shutdown)
+        .unwrap();
+    let entries = sink.entries();
+    assert_eq!(entries[11].1["reason"], json!("initial"));
+    assert_eq!(entries[12].1["reason"], json!("shutdown"));
 }

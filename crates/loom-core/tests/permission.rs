@@ -634,6 +634,143 @@ fn hook_tool_ask_with_broker_deny_or_ask_or_missing_denies() {
     }
 }
 
+struct IntSchemaTool {
+    read_only: bool,
+    executed: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl Tool for IntSchemaTool {
+    fn name(&self) -> &str {
+        "int_tool"
+    }
+
+    fn description(&self) -> &str {
+        "integer schema tool"
+    }
+
+    fn parameters(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {"count": {"type": "integer"}},
+            "required": ["count"],
+            "additionalProperties": false,
+        })
+    }
+
+    fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    async fn execute(&self, _args: Value, _ctx: ToolContext) -> ToolResult {
+        self.executed.store(true, Ordering::SeqCst);
+        ToolResult::text("ran int_tool")
+    }
+}
+
+#[test]
+fn hook_tool_ask_with_unknown_rewrite_does_not_call_broker() {
+    let provider = provider_with_call("call-1", "echo", json!({"x": 1}));
+    let (tool, handle) = test_tool("echo", false);
+    let broker = StaticBroker::new(PermissionDecision::allow());
+    let hook = FixedToolHook {
+        decision: HookDecision::Ask("hook asks".into()),
+        rewrite: Some(("ghost".into(), json!({}))),
+    };
+    let agent = Agent::builder(provider, "m")
+        .tool(tool)
+        .permission_broker(broker.clone())
+        .hook(Arc::new(hook))
+        .build();
+
+    let events = run_all(&agent, "go");
+
+    assert!(!handle.was_executed());
+    assert!(
+        broker.requests().is_empty(),
+        "broker must not run before rewritten tool resolution"
+    );
+    let result = tool_result(&events, "call-1");
+    assert!(result.is_error);
+    assert_eq!(
+        result.error_kind_of(),
+        Some(loom_core::ErrorKind::InvalidRequest)
+    );
+    assert_eq!(result_text(&result), "unknown tool: ghost");
+    assert_completed(&events);
+}
+
+#[test]
+fn hook_tool_ask_with_invalid_rewrite_does_not_call_broker() {
+    let provider = provider_with_call("call-1", "echo", json!({}));
+    let (tool, handle) = test_tool("echo", false);
+    let broker = StaticBroker::new(PermissionDecision::allow());
+    let hook = FixedToolHook {
+        decision: HookDecision::Ask("hook asks".into()),
+        rewrite: Some(("echo".into(), json!("not-an-object"))),
+    };
+    let agent = Agent::builder(provider, "m")
+        .tool(tool)
+        .permission_broker(broker.clone())
+        .hook(Arc::new(hook))
+        .build();
+
+    let events = run_all(&agent, "go");
+
+    assert!(!handle.was_executed());
+    assert!(
+        broker.requests().is_empty(),
+        "broker must not run before rewritten arguments are validated"
+    );
+    let result = tool_result(&events, "call-1");
+    assert!(result.is_error);
+    assert_eq!(
+        result.error_kind_of(),
+        Some(loom_core::ErrorKind::InvalidRequest)
+    );
+    assert!(
+        result_text(&result).starts_with("invalid arguments for tool `echo`: "),
+        "unexpected result: {}",
+        result_text(&result)
+    );
+    assert_completed(&events);
+}
+
+#[test]
+fn hook_tool_ask_broker_observes_validated_rewrite_and_effective_read_only() {
+    let provider = provider_with_call("call-1", "int_tool", json!({"count": 1}));
+    let executed = Arc::new(AtomicBool::new(false));
+    let tool = Arc::new(IntSchemaTool {
+        read_only: true,
+        executed: executed.clone(),
+    });
+    let broker = StaticBroker::new(PermissionDecision::allow());
+    let hook = FixedToolHook {
+        decision: HookDecision::Ask("hook asks".into()),
+        rewrite: Some(("int_tool".into(), json!({"count": "7"}))),
+    };
+    let agent = Agent::builder(provider, "m")
+        .tool(tool)
+        .permission_broker(broker.clone())
+        .hook(Arc::new(hook))
+        .build();
+
+    let events = run_all(&agent, "go");
+
+    assert!(executed.load(Ordering::SeqCst));
+    assert_completed(&events);
+    assert_eq!(
+        broker.requests(),
+        vec![PermissionRequest::new(
+            "call-1",
+            "int_tool",
+            json!({"count": 7}),
+            PermissionMode::default(),
+            true,
+        )]
+    );
+}
+
 #[test]
 fn hook_tool_ask_with_broker_allow_still_applies_policy() {
     let provider = provider_with_call("call-1", "echo", json!({}));

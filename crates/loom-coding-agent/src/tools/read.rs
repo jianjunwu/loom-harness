@@ -16,6 +16,7 @@ use super::resolve_path;
 use crate::config::DEFAULT_READ_MAX_IMAGE_BYTES;
 
 const DEFAULT_LIMIT: u64 = 2000;
+pub const DEFAULT_MAX_BYTES: usize = 50 * 1024;
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct ReadArgs {
@@ -175,19 +176,70 @@ impl Tool for ReadTool {
         let lines: Vec<&str> = content.lines().collect();
         let total = lines.len();
         let offset = args.offset.unwrap_or(1).max(1) as usize;
+        if offset > total && !(total == 0 && offset == 1) {
+            return ToolResult::error(format!(
+                "offset {offset} is beyond end of file ({total} lines total)"
+            ));
+        }
         let limit = args.limit.unwrap_or(DEFAULT_LIMIT) as usize;
         let start = offset.saturating_sub(1).min(total);
         let end = start.saturating_add(limit).min(total);
-        let mut output = lines[start..end]
-            .iter()
-            .enumerate()
-            .map(|(index, line)| format!("{}: {}", start + index + 1, line))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let remaining = total - end;
-        if remaining > 0 {
+        let mut output_lines: Vec<String> = Vec::new();
+        let mut used_bytes = 0usize;
+        let mut byte_truncated = false;
+        let mut first_line_truncated = false;
+        for (index, line) in lines[start..end].iter().enumerate() {
+            let line_no = start + index + 1;
+            let numbered = format!("{line_no}: {line}");
+            let separator = usize::from(!output_lines.is_empty());
+            if used_bytes + separator + numbered.len() > DEFAULT_MAX_BYTES {
+                if output_lines.is_empty() {
+                    output_lines.push(truncate_to_bytes(&numbered, DEFAULT_MAX_BYTES));
+                    first_line_truncated = true;
+                }
+                byte_truncated = true;
+                break;
+            }
+            used_bytes += separator + numbered.len();
+            output_lines.push(numbered);
+        }
+        let shown = output_lines.len();
+        let consumed_lines = if first_line_truncated {
+            shown.saturating_sub(1)
+        } else {
+            shown
+        };
+        let remaining = total - (start + consumed_lines);
+        let mut output = output_lines.join("\n");
+        if byte_truncated {
+            if first_line_truncated {
+                output.push_str(&format!(
+                    "\n... (truncated: line {offset} exceeds the {DEFAULT_MAX_BYTES} byte limit; use bash or grep to view the rest)"
+                ));
+            } else {
+                let next_offset = start + shown + 1;
+                output.push_str(&format!(
+                    "\n... ({remaining} more lines; output truncated at {DEFAULT_MAX_BYTES} bytes, continue with offset={next_offset})"
+                ));
+            }
+        } else if remaining > 0 {
             output.push_str(&format!("\n... ({remaining} more lines)"));
         }
         ToolResult::text(output)
     }
+}
+
+fn truncate_to_bytes(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    let mut end = 0;
+    for (index, ch) in text.char_indices() {
+        let next = index + ch.len_utf8();
+        if next > max_bytes {
+            break;
+        }
+        end = next;
+    }
+    text[..end].to_string()
 }

@@ -15,7 +15,7 @@ use crate::artifacts::FileBlobStore;
 use crate::config::{self, Config, ResolvedModel};
 use crate::media::MediaMiddleware;
 use crate::permission::{CodingPermissionPolicy, PlanModeState};
-use crate::prompt::system_prompt_for;
+use crate::prompt::system_prompt_for_with_trust;
 use crate::tools;
 
 pub const SESSIONS_SUBDIR: &str = ".loom/sessions";
@@ -25,8 +25,11 @@ pub fn sessions_dir(workspace: &Path) -> PathBuf {
 }
 
 /// User-level resource/config directory: explicit `LOOM_CONFIG_DIR`, then
-/// `$HOME/.config/loom`, falling back to the workspace `.loom` directory.
+/// `$HOME/.config/loom`, falling back to a per-process directory under the OS
+/// temp directory so workspace `.loom` can never be promoted to a trusted user
+/// layer when both environment variables are unset.
 pub fn config_dir(workspace: &Path) -> PathBuf {
+    let _ = workspace;
     if let Ok(dir) = std::env::var("LOOM_CONFIG_DIR") {
         let trimmed = dir.trim();
         if !trimmed.is_empty() {
@@ -39,7 +42,7 @@ pub fn config_dir(workspace: &Path) -> PathBuf {
             return PathBuf::from(trimmed).join(".config").join("loom");
         }
     }
-    workspace.join(".loom")
+    std::env::temp_dir().join(format!("loom-config-{}", std::process::id()))
 }
 
 #[derive(Clone)]
@@ -180,8 +183,14 @@ pub(crate) fn rebuild_agent(build: AgentBuild<'_>) -> (Agent, Toolkit, SystemPro
     groups.extend(build.extra_groups.iter().cloned());
     let toolkit = tools::toolkit_with_tool_search(build.tools.to_vec(), groups);
     let definitions = toolkit.active_definitions();
-    let system_prompt =
-        system_prompt_for(build.workspace, &definitions, build.resources, build.plan);
+    crate::context_files::record_workspace_trust(build.workspace, build.config.trust_project);
+    let system_prompt = system_prompt_for_with_trust(
+        build.workspace,
+        &definitions,
+        build.resources,
+        build.plan,
+        build.config.trust_project,
+    );
     let agent = build_agent(&build, toolkit.clone(), system_prompt.clone());
     (agent, toolkit, system_prompt)
 }

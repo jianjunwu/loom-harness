@@ -1,6 +1,7 @@
 //! JSON-RPC 2.0 helpers and the transport trait shared by stdio and HTTP.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use loom_core::LoomError;
@@ -61,6 +62,10 @@ pub trait Transport: Send + Sync {
 
     /// Send a JSON-RPC notification (no id, no response expected).
     async fn notify(&self, method: &str, params: Option<Value>) -> Result<(), LoomError>;
+
+    /// Update the transport-level request timeout. Transports that enforce
+    /// timeouts only in the client wrapper ignore this.
+    fn set_request_timeout(&self, _timeout: Duration) {}
 
     /// Take the stream of server-initiated JSON-RPC notifications when the
     /// transport can deliver them; returns `None` (or `None` again once taken)

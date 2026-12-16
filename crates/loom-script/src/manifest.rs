@@ -15,7 +15,7 @@ use loom_ext::{
 };
 
 use crate::ExtensionError;
-use crate::host::extension_dirs;
+use crate::host::extension_dirs_with_trust;
 
 pub(crate) struct PlannedExtension {
     pub(crate) id: String,
@@ -271,10 +271,11 @@ pub(crate) fn discover(
     config_dir: Option<&Path>,
     package_dirs: &[PathBuf],
     host_capabilities: &HostCapabilities,
+    workspace_trusted: bool,
 ) -> Vec<LoadPlanItem> {
     let mut plan = Vec::new();
     let mut used_ids = HashSet::new();
-    for dir in extension_dirs(workspace, config_dir) {
+    for dir in extension_dirs_with_trust(workspace, config_dir, workspace_trusted) {
         // Discovery and fingerprinting must agree: a symlinked root is never
         // followed, so edits behind it cannot silently reload code.
         let Ok(root_meta) = std::fs::symlink_metadata(&dir) else {
@@ -372,9 +373,10 @@ pub(crate) fn fingerprint_files(
     workspace: &Path,
     config_dir: Option<&Path>,
     package_dirs: &[PathBuf],
+    workspace_trusted: bool,
 ) -> Vec<PathBuf> {
     let mut files = Vec::new();
-    let roots = extension_dirs(workspace, config_dir)
+    let roots = extension_dirs_with_trust(workspace, config_dir, workspace_trusted)
         .into_iter()
         .chain(package_dirs.iter().cloned());
     for dir in roots {

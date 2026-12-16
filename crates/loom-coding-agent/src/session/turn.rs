@@ -4,9 +4,10 @@ use futures::StreamExt;
 use loom_core::{
     AgentEndReason, AgentEvent, AgentInput, CancellationToken, ContentBlock, LoomError, Message,
 };
+use loom_session::compaction::compact_session_with_options_and_cancel;
 use loom_session::{
-    EntryKind, SessionEntry, compact_session, compact_session_forced, limit_context_media,
-    needs_compaction_with_usage, record_prompt_snapshot, record_usage,
+    CompactionOptions, EntryKind, SessionEntry, limit_context_media, needs_compaction_with_usage,
+    record_prompt_snapshot, record_usage,
 };
 
 use crate::compaction::latest_relevant_usage;
@@ -46,7 +47,7 @@ impl CodingSession {
         ) {
             // A usage-based trigger can fire while the local character estimate
             // is still under threshold, so compact forcefully once triggered.
-            self.compact(true).await?;
+            self.compact_with_cancel(true, cancel.clone()).await?;
         }
         let mut context = self.project()?;
         // Truncate older large tool results in the request projection only; the
@@ -154,37 +155,59 @@ impl CodingSession {
     }
 
     pub async fn compact(&mut self, force: bool) -> Result<Option<SessionEntry>, LoomError> {
+        self.compact_with_cancel(force, CancellationToken::new())
+            .await
+    }
+
+    pub async fn compact_with_cancel(
+        &mut self,
+        force: bool,
+        cancel: CancellationToken,
+    ) -> Result<Option<SessionEntry>, LoomError> {
+        if cancel.is_cancelled() {
+            return Err(LoomError::cancel());
+        }
         let compaction_config = config::compaction_config(&self.resolved, &self.config);
         let summarizer = ProviderSummarizer::new(
             self.provider.clone(),
             self.resolved.model.clone(),
             self.resolved.params.clone(),
-        );
-        if force {
-            compact_session_forced(
-                self.store.as_ref(),
-                &self.session_id,
-                &compaction_config,
-                &summarizer,
-            )
-            .await
-        } else {
-            compact_session(
-                self.store.as_ref(),
-                &self.session_id,
-                &compaction_config,
-                &summarizer,
-            )
-            .await
-        }
+        )
+        .with_cancel(cancel.clone());
+        let options = CompactionOptions {
+            force,
+            ..CompactionOptions::default()
+        };
+        compact_session_with_options_and_cancel(
+            self.store.as_ref(),
+            &self.session_id,
+            &compaction_config,
+            &summarizer,
+            &options,
+            &cancel,
+        )
+        .await
     }
 
     pub async fn fork(&mut self, entry_id: &str) -> Result<Option<String>, LoomError> {
+        self.fork_with_cancel(entry_id, CancellationToken::new())
+            .await
+    }
+
+    pub async fn fork_with_cancel(
+        &mut self,
+        entry_id: &str,
+        cancel: CancellationToken,
+    ) -> Result<Option<String>, LoomError> {
+        if cancel.is_cancelled() {
+            return Err(LoomError::cancel());
+        }
         let summarizer = ProviderSummarizer::new(
             self.provider.clone(),
             self.resolved.model.clone(),
             self.resolved.params.clone(),
-        );
+        )
+        .with_cancel(cancel);
         let outcome = loom_session::fork_with_summary(
             self.store.as_ref(),
             &self.session_id,

@@ -1,13 +1,14 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use loom_core::{
     AgentInput, CancellationToken, InteractionResolution, LoomError, PermissionDecision,
 };
 use loom_protocol::methods;
+use loom_protocol::results::{CommandInfo, ExtensionInfo, ModelSummary};
 use loom_protocol::{
     ActiveTurn, Notification, SessionEvent, SessionEventParams, SessionStatus, SessionUsageSummary,
     Snapshot,
@@ -50,6 +51,9 @@ pub struct RuntimeShared {
     max_journal_events: usize,
     /// Durable journal when `ServerConfig::journal_dir` is configured.
     journal: Option<JournalFile>,
+    /// Set when `session/delete` removes the runtime; suppresses any further
+    /// events or journal writes from a still-running turn task.
+    deleted: AtomicBool,
 }
 
 pub struct RuntimeState {
@@ -67,6 +71,9 @@ pub struct RuntimeState {
     pub waiters: HashMap<String, oneshot::Sender<PermissionDecision>>,
     pub input_waiters: HashMap<String, oneshot::Sender<InteractionResolution>>,
     pub compacting: bool,
+    pub commands: Option<Result<Vec<CommandInfo>, LoomError>>,
+    pub extensions: Option<Result<(u64, Vec<ExtensionInfo>), LoomError>>,
+    pub models: Option<Vec<ModelSummary>>,
 }
 
 pub struct ActiveTurnState {
@@ -202,10 +209,14 @@ impl RuntimeShared {
                 waiters: HashMap::new(),
                 input_waiters: HashMap::new(),
                 compacting: false,
+                commands: None,
+                extensions: None,
+                models: None,
             }),
             interaction_lock: AsyncMutex::new(()),
             max_journal_events,
             journal: journal_file,
+            deleted: AtomicBool::new(false),
         }
     }
 
@@ -215,7 +226,13 @@ impl RuntimeShared {
     /// awaited enqueue keeps seq order, journal order, and outbound order
     /// identical and applies backpressure without dropping events.
     pub async fn emit(&self, event: SessionEvent) {
+        if self.is_deleted() {
+            return;
+        }
         let mut state = self.state.lock().await;
+        if self.is_deleted() {
+            return;
+        }
         state.seq += 1;
         let params = SessionEventParams {
             session_id: self.session_id.clone(),
@@ -239,6 +256,15 @@ impl RuntimeShared {
             .outbound
             .send(Outbound::Notification(notification))
             .await;
+    }
+
+    /// Marks the runtime as deleted so late turn events are dropped.
+    pub fn mark_deleted(&self) {
+        self.deleted.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_deleted(&self) -> bool {
+        self.deleted.load(Ordering::SeqCst)
     }
 
     /// Stops durable journal writes for a deleted session so late turn events

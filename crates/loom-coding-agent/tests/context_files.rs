@@ -8,9 +8,10 @@ use std::sync::Arc;
 use futures::stream;
 use loom_coding_agent::config::Config;
 use loom_coding_agent::context_files::{
-    CONTEXT_MAX_BYTES, apply_context_sections, load_context_sections,
+    CONTEXT_MAX_BYTES, apply_context_sections, apply_context_sections_with_trust,
+    load_context_sections, load_context_sections_with_trust,
 };
-use loom_coding_agent::prompt::build_system_prompt_sections;
+use loom_coding_agent::prompt::build_system_prompt_sections_with_trust;
 use loom_coding_agent::repl::{CommandAction, INIT_PROMPT, handle_command, run_repl_with_lines};
 use loom_coding_agent::session::CodingSession;
 use loom_core::{
@@ -246,7 +247,7 @@ fn system_md_replaces_role_guidelines_and_append_system_appends() {
     std::fs::write(workspace.join("APPEND_SYSTEM.md"), "extra rules").unwrap();
     std::fs::write(workspace.join("AGENTS.md"), "context rules").unwrap();
 
-    let sections = load_context_sections(&workspace, &user_config);
+    let sections = load_context_sections_with_trust(&workspace, &user_config, true);
     assert_eq!(
         section_ids(&sections),
         vec!["system", "context", "system_append"]
@@ -258,7 +259,7 @@ fn system_md_replaces_role_guidelines_and_append_system_appends() {
     assert_eq!(sections[2].body, "extra rules");
 
     let mut applied = base_sections();
-    apply_context_sections(&mut applied, &workspace, &user_config);
+    apply_context_sections_with_trust(&mut applied, &workspace, &user_config, true);
     assert_eq!(
         section_ids(&applied),
         vec!["system", "workspace", "context", "tools", "system_append"]
@@ -270,7 +271,7 @@ fn system_md_replaces_role_guidelines_and_append_system_appends() {
     // Without a workspace-level SYSTEM.md the nearest ancestor wins over the
     // user config fallback.
     std::fs::remove_file(workspace.join("SYSTEM.md")).unwrap();
-    let ancestor = load_context_sections(&workspace, &user_config);
+    let ancestor = load_context_sections_with_trust(&workspace, &user_config, true);
     assert_eq!(ancestor[0].body, "ancestor system");
 
     // With no SYSTEM.md in any ancestor, the user config file is the fallback.
@@ -278,7 +279,7 @@ fn system_md_replaces_role_guidelines_and_append_system_appends() {
     std::fs::create_dir_all(&other_workspace).unwrap();
     // Remove the ancestor SYSTEM.md along the shared temp root path as well.
     std::fs::remove_file(outer.join("SYSTEM.md")).unwrap();
-    let fallback = load_context_sections(&other_workspace, &user_config);
+    let fallback = load_context_sections_with_trust(&other_workspace, &user_config, true);
     assert_eq!(fallback[0].body, "user system");
 }
 
@@ -291,7 +292,12 @@ async fn system_md_and_append_are_reflected_in_prompt_sections_and_snapshot() {
     std::fs::write(workspace.join("APPEND_SYSTEM.md"), "appended rules").unwrap();
 
     let definitions = Vec::new();
-    let prompt = build_system_prompt_sections(&workspace, &definitions, &ResourceSet::default());
+    let prompt = build_system_prompt_sections_with_trust(
+        &workspace,
+        &definitions,
+        &ResourceSet::default(),
+        true,
+    );
     let ids: Vec<&str> = prompt.sections.iter().map(|s| s.id.as_str()).collect();
     assert_eq!(ids, vec!["system", "workspace", "tools", "system_append"]);
     assert_eq!(prompt.sections[0].body, "custom system prompt");
@@ -301,8 +307,10 @@ async fn system_md_and_append_are_reflected_in_prompt_sections_and_snapshot() {
     assert!(prompt.render().contains("# System Append\nappended rules"));
 
     let provider = Arc::new(ScriptedProvider::new(vec![assistant_text("ok")]));
+    let mut config = test_config();
+    config.trust_project = true;
     let mut session =
-        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+        CodingSession::new_with_provider(&workspace, config, provider.clone()).unwrap();
     let loaded = session.load_session().unwrap();
     let snapshot = latest_prompt_snapshot(&loaded).unwrap().unwrap();
     let snapshot_ids: Vec<&str> = snapshot
@@ -323,6 +331,51 @@ async fn system_md_and_append_are_reflected_in_prompt_sections_and_snapshot() {
     let system = requests[0].system.as_deref().unwrap();
     assert!(system.contains("custom system prompt"));
     assert!(system.contains("appended rules"));
+}
+
+#[tokio::test]
+async fn untrusted_workspace_system_and_append_files_are_ignored_by_prompt_and_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::write(workspace.join("SYSTEM.md"), "untrusted system").unwrap();
+    std::fs::write(workspace.join("APPEND_SYSTEM.md"), "untrusted append").unwrap();
+    std::fs::write(workspace.join("AGENTS.md"), "agents rules").unwrap();
+
+    let definitions = Vec::new();
+    let prompt = build_system_prompt_sections_with_trust(
+        &workspace,
+        &definitions,
+        &ResourceSet::default(),
+        false,
+    );
+    let ids: Vec<&str> = prompt.sections.iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec!["role", "workspace", "context", "tools", "guidelines"]
+    );
+    assert!(!prompt.render().contains("untrusted system"));
+    assert!(!prompt.render().contains("untrusted append"));
+    assert!(prompt.render().contains("agents rules"));
+
+    let sections = load_context_sections_with_trust(&workspace, &dir.path().join("config"), false);
+    assert_eq!(section_ids(&sections), vec!["context"]);
+    assert!(sections[0].body.contains("agents rules"));
+
+    let provider = Arc::new(ScriptedProvider::new(vec![assistant_text("ok")]));
+    let mut session =
+        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+    let loaded = session.load_session().unwrap();
+    let snapshot = latest_prompt_snapshot(&loaded).unwrap().unwrap();
+    assert!(!snapshot.prompt.contains("untrusted system"));
+    assert!(!snapshot.prompt.contains("untrusted append"));
+    assert!(snapshot.prompt.contains("agents rules"));
+    assert_eq!(run(&mut session, "hi").await, AgentEndReason::Completed);
+    let requests = provider.requests();
+    let system = requests[0].system.as_deref().unwrap();
+    assert!(!system.contains("untrusted system"));
+    assert!(!system.contains("untrusted append"));
+    assert!(system.contains("agents rules"));
 }
 
 #[tokio::test]

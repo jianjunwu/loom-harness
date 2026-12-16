@@ -58,6 +58,7 @@ pub(crate) struct SessionExtensions {
 
 pub(crate) fn load_extensions(
     workspace: &Path,
+    config: &Config,
     store: Arc<dyn SessionStore>,
     session_id: Arc<Mutex<String>>,
     resources: &ResourceSet,
@@ -68,16 +69,24 @@ pub(crate) fn load_extensions(
         let options = loom_script::ExtensionOptions::default()
             .with_entry_sink(Arc::new(SessionEntrySink { store, session_id }))
             .with_host_capabilities(packages::host_capabilities(resources))
-            .with_package_dirs(package_dirs.to_vec());
+            .with_package_dirs(package_dirs.to_vec())
+            .with_workspace_trusted(config.trust_project);
         Some(Arc::new(loom_script::ExtensionHost::load_with_options(
             workspace.to_path_buf(),
-            loom_script::default_config_dir(),
+            Some(crate::session_build::config_dir(workspace)),
             options,
         )))
     }
     #[cfg(not(feature = "scripting"))]
     {
-        let _ = (workspace, store, session_id, resources, package_dirs);
+        let _ = (
+            workspace,
+            config,
+            store,
+            session_id,
+            resources,
+            package_dirs,
+        );
         Extensions
     }
 }
@@ -178,10 +187,12 @@ pub(crate) fn load_session_extensions(
     session_id: Arc<Mutex<String>>,
     base_resources: &ResourceSet,
 ) -> SessionExtensions {
+    crate::context_files::record_workspace_trust(workspace, config.trust_project);
     let layer = packages::discover_package_layer(workspace, config);
     let capability_resources = merge_bundled_resources(base_resources, &layer.resources);
     let extensions = load_extensions(
         workspace,
+        config,
         store,
         session_id,
         &capability_resources,
@@ -208,6 +219,7 @@ pub(crate) fn reload_session_extensions(
     extensions: &mut Extensions,
     package_dirs: &mut Vec<PathBuf>,
 ) -> Option<Arc<ResourceSet>> {
+    crate::context_files::record_workspace_trust(workspace, config.trust_project);
     let layer = packages::discover_package_layer(workspace, config);
     let dirs_changed = layer.dirs != *package_dirs;
     let reloaded = {
@@ -216,13 +228,19 @@ pub(crate) fn reload_session_extensions(
             if dirs_changed {
                 let capability_resources =
                     merge_bundled_resources(base_resources, &layer.resources);
-                *extensions = load_extensions(
-                    workspace,
-                    store,
-                    session_id,
-                    &capability_resources,
-                    &layer.dirs,
-                );
+                let host_capabilities = packages::host_capabilities(&capability_resources);
+                if let Some(host) = extensions.as_ref() {
+                    host.reload_with_package_dirs(layer.dirs.clone(), Some(host_capabilities));
+                } else {
+                    *extensions = load_extensions(
+                        workspace,
+                        config,
+                        store,
+                        session_id,
+                        &capability_resources,
+                        &layer.dirs,
+                    );
+                }
                 *package_dirs = layer.dirs.clone();
                 true
             } else if let Some(host) = extensions.as_ref() {

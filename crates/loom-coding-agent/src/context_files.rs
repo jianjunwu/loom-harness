@@ -3,8 +3,10 @@
 //! `APPEND_SYSTEM.md` suffix. Files are re-read per model call so edits apply
 //! to a running session.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{OnceLock, RwLock};
 
 use loom_core::{Hook, LoomError, PromptSection};
 
@@ -34,14 +36,59 @@ fn is_present_file(path: &Path) -> bool {
     }
 }
 
+fn canonical_workspace_key(workspace: &Path) -> PathBuf {
+    fs::canonicalize(workspace)
+        .or_else(|_| std::path::absolute(workspace))
+        .unwrap_or_else(|_| workspace.to_path_buf())
+}
+
+fn workspace_trust_map() -> &'static RwLock<HashMap<PathBuf, bool>> {
+    static TRUST: OnceLock<RwLock<HashMap<PathBuf, bool>>> = OnceLock::new();
+    TRUST.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// Records whether the project at `workspace` is user-trusted so prompt and
+/// hook call sites that do not carry a `Config` can read the same policy.
+pub(crate) fn record_workspace_trust(workspace: &Path, trusted: bool) {
+    let key = canonical_workspace_key(workspace);
+    workspace_trust_map()
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, trusted);
+}
+
+/// Fails closed (`false`) when no trust decision was recorded for the
+/// workspace or one of its ancestors.
+pub(crate) fn workspace_is_trusted(workspace: &Path) -> bool {
+    let key = canonical_workspace_key(workspace);
+    let map = workspace_trust_map()
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    for ancestor in key.ancestors() {
+        if let Some(trusted) = map.get(ancestor) {
+            return *trusted;
+        }
+    }
+    false
+}
+
 /// Walk from `workspace` up to the filesystem root and return the nearest
 /// regular, non-symlink `file_name`; otherwise fall back to the user config
-/// directory.
-fn nearest_file(workspace: &Path, user_config_dir: &Path, file_name: &str) -> Option<PathBuf> {
-    for dir in workspace.ancestors() {
-        let candidate = dir.join(file_name);
-        if is_present_file(&candidate) {
-            return Some(candidate);
+/// directory. Workspace and ancestor files are project resources and only
+/// count when the project is trusted; untrusted projects only consult the
+/// user config directory.
+fn nearest_file(
+    workspace: &Path,
+    user_config_dir: &Path,
+    file_name: &str,
+    trust_project: bool,
+) -> Option<PathBuf> {
+    if trust_project {
+        for dir in workspace.ancestors() {
+            let candidate = dir.join(file_name);
+            if is_present_file(&candidate) {
+                return Some(candidate);
+            }
         }
     }
     let fallback = user_config_dir.join(file_name);
@@ -94,11 +141,23 @@ fn render_context_body(entries: &[(PathBuf, String)]) -> String {
 }
 
 /// Load the context, system override, and appended system sections for
-/// `workspace`. Missing files yield no sections.
+/// `workspace`, failing closed on project instructions. Missing files yield no
+/// sections.
 pub fn load_context_sections(workspace: &Path, user_config_dir: &Path) -> Vec<PromptSection> {
+    load_context_sections_with_trust(workspace, user_config_dir, false)
+}
+
+/// Loads instruction sections with explicit project trust: workspace and
+/// ancestor `SYSTEM.md`/`APPEND_SYSTEM.md` require trust, while `AGENTS.md`
+/// continues to follow the documented ancestry hierarchy.
+pub fn load_context_sections_with_trust(
+    workspace: &Path,
+    user_config_dir: &Path,
+    trust_project: bool,
+) -> Vec<PromptSection> {
     let mut sections = Vec::new();
 
-    if let Some(path) = nearest_file(workspace, user_config_dir, "SYSTEM.md")
+    if let Some(path) = nearest_file(workspace, user_config_dir, "SYSTEM.md", trust_project)
         && let Some(contents) = read_regular_file(&path)
     {
         sections.push(PromptSection::new("system", "System", contents));
@@ -118,8 +177,12 @@ pub fn load_context_sections(workspace: &Path, user_config_dir: &Path) -> Vec<Pr
         ));
     }
 
-    if let Some(path) = nearest_file(workspace, user_config_dir, "APPEND_SYSTEM.md")
-        && let Some(contents) = read_regular_file(&path)
+    if let Some(path) = nearest_file(
+        workspace,
+        user_config_dir,
+        "APPEND_SYSTEM.md",
+        trust_project,
+    ) && let Some(contents) = read_regular_file(&path)
     {
         sections.push(PromptSection::new(
             "system_append",
@@ -139,7 +202,17 @@ pub fn apply_context_sections(
     workspace: &Path,
     user_config_dir: &Path,
 ) {
-    let loaded = load_context_sections(workspace, user_config_dir);
+    apply_context_sections_with_trust(sections, workspace, user_config_dir, false);
+}
+
+/// Re-applies instruction sections with explicit project trust.
+pub fn apply_context_sections_with_trust(
+    sections: &mut Vec<PromptSection>,
+    workspace: &Path,
+    user_config_dir: &Path,
+    trust_project: bool,
+) {
+    let loaded = load_context_sections_with_trust(workspace, user_config_dir, trust_project);
     let system = loaded
         .iter()
         .find(|section| section.id == "system")
@@ -195,6 +268,7 @@ pub fn apply_context_sections(
 pub struct ContextPromptHook {
     pub workspace: PathBuf,
     pub user_config_dir: PathBuf,
+    trust_project: Option<bool>,
 }
 
 impl ContextPromptHook {
@@ -202,14 +276,28 @@ impl ContextPromptHook {
         Self {
             workspace: workspace.into(),
             user_config_dir: user_config_dir.into(),
+            trust_project: None,
         }
+    }
+
+    pub fn with_trust_project(mut self, trust_project: bool) -> Self {
+        self.trust_project = Some(trust_project);
+        self
     }
 }
 
 #[async_trait::async_trait]
 impl Hook for ContextPromptHook {
     async fn on_system_prompt(&self, sections: &mut Vec<PromptSection>) -> Result<(), LoomError> {
-        apply_context_sections(sections, &self.workspace, &self.user_config_dir);
+        let trusted = self
+            .trust_project
+            .unwrap_or_else(|| workspace_is_trusted(&self.workspace));
+        apply_context_sections_with_trust(
+            sections,
+            &self.workspace,
+            &self.user_config_dir,
+            trusted,
+        );
         Ok(())
     }
 }

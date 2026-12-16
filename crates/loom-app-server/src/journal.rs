@@ -6,7 +6,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use loom_core::{ErrorKind, LoomError};
+use loom_core::{ErrorKind, ErrorPhase, LoomError};
 use loom_protocol::SessionEventParams;
 
 /// Process-global fallback source for durable epochs; combined with the wall
@@ -67,6 +67,7 @@ fn io_error(action: &str, path: &Path, error: impl std::fmt::Display) -> LoomErr
             path.display()
         ),
     )
+    .with_phase(ErrorPhase::Session)
 }
 
 fn write_entries_atomically(

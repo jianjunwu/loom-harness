@@ -274,6 +274,12 @@ impl Agent {
 
             yield AgentEvent::AgentStart;
             if let Err(e) = guard_hook(hooks.emit(&HookEvent::AgentStart)).await {
+                let _ = guard_hook(
+                    hooks.emit(&HookEvent::AgentEnd {
+                        reason: AgentEndReason::Error,
+                    }),
+                )
+                .await;
                 yield AgentEvent::Error { error: e };
                 yield AgentEvent::AgentEnd { reason: AgentEndReason::Error };
                 return;
@@ -700,6 +706,12 @@ enum NextEvent {
 }
 
 async fn next_or_cancel(stream: &mut ModelStream, cancel: &CancellationToken) -> NextEvent {
+    // `select` is left-biased, so a ready stream event (for example the
+    // terminal cancellation error emitted after `RetryEnd`) would otherwise
+    // win over an already-cancelled token and be treated as a real error.
+    if cancel.is_cancelled() {
+        return NextEvent::Cancelled;
+    }
     let next_fut = AssertUnwindSafe(stream.next()).catch_unwind();
     futures::pin_mut!(next_fut);
     let cancel_fut = cancel.cancelled();

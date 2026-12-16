@@ -7,6 +7,41 @@ use serde::Deserialize;
 
 use super::resolve_path;
 
+const UTF8_BOM: char = '\u{feff}';
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LineEnding {
+    Lf,
+    Crlf,
+    Cr,
+}
+
+impl LineEnding {
+    fn detect(text: &str) -> Self {
+        if text.contains("\r\n") {
+            Self::Crlf
+        } else if text.contains('\r') {
+            Self::Cr
+        } else {
+            Self::Lf
+        }
+    }
+
+    fn apply(self, normalized: &str) -> String {
+        match self {
+            Self::Lf => normalized.to_string(),
+            Self::Crlf => normalized.replace('\n', "\r\n"),
+            Self::Cr => normalized.replace('\n', "\r"),
+        }
+    }
+}
+
+/// Normalize CRLF and lone CR to LF so `old_string` from the read tool (which
+/// strips CR) matches files with non-LF line endings.
+fn normalize_newlines(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 struct EditArgs {
     #[schemars(
@@ -67,10 +102,21 @@ impl Tool for EditTool {
         if args.old_string.is_empty() {
             return ToolResult::error("old_string must not be empty");
         }
-        if args.old_string == args.new_string {
+        let (has_bom, body) = match content.strip_prefix(UTF8_BOM) {
+            Some(rest) => (true, rest),
+            None => (false, content.as_str()),
+        };
+        let eol = LineEnding::detect(body);
+        let normalized_content = normalize_newlines(body);
+        let old_string = normalize_newlines(&args.old_string);
+        let new_string = normalize_newlines(&args.new_string);
+        if old_string.is_empty() {
+            return ToolResult::error("old_string must not be empty");
+        }
+        if old_string == new_string {
             return ToolResult::error("old_string and new_string are identical");
         }
-        let count = content.matches(&args.old_string).count();
+        let count = normalized_content.matches(&old_string).count();
         if count == 0 {
             return ToolResult::error(format!("old_string not found in {path}"));
         }
@@ -80,10 +126,16 @@ impl Tool for EditTool {
                 "old_string appears {count} times in {path}; provide more context or set replace_all"
             ));
         }
-        let (updated, replacements) = if replace_all {
-            (content.replace(&args.old_string, &args.new_string), count)
+        let (normalized_updated, replacements) = if replace_all {
+            (normalized_content.replace(&old_string, &new_string), count)
         } else {
-            (content.replacen(&args.old_string, &args.new_string, 1), 1)
+            (normalized_content.replacen(&old_string, &new_string, 1), 1)
+        };
+        let updated_body = eol.apply(&normalized_updated);
+        let updated = if has_bom {
+            format!("{UTF8_BOM}{updated_body}")
+        } else {
+            updated_body
         };
         if let Err(err) = std::fs::write(&full_path, updated.as_bytes()) {
             return ToolResult::error(format!("failed to write {path}: {err}"));

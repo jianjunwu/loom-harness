@@ -812,6 +812,16 @@ async fn repl_mode_and_plan_commands() {
         handle_command(&mut session, "/mode").await.unwrap(),
         CommandAction::Output("permission mode: bypass".to_string())
     );
+    let invalid_mode = handle_command(&mut session, "/mode bogus")
+        .await
+        .unwrap_err();
+    assert!(
+        invalid_mode
+            .to_string()
+            .contains("unknown permission mode: bogus"),
+        "{invalid_mode}"
+    );
+    assert_eq!(session.permission_mode(), &PermissionMode::new("bypass"));
     assert_eq!(
         handle_command(&mut session, "/mode accept-edits")
             .await
@@ -852,12 +862,22 @@ async fn repl_mode_and_plan_commands() {
     );
 
     let usage_text = usage();
-    assert!(usage_text.contains("/mode [name]"), "{usage_text}");
-    assert!(usage_text.contains("/plan"), "{usage_text}");
+    for needle in [
+        "/mode [name]",
+        "/plan",
+        "/thinking [level]",
+        "/cost",
+        "/ext",
+    ] {
+        assert!(
+            usage_text.contains(needle),
+            "usage missing `{needle}`: {usage_text}"
+        );
+    }
     assert_eq!(
         handle_command(&mut session, "/bogus").await.unwrap(),
         CommandAction::Output(
-            "unknown command: /bogus; commands: /model /new /sessions /fork /compact /mode /plan /mcp /init /quit; prompt templates are also available as /<name> [args]"
+            "unknown command: /bogus; commands: /model /new /sessions /fork /compact /mode /thinking /cost /plan /mcp /init /ext /quit; prompt templates are also available as /<name> [args]"
                 .to_string()
         )
     );

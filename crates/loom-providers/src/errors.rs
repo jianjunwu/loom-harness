@@ -65,7 +65,11 @@ where
                 .get(reqwest::header::RETRY_AFTER)
                 .and_then(|value| value.to_str().ok())
                 .map(str::to_string);
-            let body = response.text().await.unwrap_or_default();
+            let body = match crate::shared::race_cancel(response.text(), cancel).await {
+                Ok(Ok(body)) => body,
+                Ok(Err(_)) => String::new(),
+                Err(()) => return SendOutcome::Cancelled,
+            };
             SendOutcome::Error(classify_http_error(
                 label,
                 status,

@@ -181,19 +181,12 @@ fn resolve_provider(
     catalog: &loom_providers::ModelCatalog,
     requested_model: Option<String>,
 ) -> Result<Arc<dyn ModelProvider>, LoomError> {
-    if let Some(model) = requested_model {
-        if catalog.get(&model).is_none() {
-            return Err(LoomError::new(
-                ErrorKind::InvalidRequest,
-                format!("unknown model: {model}"),
-            ));
-        }
-        config.model = Some(model);
-        let resolved = config::resolve_model_with_env(config, catalog, &|_| None)?;
-        return config::build_provider_with_config(config, &resolved);
-    }
-    let resolved = config::resolve_model_with_env(config, catalog, &|key| std::env::var(key).ok())?;
-    config.model = Some(resolved.model.clone());
+    let resolved = crate::session::resolve_requested_model_with_env(
+        config,
+        catalog,
+        requested_model.as_deref(),
+        &|key| std::env::var(key).ok(),
+    )?;
     config::build_provider_with_config(config, &resolved)
 }
 

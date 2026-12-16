@@ -7,15 +7,11 @@ use serde_json::Value;
 pub fn dangerous_command_reason(arguments: &Value) -> Option<String> {
     let command = extract_command(arguments)?;
     let lower = command.to_lowercase();
-    let tokens: Vec<&str> = lower
-        .split_whitespace()
-        .map(strip_token_punctuation)
-        .filter(|token| !token.is_empty())
-        .collect();
+    let tokens = shell_tokens(&lower);
     if tokens.is_empty() {
         return None;
     }
-    let normalized = tokens.join(" ");
+    let normalized = normalize_shell(&lower);
 
     if is_recursive_rm_matching(&tokens, is_root_or_home_target) {
         return Some("recursive removal of root or home".to_string());
@@ -61,6 +57,44 @@ fn extract_command(arguments: &Value) -> Option<&str> {
 /// match, so tokens are compared after stripping shell punctuation.
 fn strip_token_punctuation(token: &str) -> &str {
     token.trim_matches(|c| matches!(c, '"' | '\'' | '`' | ';' | '(' | ')' | ','))
+}
+
+fn is_operator(ch: char) -> bool {
+    matches!(ch, ';' | '&' | '|' | '\n' | '\r' | '(' | ')' | ',')
+}
+
+/// Split the lowercase command into words, treating attached shell operators
+/// (`ls;sudo id`, `rm -rf /&&echo hi`) as token boundaries so dangerous
+/// commands after an operator are still analyzed individually.
+fn shell_tokens(lower: &str) -> Vec<&str> {
+    lower
+        .split(|c: char| c.is_whitespace() || is_operator(c))
+        .map(strip_token_punctuation)
+        .filter(|token| !token.is_empty())
+        .collect()
+}
+
+/// Whitespace-normalized command with quotes/punctuation stripped and shell
+/// separators spaced out (`|` stays visible so pipe-to-shell patterns match).
+fn normalize_shell(lower: &str) -> String {
+    let mut spaced = String::with_capacity(lower.len() + 8);
+    for ch in lower.chars() {
+        if is_operator(ch) {
+            spaced.push(' ');
+            if ch == '|' {
+                spaced.push('|');
+                spaced.push(' ');
+            }
+        } else {
+            spaced.push(ch);
+        }
+    }
+    spaced
+        .split_whitespace()
+        .map(strip_token_punctuation)
+        .filter(|token| !token.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn basename(token: &str) -> &str {

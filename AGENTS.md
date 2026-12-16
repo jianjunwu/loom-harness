@@ -248,8 +248,9 @@ removed once the file fits. Split a module rather than extending its baseline.
   `loom_session::limit_context_media`, replacing older images with a
   `[image omitted: ...]` text placeholder in the request projection only —
   raw session entries keep every media block.
-- Cancellation flows through `CancellationToken` into model streams, tools, and
-  approval requests; cancel ends with `agent_end` reason=cancelled.
+- Cancellation flows through `CancellationToken` into model streams, tools,
+  compaction/summarizer calls, and approval requests; cancel ends with
+  `agent_end` reason=cancelled.
 - Core has two extension layers: `Hook` (intercept/transform plus
   notification-only `HookEvent`, including `on_system_prompt`) and `Middleware`
   (onion chain at `model_call`, `tool_call`, `compaction`, `system_prompt`;
@@ -312,9 +313,10 @@ removed once the file fits. Split a module rather than extending its baseline.
   feature: each generation owns one actor OS thread with a `!Send` Lua state
   and local task set, communicating over JSON actor messages; scripts are
   trusted code (no sandbox). WASM runtimes are deferred. Extension directories
-  are `<config_dir>/extensions` then `<workspace>/.loom/extensions` (sorted;
-  symlinks rejected) plus installed package directories. Loose top-level
-  `*.lua` files are user-trusted synthesized extensions. Reload fingerprints
+  are `<config_dir>/extensions`, then `<workspace>/.loom/extensions` only when
+  `trust_project` (sorted; symlinks rejected), plus installed package
+  directories. Loose top-level `*.lua` files are user-trusted synthesized
+  extensions. Reload fingerprints
   regular files, runs `session_shutdown(reload)` on the old generation, builds,
   validates and publishes the new generation (load-time registrations and
   `append_entry` succeed on the active generation), then runs
@@ -337,7 +339,10 @@ removed once the file fits. Split a module rather than extending its baseline.
   install-over-existing and updates that add capabilities fail closed unless
   consent approves exactly the added tokens (REPL `/ext` prompts; CLI
   `--approve-added-capabilities` requires the exact list). Package management
-  never modifies permission rules.
+  never modifies permission rules. Discovery validates installed manifests
+  (api version, requirements, entry containment, sha256) before admitting
+  bundled resources and selects one active version per package (lockfile
+  version, else highest semantic version).
 - Coding-agent built-in capabilities (plan mode, delegation, `tool_search`, MCP
   wiring, compaction middleware, and other default surface) are exposed through
   a built-in extension layer backed by `loom-ext` (`builtin:*` names, source
@@ -362,7 +367,9 @@ removed once the file fits. Split a module rather than extending its baseline.
   `[context truncated]` marker), nearest `SYSTEM.md` overrides the default
   role/guidelines sections, nearest `APPEND_SYSTEM.md` appends
   `system_append`; `ContextPromptHook` re-reads them every model call and
-  symlinks/non-regular files are ignored.
+  symlinks/non-regular files are ignored. Workspace/ancestor `SYSTEM.md` and
+  `APPEND_SYSTEM.md` load only when `trust_project`; user config-dir files and
+  `AGENTS.md` follow the hierarchy regardless.
 - Tool groups are configured by `[tools] active_groups` (builtin `files`,
   `search`, `shell`, `planning`; omitted means default-active groups; unknown
   names are a config error). `tool_search` activates matching groups for the
@@ -370,18 +377,22 @@ removed once the file fits. Split a module rather than extending its baseline.
 - MCP lives in `loom-mcp`, not core; adapters default to sequential execution,
   expose a configurable request timeout (default 120 s) as `Tool::timeout()`,
   classify JSON-RPC/transport/HTTP errors, forward `notifications/progress` as
-  tool updates, and OAuth token persistence is an app-provided
-  `OAuthTokenStore`.
+  tool updates, stream SSE responses incrementally (returning on the matching
+  response without waiting for EOF), run a background stdio reader so idle
+  notifications arrive, and use the server-negotiated `protocolVersion` on
+  HTTP; OAuth token persistence is an app-provided `OAuthTokenStore`.
 - Coding-agent MCP wiring: user `<config_dir>/mcp.json` is always loaded and
   project `<workspace>/.loom/mcp.json` only when `trust_project` (project
   entries override user by name); entries set exactly one of `command` (stdio)
-  or `url` (streamable HTTP) plus optional `disabled`. Tools are named
+  or `url` (streamable HTTP) plus optional `disabled`; non-loopback URLs must
+  use HTTPS and OAuth tokens are bound to the endpoint URL. Tools are named
   `mcp__<server>__<tool>`, each server gets a deferred `mcp:<server>` group
   activated by `tool_search`, and resource-exposing servers add
   `mcp__<server>__read_resource`. The manager connects with a 10 s timeout in
   the background or lazily via `ensure_ready()`; `/mcp
   [list|add|remove|disable|enable|reload]` edits the user `mcp.json`
-  atomically, and HTTP OAuth tokens persist in `<config_dir>/mcp-auth.json`.
+  atomically, and HTTP OAuth tokens persist in `<config_dir>/mcp-auth.json`
+  (mode 0600 on Unix).
 - Permission rules live in the user config layer only as ordered
   `[[permissions.rules]]` entries (`action`, `tool`, optional `command`/`path`
   globs, `argument_contains`, `reason`); the first matching rule wins, then the
@@ -404,6 +415,12 @@ removed once the file fits. Split a module rather than extending its baseline.
   (`refresh_from_url` with ETag/Last-Modified and 304 handling), and token
   counters (`TokenCounter`/`HeuristicTokenCounter`, plus Anthropic
   `count_tokens`). `Retry-After` parsing lives in `loom-providers::retry_after`.
+  Anthropic clamps thinking below `max_tokens`, omits `temperature` with
+  thinking, and round-trips `redacted_thinking`; OpenAI adapters derive
+  reasoning effort from the thinking budget and subtract `cache_write_tokens`
+  from inclusive input usage. Streaming block indices match final content
+  order, incomplete Responses never execute tool calls, and cancellation
+  interrupts header/OAuth refresh and error-body reads.
 - Model configuration is layered: `[providers.<name>]` defines custom backends
   with `kind` `anthropic`, `openai`, `openai-compatible`, or
   `openai-responses`, optional `base_url`, `api_key_env`, `prompt_cache`, and
@@ -496,9 +513,13 @@ removed once the file fits. Split a module rather than extending its baseline.
   tests, never live API calls in CI.
 - Config is layered TOML: project `.loom/config.toml` over
   `~/.config/loom/config.toml` (`LOOM_CONFIG_DIR` changes the resource
-  directory only, not the config path); secrets come from env vars
-  (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or `[providers.<name>].api_key_env`);
-  env overrides `LOOM_MODEL`, `LOOM_PROVIDER`, `LOOM_BASE_URL`. Coding-agent
+  directory only, not the config path; without `LOOM_CONFIG_DIR`/`HOME` the
+  fallback never promotes workspace `.loom` to the user layer); project
+  `[providers.*]` and top-level `base_url` apply only when `trust_project`;
+  secrets come from env vars (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or
+  `[providers.<name>].api_key_env`); env overrides `LOOM_MODEL`,
+  `LOOM_PROVIDER`, `LOOM_BASE_URL` (explicit `--model` masks only
+  `LOOM_MODEL`). Coding-agent
   config includes `model`/`provider`/`base_url`, `[params]` (`max_tokens`,
   `temperature`, `thinking`, `response_schema`, `top_p`, `stop`, `tool_choice`,
   `extra`), `thinking`, `prompt_cache`, `[models.<id>]`, `[providers.<name>]`,
@@ -577,8 +598,9 @@ removed once the file fits. Split a module rather than extending its baseline.
   for preview, but a completed call with malformed or incomplete arguments is a
   tool error.
 - `after_tool_call` runs only after a tool body returns a result and can
-  rewrite it; it is skipped for preflight failures, permission denials,
-  timeouts, cancellations, and panics.
+  rewrite it, receiving the context the body executed with; middleware
+  short-circuits that skip the body do not trigger it, and it is skipped for
+  preflight failures, permission denials, timeouts, cancellations, and panics.
 - Prompt snapshots are change-driven; never store the system prompt in the
   transcript or project `System` messages (v2 projection skips them; a root v1
   `System` entry migrates to a `PromptSnapshot`, mid-transcript reminders become
@@ -679,9 +701,10 @@ removed once the file fits. Split a module rather than extending its baseline.
   use only read/write/edit/bash/glob/grep with no compaction/media/retry
   middleware or toolkit groups, cannot delegate further, and share the
   workspace unless `worktree: true` creates `.loom/worktrees/<child_session_id>`
-  (kept on disk after the run). The worktree diff stages with `git add -A` and
-  reports `git diff --stat HEAD` truncated past 4000 chars; child cancel,
-  max-turns, and errors surface as tool errors.
+  (kept on disk after the run). The worktree diff stages with `git add -A`
+  (staging failures surface a warning) and reports `git diff --stat HEAD`
+  byte-capped at 4 KiB on a char boundary; child cancel, max-turns, and errors
+  surface as tool errors.
 - Durable journal is opt-in on `ServerConfig` (`with_journal_dir`; the reference
   CLI enables it under `.loom/sessions/journal`): `<session>.jsonl`
   plus `<session>.epoch`; malformed journal lines are treated as a truncated
@@ -722,7 +745,9 @@ removed once the file fits. Split a module rather than extending its baseline.
 - Context instruction files ignore symlinks and non-regular files; the combined
   `AGENTS.md` body is capped at 32 KiB on a char boundary with a
   `[context truncated]` marker, and a present `SYSTEM.md` removes the default
-  `role` and `guidelines` sections. Files are re-read on every model call.
+  `role` and `guidelines` sections. Workspace/ancestor `SYSTEM.md` and
+  `APPEND_SYSTEM.md` require `trust_project`. Files are re-read on every model
+  call.
 - `[providers.<name>].kind` must be `anthropic`, `openai`,
   `openai-compatible` (requires `base_url`), or `openai-responses`; unknown
   kinds fail config loading. `openai-compatible` uses the OpenAI Chat adapter.

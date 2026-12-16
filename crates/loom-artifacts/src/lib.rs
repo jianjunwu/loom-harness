@@ -25,6 +25,11 @@ pub struct Artifact {
 pub trait BlobStore: Send + Sync {
     async fn put(&self, bytes: Vec<u8>) -> Result<ArtifactRef, LoomError>;
 
+    /// Actual stored byte length of `artifact`. Backends derive this from the
+    /// stored blob; callers must not trust a client-supplied
+    /// `ArtifactRef.bytes` for pagination.
+    async fn len(&self, artifact: &ArtifactRef) -> Result<u64, LoomError>;
+
     async fn read(
         &self,
         artifact: &ArtifactRef,
@@ -74,9 +79,12 @@ fn take_chars(text: &str, max: usize) -> String {
 }
 
 /// Keeps original block structure and truncates Text/Hint head-first on char
-/// boundaries. Once the budget is exhausted remaining Text/Hint blocks are
-/// dropped; non-text blocks stay as-is (Custom still consumes budget so it
-/// cannot silently push the budget past its limit).
+/// boundaries. Blocks that do not fit the remaining budget are dropped: Text
+/// and Hint once the budget is exhausted, and a Custom block whose full
+/// kind + JSON cost exceeds the remaining budget (its JSON data is not
+/// partially truncatable). A retained Custom block consumes its full cost so
+/// it cannot silently push the budget past its limit; Media, Thinking, and
+/// ToolCall blocks cost zero and stay as-is.
 fn truncate_blocks(blocks: &[ContentBlock], budget: &mut usize) -> Vec<ContentBlock> {
     let mut out = Vec::with_capacity(blocks.len());
     for block in blocks {
@@ -112,7 +120,11 @@ fn truncate_blocks(blocks: &[ContentBlock], budget: &mut usize) -> Vec<ContentBl
                 });
             }
             ContentBlock::Custom { .. } => {
-                *budget = (*budget).saturating_sub(block_chars(block));
+                let cost = block_chars(block);
+                if cost > *budget {
+                    continue;
+                }
+                *budget -= cost;
                 out.push(block.clone());
             }
             other => out.push(other.clone()),
@@ -122,9 +134,11 @@ fn truncate_blocks(blocks: &[ContentBlock], budget: &mut usize) -> Vec<ContentBl
 }
 
 /// Truncates `result` to at most `max_chars` chars of retained content and
-/// appends a note naming the artifact when one was stored. The full original
-/// content is serialized as an [`Artifact`] and handed to `store` before
-/// truncation metadata is appended.
+/// appends a note naming the artifact when one was stored. Text/Hint blocks
+/// are truncated head-first; over-budget Custom blocks are dropped because
+/// their JSON data cannot be truncated safely. The full original content is
+/// serialized as an [`Artifact`] and handed to `store` before truncation
+/// metadata is appended.
 pub async fn apply_output_budget(
     result: ToolResult,
     call_id: &str,

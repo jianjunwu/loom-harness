@@ -93,14 +93,19 @@ fn config_dirs_and_extension_dirs() {
         extension_dirs(workspace, None),
         vec![PathBuf::from("/tmp/ws/.loom/extensions")]
     );
-    match std::env::var_os("HOME") {
-        Some(home) if !home.is_empty() => {
-            assert_eq!(
-                default_config_dir(),
-                Some(PathBuf::from(home).join(".config").join("loom"))
-            );
+    match std::env::var("LOOM_CONFIG_DIR") {
+        Ok(dir) if !dir.trim().is_empty() => {
+            assert_eq!(default_config_dir(), Some(PathBuf::from(dir.trim())))
         }
-        _ => assert!(default_config_dir().is_none()),
+        _ => match std::env::var_os("HOME") {
+            Some(home) if !home.is_empty() => {
+                assert_eq!(
+                    default_config_dir(),
+                    Some(PathBuf::from(home).join(".config").join("loom"))
+                );
+            }
+            _ => assert!(default_config_dir().is_none()),
+        },
     }
 }
 

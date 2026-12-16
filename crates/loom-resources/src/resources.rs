@@ -234,6 +234,26 @@ fn sorted_entries(
     dir: &Path,
     errors: &mut Vec<ResourceError>,
 ) -> Vec<(std::ffi::OsString, PathBuf)> {
+    // Check the directory itself before `read_dir` follows it: a symlinked
+    // `skills`/`prompts` root would otherwise let outside files load.
+    match fs::symlink_metadata(dir) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            errors.push(ResourceError::new(
+                dir,
+                "symbolic links are not allowed in resource directories",
+            ));
+            return Vec::new();
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(err) => {
+            errors.push(ResourceError::new(
+                dir,
+                format!("failed to read metadata: {err}"),
+            ));
+            return Vec::new();
+        }
+    }
     let read_dir = match fs::read_dir(dir) {
         Ok(iter) => iter,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Vec::new(),

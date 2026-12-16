@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use loom_core::{
     Agent, AgentEndReason, AgentEvent, CancellationToken, Hook, HookEvent, HookRegistry, LoomError,
     Message, Middleware, MiddlewareRegistry, ModelEvent, ModelRequest, ModelStream, PromptSection,
-    SystemPrompt, Tool, ToolContext, ToolResult,
+    SystemPrompt, Tool, ToolCallContext, ToolContext, ToolResult,
 };
 
 fn tags(events: &[AgentEvent]) -> Vec<String> {
@@ -469,6 +469,108 @@ fn agent_wraps_tool_calls_in_middleware_chain() {
     );
 }
 
+struct ShortCircuitToolMiddleware;
+
+#[async_trait]
+impl Middleware for ShortCircuitToolMiddleware {
+    async fn tool_call(
+        &self,
+        _call: ToolCallContext,
+        _next: loom_core::ToolCallNext,
+    ) -> ToolResult {
+        ToolResult::text("short-circuited")
+    }
+}
+
+struct AfterRecorder {
+    calls: Arc<Mutex<Vec<(String, Value)>>>,
+}
+
+#[async_trait]
+impl Hook for AfterRecorder {
+    async fn after_tool_call(
+        &self,
+        call: &ToolCallContext,
+        _result: &mut ToolResult,
+    ) -> Result<(), LoomError> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push((call.tool_name.clone(), call.arguments.clone()));
+        Ok(())
+    }
+}
+
+#[test]
+fn after_tool_call_is_skipped_when_middleware_short_circuits() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let after = Arc::new(Mutex::new(Vec::new()));
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        vec![ModelEvent::Message(Message::assistant(vec![
+            loom_core::ContentBlock::tool_call("c1", "echo", json!({"value": 1})),
+        ]))],
+        vec![ModelEvent::Message(Message::assistant_text("done"))],
+    ]));
+    let agent = Agent::builder(provider, "m")
+        .tool(Arc::new(EchoTool { seen: seen.clone() }))
+        .middleware(Arc::new(ShortCircuitToolMiddleware))
+        .hook(Arc::new(AfterRecorder {
+            calls: after.clone(),
+        }))
+        .build();
+
+    let events = run_all(&agent, vec![], "go");
+
+    assert!(seen.lock().unwrap().is_empty());
+    let end = events
+        .iter()
+        .find_map(|event| match event {
+            AgentEvent::ToolExecutionEnd { result, .. } => Some(result),
+            _ => None,
+        })
+        .expect("tool end");
+    assert_eq!(result_text(end), "short-circuited");
+    assert!(
+        after.lock().unwrap().is_empty(),
+        "after_tool_call must not run when the body never ran"
+    );
+}
+
+#[test]
+fn after_tool_call_observes_context_rewritten_by_middleware() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let after = Arc::new(Mutex::new(Vec::new()));
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        vec![ModelEvent::Message(Message::assistant(vec![
+            loom_core::ContentBlock::tool_call("c1", "echo", json!({"value": 1})),
+        ]))],
+        vec![ModelEvent::Message(Message::assistant_text("done"))],
+    ]));
+    let agent = Agent::builder(provider, "m")
+        .tool(Arc::new(EchoTool { seen: seen.clone() }))
+        .middleware(Arc::new(ToolRewriteMiddleware {
+            log: Arc::new(Mutex::new(Vec::new())),
+        }))
+        .hook(Arc::new(AfterRecorder {
+            calls: after.clone(),
+        }))
+        .build();
+
+    let events = run_all(&agent, vec![], "go");
+
+    assert_eq!(seen.lock().unwrap().as_slice(), &[json!({"value": 99})]);
+    assert_eq!(
+        *after.lock().unwrap(),
+        vec![("echo".to_string(), json!({"value": 99}))]
+    );
+    assert_eq!(
+        events.last(),
+        Some(&AgentEvent::AgentEnd {
+            reason: AgentEndReason::Completed
+        })
+    );
+}
+
 #[test]
 fn agent_system_prompt_assembly_runs_hooks_then_middlewares_and_sets_request_system() {
     let log = Arc::new(Mutex::new(Vec::new()));
@@ -773,6 +875,63 @@ fn hook_emit_error_during_turn_ends_run_with_error_event() {
         AgentEvent::Error {
             error: LoomError::config("turn hook failed")
         }
+    );
+    assert!(provider.requests().is_empty());
+}
+
+#[test]
+fn agent_start_hook_error_emits_agent_end_hook_event_once() {
+    struct FailingAgentStartHook {
+        events: Arc<Mutex<Vec<HookEvent>>>,
+    }
+    #[async_trait]
+    impl Hook for FailingAgentStartHook {
+        async fn on_event(&self, event: &HookEvent) -> Result<(), LoomError> {
+            self.events.lock().unwrap().push(event.clone());
+            if matches!(event, HookEvent::AgentStart) {
+                Err(LoomError::config("agent start failed"))
+            } else {
+                Ok(())
+            }
+        }
+    }
+    let provider = Arc::new(ScriptedProvider::new(vec![vec![ModelEvent::Message(
+        Message::assistant_text("unused"),
+    )]]));
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let agent = Agent::builder(provider.clone(), "m")
+        .hook(Arc::new(FailingAgentStartHook {
+            events: captured.clone(),
+        }))
+        .build();
+
+    let events = run_all(&agent, vec![], "hi");
+    assert_eq!(
+        tags(&events),
+        vec!["agent_start", "error", "agent_end:error"]
+    );
+    assert_eq!(
+        events[1],
+        AgentEvent::Error {
+            error: LoomError::config("agent start failed")
+        }
+    );
+    let captured = captured.lock().unwrap();
+    let hook_tags: Vec<String> = captured.iter().map(hook_event_tag).collect();
+    assert_eq!(hook_tags, vec!["agent_start", "agent_end:error"]);
+    assert_eq!(
+        captured
+            .iter()
+            .filter(|event| matches!(event, HookEvent::AgentEnd { .. }))
+            .count(),
+        1
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, AgentEvent::AgentEnd { .. }))
+            .count(),
+        1
     );
     assert!(provider.requests().is_empty());
 }

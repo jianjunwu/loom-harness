@@ -114,6 +114,45 @@ fn construct_builtins(
     })
 }
 
+/// Resolves the model for a frontend request with an injectable environment.
+/// An explicit model must exist in the catalog and masks only `LOOM_MODEL`;
+/// `LOOM_PROVIDER` and `LOOM_BASE_URL` still override the config. Without an
+/// explicit model the full environment precedence applies. In both cases
+/// `config.model` is normalized to the resolved model so session metadata and
+/// provider construction agree.
+pub fn resolve_requested_model_with_env(
+    config: &mut Config,
+    catalog: &ModelCatalog,
+    requested_model: Option<&str>,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<ResolvedModel, LoomError> {
+    if let Some(model) = requested_model {
+        if catalog.get(model).is_none() {
+            return Err(LoomError::new(
+                loom_core::ErrorKind::InvalidRequest,
+                format!("unknown model: {model}"),
+            ));
+        }
+        config.model = Some(model.to_string());
+        return resolve_explicit_model_with_env(config, catalog, env);
+    }
+    let resolved = config::resolve_model_with_env(config, catalog, env)?;
+    config.model = Some(resolved.model.clone());
+    Ok(resolved)
+}
+
+/// Resolves the configured model while ignoring only `LOOM_MODEL`; provider
+/// and base URL environment overrides still apply.
+pub fn resolve_explicit_model_with_env(
+    config: &Config,
+    catalog: &ModelCatalog,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<ResolvedModel, LoomError> {
+    config::resolve_model_with_env(config, catalog, &|key| {
+        if key == "LOOM_MODEL" { None } else { env(key) }
+    })
+}
+
 impl CodingSession {
     pub fn new(workspace: impl Into<PathBuf>) -> Result<Self, LoomError> {
         let workspace = workspace.into();
@@ -130,7 +169,8 @@ impl CodingSession {
     ) -> Result<Self, LoomError> {
         let workspace = workspace.into();
         let catalog = config::build_catalog(&config);
-        let resolved = config::resolve_model_with_env(&config, &catalog, &|_| None)?;
+        let resolved =
+            resolve_explicit_model_with_env(&config, &catalog, &|key| std::env::var(key).ok())?;
         Self::create_with(
             workspace,
             config,
@@ -139,6 +179,18 @@ impl CodingSession {
             Some(provider.clone()),
             Some(provider),
         )
+    }
+
+    /// Builds a session from an already loaded config and a resolved model,
+    /// preserving the extension-aware provider selection used by the REPL.
+    pub fn new_with_config_and_resolved(
+        workspace: impl Into<PathBuf>,
+        config: Config,
+        resolved: ResolvedModel,
+    ) -> Result<Self, LoomError> {
+        let workspace = workspace.into();
+        let catalog = config::build_catalog(&config);
+        Self::create_with(workspace, config, catalog, resolved, None, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -285,7 +337,8 @@ impl CodingSession {
     ) -> Result<Self, LoomError> {
         let workspace = workspace.into();
         let catalog = config::build_catalog(&config);
-        let resolved = config::resolve_model_with_env(&config, &catalog, &|_| None)?;
+        let resolved =
+            resolve_explicit_model_with_env(&config, &catalog, &|key| std::env::var(key).ok())?;
         Self::resume_with(
             workspace,
             config,
@@ -295,6 +348,19 @@ impl CodingSession {
             Some(provider.clone()),
             Some(provider),
         )
+    }
+
+    /// Resumes a session from an already loaded config and a resolved model,
+    /// preserving the extension-aware provider selection used by the REPL.
+    pub fn resume_with_config_and_resolved(
+        workspace: impl Into<PathBuf>,
+        config: Config,
+        session_id: &str,
+        resolved: ResolvedModel,
+    ) -> Result<Self, LoomError> {
+        let workspace = workspace.into();
+        let catalog = config::build_catalog(&config);
+        Self::resume_with(workspace, config, catalog, session_id, resolved, None, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -492,6 +558,12 @@ impl CodingSession {
     }
 
     pub fn set_permission_mode(&mut self, mode: PermissionMode) -> Result<(), LoomError> {
+        if !PermissionMode::BUILTIN_MODES.contains(&mode.as_str()) {
+            return Err(LoomError::new(
+                loom_core::ErrorKind::InvalidRequest,
+                format!("unknown permission mode: {mode}"),
+            ));
+        }
         self.permission_mode = mode;
         self.rebuild_current_agent();
         Ok(())

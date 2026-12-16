@@ -257,15 +257,23 @@ fn find_truncation(result: &ToolResult) -> Option<TruncatedOutput> {
 /// results are returned unchanged.
 fn preview_result(result: &ToolResult) -> ToolResult {
     fn preview_text(text: &str) -> String {
-        let chars: Vec<char> = text.chars().collect();
-        if chars.len() <= TOOL_PREVIEW_BYTES.saturating_mul(2) {
+        if text.len() <= TOOL_PREVIEW_BYTES.saturating_mul(2) {
             return text.to_string();
         }
-        let head: String = chars[..TOOL_PREVIEW_BYTES].iter().collect();
-        let tail_start = chars.len() - TOOL_PREVIEW_BYTES;
-        let tail: String = chars[tail_start..].iter().collect();
+        // Bound the preview by bytes on UTF-8 char boundaries so multi-byte
+        // text cannot inflate the frame past the documented 32 KiB budget.
+        let mut head_end = TOOL_PREVIEW_BYTES;
+        while head_end > 0 && !text.is_char_boundary(head_end) {
+            head_end -= 1;
+        }
+        let mut tail_start = text.len() - TOOL_PREVIEW_BYTES;
+        while tail_start < text.len() && !text.is_char_boundary(tail_start) {
+            tail_start += 1;
+        }
+        let head = &text[..head_end];
+        let tail = &text[tail_start..];
         format!(
-            "{head}\n[... output preview truncated: showing first and last {TOOL_PREVIEW_BYTES} characters; full output is in the session transcript ...]\n{tail}"
+            "{head}\n[... output preview truncated: showing first and last {TOOL_PREVIEW_BYTES} bytes; full output is in the session transcript ...]\n{tail}"
         )
     }
 
@@ -361,6 +369,28 @@ mod tests {
 
         let small = ToolResult::text("small");
         assert_eq!(preview_result(&small), small);
+    }
+
+    #[test]
+    fn oversized_multibyte_tool_result_preview_is_byte_bounded() {
+        // Four-byte code points: character-counting truncation would keep
+        // 128 KiB per side and blow past the 32 KiB byte budget.
+        let huge = "\u{1F600}".repeat(TOOL_PREVIEW_BYTES);
+        assert!(huge.len() > TOOL_PREVIEW_BYTES * 2);
+        let result = ToolResult::text(huge);
+        let preview = preview_result(&result);
+        let ContentBlock::Text { text } = &preview.content[0] else {
+            panic!("expected text block");
+        };
+        assert!(
+            text.len() <= TOOL_PREVIEW_BYTES * 2 + 256,
+            "preview byte length {} exceeds head+tail budget",
+            text.len()
+        );
+        assert!(text.starts_with('\u{1F600}'));
+        assert!(text.ends_with('\u{1F600}'));
+        assert!(text.contains("output preview truncated"));
+        assert!(std::str::from_utf8(text.as_bytes()).is_ok());
     }
 
     #[test]

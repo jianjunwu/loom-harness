@@ -107,7 +107,8 @@ fn anthropic_request_mapping_full() {
     assert_eq!(body["model"], "test-model");
     assert_eq!(body["max_tokens"], 4096);
     assert_eq!(body["stream"], true);
-    assert_eq!(body["temperature"], 0.5);
+    // Extended thinking is incompatible with temperature; it must be omitted.
+    assert!(body.get("temperature").is_none());
     assert_eq!(
         body["thinking"],
         json!({"type": "enabled", "budget_tokens": 1024})

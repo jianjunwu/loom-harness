@@ -378,13 +378,19 @@ impl Config {
             };
             models.insert(id.clone(), merged);
         }
+        // Project config may define provider network endpoints and credential
+        // environment names only when the user has trusted the project; an
+        // untrusted repository must not redirect provider traffic or secrets.
+        let merge_provider_network = self.trust_project;
         let mut providers = self.providers.clone();
-        for (name, overlay_settings) in &overlay.providers {
-            let merged = match providers.get(name) {
-                Some(base) => base.merged_with(overlay_settings),
-                None => overlay_settings.clone(),
-            };
-            providers.insert(name.clone(), merged);
+        if merge_provider_network {
+            for (name, overlay_settings) in &overlay.providers {
+                let merged = match providers.get(name) {
+                    Some(base) => base.merged_with(overlay_settings),
+                    None => overlay_settings.clone(),
+                };
+                providers.insert(name.clone(), merged);
+            }
         }
         let compaction = match (&self.compaction, &overlay.compaction) {
             (Some(base), Some(overlay)) => Some(base.merged_with(overlay)),
@@ -395,7 +401,11 @@ impl Config {
         Config {
             model: overlay.model.clone().or_else(|| self.model.clone()),
             provider: overlay.provider.clone().or_else(|| self.provider.clone()),
-            base_url: overlay.base_url.clone().or_else(|| self.base_url.clone()),
+            base_url: if merge_provider_network {
+                overlay.base_url.clone().or_else(|| self.base_url.clone())
+            } else {
+                self.base_url.clone()
+            },
             params: merge_params(&self.params, &overlay.params),
             thinking: overlay.thinking.clone().or_else(|| self.thinking.clone()),
             prompt_cache: overlay.prompt_cache.or(self.prompt_cache),

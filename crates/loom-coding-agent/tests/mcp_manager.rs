@@ -420,6 +420,106 @@ async fn tools_list_changed_notification_refreshes_tools_before_next_turn() {
 }
 
 #[tokio::test]
+async fn idle_list_changed_notification_refreshes_tools_without_request() {
+    let f = fixture();
+    let script = f.user_dir.join("idle_refresh_mcp.py");
+    std::fs::write(
+        &script,
+        r#"
+import json
+import sys
+import threading
+import time
+
+refreshed = False
+started = False
+
+def emit_later():
+    global refreshed
+    time.sleep(0.1)
+    refreshed = True
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/tools/list_changed", "params": {"reason": "idle"}}) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    mid = msg.get("id")
+    if mid is None:
+        continue
+    if method == "initialize":
+        result = {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {"tools": {}, "resources": {}},
+            "serverInfo": {"name": "idle-mcp", "version": "1.0.0"},
+        }
+    elif method == "tools/list":
+        tools = [{"name": "echo", "description": "Echo", "inputSchema": {"type": "object"}}]
+        if refreshed:
+            tools.append({"name": "dynamic_tool", "description": "Added while idle", "inputSchema": {"type": "object"}})
+        result = {"tools": tools}
+    elif method == "resources/list":
+        result = {"resources": []}
+        if not started:
+            started = True
+            threading.Thread(target=emit_later, daemon=True).start()
+    else:
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "method not found"}}) + "\n")
+        sys.stdout.flush()
+        continue
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": result}) + "\n")
+    sys.stdout.flush()
+"#,
+    )
+    .unwrap();
+    write_json(
+        &user_mcp_config_path(&f.user_dir),
+        &json!({
+            "mcpServers": {
+                "idle": {
+                    "command": "python3",
+                    "args": [script.to_string_lossy()]
+                }
+            }
+        }),
+    );
+    let mut manager =
+        McpManager::new_with_timeout(&f.workspace, &f.user_dir, false, Duration::from_secs(5))
+            .unwrap();
+    assert!(manager.ensure_ready().await);
+    let initial: Vec<String> = manager
+        .tools()
+        .iter()
+        .map(|tool| tool.name().to_string())
+        .collect();
+    assert!(
+        !initial.contains(&"mcp__idle__dynamic_tool".to_string()),
+        "{initial:?}"
+    );
+
+    // The server emits list_changed after a delay with no client request in
+    // flight; the background reader must deliver it to the manager listener.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        manager.ensure_ready().await,
+        "idle notification refresh must report changed"
+    );
+    let names: Vec<String> = manager
+        .tools()
+        .iter()
+        .map(|tool| tool.name().to_string())
+        .collect();
+    assert!(
+        names.contains(&"mcp__idle__dynamic_tool".to_string()),
+        "{names:?}"
+    );
+    assert!(!manager.ensure_ready().await);
+}
+
+#[tokio::test]
 async fn refresh_failure_keeps_previous_tools_and_surfaces_last_error_in_status() {
     let f = fixture();
     let flaky = f.user_dir.join("flaky_mcp.py");

@@ -28,12 +28,25 @@ pub(super) async fn command_list(
     let params: CommandListParams = parse_params(request)?;
     let runtime = load_or_get(state, &params.session_id).await?;
     let session_id = runtime.shared.session_id.clone();
-    let mut backend = runtime.backend.lock().await;
-    let commands = backend
-        .list_commands(&session_id)
-        .await
-        .map_err(map_backend_error)?;
-    drop(backend);
+    let result = if let Ok(mut backend) = runtime.backend.try_lock() {
+        let result = backend.list_commands(&session_id).await;
+        drop(backend);
+        runtime.shared.state.lock().await.commands = Some(result.clone());
+        result
+    } else {
+        let cached = runtime.shared.state.lock().await.commands.clone();
+        match cached {
+            Some(result) => result,
+            None => {
+                let mut backend = runtime.backend.lock().await;
+                let result = backend.list_commands(&session_id).await;
+                drop(backend);
+                runtime.shared.state.lock().await.commands = Some(result.clone());
+                result
+            }
+        }
+    };
+    let commands = result.map_err(map_backend_error)?;
     to_value(CommandListResult { commands })
 }
 
@@ -65,12 +78,25 @@ pub(super) async fn extension_list(
     let params: ExtensionListParams = parse_params(request)?;
     let runtime = load_or_get(state, &params.session_id).await?;
     let session_id = runtime.shared.session_id.clone();
-    let mut backend = runtime.backend.lock().await;
-    let (generation, extensions) = backend
-        .list_extensions(&session_id)
-        .await
-        .map_err(map_backend_error)?;
-    drop(backend);
+    let result = if let Ok(mut backend) = runtime.backend.try_lock() {
+        let result = backend.list_extensions(&session_id).await;
+        drop(backend);
+        runtime.shared.state.lock().await.extensions = Some(result.clone());
+        result
+    } else {
+        let cached = runtime.shared.state.lock().await.extensions.clone();
+        match cached {
+            Some(result) => result,
+            None => {
+                let mut backend = runtime.backend.lock().await;
+                let result = backend.list_extensions(&session_id).await;
+                drop(backend);
+                runtime.shared.state.lock().await.extensions = Some(result.clone());
+                result
+            }
+        }
+    };
+    let (generation, extensions) = result.map_err(map_backend_error)?;
     to_value(ExtensionListResult {
         generation,
         extensions,
@@ -84,9 +110,19 @@ pub(super) async fn extension_reload(
     let params: ExtensionReloadParams = parse_params(request)?;
     let runtime = load_or_get(state, &params.session_id).await?;
     ensure_idle(&runtime, "cannot reload extensions while a turn is running").await?;
+    let session_id = runtime.shared.session_id.clone();
     let mut backend = runtime.backend.lock().await;
     ensure_idle(&runtime, "cannot reload extensions while a turn is running").await?;
     let reloaded = backend.reload_extensions();
+    let commands = backend.list_commands(&session_id).await;
+    let extensions = backend.list_extensions(&session_id).await;
+    let models = backend.models();
     drop(backend);
+    {
+        let mut state = runtime.shared.state.lock().await;
+        state.commands = Some(commands);
+        state.extensions = Some(extensions);
+        state.models = Some(models);
+    }
     to_value(ExtensionReloadResult { reloaded })
 }

@@ -5,7 +5,9 @@ use std::sync::Arc;
 use loom_coding_agent::config::{Config, ModelOverride};
 use loom_coding_agent::prompt::build_system_prompt;
 use loom_coding_agent::session::CodingSession;
-use loom_packages::{InstallOptions, PackageConfig, PackageManager, PackageScope};
+use loom_packages::{
+    InstallOptions, LockedPackage, Lockfile, PackageConfig, PackageManager, PackageScope,
+};
 use loom_protocol::results::CommandKind;
 use loom_testing::ScriptedProvider;
 use tempfile::tempdir;
@@ -429,4 +431,363 @@ fn packages_registry_is_user_layer_only() {
     );
     let project_only = Config::load_paths(Some(&project_path), None).unwrap();
     assert!(project_only.packages.registry.is_none());
+}
+
+#[test]
+fn invalid_installed_packages_do_not_contribute_resources_or_capabilities() {
+    let dir = tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    fs::create_dir_all(&workspace).unwrap();
+    let root = workspace.join(".loom/packages");
+
+    let bad_api = root.join("bad-api/1.0.0");
+    write_file(
+        &bad_api.join("manifest.toml"),
+        "name = \"bad-api\"\nversion = \"1.0.0\"\napi_version = \"2\"\nskills = [\"s.md\"]\n",
+    );
+    write_file(&bad_api.join("main.lua"), PACKAGE_TOOL);
+    write_file(
+        &bad_api.join("s.md"),
+        "---\nname: bad-api-skill\ndescription: Bad API\n---\nBody.\n",
+    );
+
+    let bad_requirement = root.join("bad-req/1.0.0");
+    write_file(
+        &bad_requirement.join("manifest.toml"),
+        "name = \"bad-req\"\nversion = \"1.0.0\"\nrequires = [\"tool:missing\"]\nskills = [\"s.md\"]\n",
+    );
+    write_file(&bad_requirement.join("main.lua"), PACKAGE_TOOL);
+    write_file(
+        &bad_requirement.join("s.md"),
+        "---\nname: bad-requirement-skill\ndescription: Bad requirement\n---\nBody.\n",
+    );
+
+    let bad_entry = root.join("bad-entry/1.0.0");
+    write_file(
+        &bad_entry.join("manifest.toml"),
+        "name = \"bad-entry\"\nversion = \"1.0.0\"\nentry = \"missing.lua\"\nskills = [\"s.md\"]\n",
+    );
+    write_file(
+        &bad_entry.join("s.md"),
+        "---\nname: bad-entry-skill\ndescription: Missing entry\n---\nBody.\n",
+    );
+
+    let bad_sha = root.join("bad-sha/1.0.0");
+    write_file(
+        &bad_sha.join("manifest.toml"),
+        &format!(
+            "name = \"bad-sha\"\nversion = \"1.0.0\"\nsha256 = \"{}\"\nskills = [\"s.md\"]\n",
+            "0".repeat(64)
+        ),
+    );
+    write_file(&bad_sha.join("main.lua"), PACKAGE_TOOL);
+    write_file(
+        &bad_sha.join("s.md"),
+        "---\nname: bad-sha-skill\ndescription: Bad sha\n---\nBody.\n",
+    );
+
+    // Invalid packages must not make their bundled skills available as host
+    // capabilities to other packages either.
+    let uses_shadow = root.join("uses-shadow/1.0.0");
+    write_file(
+        &uses_shadow.join("manifest.toml"),
+        "name = \"uses-shadow\"\nversion = \"1.0.0\"\nrequires = [\"skill:bad-api-skill\"]\nskills = [\"s.md\"]\n",
+    );
+    write_file(&uses_shadow.join("main.lua"), PACKAGE_TOOL);
+    write_file(
+        &uses_shadow.join("s.md"),
+        "---\nname: uses-shadow-skill\ndescription: Uses shadow\n---\nBody.\n",
+    );
+
+    let good = root.join("good/1.0.0");
+    write_file(
+        &good.join("manifest.toml"),
+        "name = \"good\"\nversion = \"1.0.0\"\nrequires = [\"mode:plan\", \"tool:register\"]\nskills = [\"s.md\"]\n",
+    );
+    write_file(
+        &good.join("main.lua"),
+        r#"
+loom.register_tool{
+  name = "good_pkg_tool",
+  execute = function(args, ctx) return "good" end,
+}
+"#,
+    );
+    write_file(
+        &good.join("s.md"),
+        "---\nname: good-pkg-skill\ndescription: Good package\n---\nGood body.\n",
+    );
+
+    let (mut session, _provider) = session_with(&workspace, test_config(true));
+    let resources = session.resources().clone();
+    assert!(resources.skill("good-pkg-skill").is_some());
+    for invalid in [
+        "bad-api-skill",
+        "bad-requirement-skill",
+        "bad-entry-skill",
+        "bad-sha-skill",
+        "uses-shadow-skill",
+    ] {
+        assert!(
+            resources.skill(invalid).is_none(),
+            "invalid package contributed {invalid}: {:?}",
+            resources.errors
+        );
+    }
+    let errors = session.take_extension_errors();
+    let joined = errors.join("\n");
+    assert!(joined.contains("requires extension API"), "{joined}");
+    assert!(
+        joined.contains("missing requirement: tool:missing"),
+        "{joined}"
+    );
+    assert!(
+        joined.contains("missing requirement: skill:bad-api-skill"),
+        "{joined}"
+    );
+    assert!(joined.contains("missing entry script"), "{joined}");
+    assert!(joined.contains("sha256 mismatch"), "{joined}");
+    #[cfg(feature = "scripting")]
+    {
+        let names = tool_names(&session);
+        assert!(names.contains(&"good_pkg_tool".to_string()), "{names:?}");
+    }
+}
+
+#[test]
+fn installed_package_discovery_selects_one_active_version() {
+    let dir = tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    fs::create_dir_all(&workspace).unwrap();
+    let root = workspace.join(".loom/packages");
+
+    let old = root.join("versioned/0.2.0");
+    write_file(
+        &old.join("manifest.toml"),
+        "name = \"versioned\"\nversion = \"0.2.0\"\nrequires = [\"tool:register\"]\nskills = [\"s.md\"]\n",
+    );
+    write_file(
+        &old.join("main.lua"),
+        r#"
+loom.register_tool{
+  name = "versioned_tool",
+  execute = function(args, ctx) return "old" end,
+}
+loom.register_tool{
+  name = "stale_only_tool",
+  execute = function(args, ctx) return "stale" end,
+}
+"#,
+    );
+    write_file(
+        &old.join("s.md"),
+        "---\nname: versioned-skill\ndescription: Old\n---\nOld body.\n",
+    );
+
+    let new = root.join("versioned/0.10.0");
+    write_file(
+        &new.join("manifest.toml"),
+        "name = \"versioned\"\nversion = \"0.10.0\"\nrequires = [\"tool:register\"]\nskills = [\"s.md\"]\n",
+    );
+    write_file(
+        &new.join("main.lua"),
+        r#"
+loom.register_tool{
+  name = "versioned_tool",
+  execute = function(args, ctx) return "new" end,
+}
+"#,
+    );
+    write_file(
+        &new.join("s.md"),
+        "---\nname: versioned-skill\ndescription: New\n---\nNew body.\n",
+    );
+
+    let (session, _provider) = session_with(&workspace, test_config(true));
+    let skill = session
+        .resources()
+        .skill("versioned-skill")
+        .expect("active version skill");
+    assert_eq!(skill.body, "New body.");
+    #[cfg(feature = "scripting")]
+    {
+        let names = tool_names(&session);
+        assert!(names.contains(&"versioned_tool".to_string()), "{names:?}");
+        assert!(!names.contains(&"stale_only_tool".to_string()), "{names:?}");
+    }
+}
+
+#[test]
+fn lockfile_pins_active_installed_package_version() {
+    let dir = tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    fs::create_dir_all(&workspace).unwrap();
+    let root = workspace.join(".loom/packages");
+
+    for (version, description, body, tool) in [
+        ("1.0.0", "Locked", "Locked body.", "locked_tool"),
+        ("2.0.0", "Latest", "Latest body.", "latest_only_tool"),
+    ] {
+        let pkg = root.join(format!("locked/{version}"));
+        write_file(
+            &pkg.join("manifest.toml"),
+            &format!(
+                "name = \"locked\"\nversion = \"{version}\"\nrequires = [\"tool:register\"]\nskills = [\"s.md\"]\n"
+            ),
+        );
+        write_file(
+            &pkg.join("main.lua"),
+            &format!(
+                "loom.register_tool{{ name = \"{tool}\", execute = function(args, ctx) return \"{version}\" end }}\n"
+            ),
+        );
+        write_file(
+            &pkg.join("s.md"),
+            &format!("---\nname: locked-skill\ndescription: {description}\n---\n{body}\n"),
+        );
+    }
+
+    let mut lockfile = Lockfile::new();
+    lockfile.upsert(LockedPackage {
+        name: "locked".to_string(),
+        version: "1.0.0".to_string(),
+        source: "local:/tmp/locked".to_string(),
+        resolved: Default::default(),
+        capabilities: Vec::new(),
+        installed_path: None,
+    });
+    lockfile
+        .save(&workspace.join(".loom/packages.lock"))
+        .unwrap();
+
+    let (session, _provider) = session_with(&workspace, test_config(true));
+    let skill = session
+        .resources()
+        .skill("locked-skill")
+        .expect("locked version skill");
+    assert_eq!(skill.body, "Locked body.");
+    #[cfg(feature = "scripting")]
+    {
+        let names = tool_names(&session);
+        assert!(names.contains(&"locked_tool".to_string()), "{names:?}");
+        assert!(
+            !names.contains(&"latest_only_tool".to_string()),
+            "{names:?}"
+        );
+    }
+}
+
+#[cfg(feature = "scripting")]
+fn lifecycle_stages(session: &CodingSession) -> Vec<(String, Option<String>)> {
+    session
+        .load_session()
+        .unwrap()
+        .entries
+        .iter()
+        .filter_map(|entry| match &entry.kind {
+            loom_session::EntryKind::Custom {
+                namespace: Some(namespace),
+                data,
+            } if namespace == "extension:lifecycle" => {
+                let stage = data["stage"].as_str().unwrap_or("").to_string();
+                let reason = data["reason"].as_str().map(str::to_string);
+                Some((stage, reason))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[cfg(feature = "scripting")]
+fn lifecycle_script(prefix: &str, tool: &str) -> String {
+    format!(
+        r#"
+loom.append_entry{{ namespace = "lifecycle", data = {{ stage = "{prefix}_load" }} }}
+loom.on("session_start", function(ev)
+  loom.append_entry{{ namespace = "lifecycle", data = {{ stage = "{prefix}_start", reason = ev.reason }} }}
+end)
+loom.on("session_shutdown", function(ev)
+  loom.append_entry{{ namespace = "lifecycle", data = {{ stage = "{prefix}_shutdown", reason = ev.reason }} }}
+end)
+loom.register_tool{{
+  name = "{tool}",
+  execute = function(args, ctx) return "{prefix}" end,
+}}
+"#
+    )
+}
+
+#[cfg(feature = "scripting")]
+#[tokio::test]
+async fn package_add_and_remove_run_reload_lifecycle_in_order() {
+    let dir = tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    write_file(
+        &workspace.join(".loom/extensions/lifecycle.lua"),
+        &lifecycle_script("ws", "ws_lifecycle_tool"),
+    );
+    let source = dir.path().join("source/life-pkg");
+    write_file(
+        &source.join("manifest.toml"),
+        "name = \"life-pkg\"\nversion = \"1.0.0\"\nrequires = [\"session:write\", \"event:subscribe\", \"hook:register\", \"tool:register\"]\n",
+    );
+    write_file(
+        &source.join("main.lua"),
+        &lifecycle_script("pkg", "pkg_lifecycle_tool"),
+    );
+
+    let (mut session, _provider) = session_with(&workspace, test_config(true));
+    assert_eq!(
+        lifecycle_stages(&session),
+        vec![
+            ("ws_load".to_string(), None),
+            ("ws_start".to_string(), Some("initial".to_string())),
+        ]
+    );
+
+    install_project(&workspace, &source).await;
+    assert!(session.reload_extensions());
+    assert_eq!(
+        lifecycle_stages(&session)[2..],
+        [
+            ("ws_shutdown".to_string(), Some("reload".to_string())),
+            ("ws_load".to_string(), None),
+            ("pkg_load".to_string(), None),
+            ("ws_start".to_string(), Some("reload".to_string())),
+            ("pkg_start".to_string(), Some("reload".to_string())),
+        ]
+    );
+    let names = tool_names(&session);
+    assert!(
+        names.contains(&"ws_lifecycle_tool".to_string()),
+        "{names:?}"
+    );
+    assert!(
+        names.contains(&"pkg_lifecycle_tool".to_string()),
+        "{names:?}"
+    );
+
+    project_manager(&workspace)
+        .remove(PackageScope::Project, "life-pkg")
+        .unwrap();
+    assert!(session.reload_extensions());
+    let stages = lifecycle_stages(&session);
+    assert_eq!(
+        stages[7..],
+        [
+            ("ws_shutdown".to_string(), Some("reload".to_string())),
+            ("pkg_shutdown".to_string(), Some("reload".to_string())),
+            ("ws_load".to_string(), None),
+            ("ws_start".to_string(), Some("reload".to_string())),
+        ]
+    );
+    let names = tool_names(&session);
+    assert!(
+        names.contains(&"ws_lifecycle_tool".to_string()),
+        "{names:?}"
+    );
+    assert!(
+        !names.contains(&"pkg_lifecycle_tool".to_string()),
+        "{names:?}"
+    );
 }

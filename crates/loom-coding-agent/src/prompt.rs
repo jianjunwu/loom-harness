@@ -16,12 +16,24 @@ pub const GUIDELINES: [&str; 6] = [
 
 /// Structured, deterministic system prompt. Sections stay addressable so
 /// snapshots can report per-section changes; the wire prompt is `render()`.
+/// Uses recorded workspace trust and fails closed when none was recorded.
 pub fn build_system_prompt_sections(
     workspace: &Path,
     tools: &[ToolDefinition],
     resources: &ResourceSet,
 ) -> SystemPrompt {
     build_system_prompt_sections_with_plan(workspace, tools, resources, None)
+}
+
+/// Builds the prompt sections with explicit project trust for instruction
+/// overrides (`SYSTEM.md`/`APPEND_SYSTEM.md`).
+pub fn build_system_prompt_sections_with_trust(
+    workspace: &Path,
+    tools: &[ToolDefinition],
+    resources: &ResourceSet,
+    trust_project: bool,
+) -> SystemPrompt {
+    build_system_prompt_sections_inner(workspace, tools, resources, None, trust_project)
 }
 
 /// Like [`build_system_prompt_sections`], adding the persisted plan section
@@ -32,6 +44,17 @@ pub fn build_system_prompt_sections_with_plan(
     tools: &[ToolDefinition],
     resources: &ResourceSet,
     plan: Option<&PlanModeState>,
+) -> SystemPrompt {
+    let trust_project = crate::context_files::workspace_is_trusted(workspace);
+    build_system_prompt_sections_inner(workspace, tools, resources, plan, trust_project)
+}
+
+fn build_system_prompt_sections_inner(
+    workspace: &Path,
+    tools: &[ToolDefinition],
+    resources: &ResourceSet,
+    plan: Option<&PlanModeState>,
+    trust_project: bool,
 ) -> SystemPrompt {
     let workspace_path = std::fs::canonicalize(workspace)
         .or_else(|_| std::path::absolute(workspace))
@@ -68,10 +91,11 @@ pub fn build_system_prompt_sections_with_plan(
         "Guidelines",
         GUIDELINES.join("\n"),
     ));
-    crate::context_files::apply_context_sections(
+    crate::context_files::apply_context_sections_with_trust(
         &mut prompt.sections,
         workspace,
         &crate::session::config_dir(workspace),
+        trust_project,
     );
     prompt
 }
@@ -139,5 +163,16 @@ pub(crate) fn system_prompt_for(
     resources: &ResourceSet,
     plan: &PlanModeState,
 ) -> SystemPrompt {
-    build_system_prompt_sections_with_plan(workspace, definitions, resources, Some(plan))
+    let trust_project = crate::context_files::workspace_is_trusted(workspace);
+    build_system_prompt_sections_inner(workspace, definitions, resources, Some(plan), trust_project)
+}
+
+pub(crate) fn system_prompt_for_with_trust(
+    workspace: &Path,
+    definitions: &[ToolDefinition],
+    resources: &ResourceSet,
+    plan: &PlanModeState,
+    trust_project: bool,
+) -> SystemPrompt {
+    build_system_prompt_sections_inner(workspace, definitions, resources, Some(plan), trust_project)
 }

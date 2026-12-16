@@ -1,14 +1,17 @@
 //! Installed package discovery, bundled manifest resources, and package
 //! manager configuration for the coding agent.
 
-use std::collections::BTreeMap;
+use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 
 use loom_core::{LoomError, PermissionMode};
-use loom_ext::{ExtensionManifest, HostCapabilities, parse_manifest_toml};
-use loom_packages::{PackageConfig, PackageManager, RegistrySource};
+use loom_ext::{
+    CapabilityGrant, EXTENSION_API_VERSION, ExtensionManifest, HostCapabilities,
+    parse_manifest_toml,
+};
+use loom_packages::{Lockfile, PackageConfig, PackageManager, RegistrySource};
 use loom_resources::{
-    PromptTemplate, ResourceSet, ResourceSource, Skill, load_package_resources, load_resources,
+    ResourceError, ResourceSet, ResourceSource, load_package_resources, load_resources,
 };
 
 use crate::config::Config;
@@ -78,69 +81,308 @@ fn read_installed_manifest(dir: &Path) -> Option<ExtensionManifest> {
 
 /// Scans `<config_dir>/packages` and, when trusted, `<workspace>/.loom/packages`
 /// for `<name>/<version>/manifest.toml` layouts. Symlinks and invalid manifests
-/// are skipped; order is scope, package, then version name.
+/// are skipped; each package contributes only its active version (the lockfile
+/// entry for the scope when present, otherwise the highest semantic version).
 pub(crate) fn discover_installed_packages(
     workspace: &Path,
     config_dir: &Path,
     project_trusted: bool,
 ) -> Vec<InstalledPackage> {
-    let mut roots = vec![(config_dir.join("packages"), ResourceSource::User)];
+    let mut roots = vec![(
+        config_dir.join("packages"),
+        ResourceSource::User,
+        config_dir.join("packages.lock"),
+    )];
     if project_trusted {
         roots.push((
             workspace.join(".loom").join("packages"),
             ResourceSource::Project,
+            workspace.join(".loom").join("packages.lock"),
         ));
     }
     let mut packages = Vec::new();
-    for (root, source) in roots {
+    for (root, source, lock_path) in roots {
+        let lockfile = Lockfile::load(&lock_path).unwrap_or_default();
         for package_dir in sorted_dir_children(&root) {
-            for version_dir in sorted_dir_children(&package_dir) {
-                if let Some(manifest) = read_installed_manifest(&version_dir) {
-                    packages.push(InstalledPackage {
-                        dir: version_dir,
-                        manifest,
-                        source,
-                    });
-                }
+            let Some(package_name) = package_dir
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_string)
+            else {
+                continue;
+            };
+            let version_dirs = sorted_dir_children(&package_dir);
+            let locked_version = lockfile
+                .get(&package_name)
+                .map(|entry| entry.version.as_str());
+            let Some(version_dir) = select_active_version(&version_dirs, locked_version) else {
+                continue;
+            };
+            if let Some(manifest) = read_installed_manifest(&version_dir) {
+                packages.push(InstalledPackage {
+                    dir: version_dir,
+                    manifest,
+                    source,
+                });
             }
         }
     }
     packages
 }
 
-/// Loads bundled skills and prompt templates from all installed packages.
-/// Later packages override same-named entries; errors accumulate.
-fn bundled_resources(packages: &[InstalledPackage]) -> ResourceSet {
-    let mut skills: BTreeMap<String, Skill> = BTreeMap::new();
-    let mut templates: BTreeMap<String, PromptTemplate> = BTreeMap::new();
-    let mut errors = Vec::new();
-    for package in packages {
-        let loaded = load_package_resources(
-            &package.dir,
-            &package.manifest.skills,
-            &package.manifest.prompts,
-            package.source,
-        );
-        for skill in loaded.skills {
-            skills.insert(skill.name.clone(), skill);
-        }
-        for template in loaded.templates {
-            templates.insert(template.name.clone(), template);
-        }
-        errors.extend(loaded.errors);
+fn select_active_version(
+    version_dirs: &[PathBuf],
+    locked_version: Option<&str>,
+) -> Option<PathBuf> {
+    if let Some(locked) = locked_version
+        && let Some(dir) = version_dirs
+            .iter()
+            .find(|dir| version_dir_name(dir) == locked)
+    {
+        return Some(dir.clone());
     }
-    ResourceSet {
-        skills: skills.into_values().collect(),
-        templates: templates.into_values().collect(),
-        errors,
+    version_dirs
+        .iter()
+        .max_by(|left, right| compare_versions(version_dir_name(left), version_dir_name(right)))
+        .cloned()
+}
+
+fn version_dir_name(dir: &Path) -> &str {
+    dir.file_name().and_then(|name| name.to_str()).unwrap_or("")
+}
+
+fn parse_version(value: &str) -> Option<(u64, u64, u64, Vec<String>)> {
+    let core_and_pre = value.split_once('+').map(|(left, _)| left).unwrap_or(value);
+    let (core, prerelease) = match core_and_pre.split_once('-') {
+        Some((core, pre)) => (core, pre.split('.').map(str::to_string).collect()),
+        None => (core_and_pre, Vec::new()),
+    };
+    let mut parts = core.split('.');
+    let major = parse_version_number(parts.next()?)?;
+    let minor = parse_version_number(parts.next()?)?;
+    let patch = parse_version_number(parts.next()?)?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch, prerelease))
+}
+
+fn parse_version_number(part: &str) -> Option<u64> {
+    if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    part.parse().ok()
+}
+
+fn compare_versions(left: &str, right: &str) -> Ordering {
+    match (parse_version(left), parse_version(right)) {
+        (Some((lmajor, lminor, lpatch, lpre)), Some((rmajor, rminor, rpatch, rpre))) => {
+            (lmajor, lminor, lpatch)
+                .cmp(&(rmajor, rminor, rpatch))
+                .then_with(|| compare_prerelease(&lpre, &rpre))
+        }
+        (Some(_), None) => Ordering::Greater,
+        (None, Some(_)) => Ordering::Less,
+        (None, None) => left.cmp(right),
     }
 }
 
+fn compare_prerelease(left: &[String], right: &[String]) -> Ordering {
+    match (left.is_empty(), right.is_empty()) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Greater,
+        (false, true) => Ordering::Less,
+        (false, false) => {
+            for (lpart, rpart) in left.iter().zip(right) {
+                let order = match (is_numeric_identifier(lpart), is_numeric_identifier(rpart)) {
+                    (true, true) => compare_numeric_identifier(lpart, rpart),
+                    (true, false) => Ordering::Less,
+                    (false, true) => Ordering::Greater,
+                    (false, false) => lpart.cmp(rpart),
+                };
+                if order != Ordering::Equal {
+                    return order;
+                }
+            }
+            left.len().cmp(&right.len())
+        }
+    }
+}
+
+fn is_numeric_identifier(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn compare_numeric_identifier(left: &str, right: &str) -> Ordering {
+    let left = left.trim_start_matches('0');
+    let right = right.trim_start_matches('0');
+    left.len().cmp(&right.len()).then_with(|| left.cmp(right))
+}
+
+fn validate_package_static(package: &InstalledPackage) -> Result<(), String> {
+    let manifest = &package.manifest;
+    manifest
+        .check_api_version(EXTENSION_API_VERSION)
+        .map_err(|error| error.message)?;
+    let entry_path = package.dir.join(&manifest.entry);
+    let entry_meta = std::fs::symlink_metadata(&entry_path)
+        .map_err(|_| format!("missing entry script: {}", entry_path.display()))?;
+    if entry_meta.file_type().is_symlink() {
+        return Err(format!(
+            "invalid entry path: `{}` must not be a symbolic link",
+            manifest.entry
+        ));
+    }
+    if !entry_meta.is_file() {
+        return Err(format!("missing entry script: {}", entry_path.display()));
+    }
+    let canonical_package = std::fs::canonicalize(&package.dir)
+        .map_err(|error| format!("invalid package dir: {error}"))?;
+    let canonical_entry = std::fs::canonicalize(&entry_path)
+        .map_err(|error| format!("failed to resolve entry path: {error}"))?;
+    if !canonical_entry.starts_with(&canonical_package) {
+        return Err(format!(
+            "invalid entry path: `{}` escapes the package directory",
+            manifest.entry
+        ));
+    }
+    if let Some(expected) = &manifest.sha256 {
+        let bytes = std::fs::read(&entry_path).map_err(|error| {
+            format!(
+                "failed to read entry script `{}`: {error}",
+                entry_path.display()
+            )
+        })?;
+        let actual = loom_artifacts::sha256_hex(&bytes);
+        if !actual.eq_ignore_ascii_case(expected) {
+            return Err(format!(
+                "package `{}` entry `{}` sha256 mismatch: manifest declares {}, computed {actual}",
+                manifest.name,
+                manifest.entry,
+                expected.to_ascii_lowercase()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn merge_resources(target: &mut ResourceSet, source: &ResourceSet, include_errors: bool) {
+    for skill in &source.skills {
+        if let Some(existing) = target
+            .skills
+            .iter_mut()
+            .find(|existing| existing.name == skill.name)
+        {
+            *existing = skill.clone();
+        } else {
+            target.skills.push(skill.clone());
+        }
+    }
+    for template in &source.templates {
+        if let Some(existing) = target
+            .templates
+            .iter_mut()
+            .find(|existing| existing.name == template.name)
+        {
+            *existing = template.clone();
+        } else {
+            target.templates.push(template.clone());
+        }
+    }
+    if include_errors {
+        target.errors.extend(source.errors.iter().cloned());
+    }
+}
+
+fn load_bundled_resources(package: &InstalledPackage) -> ResourceSet {
+    load_package_resources(
+        &package.dir,
+        &package.manifest.skills,
+        &package.manifest.prompts,
+        package.source,
+    )
+}
+
+/// Loads bundled skills and prompt templates from semantically valid installed
+/// packages. Static validation (API version, entry path, sha256) runs first;
+/// capability requirements are then checked to a fixed point so rejected
+/// packages never contribute skills or other host capabilities. Later accepted
+/// packages override same-named entries; errors accumulate.
 pub(crate) fn discover_package_layer(workspace: &Path, config: &Config) -> PackageLayer {
-    let packages =
-        discover_installed_packages(workspace, &config_dir(workspace), config.trust_project);
-    let dirs = packages.iter().map(|package| package.dir.clone()).collect();
-    let resources = bundled_resources(&packages);
+    let config_dir = config_dir(workspace);
+    let mut errors = Vec::new();
+    let mut candidates = Vec::new();
+    for (index, package) in
+        discover_installed_packages(workspace, &config_dir, config.trust_project)
+            .into_iter()
+            .enumerate()
+    {
+        match validate_package_static(&package) {
+            Ok(()) => {
+                let resources = load_bundled_resources(&package);
+                candidates.push((index, package, resources));
+            }
+            Err(message) => errors.push(ResourceError::new(
+                &package.dir,
+                format!(
+                    "package `{}` ({}) rejected: {message}",
+                    package.manifest.name, package.manifest.version
+                ),
+            )),
+        }
+    }
+    let base = load_resources(workspace, &config_dir, config.trust_project);
+    let mut accepted: Vec<(usize, InstalledPackage, ResourceSet)> = Vec::new();
+    let mut pending = candidates;
+    loop {
+        let mut pool = base.clone();
+        for (_, _, resources) in &accepted {
+            merge_resources(&mut pool, resources, false);
+        }
+        let capabilities = host_capabilities(&pool);
+        let mut next = Vec::new();
+        let mut progressed = false;
+        for candidate in pending {
+            match CapabilityGrant::from_manifest(&candidate.1.manifest, &capabilities) {
+                Ok(_) => {
+                    accepted.push(candidate);
+                    progressed = true;
+                }
+                Err(_) => next.push(candidate),
+            }
+        }
+        if !progressed {
+            pending = next;
+            break;
+        }
+        pending = next;
+    }
+    if !pending.is_empty() {
+        let mut pool = base;
+        for (_, _, resources) in &accepted {
+            merge_resources(&mut pool, resources, false);
+        }
+        let capabilities = host_capabilities(&pool);
+        for (_, package, _) in &pending {
+            if let Err(error) = CapabilityGrant::from_manifest(&package.manifest, &capabilities) {
+                errors.push(ResourceError::new(
+                    &package.dir,
+                    format!(
+                        "package `{}` ({}) rejected: {}",
+                        package.manifest.name, package.manifest.version, error.message
+                    ),
+                ));
+            }
+        }
+    }
+    accepted.sort_by_key(|(index, _, _)| *index);
+    let mut dirs = Vec::new();
+    let mut resources = ResourceSet::default();
+    for (_, package, package_resources) in accepted {
+        dirs.push(package.dir);
+        merge_resources(&mut resources, &package_resources, true);
+    }
+    resources.errors.extend(errors);
     PackageLayer { dirs, resources }
 }
 

@@ -90,6 +90,33 @@ async fn bash_streams_incrementally_across_time() {
 }
 
 #[tokio::test]
+async fn bash_streams_split_multibyte_utf8_without_replacement_chars() {
+    let dir = tempdir().unwrap();
+    let tool = BashTool::new(dir.path());
+    let (ctx, mut updates) = streaming_ctx();
+    let result = tool
+        .execute(
+            json!({"command": "printf '\\303'; sleep 0.12; printf '\\251'"}),
+            ctx,
+        )
+        .await;
+    assert!(!result.is_error, "{result:?}");
+    assert_eq!(text_of(&result), "é");
+
+    let mut streamed = String::new();
+    while let Ok(update) = updates.try_recv() {
+        if kind_of(&update) == "stdout_delta" {
+            streamed.push_str(&update["delta"].as_str().unwrap_or_default());
+        }
+    }
+    assert_eq!(streamed, "é");
+    assert!(
+        !streamed.contains('\u{FFFD}'),
+        "got replacement char: {streamed:?}"
+    );
+}
+
+#[tokio::test]
 async fn bash_streams_large_output_past_flush_threshold() {
     let dir = tempdir().unwrap();
     let tool = BashTool::new(dir.path());

@@ -480,9 +480,18 @@ async fn control_methods_refuse_while_turn_is_active() {
             json!({"session_id": session_id, "mode": "default"}),
         ),
         ("session/fork", json!({"session_id": session_id})),
+        (
+            "session/plan",
+            json!({"session_id": session_id, "active": true}),
+        ),
         ("extension/reload", json!({"session_id": session_id})),
     ] {
-        let error = client.call_err(method, params).await;
+        let error = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            client.call_err(method, params),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{method} blocked instead of refusing while turn is active"));
         assert_eq!(error["code"], -32003, "{method}");
     }
 

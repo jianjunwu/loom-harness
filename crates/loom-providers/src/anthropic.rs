@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use loom_core::{
-    ContentBlock, LoomError, MediaKind, MediaSource, Message, ModelEvent, ModelProvider,
+    ContentBlock, ErrorKind, LoomError, MediaKind, MediaSource, Message, ModelEvent, ModelProvider,
     ModelRequest, ModelStream, Role, StopReason, Usage,
 };
 use serde_json::{Map, Value, json};
@@ -21,6 +21,9 @@ const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
 pub(crate) const ANTHROPIC_VERSION: &str = "2023-06-01";
 const DEFAULT_MAX_TOKENS: u32 = 4096;
 const DEFAULT_THINKING_BUDGET: u32 = 1024;
+/// Marker text used to carry Anthropic `redacted_thinking` opaque payloads in
+/// `ContentBlock::Thinking`; the opaque data travels in the signature field.
+const REDACTED_THINKING_TEXT: &str = "[Reasoning redacted]";
 const PDF_MEDIA_TYPE: &str = "application/pdf";
 /// Anthropic rejects media inside error tool results, so detached media is
 /// re-attached after all tool_result blocks with this caption.
@@ -142,10 +145,12 @@ impl ModelProvider for AnthropicProvider {
                     ("anthropic-version", ANTHROPIC_VERSION),
                     ("content-type", "application/json"),
                 ],
+                &cancel,
             )
             .await
             {
                 Ok(headers) => headers,
+                Err(error) if error.kind == ErrorKind::Cancelled => return,
                 Err(error) => {
                     yield ModelEvent::Error(error);
                     return;
@@ -265,27 +270,40 @@ pub fn build_anthropic_request_with_cache(
 ) -> Result<Value, LoomError> {
     let mut body = Map::new();
     body.insert("model".into(), json!(request.model));
-    body.insert(
-        "max_tokens".into(),
-        json!(request.params.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS)),
-    );
+    let max_tokens = request.params.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS);
+    body.insert("max_tokens".into(), json!(max_tokens));
     body.insert("stream".into(), Value::Bool(true));
-    if let Some(temperature) = request.params.temperature {
+    let thinking_enabled = request
+        .params
+        .thinking
+        .as_ref()
+        .is_some_and(|thinking| thinking.enabled);
+    // Temperature is incompatible with extended thinking; omit it whenever the
+    // caller requested thinking, matching the Anthropic API constraint.
+    if !thinking_enabled && let Some(temperature) = request.params.temperature {
         body.insert("temperature".into(), json_f32(temperature));
     }
     insert_top_p(&mut body, request.params.top_p);
     insert_stop(&mut body, request.params.stop.as_deref());
     insert_anthropic_tool_choice(&mut body, request.params.tool_choice.as_ref());
-    if let Some(thinking) = &request.params.thinking
-        && thinking.enabled
-    {
-        body.insert(
-            "thinking".into(),
-            json!({
-                "type": "enabled",
-                "budget_tokens": thinking.budget_tokens.unwrap_or(DEFAULT_THINKING_BUDGET),
-            }),
-        );
+    if thinking_enabled && let Some(thinking) = &request.params.thinking {
+        // Anthropic requires budget_tokens >= 1024 and strictly below
+        // max_tokens; leave at least 1024 tokens for the visible response.
+        let available = max_tokens.saturating_sub(DEFAULT_THINKING_BUDGET);
+        let requested = thinking
+            .budget_tokens
+            .unwrap_or(DEFAULT_THINKING_BUDGET)
+            .min(available);
+        let budget = requested.max(DEFAULT_THINKING_BUDGET);
+        if available >= DEFAULT_THINKING_BUDGET {
+            body.insert(
+                "thinking".into(),
+                json!({
+                    "type": "enabled",
+                    "budget_tokens": budget,
+                }),
+            );
+        }
     }
 
     let mut mapped_messages: Vec<(String, Vec<Value>)> = Vec::new();
@@ -314,6 +332,15 @@ pub fn build_anthropic_request_with_cache(
                             content.push(json!({"type": "text", "text": hint}));
                         }
                         ContentBlock::Custom { .. } => {}
+                        ContentBlock::Thinking {
+                            thinking,
+                            signature: Some(signature),
+                        } if thinking == REDACTED_THINKING_TEXT => {
+                            content.push(json!({
+                                "type": "redacted_thinking",
+                                "data": signature,
+                            }));
+                        }
                         ContentBlock::Thinking {
                             thinking,
                             signature: Some(signature),
@@ -727,6 +754,22 @@ fn handle_anthropic_payload(payload: &str, state: &mut AnthropicState) -> (Vec<M
                             signature,
                         },
                     );
+                }
+                "redacted_thinking" => {
+                    let data = block
+                        .get("data")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    if !data.is_empty() {
+                        state.blocks.insert(
+                            index,
+                            BlockState::Thinking {
+                                thinking: REDACTED_THINKING_TEXT.to_string(),
+                                signature: data,
+                            },
+                        );
+                    }
                 }
                 "tool_use" => {
                     let id = block

@@ -1,4 +1,4 @@
-use loom_core::{ErrorKind, LoomError};
+use loom_core::{ErrorKind, ErrorPhase, LoomError};
 use loom_protocol::error_codes;
 use loom_protocol::jsonrpc::RpcError;
 
@@ -9,24 +9,32 @@ pub fn is_session_not_found(error: &LoomError) -> bool {
         || (error.kind == ErrorKind::Session && error.message.starts_with("session not found"))
 }
 
+/// True when an error originated in the session store, journal, or another
+/// storage layer and should surface as `storage_error`.
+pub fn is_storage_failure(error: &LoomError) -> bool {
+    error.kind == ErrorKind::Session || error.phase == Some(ErrorPhase::Session)
+}
+
 pub fn map_session_error(error: LoomError) -> RpcError {
-    if is_session_not_found(&error) {
-        RpcError::with_error_info(error_codes::SESSION_NOT_FOUND, error)
-    } else {
-        map_loom_error(error, error_codes::INTERNAL_ERROR)
-    }
+    map_loom_error(error, error_codes::INTERNAL_ERROR)
 }
 
 /// Maps a classified core error onto a JSON-RPC error, preserving the full
 /// `LoomError` in `data` so clients can branch on `kind`.
 pub fn map_loom_error(error: LoomError, default_code: i64) -> RpcError {
-    let code = match error.kind {
-        ErrorKind::NotFound => error_codes::SESSION_NOT_FOUND,
-        ErrorKind::UnsupportedMedia => error_codes::UNSUPPORTED_MEDIA,
-        ErrorKind::Cancelled => error_codes::CANCELLED,
-        ErrorKind::Timeout => error_codes::TIMED_OUT,
-        ErrorKind::InvalidRequest => error_codes::INVALID_PARAMS,
-        _ => default_code,
+    if is_session_not_found(&error) {
+        return RpcError::with_error_info(error_codes::SESSION_NOT_FOUND, error);
+    }
+    let code = if is_storage_failure(&error) {
+        error_codes::STORAGE_ERROR
+    } else {
+        match error.kind {
+            ErrorKind::UnsupportedMedia => error_codes::UNSUPPORTED_MEDIA,
+            ErrorKind::Cancelled => error_codes::CANCELLED,
+            ErrorKind::Timeout => error_codes::TIMED_OUT,
+            ErrorKind::InvalidRequest => error_codes::INVALID_PARAMS,
+            _ => default_code,
+        }
     };
     RpcError::with_error_info(code, error)
 }

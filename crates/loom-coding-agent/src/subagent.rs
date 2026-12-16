@@ -175,11 +175,12 @@ impl SubagentHost {
             .build();
 
         let store = context.store.clone();
+        let logical_provider = logical_provider_name(&context);
         store.append(
             child_session_id,
             EntryKind::ModelChange {
                 model: context.model.clone(),
-                provider: Some(context.provider.name().to_string()),
+                provider: Some(logical_provider),
             },
         )?;
         record_prompt_snapshot(
@@ -205,7 +206,10 @@ impl SubagentHost {
             match &event {
                 AgentEvent::MessageEnd { message } => {
                     if message.role == Role::Assistant {
-                        last_assistant_text = assistant_text(message);
+                        let text = assistant_text(message);
+                        if !text.is_empty() {
+                            last_assistant_text = text;
+                        }
                     }
                     store.append(
                         child_session_id,
@@ -323,6 +327,21 @@ fn assistant_text(message: &Message) -> String {
         .join("\n")
 }
 
+fn logical_provider_name(context: &SubagentContext) -> String {
+    let mut config = context.config.clone();
+    config.model = Some(context.model.clone());
+    let catalog = crate::config::build_catalog(&config);
+    crate::config::resolve_model_with_env(&config, &catalog, &|key| {
+        if key == "LOOM_MODEL" {
+            None
+        } else {
+            std::env::var(key).ok()
+        }
+    })
+    .map(|resolved| resolved.provider)
+    .unwrap_or_else(|_| context.provider.name().to_string())
+}
+
 fn git_output(workspace: &Path, args: &[&str]) -> Result<String, LoomError> {
     let output = Command::new("git")
         .arg("-C")
@@ -346,7 +365,19 @@ fn git_output(workspace: &Path, args: &[&str]) -> Result<String, LoomError> {
 }
 
 fn create_worktree(workspace: &Path, child_session_id: &str) -> Result<PathBuf, LoomError> {
-    let repo_root = git_output(workspace, &["rev-parse", "--show-toplevel"])?;
+    // `git -C` changes into the workspace before resolving later arguments, so
+    // a relative workspace would otherwise make the worktree path relative to
+    // the workspace itself instead of the process working directory.
+    let workspace = std::path::absolute(workspace).map_err(|error| {
+        LoomError::new(
+            ErrorKind::ToolError,
+            format!(
+                "failed to resolve workspace path {}: {error}",
+                workspace.display()
+            ),
+        )
+    })?;
+    let repo_root = git_output(&workspace, &["rev-parse", "--show-toplevel"])?;
     if repo_root.trim().is_empty() {
         return Err(LoomError::new(
             ErrorKind::ToolError,
@@ -370,7 +401,7 @@ fn create_worktree(workspace: &Path, child_session_id: &str) -> Result<PathBuf, 
     }
     let output = Command::new("git")
         .arg("-C")
-        .arg(workspace)
+        .arg(&workspace)
         .arg("worktree")
         .arg("add")
         .arg("--detach")
@@ -396,16 +427,61 @@ fn create_worktree(workspace: &Path, child_session_id: &str) -> Result<PathBuf, 
     Ok(worktree_path)
 }
 
+fn write_warning(error: &LoomError) -> String {
+    format!("warning: {error}; untracked files may be missing from the diff summary")
+}
+
 fn worktree_diff_summary(worktree: &Path) -> Result<String, LoomError> {
     // `git diff HEAD` omits untracked files, so stage new files in the worktree
     // first; the worktree stays on disk after the run for review.
-    let _ = git_output(worktree, &["add", "-A"]);
+    let add_result = git_output(worktree, &["add", "-A"]);
     let diff = git_output(worktree, &["diff", "--stat", "HEAD"])?;
-    let trimmed = diff.trim_end();
-    if trimmed.chars().count() > WORKTREE_DIFF_LIMIT {
-        let truncated: String = trimmed.chars().take(WORKTREE_DIFF_LIMIT).collect();
-        Ok(format!("{truncated}\n... (diff summary truncated)"))
-    } else {
-        Ok(trimmed.to_string())
+    let summary = truncate_diff_summary(diff.trim_end());
+    match add_result {
+        Ok(_) => Ok(summary),
+        Err(error) => {
+            let warning = write_warning(&error);
+            if summary.is_empty() {
+                Ok(warning)
+            } else {
+                Ok(format!("{warning}\n{summary}"))
+            }
+        }
+    }
+}
+
+fn truncate_diff_summary(trimmed: &str) -> String {
+    if trimmed.len() <= WORKTREE_DIFF_LIMIT {
+        return trimmed.to_string();
+    }
+    let mut end = WORKTREE_DIFF_LIMIT;
+    while !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}\n... (diff summary truncated)", &trimmed[..end])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncate_diff_summary_caps_bytes_on_char_boundary() {
+        // 1500 three-byte characters are under the character limit but over
+        // the byte limit.
+        let summary = "文".repeat(1500);
+        let truncated = truncate_diff_summary(&summary);
+        let body = truncated
+            .strip_suffix("\n... (diff summary truncated)")
+            .expect("truncated summary carries a marker");
+        assert!(body.len() <= WORKTREE_DIFF_LIMIT);
+        assert!(body.len() > WORKTREE_DIFF_LIMIT - 4);
+        assert_eq!(body, "文".repeat(body.len() / 3));
+        assert!(std::str::from_utf8(body.as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn truncate_diff_summary_keeps_short_summary() {
+        assert_eq!(truncate_diff_summary("a.txt | 1 +"), "a.txt | 1 +");
     }
 }

@@ -142,6 +142,115 @@ fn invalid_response_retries_with_schema_feedback() {
 }
 
 #[test]
+fn text_retry_preserves_original_user_input_once_before_feedback() {
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        text_response("not json"),
+        text_response("{\"answer\": 3}"),
+    ]));
+    let agent = Agent::builder(provider.clone(), "test-model").build();
+
+    let answer: Answer = block_on(loom_structured::run_structured(
+        &agent,
+        vec![],
+        "give me an answer",
+        CancellationToken::new(),
+    ))
+    .unwrap();
+    assert_eq!(answer, Answer { answer: 3 });
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 2);
+    let messages = &requests[1].messages;
+    let original = Message::user("give me an answer");
+    assert_eq!(messages.first(), Some(&original));
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|message| **message == original)
+            .count(),
+        1
+    );
+    let assistant = messages
+        .iter()
+        .position(|message| message.role == Role::Assistant)
+        .expect("assistant reply in retry request");
+    let feedback = messages
+        .iter()
+        .position(|message| {
+            message.role == Role::User
+                && message_contains(
+                    message,
+                    "Your previous answer did not match the required JSON schema",
+                )
+        })
+        .expect("schema feedback in retry request");
+    assert!(assistant < feedback);
+    assert_eq!(feedback, messages.len() - 1);
+}
+
+#[test]
+fn tool_retry_keeps_original_input_and_tool_results_in_order() {
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        vec![ModelEvent::Message(Message::assistant(vec![
+            ContentBlock::tool_call("call_1", "lookup", json!({})),
+        ]))],
+        text_response("not json"),
+        text_response("{\"answer\": 3}"),
+    ]));
+    let agent = Agent::builder(provider.clone(), "test-model")
+        .tool(Arc::new(DummyTool {
+            name: "lookup",
+            description: "look up a value",
+        }))
+        .build();
+
+    let answer: Answer = block_on(loom_structured::run_structured(
+        &agent,
+        vec![],
+        "give me an answer",
+        CancellationToken::new(),
+    ))
+    .unwrap();
+    assert_eq!(answer, Answer { answer: 3 });
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 3);
+    let messages = &requests[2].messages;
+    let original = Message::user("give me an answer");
+    assert_eq!(messages.first(), Some(&original));
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|message| **message == original)
+            .count(),
+        1
+    );
+    assert_eq!(messages[1].role, Role::Assistant);
+    assert!(matches!(
+        messages[1].content.first(),
+        Some(ContentBlock::ToolCall { id, name, .. }) if id == "call_1" && name == "lookup"
+    ));
+    assert_eq!(messages[2].role, Role::Tool);
+    assert_eq!(
+        messages[2].content,
+        vec![ContentBlock::tool_result(
+            "call_1",
+            Some("lookup".to_string()),
+            vec![ContentBlock::text("ok")],
+            false,
+        )]
+    );
+    assert_eq!(messages[3].role, Role::Assistant);
+    assert!(message_contains(&messages[3], "not json"));
+    assert_eq!(messages[4].role, Role::User);
+    assert!(message_contains(
+        &messages[4],
+        "Your previous answer did not match the required JSON schema"
+    ));
+    assert_eq!(messages.len(), 5);
+}
+
+#[test]
 fn validation_retries_are_exhausted_after_three_attempts() {
     let provider = Arc::new(ScriptedProvider::new(vec![
         text_response("not json"),
@@ -160,6 +269,42 @@ fn validation_retries_are_exhausted_after_three_attempts() {
     assert_eq!(error.kind, ErrorKind::InvalidRequest);
     assert!(error.message.contains("validation"));
     assert_eq!(provider.requests().len(), 3);
+}
+
+#[test]
+fn invalid_leading_fence_falls_back_to_embedded_json() {
+    let provider = Arc::new(ScriptedProvider::new(vec![text_response(
+        "```text\nnot json\n```\n{\"answer\": 5}",
+    )]));
+    let agent = Agent::builder(provider.clone(), "test-model").build();
+
+    let answer: Answer = block_on(loom_structured::run_structured(
+        &agent,
+        vec![],
+        "give me an answer",
+        CancellationToken::new(),
+    ))
+    .unwrap();
+    assert_eq!(answer, Answer { answer: 5 });
+    assert_eq!(provider.requests().len(), 1);
+}
+
+#[test]
+fn prose_with_fenced_json_array_is_parsed() {
+    let provider = Arc::new(ScriptedProvider::new(vec![text_response(
+        "Here you go:\n```json\n[1, 2, 3]\n```\nDone.",
+    )]));
+    let agent = Agent::builder(provider.clone(), "test-model").build();
+
+    let answer: Vec<i32> = block_on(loom_structured::run_structured(
+        &agent,
+        vec![],
+        "give me a list",
+        CancellationToken::new(),
+    ))
+    .unwrap();
+    assert_eq!(answer, vec![1, 2, 3]);
+    assert_eq!(provider.requests().len(), 1);
 }
 
 #[test]

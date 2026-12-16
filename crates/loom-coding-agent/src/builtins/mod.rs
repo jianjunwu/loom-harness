@@ -134,15 +134,16 @@ pub(crate) fn capability_tool_names(resources: &ResourceSet) -> Vec<String> {
 struct ContextFilesExtension {
     workspace: PathBuf,
     config_dir: PathBuf,
+    trust_project: bool,
 }
 
 #[async_trait]
 impl Extension for ContextFilesExtension {
     async fn setup(&mut self, api: &mut ExtensionApi<'_>) -> Result<(), LoomError> {
-        api.register_hook(Arc::new(ContextPromptHook::new(
-            self.workspace.clone(),
-            self.config_dir.clone(),
-        )))?;
+        api.register_hook(Arc::new(
+            ContextPromptHook::new(self.workspace.clone(), self.config_dir.clone())
+                .with_trust_project(self.trust_project),
+        ))?;
         Ok(())
     }
 }
@@ -340,6 +341,7 @@ pub(crate) fn build_builtins(input: BuiltinInputs) -> BuiltinSet {
                 ContextFilesExtension {
                     workspace: input.workspace.clone(),
                     config_dir: input.config_dir.clone(),
+                    trust_project: input.config.trust_project,
                 },
             )
             .await,

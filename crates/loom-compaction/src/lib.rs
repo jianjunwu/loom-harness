@@ -5,6 +5,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use futures::StreamExt;
 
+use loom_core::CancellationToken;
 use loom_core::error::LoomError;
 use loom_core::event::{CompactionOutcome, CompactionTrigger, ModelEvent};
 use loom_core::message::{ContentBlock, MediaKind, Message};
@@ -37,6 +38,16 @@ pub fn media_token_estimate(kind: &MediaKind) -> usize {
 #[async_trait]
 pub trait CompactionHandler: Send + Sync {
     async fn compact(&self, trigger: CompactionTrigger) -> Result<Option<Vec<Message>>, LoomError>;
+
+    /// Cancellation-aware compaction. Defaults to the legacy `compact` method
+    /// so existing handlers stay source-compatible.
+    async fn compact_with_cancel(
+        &self,
+        trigger: CompactionTrigger,
+        _cancel: &CancellationToken,
+    ) -> Result<Option<Vec<Message>>, LoomError> {
+        self.compact(trigger).await
+    }
 }
 
 /// Pluggable request token estimator used by `CompactionMiddleware`'s
@@ -140,6 +151,7 @@ impl Middleware for CompactionMiddleware {
         let max_retries = self.max_overflow_retries;
         let check_before_call = self.check_before_call;
         let estimator = self.estimator.clone();
+        let cancel = request.cancel.clone();
 
         Box::pin(
             async_stream::stream! {
@@ -151,7 +163,7 @@ impl Middleware for CompactionMiddleware {
                     yield ModelEvent::CompactionStart { trigger: trigger.clone() };
                     // A failing proactive check must not block the call: the
                     // provider overflow path is the safety net.
-                    match handler.compact(trigger.clone()).await {
+                    match handler.compact_with_cancel(trigger.clone(), &cancel).await {
                         Ok(Some(messages)) => {
                             request.messages = messages;
                             yield ModelEvent::CompactionEnd {
@@ -188,7 +200,7 @@ impl Middleware for CompactionMiddleware {
                         {
                             let trigger = CompactionTrigger::Overflow { attempt: attempt + 1 };
                             yield ModelEvent::CompactionStart { trigger: trigger.clone() };
-                            match handler.compact(trigger.clone()).await {
+                            match handler.compact_with_cancel(trigger.clone(), &cancel).await {
                                 Ok(Some(messages)) => {
                                     yield ModelEvent::CompactionEnd {
                                         trigger,

@@ -8,8 +8,9 @@ use loom_protocol::params::{
     SessionSetModelParams, SessionSetNameParams, SessionSetPermissionModeParams,
 };
 use loom_protocol::results::{
-    ModelListResult, SessionDeleteResult, SessionForkResult, SessionListEntry, SessionListResult,
-    SessionPlanResult, SessionSetModelResult, SessionSetNameResult, SessionSetPermissionModeResult,
+    ModelListResult, ModelSummary, SessionDeleteResult, SessionForkResult, SessionListEntry,
+    SessionListResult, SessionPlanResult, SessionSetModelResult, SessionSetNameResult,
+    SessionSetPermissionModeResult,
 };
 use loom_session::{EntryKind, Session, SessionStore};
 use serde_json::{Value, json};
@@ -82,6 +83,26 @@ fn latest_session_name(session: &Session) -> Option<String> {
     name
 }
 
+async fn cached_models(runtime: &Arc<SessionRuntime>) -> Vec<ModelSummary> {
+    if let Ok(backend) = runtime.backend.try_lock() {
+        let models = backend.models();
+        drop(backend);
+        runtime.shared.state.lock().await.models = Some(models.clone());
+        return models;
+    }
+    let cached = runtime.shared.state.lock().await.models.clone();
+    match cached {
+        Some(models) => models,
+        None => {
+            let backend = runtime.backend.lock().await;
+            let models = backend.models();
+            drop(backend);
+            runtime.shared.state.lock().await.models = Some(models.clone());
+            models
+        }
+    }
+}
+
 pub(super) async fn model_list(
     state: &Arc<ConnectionState>,
     request: &Request,
@@ -89,8 +110,7 @@ pub(super) async fn model_list(
     let params: ModelListParams = parse_params_or_default(request)?;
     let models = if let Some(session_id) = &params.session_id {
         let runtime = load_or_get(state, session_id).await?;
-        let backend = runtime.backend.lock().await;
-        backend.models()
+        cached_models(&runtime).await
     } else if let Some(source) = &state.config.models {
         source()
     } else {
@@ -99,10 +119,7 @@ pub(super) async fn model_list(
             sessions.values().next().cloned()
         };
         match runtime {
-            Some(runtime) => {
-                let backend = runtime.backend.lock().await;
-                backend.models()
-            }
+            Some(runtime) => cached_models(&runtime).await,
             None => Vec::new(),
         }
     };
@@ -219,7 +236,9 @@ pub(super) async fn session_plan(
 ) -> Result<Value, RpcError> {
     let params: SessionPlanParams = parse_params(request)?;
     let runtime = load_or_get(state, &params.session_id).await?;
+    ensure_idle(&runtime, "cannot change plan mode while a turn is running").await?;
     let mut backend = runtime.backend.lock().await;
+    ensure_idle(&runtime, "cannot change plan mode while a turn is running").await?;
     let plan = backend
         .plan(params.active)
         .await
@@ -266,14 +285,19 @@ pub(super) async fn session_delete(
     store.load(&params.session_id).map_err(map_store_error)?;
     let runtime = {
         let mut sessions = state.sessions.lock().await;
-        sessions.remove(&params.session_id)
+        let runtime = sessions.remove(&params.session_id);
+        if let Some(runtime) = &runtime {
+            runtime.shared.mark_deleted();
+        }
+        runtime
     };
     if let Some(runtime) = runtime {
         {
             let mut runtime_state = runtime.shared.state.lock().await;
-            if let Some(active) = runtime_state.active.as_mut() {
+            if let Some(active) = runtime_state.active.take() {
                 active.cancel.cancel();
             }
+            runtime_state.follow_ups.clear();
         }
         let _ = crate::broker::resolve_all_pending(&runtime.shared, "cancelled").await;
         runtime.shared.close_journal();
