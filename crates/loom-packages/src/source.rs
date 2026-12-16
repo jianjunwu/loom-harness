@@ -9,7 +9,7 @@
 //!   supported; other archive or file formats are rejected.
 
 use std::fs;
-use std::io::Cursor;
+use std::io::{Cursor, Read};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -405,13 +405,26 @@ fn run_git_command(mut command: Command) -> PackageResult<Output> {
     })
 }
 
+/// Decompression bounds for `.tar.gz` packages so a small archive cannot
+/// exhaust disk or inodes while extracting.
+const MAX_ARCHIVE_ENTRIES: usize = 10_000;
+const MAX_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
+
 fn extract_tar_gz(bytes: &[u8], destination: &Path) -> PackageResult<()> {
     let decoder = GzDecoder::new(Cursor::new(bytes));
     let mut archive = tar::Archive::new(decoder);
     let entries = archive
         .entries()
         .map_err(|error| invalid_request(format!("failed to read tar.gz archive: {error}")))?;
+    let mut entry_count = 0usize;
+    let mut total_bytes: u64 = 0;
     for entry in entries {
+        entry_count += 1;
+        if entry_count > MAX_ARCHIVE_ENTRIES {
+            return Err(invalid_request(format!(
+                "tar.gz archive has more than {MAX_ARCHIVE_ENTRIES} entries"
+            )));
+        }
         let mut entry = entry.map_err(|error| {
             invalid_request(format!("failed to read tar.gz archive entry: {error}"))
         })?;
@@ -446,14 +459,28 @@ fn extract_tar_gz(bytes: &[u8], destination: &Path) -> PackageResult<()> {
             fs::create_dir_all(&out_path)
                 .map_err(|error| io_error("create archive directory", &out_path, error))?;
         } else if entry_type.is_file() {
+            let declared = entry.size();
+            if total_bytes.saturating_add(declared) > MAX_ARCHIVE_BYTES {
+                return Err(invalid_request(format!(
+                    "tar.gz archive expands beyond the {MAX_ARCHIVE_BYTES} byte limit"
+                )));
+            }
             if let Some(parent) = out_path.parent() {
                 fs::create_dir_all(parent)
                     .map_err(|error| io_error("create archive directory", parent, error))?;
             }
             let mut file = fs::File::create(&out_path)
                 .map_err(|error| io_error("create extracted file", &out_path, error))?;
-            std::io::copy(&mut entry, &mut file)
+            let remaining = MAX_ARCHIVE_BYTES.saturating_sub(total_bytes);
+            let mut limited = (&mut entry).take(remaining + 1);
+            let written = std::io::copy(&mut limited, &mut file)
                 .map_err(|error| io_error("extract archive entry", &out_path, error))?;
+            if written > remaining {
+                return Err(invalid_request(format!(
+                    "tar.gz archive expands beyond the {MAX_ARCHIVE_BYTES} byte limit"
+                )));
+            }
+            total_bytes += written;
         } else {
             return Err(invalid_request(format!(
                 "unsafe archive entry `{}`: unsupported entry type",
@@ -490,5 +517,96 @@ fn validate_archive_path(path: &Path) -> PackageResult<Option<PathBuf>> {
         Ok(None)
     } else {
         Ok(Some(clean))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use crate::fsutil::StagingDir;
+
+    struct ZeroReader(u64);
+
+    impl Read for ZeroReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let take = buf.len().min(self.0 as usize);
+            buf[..take].fill(0);
+            self.0 -= take as u64;
+            Ok(take)
+        }
+    }
+
+    fn gzip(tar_bytes: &[u8]) -> Vec<u8> {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(tar_bytes).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    fn tar_with_entries(count: usize) -> Vec<u8> {
+        let mut builder = tar::Builder::new(Vec::new());
+        for i in 0..count {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(1);
+            header.set_mode(0o644);
+            header.set_entry_type(tar::EntryType::Regular);
+            header.set_path(format!("f{i}")).unwrap();
+            header.set_cksum();
+            builder.append(&header, b"x".as_slice()).unwrap();
+        }
+        gzip(&builder.into_inner().unwrap())
+    }
+
+    fn tar_with_single_file(size: u64) -> Vec<u8> {
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_size(size);
+        header.set_mode(0o644);
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_path("big.bin").unwrap();
+        header.set_cksum();
+        builder.append(&header, ZeroReader(size)).unwrap();
+        gzip(&builder.into_inner().unwrap())
+    }
+
+    fn temp_parent() -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "loom-package-archive-bounds-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn archive_entry_count_is_bounded_and_staging_is_cleaned() {
+        let parent = temp_parent();
+        let staging = StagingDir::new_in(&parent).unwrap();
+        let staging_path = staging.path().to_path_buf();
+        let archive = tar_with_entries(MAX_ARCHIVE_ENTRIES + 1);
+        let error = extract_tar_gz(&archive, staging.path()).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidRequest, "{error:?}");
+        drop(staging);
+        assert!(!staging_path.exists(), "failed staging dir must be removed");
+        let _ = fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn archive_expanded_size_is_bounded_and_staging_is_cleaned() {
+        let parent = temp_parent();
+        let staging = StagingDir::new_in(&parent).unwrap();
+        let staging_path = staging.path().to_path_buf();
+        let archive = tar_with_single_file(MAX_ARCHIVE_BYTES + 1);
+        let error = extract_tar_gz(&archive, staging.path()).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidRequest, "{error:?}");
+        drop(staging);
+        assert!(!staging_path.exists(), "failed staging dir must be removed");
+        let _ = fs::remove_dir_all(&parent);
     }
 }
