@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use loom_script::{EXTENSION_API_VERSION, ExtensionHost};
+use loom_script::{EXTENSION_API_VERSION, ExtensionHost, ExtensionOptions};
 
 fn ext_dir(workspace: &Path) -> PathBuf {
     workspace.join(".loom").join("extensions")
@@ -84,7 +84,11 @@ fn capabilities_and_extension_metadata_cover_loose_packages_and_failures() {
         &source_bad,
     );
 
-    let host = ExtensionHost::load(workspace, None);
+    let host = ExtensionHost::load_with_options(
+        workspace,
+        None,
+        ExtensionOptions::default().with_workspace_trusted(true),
+    );
     let set = host.current();
     let names: Vec<String> = set
         .tools()
@@ -238,7 +242,11 @@ async fn runtime_registrations_require_operation_capability_tokens() {
             source,
         );
     }
-    let host = ExtensionHost::load(workspace, None);
+    let host = ExtensionHost::load_with_options(
+        workspace,
+        None,
+        ExtensionOptions::default().with_workspace_trusted(true),
+    );
     let set = host.current();
     assert!(set.tools().is_empty());
     assert!(set.commands().is_empty());

@@ -91,7 +91,9 @@ async fn explicit_package_dirs_load_after_extension_dirs_in_order_and_watch_file
     let host = ExtensionHost::load_with_options(
         &workspace,
         None,
-        ExtensionOptions::default().with_package_dirs(vec![user_pkg.clone(), project_pkg.clone()]),
+        ExtensionOptions::default()
+            .with_package_dirs(vec![user_pkg.clone(), project_pkg.clone()])
+            .with_workspace_trusted(true),
     );
     let set = host.current();
     assert!(set.load_errors().is_empty(), "{:?}", set.load_errors());
@@ -413,7 +415,9 @@ fn reload_with_package_dirs_runs_reload_lifecycle_on_old_and_new_generations() {
     let host = ExtensionHost::load_with_options(
         &workspace,
         None,
-        ExtensionOptions::default().with_entry_sink(sink_dyn),
+        ExtensionOptions::default()
+            .with_entry_sink(sink_dyn)
+            .with_workspace_trusted(true),
     );
     assert_eq!(host.current().generation(), 1);
     assert_eq!(sink.stages(), vec!["ws_load", "ws_start"]);

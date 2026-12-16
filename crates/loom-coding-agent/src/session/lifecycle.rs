@@ -173,6 +173,8 @@ impl CodingSession {
             permission_rules: &self.permission_rules,
             permission_broker: self.permission_broker.as_ref(),
             plan,
+            prompt_capture: &self.prompt_capture,
+            activated_groups: &self.activated_groups,
         });
         self.builtins = builtins;
         self.tools = tools;
@@ -183,6 +185,7 @@ impl CodingSession {
     }
 
     pub(super) fn rebuild_current(&mut self) -> SystemPrompt {
+        self.activated_groups = self.toolkit.active_groups();
         let session_id = self.session_id.clone();
         let plan = self.plan.clone();
         self.rebuild_state(&session_id, &plan)
@@ -200,21 +203,22 @@ impl CodingSession {
     }
 
     pub fn switch_model(&mut self, model: &str) -> Result<(), LoomError> {
-        let temp_config = Config {
-            model: Some(model.to_string()),
-            ..self.config.clone()
-        };
-        self.catalog = config::build_catalog(&self.config);
+        let mut new_config = self.config.clone();
+        new_config.model = Some(model.to_string());
+        let new_catalog = config::build_catalog(&new_config);
         // An explicit `/model <id>` switch must not be shadowed by LOOM_MODEL.
-        let mut new_resolved =
-            config::resolve_model_with_env(&temp_config, &self.catalog, &|key| {
-                if key == "LOOM_MODEL" {
-                    None
-                } else {
-                    std::env::var(key).ok()
-                }
-            })?;
-        new_resolved.params.thinking = config::resolved_thinking(&self.config)?;
+        let mut new_resolved = config::resolve_model_with_env(&new_config, &new_catalog, &|key| {
+            if key == "LOOM_MODEL" {
+                None
+            } else {
+                std::env::var(key).ok()
+            }
+        })?;
+        let new_config = Config {
+            model: Some(new_resolved.model.clone()),
+            ..new_config
+        };
+        new_resolved.params.thinking = config::resolved_thinking(&new_config)?;
         let new_provider = match &self.provider_override {
             Some(provider) => provider.clone(),
             None => self.select_provider_for(&new_resolved)?,
@@ -226,6 +230,8 @@ impl CodingSession {
                 provider: Some(new_resolved.provider.clone()),
             },
         )?;
+        self.config = new_config;
+        self.catalog = new_catalog;
         self.resolved = new_resolved;
         self.provider = new_provider;
         self.rebuild_current_agent();
@@ -241,6 +247,7 @@ impl CodingSession {
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = new_id.clone();
         let plan = PlanModeState::new(&self.workspace, &new_id);
+        self.activated_groups.clear();
         let system_prompt = self.rebuild_state(&new_id, &plan);
         append_initial_entries(
             self.store.as_ref(),

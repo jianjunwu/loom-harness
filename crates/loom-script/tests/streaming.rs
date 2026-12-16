@@ -21,7 +21,11 @@ fn write_script(workspace: &Path, name: &str, source: &str) {
 fn host_with_script(source: &str) -> (TempDir, ExtensionHost) {
     let dir = tempfile::tempdir().unwrap();
     write_script(dir.path(), "ext.lua", source);
-    let host = ExtensionHost::load(dir.path(), None);
+    let host = ExtensionHost::load_with_options(
+        dir.path(),
+        None,
+        ExtensionOptions::default().with_workspace_trusted(true),
+    );
     (dir, host)
 }
 
@@ -160,7 +164,9 @@ loom.register_provider{
     let host = ExtensionHost::load_with_options(
         dir.path(),
         None,
-        ExtensionOptions::default().with_entry_sink(sink.clone()),
+        ExtensionOptions::default()
+            .with_entry_sink(sink.clone())
+            .with_workspace_trusted(true),
     );
     let set = host.current();
     let provider = set

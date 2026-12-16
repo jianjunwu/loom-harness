@@ -70,48 +70,82 @@ fn apply_text_input(
             Ok(())
         }
         LuaReply::Table(json) => {
-            if let JsonValue::Object(map) = &json
-                && let Some(decision) =
+            if let JsonValue::Object(map) = &json {
+                if let Some(decision) =
                     parse_decision(map, &reg.event_name).map_err(|e| hook.fail(reg, e))?
-            {
-                match decision {
-                    Decision::Continue => Ok(()),
-                    Decision::Modify => {
-                        if let Some(value) = map.get("input") {
-                            match value {
-                                JsonValue::String(text) => {
-                                    *input = AgentInput::text(text.clone());
-                                    Ok(())
+                {
+                    return match decision {
+                        Decision::Continue => Ok(()),
+                        Decision::Modify => {
+                            if let Some(value) = map.get("input") {
+                                match value {
+                                    JsonValue::String(text) => {
+                                        *input = AgentInput::text(text.clone());
+                                        Ok(())
+                                    }
+                                    other => Err(hook.fail(
+                                        reg,
+                                        format!(
+                                            "invalid `input` value: expected string, got {}",
+                                            json_type_name(other)
+                                        ),
+                                    )),
                                 }
-                                other => Err(hook.fail(
-                                    reg,
-                                    format!(
-                                        "invalid `input` value: expected string, got {}",
-                                        json_type_name(other)
-                                    ),
-                                )),
+                            } else {
+                                Ok(())
                             }
-                        } else {
+                        }
+                        Decision::Deny(_) | Decision::Ask(_) => {
+                            unsupported_decision(&reg.event_name, decision)
+                                .map_err(|e| hook.fail(reg, e))?;
                             Ok(())
                         }
-                    }
-                    Decision::Deny(_) | Decision::Ask(_) => {
-                        unsupported_decision(&reg.event_name, decision)
-                            .map_err(|e| hook.fail(reg, e))?;
-                        Ok(())
-                    }
+                    };
                 }
-            } else {
-                Err(hook.fail(
-                    reg,
-                    format!(
-                        "invalid return from {} hook: expected string, table, or nil, got table",
-                        reg.event_name
-                    ),
-                ))
+                if let Some(value) = legacy_input_value(map) {
+                    return apply_legacy_input(hook, reg, &value, input);
+                }
             }
+            Err(hook.fail(
+                reg,
+                format!(
+                    "invalid return from {} hook: expected string, table, or nil, got table",
+                    reg.event_name
+                ),
+            ))
         }
         other => Err(hook.invalid_return(reg, "string or nil", &other)),
+    }
+}
+
+fn legacy_input_value(map: &serde_json::Map<String, JsonValue>) -> Option<JsonValue> {
+    map.get("input").cloned()
+}
+
+fn apply_legacy_input(
+    hook: &LuaHook,
+    reg: &HookRegistration,
+    value: &JsonValue,
+    input: &mut AgentInput,
+) -> Result<(), LoomError> {
+    match value {
+        JsonValue::String(text) => {
+            *input = AgentInput::text(text.clone());
+            Ok(())
+        }
+        value @ (JsonValue::Object(_) | JsonValue::Array(_)) => {
+            let blocks = parse_content_blocks_json(value.clone())
+                .map_err(|e| hook.fail(reg, format!("invalid `input` value: {e}")))?;
+            *input = AgentInput::new(blocks);
+            Ok(())
+        }
+        other => Err(hook.fail(
+            reg,
+            format!(
+                "invalid `input` value: expected string or table, got {}",
+                json_type_name(other)
+            ),
+        )),
     }
 }
 
@@ -151,6 +185,11 @@ fn apply_block_input(
                         return Ok(());
                     }
                 }
+            }
+            if let JsonValue::Object(map) = &json
+                && let Some(value) = legacy_input_value(map)
+            {
+                return apply_legacy_input(hook, reg, &value, input);
             }
             let blocks = parse_content_blocks_json(json)
                 .map_err(|e| hook.fail(reg, format!("invalid transform_input return: {e}")))?;
@@ -227,7 +266,26 @@ pub(super) async fn transform_context(
                 }
             }
         }
-        let new_messages = parse_messages_json(json)
+        let legacy_value = match &json {
+            JsonValue::Object(map) if has_key(map, "messages") => {
+                let value = map.get("messages").cloned().unwrap_or(JsonValue::Null);
+                match value {
+                    value @ (JsonValue::Object(_) | JsonValue::Array(_)) => Some(value),
+                    other => {
+                        return Err(hook.fail(
+                            reg,
+                            format!(
+                                "invalid `messages` value: expected table, got {}",
+                                json_type_name(&other)
+                            ),
+                        ));
+                    }
+                }
+            }
+            _ => None,
+        };
+        let value = legacy_value.unwrap_or(json);
+        let new_messages = parse_messages_json(value)
             .map_err(|e| hook.fail(reg, format!("invalid messages returned: {e}")))?;
         *context.messages = new_messages;
     }
@@ -291,7 +349,26 @@ pub(super) async fn convert_to_llm(
                 }
             }
         }
-        let new_messages = parse_messages_json(json)
+        let legacy_value = match &json {
+            JsonValue::Object(map) if has_key(map, "messages") => {
+                let value = map.get("messages").cloned().unwrap_or(JsonValue::Null);
+                match value {
+                    value @ (JsonValue::Object(_) | JsonValue::Array(_)) => Some(value),
+                    other => {
+                        return Err(hook.fail(
+                            reg,
+                            format!(
+                                "invalid `messages` value: expected table, got {}",
+                                json_type_name(&other)
+                            ),
+                        ));
+                    }
+                }
+            }
+            _ => None,
+        };
+        let value = legacy_value.unwrap_or(json);
+        let new_messages = parse_messages_json(value)
             .map_err(|e| hook.fail(reg, format!("invalid messages returned: {e}")))?;
         *messages = new_messages;
     }

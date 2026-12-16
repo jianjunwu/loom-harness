@@ -211,12 +211,14 @@ async fn run_turn_tool_call_flow_persists_and_projects() {
             ..
         } if tool_name == "write"
     )));
+    // The core agent emits MessageEnd for the echoed user input, the
+    // assistant tool call, the tool-result message, and the final reply.
     assert_eq!(
         events
             .iter()
             .filter(|event| matches!(event, AgentEvent::MessageEnd { .. }))
             .count(),
-        2
+        4
     );
     assert!(events.iter().any(|event| matches!(
         event,
@@ -478,6 +480,11 @@ async fn switch_model_updates_state_and_persists_model_change() {
     session.switch_model("mock-other").unwrap();
     assert_eq!(session.model(), "mock-other");
     assert_eq!(session.provider_name(), "openai");
+    assert_eq!(
+        session.config().model.as_deref(),
+        Some("mock-other"),
+        "switch_model must update the session config model"
+    );
     let loaded = session.load_session().unwrap();
     match &loaded.entries.last().unwrap().kind {
         EntryKind::ModelChange { model, provider } => {
@@ -638,6 +645,126 @@ async fn new_session_creates_fresh_session_and_keeps_old() {
     assert_eq!(sessions.len(), 2);
     assert!(sessions.iter().any(|summary| summary.id == old_id));
     assert!(sessions.iter().any(|summary| summary.id == new_id));
+}
+
+#[tokio::test]
+async fn tool_search_activated_groups_survive_rebuild_and_reset_on_new_session() {
+    let (_dir, workspace) = make_workspace();
+    let mut config = test_config();
+    config.tools.active_groups = Some(vec!["files".to_string()]);
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        assistant_tool_call("call_search", "tool_search", json!({"query": "shell"})),
+        assistant_text("done"),
+    ]));
+    let mut session = CodingSession::new_with_provider(&workspace, config, provider).unwrap();
+    let active_names = |session: &CodingSession| -> Vec<String> {
+        session
+            .active_tool_definitions()
+            .into_iter()
+            .map(|definition| definition.name)
+            .collect()
+    };
+    assert!(!active_names(&session).contains(&"bash".to_string()));
+
+    assert_eq!(
+        run(&mut session, "activate shell").await.0,
+        AgentEndReason::Completed
+    );
+    assert!(
+        active_names(&session).contains(&"bash".to_string()),
+        "tool_search must activate the deferred shell group"
+    );
+
+    session.switch_model("gpt-4o").unwrap();
+    assert!(
+        active_names(&session).contains(&"bash".to_string()),
+        "activated groups must survive a session rebuild after switch_model"
+    );
+
+    session.new_session().unwrap();
+    assert!(
+        !active_names(&session).contains(&"bash".to_string()),
+        "a new session must reset dynamically activated groups"
+    );
+}
+
+#[tokio::test]
+async fn resume_restores_persisted_model_change() {
+    let (_dir, workspace) = make_workspace();
+    let provider1 = Arc::new(ScriptedProvider::new(vec![]));
+    let mut session =
+        CodingSession::new_with_provider(&workspace, test_config(), provider1).unwrap();
+    session.switch_model("mock-other").unwrap();
+    let id = session.session_id().to_string();
+    drop(session);
+
+    let provider2 = Arc::new(ScriptedProvider::new(vec![assistant_text("resumed")]));
+    let mut resumed =
+        CodingSession::resume_with_provider(&workspace, test_config(), &id, provider2.clone())
+            .unwrap();
+    assert_eq!(resumed.model(), "mock-other");
+    assert_eq!(resumed.provider_name(), "openai");
+    assert_eq!(resumed.config().model.as_deref(), Some("mock-other"));
+
+    assert_eq!(
+        run(&mut resumed, "hello").await.0,
+        AgentEndReason::Completed
+    );
+    let requests = provider2.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].model, "mock-other");
+}
+
+#[tokio::test]
+async fn resume_invalid_persisted_model_falls_back_to_config() {
+    let (_dir, workspace) = make_workspace();
+    let provider1 = Arc::new(ScriptedProvider::new(vec![]));
+    let session = CodingSession::new_with_provider(&workspace, test_config(), provider1).unwrap();
+    let id = session.session_id().to_string();
+    drop(session);
+
+    let store = FileSessionStore::new(sessions_dir(&workspace));
+    store
+        .append(
+            &id,
+            EntryKind::ModelChange {
+                model: "totally-unknown-model".to_string(),
+                provider: None,
+            },
+        )
+        .unwrap();
+
+    let mut resume_config = test_config();
+    resume_config.provider = None;
+    let provider2 = Arc::new(ScriptedProvider::new(vec![]));
+    let resumed =
+        CodingSession::resume_with_provider(&workspace, resume_config, &id, provider2).unwrap();
+    assert_eq!(resumed.model(), "test-model");
+    assert_eq!(resumed.provider_name(), "openai");
+}
+
+#[tokio::test]
+async fn resume_explicit_model_overrides_persisted_model_change() {
+    let (_dir, workspace) = make_workspace();
+    let provider1 = Arc::new(ScriptedProvider::new(vec![]));
+    let mut session =
+        CodingSession::new_with_provider(&workspace, test_config(), provider1).unwrap();
+    session.switch_model("mock-other").unwrap();
+    let id = session.session_id().to_string();
+    drop(session);
+
+    let mut resume_config = test_config();
+    resume_config.model = Some("test-model".to_string());
+    let provider2 = Arc::new(ScriptedProvider::new(vec![]));
+    let resumed = CodingSession::resume_with_provider_explicit_model(
+        &workspace,
+        resume_config,
+        &id,
+        provider2,
+    )
+    .unwrap();
+    assert_eq!(resumed.model(), "test-model");
+    assert_eq!(resumed.config().model.as_deref(), Some("test-model"));
 }
 
 #[tokio::test]

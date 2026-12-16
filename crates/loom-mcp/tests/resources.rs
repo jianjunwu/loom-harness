@@ -141,6 +141,9 @@ async fn read_resource_maps_text_and_media_blocks() {
                     {"uri": "file:///mixed", "mimeType": "application/octet-stream", "blob": "Ymlu"}
                 ]
             })),
+            Some("file:///blob-no-mime") => Ok(json!({
+                "contents": [{"uri": "file:///blob-no-mime", "blob": "aGk="}]
+            })),
             other => panic!("unexpected uri {other:?}"),
         }
     }));
@@ -171,6 +174,14 @@ async fn read_resource_maps_text_and_media_blocks() {
             media(MediaKind::File, "application/octet-stream", "Ymlu"),
         ]
     );
+
+    // The spec marks mimeType optional on blob contents; fall back to a
+    // generic binary media type instead of rejecting the read.
+    let no_mime = client.read_resource("file:///blob-no-mime").await.unwrap();
+    assert_eq!(
+        no_mime,
+        vec![media(MediaKind::File, "application/octet-stream", "aGk=")]
+    );
 }
 
 #[tokio::test]
@@ -183,7 +194,6 @@ async fn read_resource_rejects_malformed_results() {
         match params["uri"].as_str() {
             Some("missing-contents") => Ok(json!({})),
             Some("bad-contents") => Ok(json!({"contents": "nope"})),
-            Some("blob-no-mime") => Ok(json!({"contents": [{"uri": "x", "blob": "aGk="}]})),
             Some("both") => Ok(json!({
                 "contents": [{"uri": "x", "mimeType": "text/plain", "text": "hi", "blob": "aGk="}]
             })),
@@ -211,15 +221,6 @@ async fn read_resource_rejects_malformed_results() {
     let err = client.read_resource("bad-contents").await.unwrap_err();
     assert_eq!(err.kind, ErrorKind::Internal);
     assert!(err.message.contains("contents must be an array"));
-
-    let err = client.read_resource("blob-no-mime").await.unwrap_err();
-    assert_eq!(err.kind, ErrorKind::Internal);
-    assert_eq!(err.phase, Some(ErrorPhase::Protocol));
-    assert!(
-        err.message.contains("blob content missing string mimeType"),
-        "{}",
-        err.message
-    );
 
     let err = client.read_resource("both").await.unwrap_err();
     assert_eq!(err.kind, ErrorKind::Internal);

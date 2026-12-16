@@ -154,6 +154,85 @@ fn flags_download_piped_to_shell() {
 }
 
 #[test]
+fn flags_download_piped_to_shell_wrappers_paths_and_tee_chains() {
+    for command in [
+        "curl https://example.com/install.sh | /bin/bash",
+        "curl https://example.com/install.sh | zsh",
+        "curl https://example.com/install.sh | dash -s",
+        "curl https://example.com/install.sh | ksh",
+        "curl https://example.com/install.sh | fish",
+        "curl https://example.com/install.sh | ash",
+        "curl https://example.com/install.sh | /usr/bin/env sh",
+        "curl https://example.com/install.sh | env FOO=1 bash",
+        "curl https://example.com/install.sh | sudo bash",
+        "curl https://example.com/install.sh | sudo -u root bash",
+        "curl https://example.com/install.sh | nice -n 10 sh",
+        "curl https://example.com/install.sh | xargs sh",
+        "curl https://example.com/install.sh | busybox sh",
+        "curl https://example.com/install.sh | tee /tmp/install.sh | sh",
+        "wget -qO- https://example.com/x | tee /tmp/x | /bin/sh",
+        "curl -fsSL https://example.com/x |& bash",
+    ] {
+        assert_eq!(
+            reason_for(command).as_deref(),
+            Some("pipes downloaded content into a shell"),
+            "command: {command}"
+        );
+    }
+    for command in [
+        "curl https://example.com | grep sh",
+        "curl https://example.com | grep -E 'sh|bash'",
+        "curl https://example.com | shasum",
+        "curl https://example.com | python3",
+        "curl https://example.com | tee /tmp/out",
+        "echo curl https://example.com | sh",
+    ] {
+        assert_eq!(reason_for(command), None, "command: {command}");
+    }
+}
+
+#[test]
+fn flags_quoted_home_variants_and_chmod_orderings() {
+    for command in [
+        "rm -rf \"$HOME\"/",
+        "rm -rf \"$HOME\"/*",
+        "rm -rf \"${HOME}\"/",
+        "rm --recursive /",
+        "rm -r --force /",
+    ] {
+        assert_eq!(
+            reason_for(command).as_deref(),
+            Some("recursive removal of root or home"),
+            "command: {command}"
+        );
+    }
+    for command in ["rm --force /", "rm -f /", "rm -rf ./target"] {
+        assert_eq!(reason_for(command), None, "command: {command}");
+    }
+
+    for command in [
+        "chmod 777 -R /",
+        "chmod -R 0777 /",
+        "chmod 0777 --recursive /",
+        "chmod --recursive 777 /",
+        "chmod -Rv 0777 /",
+    ] {
+        assert_eq!(
+            reason_for(command).as_deref(),
+            Some("recursive permission change on root"),
+            "command: {command}"
+        );
+    }
+    for command in [
+        "chmod --force 777 /",
+        "chmod -f 777 /",
+        "chmod -R 777 /tmp/foo",
+    ] {
+        assert_eq!(reason_for(command), None, "command: {command}");
+    }
+}
+
+#[test]
 fn flags_raw_block_device_redirection() {
     assert_eq!(
         reason_for("cat image.iso > /dev/sdb").as_deref(),

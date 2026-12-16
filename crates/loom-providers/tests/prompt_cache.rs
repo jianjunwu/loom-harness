@@ -95,15 +95,19 @@ fn anthropic_prompt_cache_adds_system_and_last_message_breakpoints() {
         })
     );
 
-    // Tool definitions and mapped message payloads stay unchanged.
+    // Tool definitions stay structurally identical apart from the trailing
+    // cache breakpoint placed on the last tool definition.
     let plain = build_anthropic_request(&req).unwrap();
-    assert_eq!(body["tools"], plain["tools"]);
+    assert_eq!(body["tools"][0]["name"], plain["tools"][0]["name"]);
+    assert_eq!(
+        body["tools"][0]["cache_control"],
+        json!({"type": "ephemeral"})
+    );
     assert_eq!(messages[0], plain["messages"][0]);
     assert_eq!(messages[1], plain["messages"][1]);
     assert_eq!(messages[2]["role"], plain["messages"][2]["role"]);
-    assert!(body["tools"][0].get("cache_control").is_none());
 
-    assert_eq!(cache_breakpoint_count(&body), 2);
+    assert_eq!(cache_breakpoint_count(&body), 3);
 }
 
 #[test]
@@ -151,8 +155,8 @@ fn anthropic_prompt_cache_skips_missing_or_empty_parts() {
         true,
     )
     .unwrap();
-    let content = body["messages"][0]["content"].as_array().unwrap();
-    assert!(content[0].get("cache_control").is_none());
+    let content = body["messages"].as_array().unwrap();
+    assert!(content.is_empty());
     assert_eq!(cache_breakpoint_count(&body), 1);
 }
 

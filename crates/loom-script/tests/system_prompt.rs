@@ -6,7 +6,7 @@ use loom_core::{
     CancellationToken, ContentBlock, Hook, HookDecision, Message, ModelEvent, ModelParams,
     ModelRequest,
 };
-use loom_script::{ExtensionHost, ExtensionSet};
+use loom_script::{ExtensionHost, ExtensionOptions, ExtensionSet};
 use tempfile::TempDir;
 
 fn write_script(workspace: &Path, name: &str, source: &str) -> PathBuf {
@@ -20,7 +20,11 @@ fn write_script(workspace: &Path, name: &str, source: &str) -> PathBuf {
 fn host_with_script(source: &str) -> (TempDir, ExtensionHost) {
     let dir = tempfile::tempdir().unwrap();
     write_script(dir.path(), "ext.lua", source);
-    let host = ExtensionHost::load(dir.path(), None);
+    let host = ExtensionHost::load_with_options(
+        dir.path(),
+        None,
+        ExtensionOptions::default().with_workspace_trusted(true),
+    );
     (dir, host)
 }
 
@@ -86,7 +90,7 @@ loom.register_provider{
 }
 
 #[tokio::test]
-async fn before_model_call_exposes_rewrites_and_clears_system() {
+async fn before_model_call_exposes_rewrites_and_preserves_omitted_system() {
     let (_dir, host) = host_with_script(
         r#"
 loom.on("before_model_call", function(ev)
@@ -112,14 +116,14 @@ end)
     );
     assert_eq!(rewrite.system, Some("rewritten:orig".to_string()));
 
-    // Omitting `system` (Lua nil) in the returned table clears the prompt.
+    // Omitting `system` (Lua nil) in the returned table keeps the prompt.
     let mut clear = request("clear", Some("drop me"));
     assert_eq!(
         hook.before_provider_request(&mut clear).await.unwrap(),
         HookDecision::Continue
     );
     assert_eq!(clear.model, "cleared");
-    assert_eq!(clear.system, None);
+    assert_eq!(clear.system, Some("drop me".to_string()));
 
     // A missing system prompt is exposed to Lua as nil.
     let mut inspect = request("inspect", None);

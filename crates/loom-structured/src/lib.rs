@@ -12,7 +12,7 @@ use loom_core::agent::Agent;
 use loom_core::cancellation::CancellationToken;
 use loom_core::error::{ErrorKind, LoomError};
 use loom_core::event::{AgentEndReason, AgentEvent};
-use loom_core::message::{AgentInput, ContentBlock, Message, ToolResult};
+use loom_core::message::{AgentInput, ContentBlock, Message, Role, ToolResult};
 use loom_core::tool::{ExecutionMode, Tool, ToolContext};
 
 /// One initial attempt plus two schema-validation retries.
@@ -115,9 +115,10 @@ where
                 return Err(LoomError::cancel());
             }
             match event {
-                AgentEvent::MessageEnd { message } => {
-                    // Core groups each tool batch into one Role::Tool message
-                    // that follows the assistant message carrying its calls.
+                AgentEvent::MessageEnd { message } if message.role == Role::Assistant => {
+                    // Tool results are collected from ToolExecutionEnd below so
+                    // an early break on final_answer still flushes them; core's
+                    // echoed User/Tool MessageEnd events must not duplicate them.
                     if !pending_tool_results.is_empty() {
                         collected_messages.push(Message::tool_results(std::mem::take(
                             &mut pending_tool_results,
@@ -135,6 +136,15 @@ where
                         let args = captured.lock().unwrap_or_else(|e| e.into_inner()).clone();
                         if let Some(args) = args {
                             captured_answer = Some(args);
+                            // Keep the tool result for this call so a retry
+                            // after typed-deserialization failure never sends
+                            // a dangling assistant tool_call.
+                            pending_tool_results.push(ContentBlock::tool_result(
+                                tool_call_id,
+                                Some(tool_name),
+                                result.content,
+                                result.is_error,
+                            ));
                             // Drop the stream early: the tool already recorded
                             // the answer, no further model turn is needed.
                             break;

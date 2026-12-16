@@ -38,7 +38,9 @@ fn host_with_sink(workspace: &Path, sink: Arc<RecordingSink>) -> ExtensionHost {
     ExtensionHost::load_with_options(
         workspace,
         None,
-        ExtensionOptions::default().with_entry_sink(sink_dyn),
+        ExtensionOptions::default()
+            .with_entry_sink(sink_dyn)
+            .with_workspace_trusted(true),
     )
 }
 

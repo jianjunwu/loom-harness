@@ -26,6 +26,69 @@ fn second_script(text: &str) -> Vec<AgentEvent> {
 }
 
 #[tokio::test]
+async fn steer_after_agent_end_routes_to_follow_up_instead_of_ended_turn() {
+    let emitted = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let env = TestEnv::new(vec![
+        RunBehavior::GatedEnd {
+            emitted: emitted.clone(),
+            release: release.clone(),
+        },
+        RunBehavior::Script(second_script("second")),
+    ]);
+    let (mut client, _handle) = spawn_server(&env);
+    client.initialize().await;
+    let session_id = create_session(&mut client).await;
+
+    let first = client
+        .call(
+            "session/prompt",
+            prompt_params(&session_id, "first", "follow_up"),
+        )
+        .await;
+    let first_turn = first["turn_id"].as_str().unwrap().to_string();
+    client.until_agent_end().await;
+
+    // The first turn task still occupies the active slot (blocked until
+    // release), but the backend turn already ended. A steer must queue a
+    // follow-up turn instead of attaching to the ended turn.
+    let steer = tokio::time::timeout(
+        Duration::from_secs(1),
+        client.call(
+            "session/prompt",
+            prompt_params(&session_id, "after end", "steer"),
+        ),
+    )
+    .await
+    .expect("steer must not block on the ended turn");
+    assert_eq!(steer["queued"], true);
+    let steer_turn = steer["turn_id"].as_str().unwrap();
+    assert_ne!(
+        steer_turn, first_turn,
+        "steer after agent_end must allocate a follow-up turn"
+    );
+
+    release.notify_one();
+    let events = tokio::time::timeout(Duration::from_secs(2), client.until_agent_end())
+        .await
+        .expect("follow-up turn must run after the blocked turn task finishes");
+    assert!(events.iter().any(|params| match &params.event {
+        SessionEvent::MessageEnd { message, .. } if message.role == Role::User => message
+            .content
+            .iter()
+            .any(|block| matches!(block, loom_core::ContentBlock::Text { text } if text == "after end")),
+        _ => false,
+    }));
+    let inputs = env.inputs();
+    assert_eq!(inputs.len(), 2, "follow-up input must start a second turn");
+    assert!(format!("{:?}", inputs[1]).contains("after end"));
+    assert!(
+        !format!("{:?}", env.hooks.steers.lock().unwrap()).contains("after end"),
+        "ended turn must not receive the steer"
+    );
+}
+
+#[tokio::test]
 async fn steer_targets_active_turn_and_follow_ups_queue_in_order() {
     let started = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());

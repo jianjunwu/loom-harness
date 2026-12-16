@@ -7,7 +7,7 @@ use loom_core::{
     Agent, AgentEvent, AgentInput, CancellationToken, ContentBlock, ErrorKind, Hook, HookRegistry,
     MediaKind, MediaSource, Message, ModelEvent, ModelProvider, Role, ToolContext, ToolResult,
 };
-use loom_script::{ExtensionHost, ExtensionSet};
+use loom_script::{ExtensionHost, ExtensionOptions, ExtensionSet};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -20,7 +20,11 @@ fn write_script(workspace: &Path, name: &str, source: &str) {
 fn host_with_script(source: &str) -> (TempDir, ExtensionHost) {
     let dir = tempfile::tempdir().unwrap();
     write_script(dir.path(), "ext.lua", source);
-    let host = ExtensionHost::load(dir.path(), None);
+    let host = ExtensionHost::load_with_options(
+        dir.path(),
+        None,
+        ExtensionOptions::default().with_workspace_trusted(true),
+    );
     (dir, host)
 }
 
@@ -139,6 +143,46 @@ end)
     assert_eq!(errors.len(), 1);
     assert_eq!(errors[0].source, "hook:transform_input");
     assert!(errors[0].message.contains("`content`"));
+}
+
+#[tokio::test]
+async fn transform_input_accepts_legacy_input_wrapper_for_text_and_blocks() {
+    let (_dir, host) = host_with_script(
+        r#"
+loom.on("transform_input", function(ev)
+  if ev.input ~= nil then
+    if ev.input == "wrap" then return { input = "wrapped:" .. ev.input } end
+    return nil
+  end
+  local first = ev.content[1]
+  if first.text == "block_wrap" then return { input = "block-wrapped" } end
+  if first.text == "block_blocks" then
+    return { input = { { type = "text", text = "from-blocks" } } }
+  end
+end)
+"#,
+    );
+    let set = host.current();
+    let hook = hook_of(&set);
+    let with_image = |text: &str| {
+        AgentInput::new(vec![
+            ContentBlock::text(text),
+            ContentBlock::image("image/png", "QUJD"),
+        ])
+    };
+
+    let mut input = AgentInput::text("wrap");
+    hook.transform_input(&mut input).await.unwrap();
+    assert_eq!(input, AgentInput::text("wrapped:wrap"));
+
+    let mut input = with_image("block_wrap");
+    hook.transform_input(&mut input).await.unwrap();
+    assert_eq!(input, AgentInput::text("block-wrapped"));
+
+    let mut input = with_image("block_blocks");
+    hook.transform_input(&mut input).await.unwrap();
+    assert_eq!(input, AgentInput::text("from-blocks"));
+    assert!(set.take_runtime_errors().is_empty());
 }
 
 #[tokio::test]

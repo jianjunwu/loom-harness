@@ -23,38 +23,130 @@ pub(crate) fn media_kind_label(kind: MediaKind) -> &'static str {
     }
 }
 
-/// Classify a provider-supplied stream error message (Anthropic `error` frames
-/// and OpenAI inline error objects arrive as free-form text rather than HTTP
-/// status codes) into the structured taxonomy. Overflow and rate-limit wording
-/// is recovered from the message and provider code so retry and compaction
-/// logic can act on it.
-pub(crate) fn provider_error_from_message(
-    message: String,
-    provider_code: Option<&str>,
-) -> LoomError {
+/// Structured metadata carried by provider stream error frames. HTTP status
+/// codes and machine-readable error categories classify the same way as a
+/// non-success HTTP response; the free-form message is only a fallback.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct StreamErrorMeta<'a> {
+    pub code: Option<&'a str>,
+    pub error_type: Option<&'a str>,
+    pub status: Option<u16>,
+}
+
+fn non_empty(value: Option<&str>) -> Option<&str> {
+    value.filter(|value| !value.is_empty())
+}
+
+/// Read an optional HTTP-like numeric status from a streamed error object.
+pub(crate) fn json_status(value: Option<&serde_json::Value>) -> Option<u16> {
+    let raw = value?.get("status")?;
+    if let Some(number) = raw.as_u64() {
+        return u16::try_from(number).ok();
+    }
+    raw.as_str().and_then(|text| text.parse().ok())
+}
+
+fn status_classification(status: u16) -> (ErrorKind, bool) {
+    match status {
+        401 | 403 => (ErrorKind::Auth, false),
+        429 => (ErrorKind::RateLimit, true),
+        408 => (ErrorKind::Timeout, true),
+        404 => (ErrorKind::NotFound, false),
+        400..=499 => (ErrorKind::InvalidRequest, false),
+        500..=599 => (ErrorKind::Upstream, true),
+        _ => (ErrorKind::InvalidRequest, false),
+    }
+}
+
+fn token_classification(tokens: &str) -> Option<(ErrorKind, bool)> {
+    if tokens.contains("authentication")
+        || tokens.contains("permission_error")
+        || tokens.contains("invalid_api_key")
+        || tokens.contains("unauthorized")
+        || tokens.contains("forbidden")
+        || tokens.contains("auth_error")
+    {
+        return Some((ErrorKind::Auth, false));
+    }
+    if tokens.contains("rate_limit")
+        || tokens.contains("rate limit")
+        || tokens.contains("too_many_requests")
+    {
+        return Some((ErrorKind::RateLimit, true));
+    }
+    if tokens.contains("timeout") || tokens.contains("timed_out") {
+        return Some((ErrorKind::Timeout, true));
+    }
+    if tokens.contains("not_found") {
+        return Some((ErrorKind::NotFound, false));
+    }
+    if tokens.contains("invalid_request") || tokens.contains("bad_request") {
+        return Some((ErrorKind::InvalidRequest, false));
+    }
+    if tokens.contains("api_error")
+        || tokens.contains("server_error")
+        || tokens.contains("overloaded")
+        || tokens.contains("internal_error")
+    {
+        return Some((ErrorKind::Upstream, true));
+    }
+    None
+}
+
+/// Classify a provider-supplied stream error into the structured taxonomy.
+/// Anthropic/OpenAI error objects usually carry an error type/code and may
+/// include an HTTP-like status; classify those like HTTP failures first and
+/// fall back to message heuristics for overflow and rate-limit wording.
+pub(crate) fn provider_error_from_message(message: String, meta: StreamErrorMeta<'_>) -> LoomError {
+    let stored_code = non_empty(meta.code).or_else(|| non_empty(meta.error_type));
     let mut error = LoomError::new(ErrorKind::Upstream, message).with_phase(ErrorPhase::Stream);
-    if let Some(code) = provider_code.filter(|code| !code.is_empty()) {
+    if let Some(code) = stored_code {
         error = error.with_provider_code(code);
     }
     let lowered_message = error.message.to_lowercase();
-    let lowered_code = error
-        .provider_code
-        .as_deref()
+    let lowered_code = non_empty(meta.code).unwrap_or_default().to_lowercase();
+    let lowered_type = non_empty(meta.error_type)
         .unwrap_or_default()
         .to_lowercase();
-    let code_overflow = lowered_code.contains("context_length")
-        || lowered_code.contains("context length")
-        || lowered_code.contains("prompt_too_long");
+    let code_overflow = [lowered_code.as_str(), lowered_type.as_str()]
+        .iter()
+        .any(|token| {
+            token.contains("context_length")
+                || token.contains("context length")
+                || token.contains("prompt_too_long")
+                || token.contains("context_overflow")
+        });
     if error.is_context_overflow() || code_overflow {
         error.kind = ErrorKind::ContextOverflow;
         error.retryable = false;
-    } else if lowered_code.contains("rate_limit")
-        || lowered_message.contains("rate_limit")
-        || lowered_message.contains("rate limit")
-        || lowered_message.contains("too many requests")
-    {
-        error.kind = ErrorKind::RateLimit;
-        error.retryable = true;
+    } else {
+        let structured = meta
+            .status
+            .map(status_classification)
+            .or_else(|| token_classification(&format!("{lowered_code} {lowered_type}")));
+        if let Some((kind, retryable)) = structured {
+            error.kind = kind;
+            error.retryable = retryable;
+        } else if lowered_message.contains("rate_limit")
+            || lowered_message.contains("rate limit")
+            || lowered_message.contains("too many requests")
+        {
+            error.kind = ErrorKind::RateLimit;
+            error.retryable = true;
+        } else if lowered_message.contains("invalid x-api-key")
+            || lowered_message.contains("invalid api key")
+            || lowered_message.contains("incorrect api key")
+            || lowered_message.contains("unauthorized")
+        {
+            error.kind = ErrorKind::Auth;
+            error.retryable = false;
+        } else if lowered_message.contains("timed out") || lowered_message.contains("timeout") {
+            error.kind = ErrorKind::Timeout;
+            error.retryable = true;
+        }
+    }
+    if let Some(status) = meta.status {
+        error = crate::errors::attach_http_status(error, status);
     }
     error
 }

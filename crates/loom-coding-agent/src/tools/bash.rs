@@ -15,6 +15,8 @@ use tokio::time::MissedTickBehavior;
 const MAX_OUTPUT_CHARS: usize = 30_000;
 const COALESCE_WINDOW: Duration = Duration::from_millis(30);
 const FLUSH_THRESHOLD_BYTES: usize = 16 * 1024;
+const EXIT_IDLE_GRACE: Duration = Duration::from_millis(150);
+const ABORT_DRAIN_GRACE: Duration = Duration::from_millis(100);
 const STDOUT_KIND: &str = "stdout_delta";
 const STDERR_KIND: &str = "stderr_delta";
 
@@ -159,7 +161,7 @@ enum AbortReason {
     Cancelled,
 }
 
-async fn terminate_child(child: &mut tokio::process::Child, pid: Option<u32>) {
+fn kill_process_group(pid: Option<u32>) {
     #[cfg(unix)]
     if let Some(pid) = pid {
         // Negative pid signals the whole process group created with
@@ -170,6 +172,10 @@ async fn terminate_child(child: &mut tokio::process::Child, pid: Option<u32>) {
     }
     #[cfg(not(unix))]
     let _ = pid;
+}
+
+async fn terminate_child(child: &mut tokio::process::Child, pid: Option<u32>) {
+    kill_process_group(pid);
     let _ = child.start_kill();
     let _ = child.wait().await;
 }
@@ -257,6 +263,7 @@ impl Tool for BashTool {
         let mut readers_open = true;
         let mut exit: Option<std::io::Result<std::process::ExitStatus>> = None;
         let mut abort: Option<AbortReason> = None;
+        let mut idle_deadline: Option<tokio::time::Instant> = None;
         let timeout_secs = args.timeout;
         let timeout_fut = async {
             match timeout_secs {
@@ -272,29 +279,63 @@ impl Tool for BashTool {
             }
             tokio::select! {
                 chunk = rx.recv(), if readers_open => match chunk {
-                    Some((0, bytes)) => {
-                        stdout_bytes.extend_from_slice(&bytes);
-                        out_decoder.push(&bytes);
-                        if out_decoder.buffered_len() >= FLUSH_THRESHOLD_BYTES {
-                            flush_pending(&ctx, &mut out_decoder, STDOUT_KIND);
+                    Some((kind, bytes)) => {
+                        if exit.is_some() {
+                            // Bounded idle grace: background descendants may
+                            // still be streaming briefly after the direct shell
+                            // exits, but an idle pipe holder must not hang us.
+                            idle_deadline = Some(tokio::time::Instant::now() + EXIT_IDLE_GRACE);
+                        }
+                        match kind {
+                            0 => {
+                                stdout_bytes.extend_from_slice(&bytes);
+                                out_decoder.push(&bytes);
+                                if out_decoder.buffered_len() >= FLUSH_THRESHOLD_BYTES {
+                                    flush_pending(&ctx, &mut out_decoder, STDOUT_KIND);
+                                }
+                            }
+                            1 => {
+                                stderr_bytes.extend_from_slice(&bytes);
+                                err_decoder.push(&bytes);
+                                if err_decoder.buffered_len() >= FLUSH_THRESHOLD_BYTES {
+                                    flush_pending(&ctx, &mut err_decoder, STDERR_KIND);
+                                }
+                            }
+                            _ => {}
                         }
                     }
-                    Some((1, bytes)) => {
-                        stderr_bytes.extend_from_slice(&bytes);
-                        err_decoder.push(&bytes);
-                        if err_decoder.buffered_len() >= FLUSH_THRESHOLD_BYTES {
-                            flush_pending(&ctx, &mut err_decoder, STDERR_KIND);
-                        }
-                    }
-                    Some(_) => {}
                     None => {
                         readers_open = false;
+                        idle_deadline = None;
                         flush_pending_final(&ctx, &mut out_decoder, STDOUT_KIND);
                         flush_pending_final(&ctx, &mut err_decoder, STDERR_KIND);
                     }
                 },
                 status = child.wait(), if exit.is_none() => {
                     exit = Some(status);
+                    if readers_open {
+                        idle_deadline = Some(tokio::time::Instant::now() + EXIT_IDLE_GRACE);
+                    }
+                }
+                _ = tokio::time::sleep_until(idle_deadline.unwrap_or_else(tokio::time::Instant::now)), if idle_deadline.is_some() => {
+                    while let Ok((kind, bytes)) = rx.try_recv() {
+                        match kind {
+                            0 => {
+                                stdout_bytes.extend_from_slice(&bytes);
+                                out_decoder.push(&bytes);
+                            }
+                            1 => {
+                                stderr_bytes.extend_from_slice(&bytes);
+                                err_decoder.push(&bytes);
+                            }
+                            _ => {}
+                        }
+                    }
+                    kill_process_group(pid);
+                    readers_open = false;
+                    idle_deadline = None;
+                    flush_pending_final(&ctx, &mut out_decoder, STDOUT_KIND);
+                    flush_pending_final(&ctx, &mut err_decoder, STDERR_KIND);
                 }
                 _ = ticker.tick() => {
                     flush_pending(&ctx, &mut out_decoder, STDOUT_KIND);
@@ -311,12 +352,36 @@ impl Tool for BashTool {
 
         if let Some(reason) = abort {
             terminate_child(&mut child, pid).await;
-            return match reason {
-                AbortReason::Timeout => ToolResult::error(format!(
+            let drain = async {
+                while let Some((kind, bytes)) = rx.recv().await {
+                    match kind {
+                        0 => {
+                            stdout_bytes.extend_from_slice(&bytes);
+                            out_decoder.push(&bytes);
+                        }
+                        1 => {
+                            stderr_bytes.extend_from_slice(&bytes);
+                            err_decoder.push(&bytes);
+                        }
+                        _ => {}
+                    }
+                }
+            };
+            let _ = tokio::time::timeout(ABORT_DRAIN_GRACE, drain).await;
+            flush_pending_final(&ctx, &mut out_decoder, STDOUT_KIND);
+            flush_pending_final(&ctx, &mut err_decoder, STDERR_KIND);
+            let partial = build_text(&stdout_bytes, &stderr_bytes);
+            let header = match reason {
+                AbortReason::Timeout => format!(
                     "command timed out after {}s",
                     timeout_secs.unwrap_or_default()
-                )),
-                AbortReason::Cancelled => ToolResult::error("command cancelled"),
+                ),
+                AbortReason::Cancelled => "command cancelled".to_string(),
+            };
+            return if partial == "(no output)" {
+                ToolResult::error(header)
+            } else {
+                ToolResult::error(format!("{header}\n{partial}"))
             };
         }
 

@@ -371,13 +371,13 @@ fn template_render_args_preserves_unknown_placeholders_and_text() {
     let template = PromptTemplate {
         name: "raw".to_string(),
         description: None,
-        body: "keep $0 ${0} $10 ${10} $ ${x} {{name}} and $1!".to_string(),
+        body: "keep $0 ${0} $ ${x} {{name}} and $1!".to_string(),
         source: ResourceSource::User,
         path: PathBuf::from("raw.md"),
     };
     assert_eq!(
         template.render_args("arg"),
-        "keep $0 ${0} $10 ${10} $ ${x} {{name}} and arg!"
+        "keep $0 ${0} $ ${x} {{name}} and arg!"
     );
 
     let unclosed = PromptTemplate {
@@ -388,6 +388,51 @@ fn template_render_args_preserves_unknown_placeholders_and_text() {
         path: PathBuf::from("unclosed.md"),
     };
     assert_eq!(unclosed.render_args("x"), "a ${1 b $");
+}
+
+#[test]
+fn template_render_args_supports_braced_multi_digit_and_single_digit_bare() {
+    let multi = PromptTemplate {
+        name: "multi".to_string(),
+        description: None,
+        body: "${10} ${11:-default} ${12:-fallback} [$10] [$1] $10".to_string(),
+        source: ResourceSource::User,
+        path: PathBuf::from("multi.md"),
+    };
+    let args = "a b c d e f g h i tenth eleventh";
+    assert_eq!(
+        multi.render_args(args),
+        "tenth eleventh fallback [a0] [a] a0"
+    );
+
+    let missing = PromptTemplate {
+        name: "missing".to_string(),
+        description: None,
+        body: "[${10}] [${11:-default}] [$10] [$1] $10".to_string(),
+        source: ResourceSource::User,
+        path: PathBuf::from("missing.md"),
+    };
+    assert_eq!(
+        missing.render_args("only"),
+        "[] [default] [only0] [only] only0"
+    );
+
+    let huge = PromptTemplate {
+        name: "huge".to_string(),
+        description: None,
+        body: "keep ${999999999999999999999999999999} and ${10}".to_string(),
+        source: ResourceSource::User,
+        path: PathBuf::from("huge.md"),
+    };
+    assert_eq!(
+        huge.render_args(
+            &(1..=10)
+                .map(|i| i.to_string())
+                .collect::<Vec<_>>()
+                .join(" ")
+        ),
+        "keep ${999999999999999999999999999999} and 10"
+    );
 }
 
 #[test]

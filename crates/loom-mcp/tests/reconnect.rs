@@ -213,3 +213,82 @@ async fn http_does_not_retry_tools_call_after_transport_failure() {
         "tools/call is at-most-once after a post-send failure"
     );
 }
+
+#[tokio::test]
+async fn http_restores_session_state_after_failed_reinitialize() {
+    let server = MockServer::start().await;
+    let init_calls = Arc::new(AtomicUsize::new(0));
+    let allow_reinit = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen_sessions: RequestLog = Arc::new(Mutex::new(Vec::new()));
+    let handler = {
+        let init_calls = init_calls.clone();
+        let allow_reinit = allow_reinit.clone();
+        let seen_sessions = seen_sessions.clone();
+        Handler(move |request: &Request| {
+            let body = body_json(request);
+            let rpc_method = body["method"].as_str().unwrap_or("").to_string();
+            let session = session_header(request);
+            seen_sessions
+                .lock()
+                .unwrap()
+                .push((rpc_method.clone(), session.clone()));
+            match rpc_method.as_str() {
+                "initialize" => {
+                    let call = init_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    if call == 1 {
+                        json_response(body["id"].as_u64().unwrap(), initialize_result())
+                            .insert_header("Mcp-Session-Id", "sess-1")
+                    } else if !allow_reinit.load(Ordering::SeqCst) {
+                        ResponseTemplate::new(500).set_body_string("still down")
+                    } else {
+                        json_response(body["id"].as_u64().unwrap(), initialize_result())
+                            .insert_header("Mcp-Session-Id", format!("sess-{call}"))
+                    }
+                }
+                "notifications/initialized" => ResponseTemplate::new(202),
+                "tools/list" => match session.as_deref() {
+                    Some("sess-1") | None => {
+                        ResponseTemplate::new(404).set_body_string("session not found")
+                    }
+                    Some(_) => json_response(
+                        body["id"].as_u64().unwrap(),
+                        json!({"tools": [{"name": "echo"}]}),
+                    ),
+                },
+                _ => ResponseTemplate::new(400).set_body_string("unexpected method"),
+            }
+        })
+    };
+    Mock::given(method("POST"))
+        .and(path("/mcp"))
+        .respond_with(handler)
+        .mount(&server)
+        .await;
+
+    let client = McpClient::connect_http(fast_config(&server)).await.unwrap();
+    let err = client.list_tools().await.unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Upstream);
+
+    allow_reinit.store(true, Ordering::SeqCst);
+    let tools = client.list_tools().await.unwrap();
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0].name, "echo");
+
+    let log = seen_sessions.lock().unwrap().clone();
+    let tool_lists: Vec<Option<String>> = log
+        .iter()
+        .filter(|(method, _)| method == "tools/list")
+        .map(|(_, session)| session.clone())
+        .collect();
+    assert_eq!(tool_lists.len(), 3, "{log:?}");
+    assert_eq!(tool_lists[0].as_deref(), Some("sess-1"));
+    assert_eq!(
+        tool_lists[1].as_deref(),
+        Some("sess-1"),
+        "failed reinitialize must restore the stale session id so 404 recovery still triggers"
+    );
+    let final_session = tool_lists[2]
+        .as_deref()
+        .expect("retried with a new session");
+    assert_ne!(final_session, "sess-1");
+}

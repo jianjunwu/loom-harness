@@ -58,9 +58,11 @@ impl PromptTemplate {
     }
 
     /// Replace positional placeholders from a whitespace-separated argument
-    /// string: `$1`..`$9` and `${N}` expand to the positional (empty when
-    /// missing) and `${N:-default}` falls back to `default` when the position
-    /// is absent or empty. Other `$` text is left untouched.
+    /// string: `$1`..`$9` and `${N}` for any positive `N` expand to the
+    /// positional (empty when missing) and `${N:-default}` falls back to
+    /// `default` when the position is absent or empty. A bare placeholder is a
+    /// single digit, so `$10` expands `$1` followed by the literal `0`. Other
+    /// `$` text is left untouched.
     pub fn render_args(&self, args: &str) -> String {
         let positionals: Vec<&str> = args.split_whitespace().collect();
         let mut out = String::with_capacity(self.body.len());
@@ -81,21 +83,18 @@ impl PromptTemplate {
                 rest = after;
                 continue;
             }
-            let digits = after
-                .bytes()
-                .take_while(|byte| byte.is_ascii_digit())
-                .count();
-            if digits > 0
-                && let Ok(index) = after[..digits].parse::<usize>()
-                && (1..=9).contains(&index)
-            {
-                if let Some(arg) = positionals.get(index - 1) {
-                    out.push_str(arg);
+            match after.as_bytes().first().copied() {
+                Some(byte @ b'1'..=b'9') => {
+                    let index = usize::from(byte - b'0');
+                    if let Some(arg) = positionals.get(index - 1) {
+                        out.push_str(arg);
+                    }
+                    rest = &after[1..];
                 }
-                rest = &after[digits..];
-            } else {
-                out.push('$');
-                rest = after;
+                _ => {
+                    out.push('$');
+                    rest = after;
+                }
             }
         }
         out.push_str(rest);
@@ -111,8 +110,10 @@ fn braced_arg(inner: &str, positionals: &[&str]) -> Option<String> {
     if index_part.is_empty() || !index_part.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
+    // `usize` parsing bounds the accepted digit length; zero is not a valid
+    // positional and stays literal.
     let index: usize = index_part.parse().ok()?;
-    if !(1..=9).contains(&index) {
+    if index == 0 {
         return None;
     }
     let value = positionals.get(index - 1).copied().unwrap_or("");

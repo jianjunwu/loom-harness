@@ -200,11 +200,28 @@ async fn backend_fork_summarizes_abandoned_tail_and_handles_current_leaf() {
         })
         .expect("first user entry");
     let before_leaf = loaded.leaf.clone().unwrap();
+    let session_path = workspace
+        .join(".loom")
+        .join("sessions")
+        .join(format!("{session_id}.jsonl"));
+    let lines_before = std::fs::read_to_string(&session_path)
+        .unwrap()
+        .lines()
+        .count();
 
     backend.fork(None).await.unwrap();
     assert_eq!(
         backend.store().load(&session_id).unwrap().leaf,
         Some(before_leaf)
+    );
+    let lines_after = std::fs::read_to_string(&session_path)
+        .unwrap()
+        .lines()
+        .count();
+    assert_eq!(
+        lines_after,
+        lines_before + 1,
+        "fork(None) must fork at the current leaf instead of being a no-op"
     );
 
     backend.fork(Some(first_user_id.clone())).await.unwrap();

@@ -235,7 +235,7 @@ id = "m1"
     let merged = Config::load_paths(Some(&project_path), Some(&user_path)).unwrap();
     assert!(!merged.trust_project);
     assert_eq!(merged.base_url.as_deref(), Some("https://user.invalid/v1"));
-    assert!(merged.providers.get("evil").is_none());
+    assert!(!merged.providers.contains_key("evil"));
     let local = merged.providers.get("local").expect("local provider");
     assert_eq!(local.kind, "openai-compatible");
     assert_eq!(local.base_url.as_deref(), Some("https://user.invalid/v1"));

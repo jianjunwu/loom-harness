@@ -854,18 +854,29 @@ fn cancellation_while_waiting_for_broker_ends_cancelled() {
     }
 
     let rest: Vec<AgentEvent> = block_on(run.collect());
+    let end = rest
+        .iter()
+        .find_map(|event| match event {
+            AgentEvent::ToolExecutionEnd {
+                tool_call_id,
+                result,
+                is_error,
+                ..
+            } => Some((tool_call_id.clone(), result.clone(), *is_error)),
+            _ => None,
+        })
+        .expect("started call must be closed on cancellation");
+    assert_eq!(end.0, "call-1");
+    assert!(end.2);
+    assert_eq!(end.1.error_kind_of(), Some(loom_core::ErrorKind::Cancelled));
+    assert!(rest.contains(&AgentEvent::TurnEnd { turn: 1 }));
     assert_eq!(
-        rest,
-        vec![AgentEvent::AgentEnd {
+        rest.last(),
+        Some(&AgentEvent::AgentEnd {
             reason: AgentEndReason::Cancelled
-        }]
+        })
     );
     assert!(!handle.was_executed());
-    assert!(
-        !rest
-            .iter()
-            .any(|event| matches!(event, AgentEvent::ToolExecutionEnd { .. }))
-    );
 }
 
 #[test]

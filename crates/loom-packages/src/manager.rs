@@ -672,8 +672,11 @@ impl PackageManager {
     }
 }
 
+/// Bare names are registry references even when a directory with that name
+/// exists in the current working directory; local sources need explicit path
+/// syntax (`local:`, `./`, `../`, an explicit separator, or a `.` prefix).
 fn looks_like_path(spec: &str) -> bool {
-    spec.contains('/') || spec.contains('\\') || spec.starts_with('.') || Path::new(spec).exists()
+    spec.contains('/') || spec.contains('\\') || spec.starts_with('.')
 }
 
 fn parse_registry_reference(input: &str) -> PackageResult<RegistryReference> {

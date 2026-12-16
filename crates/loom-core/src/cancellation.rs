@@ -7,7 +7,8 @@ use std::task::{Context, Poll, Waker};
 #[derive(Default)]
 struct State {
     cancelled: bool,
-    wakers: Vec<Waker>,
+    next_waiter_id: u64,
+    wakers: Vec<(u64, Waker)>,
     children: Vec<Weak<Inner>>,
 }
 
@@ -39,7 +40,7 @@ impl Inner {
             let children = std::mem::take(&mut state.children);
             (wakers, children)
         };
-        for waker in wakers {
+        for (_, waker) in wakers {
             waker.wake();
         }
         for child in children {
@@ -76,7 +77,10 @@ impl CancellationToken {
     }
 
     pub fn cancelled(&self) -> Cancelled<'_> {
-        Cancelled { inner: &self.inner }
+        Cancelled {
+            inner: &self.inner,
+            waiter_id: None,
+        }
     }
 
     pub fn child_token(&self) -> CancellationToken {
@@ -86,6 +90,7 @@ impl CancellationToken {
             if state.cancelled {
                 true
             } else {
+                state.children.retain(|child| child.strong_count() > 0);
                 state.children.push(Arc::downgrade(&child.inner));
                 false
             }
@@ -99,6 +104,7 @@ impl CancellationToken {
 
 pub struct Cancelled<'a> {
     inner: &'a Inner,
+    waiter_id: Option<u64>,
 }
 
 impl Unpin for Cancelled<'_> {}
@@ -113,13 +119,114 @@ impl Future for Cancelled<'_> {
     type Output = ();
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let this = self.get_mut();
+        let mut state = this.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.cancelled {
             return Poll::Ready(());
         }
-        if !state.wakers.iter().any(|w| w.will_wake(cx.waker())) {
-            state.wakers.push(cx.waker().clone());
+        if let Some(id) = this.waiter_id {
+            match state
+                .wakers
+                .iter_mut()
+                .find(|(waiter_id, _)| *waiter_id == id)
+            {
+                Some((_, waker)) => {
+                    if !waker.will_wake(cx.waker()) {
+                        *waker = cx.waker().clone();
+                    }
+                }
+                None => state.wakers.push((id, cx.waker().clone())),
+            }
+        } else {
+            let id = state.next_waiter_id;
+            state.next_waiter_id = state.next_waiter_id.wrapping_add(1);
+            state.wakers.push((id, cx.waker().clone()));
+            this.waiter_id = Some(id);
         }
         Poll::Pending
+    }
+}
+
+impl Drop for Cancelled<'_> {
+    fn drop(&mut self) {
+        let Some(id) = self.waiter_id.take() else {
+            return;
+        };
+        let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.cancelled {
+            state.wakers.retain(|(waiter_id, _)| *waiter_id != id);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::Future;
+    use std::task::{Context, Waker};
+
+    fn poll_once(fut: &mut Pin<Box<Cancelled<'_>>>) -> Poll<()> {
+        let mut cx = Context::from_waker(Waker::noop());
+        fut.as_mut().poll(&mut cx)
+    }
+
+    #[test]
+    fn dropped_waiters_do_not_leak_wakers() {
+        let token = CancellationToken::new();
+        {
+            let mut fut = Box::pin(token.cancelled());
+            assert!(poll_once(&mut fut).is_pending());
+            assert_eq!(token.inner.state.lock().unwrap().wakers.len(), 1);
+        }
+        assert_eq!(
+            token.inner.state.lock().unwrap().wakers.len(),
+            0,
+            "dropping a waiter must unregister its waker"
+        );
+    }
+
+    #[test]
+    fn repeated_polls_of_one_waiter_register_once() {
+        let token = CancellationToken::new();
+        let mut fut = Box::pin(token.cancelled());
+        assert!(poll_once(&mut fut).is_pending());
+        assert!(poll_once(&mut fut).is_pending());
+        assert_eq!(token.inner.state.lock().unwrap().wakers.len(), 1);
+        drop(fut);
+        assert_eq!(token.inner.state.lock().unwrap().wakers.len(), 0);
+    }
+
+    #[test]
+    fn dropped_children_are_pruned_instead_of_accumulating() {
+        let parent = CancellationToken::new();
+        for _ in 0..100 {
+            let child = parent.child_token();
+            drop(child);
+        }
+        assert!(
+            parent.inner.state.lock().unwrap().children.len() <= 1,
+            "dead child tokens must not accumulate"
+        );
+
+        let live = parent.child_token();
+        for _ in 0..100 {
+            let dead = parent.child_token();
+            drop(dead);
+        }
+        assert!(
+            parent.inner.state.lock().unwrap().children.len() <= 2,
+            "only live children plus at most the most recent dead weak should remain"
+        );
+        drop(live);
+    }
+
+    #[test]
+    fn cancellation_wakes_waiters_and_clears_bookkeeping() {
+        let token = CancellationToken::new();
+        let mut fut = Box::pin(token.cancelled());
+        assert!(poll_once(&mut fut).is_pending());
+        token.cancel();
+        assert!(matches!(poll_once(&mut fut), Poll::Ready(())));
+        assert!(token.inner.state.lock().unwrap().wakers.is_empty());
     }
 }

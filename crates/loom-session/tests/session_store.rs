@@ -269,6 +269,147 @@ fn list_summaries_sorted_and_accurate() {
 }
 
 #[test]
+fn list_skips_corrupt_session_files() {
+    let tmp = TempDir::new();
+    let root = tmp.path().join("sessions");
+    let store = FileSessionStore::new(&root);
+    let healthy = store.create().unwrap();
+    let leaf = store.append(&healthy.id, user("hello")).unwrap();
+
+    // Malformed line that is newline-terminated is a corrupt middle/complete
+    // line, not a truncated tail.
+    fs::write(store.session_path("corrupt"), "{not json\n").unwrap();
+    fs::write(
+        store.session_path("ghost-leaf"),
+        r#"{"id":"e1","type":"message","v":2,"message":{"role":"user","content":[{"type":"text","text":"x"}]}}
+{"type":"leaf","leafId":"missing"}
+"#,
+    )
+    .unwrap();
+
+    let summaries = store.list().unwrap();
+    assert_eq!(
+        summaries,
+        vec![loom_session::SessionSummary {
+            id: healthy.id.clone(),
+            leaf: Some(leaf.id),
+            entry_count: 1,
+            message_count: 1,
+        }]
+    );
+}
+
+#[test]
+fn load_recovers_from_truncated_trailing_line() {
+    let tmp = TempDir::new();
+    let root = tmp.path().join("sessions");
+    let store = FileSessionStore::new(&root);
+    let session = store.create().unwrap();
+    let e1 = store.append(&session.id, user("one")).unwrap();
+    let e2 = store.append(&session.id, assistant("two")).unwrap();
+    let path = store.session_path(&session.id);
+    let mut contents = fs::read_to_string(&path).unwrap();
+    contents.push_str("{\"id\":\"partial\",\"type\":\"message\",\"v\":2");
+    fs::write(&path, contents).unwrap();
+
+    let loaded = store.load(&session.id).unwrap();
+    assert_eq!(loaded.entries, vec![e1.clone(), e2.clone()]);
+    assert_eq!(loaded.leaf, Some(e2.id.clone()));
+
+    // Appending after recovery must not glue a new record onto the truncated
+    // tail; the recovered prefix stays valid and the new entry is readable.
+    let e3 = store.append(&session.id, user("three")).unwrap();
+    let reloaded = store.load(&session.id).unwrap();
+    assert_eq!(reloaded.entries, vec![e1, e2, e3.clone()]);
+    assert_eq!(reloaded.leaf, Some(e3.id));
+    let raw = fs::read_to_string(&path).unwrap();
+    assert!(raw.ends_with('\n'));
+    assert!(
+        raw.lines()
+            .all(|line| serde_json::from_str::<serde_json::Value>(line).is_ok())
+    );
+}
+
+#[test]
+fn load_keeps_rejecting_corrupt_non_tail_lines() {
+    let tmp = TempDir::new();
+    let root = tmp.path().join("sessions");
+    let store = FileSessionStore::new(&root);
+    let session = store.create().unwrap();
+    store.append(&session.id, user("one")).unwrap();
+    let path = store.session_path(&session.id);
+    let contents = fs::read_to_string(&path).unwrap();
+    // Corrupt line in the middle (followed by valid records).
+    fs::write(
+        &path,
+        format!(
+            "{contents}{{bad\n{}\n",
+            r#"{"type":"leaf","leafId":"nope"}"#
+        ),
+    )
+    .unwrap();
+    assert_session_error_contains(store.load(&session.id), "line 3");
+}
+
+#[test]
+fn concurrent_appends_keep_a_single_linear_leaf_chain() {
+    let tmp = TempDir::new();
+    let root = tmp.path().join("sessions");
+    let store = FileSessionStore::new(&root);
+    let session = store.create().unwrap();
+    let id = session.id.clone();
+
+    let threads = 4;
+    let per_thread = 15;
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(threads));
+    let handles: Vec<_> = (0..threads)
+        .map(|thread| {
+            let id = id.clone();
+            let root = root.clone();
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                // A fresh store instance per thread models independent
+                // components sharing the session directory.
+                let store = FileSessionStore::new(root);
+                barrier.wait();
+                for i in 0..per_thread {
+                    store.append(&id, user(&format!("t{thread}-{i}"))).unwrap();
+                }
+            })
+        })
+        .collect();
+    for handle in handles {
+        handle.join().unwrap();
+    }
+
+    let loaded = store.load(&id).unwrap();
+    assert_eq!(loaded.entries.len(), threads * per_thread);
+    let path = loaded.current_path().unwrap();
+    assert_eq!(path.len(), loaded.entries.len());
+    // Every node is reachable from the unique leaf, each id is unique, and
+    // parents form a single unbroken chain.
+    let mut seen = HashSet::new();
+    for (index, entry) in path.iter().enumerate() {
+        assert!(
+            seen.insert(entry.id.clone()),
+            "duplicate entry {}",
+            entry.id
+        );
+        match index {
+            0 => assert_eq!(entry.parent_id, None),
+            _ => assert_eq!(
+                entry.parent_id.as_deref(),
+                Some(path[index - 1].id.as_str())
+            ),
+        }
+    }
+    assert_eq!(
+        loaded.leaf.as_deref(),
+        Some(path.last().unwrap().id.as_str())
+    );
+}
+
+#[test]
 fn invalid_session_ids_are_rejected() {
     let tmp = TempDir::new();
     let store = FileSessionStore::new(tmp.path().join("sessions"));

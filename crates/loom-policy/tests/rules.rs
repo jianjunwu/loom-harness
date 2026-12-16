@@ -312,6 +312,43 @@ fn path_leading_dot_slash_is_normalized_before_matching() {
 }
 
 #[test]
+fn path_rules_normalize_leading_dot_slash_on_both_sides() {
+    for literal in ["./src/a.rs", "./src/*.rs", "./foo"] {
+        let engine = PolicyEngine::new(PermissionMode::new(PermissionMode::DEFAULT)).with_rule(
+            PermissionRule::new("write", PermissionDecision::allow())
+                .with_path(escape_glob(literal)),
+        );
+        let stripped = literal.strip_prefix("./").unwrap();
+        for path in [literal, stripped] {
+            assert_eq!(
+                engine.evaluate(&request("default", "write", json!({ "path": path }), false)),
+                PermissionDecision::allow(),
+                "escaped literal {literal:?} must match request {path:?}"
+            );
+        }
+    }
+
+    let handwritten = PolicyEngine::new(PermissionMode::new(PermissionMode::DEFAULT))
+        .with_rule(PermissionRule::new("write", PermissionDecision::allow()).with_path("./foo"));
+    for path in ["./foo", "foo"] {
+        assert_eq!(
+            handwritten.evaluate(&request("default", "write", json!({ "path": path }), false)),
+            PermissionDecision::allow(),
+            "hand-written ./foo must match request {path:?}"
+        );
+    }
+    assert_eq!(
+        handwritten.evaluate(&request(
+            "default",
+            "write",
+            json!({ "path": "./bar" }),
+            false
+        )),
+        PermissionDecision::ask("tool `write` requires approval")
+    );
+}
+
+#[test]
 fn missing_or_non_string_command_and_path_do_not_match() {
     let engine = PolicyEngine::new(PermissionMode::new(PermissionMode::DEFAULT))
         .with_rule(PermissionRule::new("write", PermissionDecision::allow()).with_path("**"))

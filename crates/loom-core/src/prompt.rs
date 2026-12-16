@@ -58,7 +58,8 @@ impl SystemPrompt {
     }
 
     /// Ids added or modified in `self` (self order), then ids removed
-    /// relative to `self` (other order).
+    /// relative to `self` (other order), plus any shared sections whose
+    /// relative order changed (self order).
     pub fn diff(&self, other: &SystemPrompt) -> PromptDiff {
         let mut changed_sections = Vec::new();
         for section in &self.sections {
@@ -70,6 +71,27 @@ impl SystemPrompt {
         for section in &other.sections {
             if self.section(&section.id).is_none() {
                 changed_sections.push(section.id.clone());
+            }
+        }
+        let self_common: Vec<&str> = self
+            .sections
+            .iter()
+            .map(|section| section.id.as_str())
+            .filter(|id| other.section(id).is_some())
+            .collect();
+        let other_common: Vec<&str> = other
+            .sections
+            .iter()
+            .map(|section| section.id.as_str())
+            .filter(|id| self.section(id).is_some())
+            .collect();
+        if self_common != other_common {
+            for (index, id) in self_common.iter().enumerate() {
+                if other_common.get(index) != Some(id)
+                    && !changed_sections.iter().any(|existing| existing == id)
+                {
+                    changed_sections.push((*id).to_string());
+                }
             }
         }
         PromptDiff {

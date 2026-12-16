@@ -185,6 +185,106 @@ async fn http_sse_response_skips_notifications_and_joins_multiline_data() {
 }
 
 #[tokio::test]
+async fn http_sse_skips_empty_and_non_json_keepalive_frames() {
+    let server = MockServer::start().await;
+    let sse_body = concat!(
+        ": keep-alive comment\n",
+        "\n",
+        "data:\n",
+        "\n",
+        "data: ping\n",
+        "\n",
+        "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}\n",
+        "\n",
+        "data: trailing non-json\n",
+        "\n",
+    );
+    Mock::given(method("POST"))
+        .and(path("/mcp"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(sse_body, "text/event-stream"))
+        .mount(&server)
+        .await;
+
+    let transport = HttpTransport::new(HttpConfig::new(format!("{}/mcp", server.uri())));
+    let result = transport.request("tools/list", json!({})).await.unwrap();
+    assert_eq!(result, json!({"ok": true}));
+}
+
+#[tokio::test]
+async fn http_sse_matches_numeric_string_ids_and_progress_tokens() {
+    let server = MockServer::start().await;
+    let sse_body = concat!(
+        "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progressToken\":\"1\",\"progress\":1}}\n",
+        "\n",
+        "data: {\"jsonrpc\":\"2.0\",\"id\":\"1\",\"result\":{\"ok\":true}}\n",
+        "\n",
+    );
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(sse_body, "text/event-stream"))
+        .mount(&server)
+        .await;
+
+    let transport = HttpTransport::new(HttpConfig::new(format!("{}/mcp", server.uri())));
+    let seen: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink: ProgressSink = {
+        let seen = seen.clone();
+        Arc::new(move |params| seen.lock().unwrap().push(params))
+    };
+    let result = transport
+        .request_with_progress(
+            "tools/list",
+            json!({"_meta": {"progressToken": 1}}),
+            Some(sink),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result, json!({"ok": true}));
+    assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn http_json_response_matches_numeric_string_ids() {
+    let server = MockServer::start().await;
+    struct StringIdHandler;
+    impl Respond for StringIdHandler {
+        fn respond(&self, request: &Request) -> ResponseTemplate {
+            let body = body_json(request);
+            match body["method"].as_str().unwrap_or("") {
+                "notifications/initialized" => ResponseTemplate::new(202),
+                "initialize" => {
+                    let id = body["id"].as_u64().unwrap();
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "jsonrpc": "2.0",
+                        "id": id.to_string(),
+                        "result": initialize_result(),
+                    }))
+                }
+                "tools/list" => {
+                    let id = body["id"].as_u64().unwrap();
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "jsonrpc": "2.0",
+                        "id": id.to_string(),
+                        "result": {"tools": [{"name": "echo"}]},
+                    }))
+                }
+                _ => ResponseTemplate::new(400),
+            }
+        }
+    }
+    Mock::given(method("POST"))
+        .respond_with(StringIdHandler)
+        .mount(&server)
+        .await;
+
+    let client = McpClient::connect_http(HttpConfig::new(format!("{}/mcp", server.uri())))
+        .await
+        .unwrap();
+    let tools = client.list_tools().await.unwrap();
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0].name, "echo");
+}
+
+#[tokio::test]
 async fn http_sse_stream_without_matching_response_errors() {
     let server = MockServer::start().await;
     let sse_body = concat!(
@@ -333,6 +433,7 @@ async fn http_status_classification_maps_kinds_and_retry_after() {
         ("missing", 404, None),
         ("invalid", 422, None),
         ("timeout", 408, None),
+        ("timeout-retry", 408, Some("4")),
         ("limited", 429, Some("3")),
         ("limited-plain", 429, None),
     ];
@@ -373,6 +474,16 @@ async fn http_status_classification_maps_kinds_and_retry_after() {
     assert_eq!(err.kind, ErrorKind::Timeout);
     assert!(err.retryable);
     assert_eq!(loom_providers::http_status_of(&err), Some(408));
+    assert_eq!(err.retry_after_ms, None);
+
+    let err = transport
+        .request("timeout-retry", json!({}))
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Timeout);
+    assert!(err.retryable);
+    assert_eq!(loom_providers::http_status_of(&err), Some(408));
+    assert_eq!(err.retry_after_ms, Some(4000));
 
     let err = transport.request("limited", json!({})).await.unwrap_err();
     assert_eq!(err.kind, ErrorKind::RateLimit);
@@ -556,8 +667,10 @@ async fn http_with_request_timeout_applies_raised_and_lowered_timeouts() {
     assert_eq!(err.phase, Some(ErrorPhase::Transport));
 }
 
+type HeaderLog = Arc<Mutex<Vec<(String, Option<String>)>>>;
+
 struct ProtocolHeaderHandler {
-    log: Arc<Mutex<Vec<(String, Option<String>)>>>,
+    log: HeaderLog,
     negotiated: Option<&'static str>,
 }
 
@@ -594,7 +707,7 @@ async fn http_uses_server_negotiated_protocol_version_header() {
     Mock::given(method("POST"))
         .respond_with(ProtocolHeaderHandler {
             log: log.clone(),
-            negotiated: Some("2099-01-01"),
+            negotiated: Some("2025-03-26"),
         })
         .mount(&server)
         .await;
@@ -610,24 +723,78 @@ async fn http_uses_server_negotiated_protocol_version_header() {
         vec!["initialize", "notifications/initialized", "tools/list"]
     );
     assert_eq!(log[0].1.as_deref(), Some("2025-06-18"));
-    assert_eq!(log[2].1.as_deref(), Some("2099-01-01"));
+    assert_eq!(log[2].1.as_deref(), Some("2025-03-26"));
 }
 
 #[tokio::test]
-async fn http_protocol_version_header_falls_back_to_default_when_absent() {
+async fn http_rejects_missing_or_unsupported_protocol_version() {
+    for (negotiated, expect_unsupported) in [(None, false), (Some("2099-01-01"), true)] {
+        let server = MockServer::start().await;
+        let log = Arc::new(Mutex::new(Vec::new()));
+        Mock::given(method("POST"))
+            .respond_with(ProtocolHeaderHandler {
+                log: log.clone(),
+                negotiated,
+            })
+            .mount(&server)
+            .await;
+        let err = McpClient::connect_http(HttpConfig::new(format!("{}/mcp", server.uri())))
+            .await
+            .err()
+            .expect("invalid protocolVersion must fail connect");
+        assert_eq!(err.kind, ErrorKind::Internal, "{err}");
+        assert_eq!(err.phase, Some(ErrorPhase::Protocol));
+        if expect_unsupported {
+            assert!(
+                err.message.contains("unsupported protocol version"),
+                "{err}"
+            );
+        } else {
+            assert!(err.message.contains("protocolVersion"), "{err}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn http_sends_cancelled_notification_when_request_times_out() {
     let server = MockServer::start().await;
-    let log = Arc::new(Mutex::new(Vec::new()));
+    let log: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    struct CancelHandler {
+        log: Arc<Mutex<Vec<Value>>>,
+    }
+    impl Respond for CancelHandler {
+        fn respond(&self, request: &Request) -> ResponseTemplate {
+            let body = body_json(request);
+            self.log.lock().unwrap().push(body.clone());
+            let id = body["id"].as_u64().unwrap_or(0);
+            match body["method"].as_str().unwrap_or("") {
+                "initialize" => json_response(id, initialize_result()),
+                "notifications/initialized" | "notifications/cancelled" => {
+                    ResponseTemplate::new(202)
+                }
+                "tools/call" => ResponseTemplate::new(200).set_delay(Duration::from_millis(500)),
+                _ => ResponseTemplate::new(400),
+            }
+        }
+    }
     Mock::given(method("POST"))
-        .respond_with(ProtocolHeaderHandler {
-            log: log.clone(),
-            negotiated: None,
-        })
+        .respond_with(CancelHandler { log: log.clone() })
         .mount(&server)
         .await;
-    let client = McpClient::connect_http(HttpConfig::new(format!("{}/mcp", server.uri())))
-        .await
-        .unwrap();
-    client.list_tools().await.unwrap();
-    let log = log.lock().unwrap().clone();
-    assert_eq!(log[2].1.as_deref(), Some("2025-06-18"));
+
+    let config = HttpConfig::new(format!("{}/mcp", server.uri()))
+        .with_request_timeout(Duration::from_millis(100));
+    let client = McpClient::connect_http(config).await.unwrap();
+    let err = client.call_tool("slow", json!({})).await.unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Timeout);
+
+    let entries = log.lock().unwrap().clone();
+    let cancelled = entries
+        .iter()
+        .find(|body| body["method"] == "notifications/cancelled")
+        .expect("cancellation notification must be sent");
+    assert_eq!(cancelled["params"]["reason"], "Request timed out");
+    assert!(
+        cancelled["params"]["requestId"].is_u64() || cancelled["params"]["requestId"].is_string()
+    );
 }

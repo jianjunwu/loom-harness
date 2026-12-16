@@ -99,6 +99,25 @@ fn prompt_diff_tracks_added_modified_and_removed_in_order() {
 }
 
 #[test]
+fn prompt_diff_detects_order_only_reorder() {
+    let mut base = SystemPrompt::new();
+    base.push(PromptSection::new("a", "A", "same"));
+    base.push(PromptSection::new("b", "B", "same"));
+
+    let mut reordered = SystemPrompt::new();
+    reordered.push(PromptSection::new("b", "B", "same"));
+    reordered.push(PromptSection::new("a", "A", "same"));
+
+    let diff = reordered.diff(&base);
+    assert!(diff.changed, "reordering unchanged sections is a change");
+    assert_eq!(diff.changed_sections, vec!["b", "a"]);
+
+    let reverse = base.diff(&reordered);
+    assert!(reverse.changed);
+    assert_eq!(reverse.changed_sections, vec!["a", "b"]);
+}
+
+#[test]
 fn hook_event_serde_roundtrip_and_tags() {
     let events = vec![
         HookEvent::AgentStart,

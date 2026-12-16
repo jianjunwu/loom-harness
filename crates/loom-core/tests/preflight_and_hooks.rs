@@ -740,11 +740,11 @@ fn cancel_from_tool_call_start_hook_prevents_sync_tool_execution() {
             reason: AgentEndReason::Cancelled
         })
     );
-    assert!(
-        !events
-            .iter()
-            .any(|event| matches!(event, AgentEvent::ToolExecutionEnd { .. }))
+    assert_eq!(
+        tool_result(&events, "c1").error_kind_of(),
+        Some(ErrorKind::Cancelled)
     );
+    assert!(events.contains(&AgentEvent::TurnEnd { turn: 1 }));
     assert!(
         !events
             .iter()
@@ -779,15 +779,15 @@ fn cancel_from_before_tool_call_hook_prevents_sync_tool_execution() {
             reason: AgentEndReason::Cancelled
         })
     );
-    assert!(
-        !events
-            .iter()
-            .any(|event| matches!(event, AgentEvent::ToolExecutionEnd { .. }))
+    assert_eq!(
+        tool_result(&events, "c1").error_kind_of(),
+        Some(ErrorKind::Cancelled)
     );
+    assert!(events.contains(&AgentEvent::TurnEnd { turn: 1 }));
 }
 
 #[test]
-fn sequential_batch_stops_after_cancellation_without_later_tool_end() {
+fn sequential_batch_stops_execution_after_cancellation_but_closes_started_calls() {
     let (a, a_executed) = SchemaTool::new("a", json!({"type": "object"}));
     let (b, b_executed) = SchemaTool::new("b", json!({"type": "object"}));
     let a = a.sequential();
@@ -819,7 +819,33 @@ fn sequential_batch_stops_after_cancellation_without_later_tool_end() {
             _ => None,
         })
         .collect();
-    assert_eq!(ends, vec!["c1".to_string()]);
+    assert_eq!(ends, vec!["c1".to_string(), "c2".to_string()]);
+    let first = tool_result(&events, "c1");
+    assert!(!first.is_error);
+    assert_eq!(block_text(&first.content), "ran a");
+    assert_eq!(
+        tool_result(&events, "c2").error_kind_of(),
+        Some(ErrorKind::Cancelled)
+    );
+    let tool_message = events
+        .iter()
+        .find_map(|event| match event {
+            AgentEvent::MessageEnd { message } if message.role == loom_core::Role::Tool => {
+                Some(message)
+            }
+            _ => None,
+        })
+        .expect("tool result message");
+    let ids: Vec<String> = tool_message
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::ToolResult { tool_call_id, .. } => Some(tool_call_id.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ids, vec!["c1", "c2"]);
+    assert!(events.contains(&AgentEvent::TurnEnd { turn: 1 }));
     assert_eq!(
         events.last(),
         Some(&AgentEvent::AgentEnd {

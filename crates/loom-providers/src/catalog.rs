@@ -391,7 +391,7 @@ pub(crate) fn anthropic_capabilities(
     ModelCapabilities {
         context_window,
         max_output_tokens,
-        input_modalities: vec![Modality::Text, Modality::Image],
+        input_modalities: vec![Modality::Text, Modality::Image, Modality::File],
         output_modalities: vec![Modality::Text],
         tool_call: true,
         reasoning: true,

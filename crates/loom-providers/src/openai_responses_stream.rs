@@ -3,12 +3,128 @@ use std::collections::BTreeMap;
 use loom_core::{ContentBlock, LoomError, Message, ModelEvent, Role, StopReason, Usage};
 use serde_json::{Value, json};
 
-use crate::shared::{provider_error_from_message, stream_protocol_error};
+use crate::shared::{
+    StreamErrorMeta, json_status, provider_error_from_message, stream_protocol_error,
+};
 
 #[derive(Debug, Default)]
 struct ResponsesTextState {
     text: String,
     delta_emitted: bool,
+    /// Streamed part text keyed by `summary_index` for reasoning or
+    /// `content_index` for message parts. Joined with the provider separator
+    /// so streamed and canonical text agree.
+    parts: BTreeMap<usize, String>,
+}
+
+fn push_text_delta_event(events: &mut Vec<ModelEvent>, index: usize, delta: &str, thinking: bool) {
+    if thinking {
+        events.push(ModelEvent::ThinkingDelta {
+            index,
+            delta: delta.to_string(),
+        });
+    } else {
+        events.push(ModelEvent::TextDelta {
+            index,
+            delta: delta.to_string(),
+        });
+    }
+}
+
+impl ResponsesTextState {
+    fn joined_parts(&self, separator: &str) -> String {
+        let mut out = String::new();
+        let mut first = true;
+        for part in self.parts.values() {
+            if part.is_empty() {
+                continue;
+            }
+            if !first {
+                out.push_str(separator);
+            }
+            out.push_str(part);
+            first = false;
+        }
+        out
+    }
+
+    fn push_part_delta(
+        &mut self,
+        part: usize,
+        delta: &str,
+        index: usize,
+        events: &mut Vec<ModelEvent>,
+        separator: &str,
+        thinking: bool,
+    ) {
+        if delta.is_empty() {
+            return;
+        }
+        let is_new = self.parts.get(&part).is_none_or(|text| text.is_empty());
+        let had_content = self.parts.values().any(|text| !text.is_empty());
+        if is_new && had_content && !self.text.is_empty() {
+            self.text.push_str(separator);
+            self.delta_emitted = true;
+            push_text_delta_event(events, index, separator, thinking);
+        }
+        self.parts.entry(part).or_default().push_str(delta);
+        self.text.push_str(delta);
+        self.delta_emitted = true;
+        push_text_delta_event(events, index, delta, thinking);
+    }
+
+    fn sync_part(
+        &mut self,
+        part: usize,
+        text: &str,
+        index: usize,
+        events: &mut Vec<ModelEvent>,
+        separator: &str,
+        thinking: bool,
+    ) {
+        if text.is_empty() {
+            return;
+        }
+        self.parts.insert(part, text.to_string());
+        let joined = self.joined_parts(separator);
+        self.sync_joined(&joined, index, events, thinking);
+    }
+
+    fn sync_canonical(
+        &mut self,
+        canonical: &str,
+        index: usize,
+        events: &mut Vec<ModelEvent>,
+        thinking: bool,
+    ) {
+        if canonical.is_empty() {
+            return;
+        }
+        self.sync_joined(canonical, index, events, thinking);
+    }
+
+    fn sync_joined(
+        &mut self,
+        joined: &str,
+        index: usize,
+        events: &mut Vec<ModelEvent>,
+        thinking: bool,
+    ) {
+        if joined.is_empty() || self.text == joined {
+            return;
+        }
+        if let Some(rest) = joined.strip_prefix(self.text.as_str()) {
+            if !rest.is_empty() {
+                self.text = joined.to_string();
+                self.delta_emitted = true;
+                push_text_delta_event(events, index, rest, thinking);
+            }
+        } else {
+            // Done events are authoritative: overwrite interim text even when
+            // it is not a prefix so the final Message matches canonical text.
+            self.text = joined.to_string();
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -72,7 +188,13 @@ impl ResponsesState {
         Some(index)
     }
 
-    fn push_text_delta(&mut self, output_index: usize, delta: &str, events: &mut Vec<ModelEvent>) {
+    fn push_text_delta(
+        &mut self,
+        output_index: usize,
+        part: usize,
+        delta: &str,
+        events: &mut Vec<ModelEvent>,
+    ) {
         if delta.is_empty() {
             return;
         }
@@ -82,12 +204,26 @@ impl ResponsesState {
         let ResponsesSlot::Text(entry) = &mut self.slots[index] else {
             return;
         };
-        entry.text.push_str(delta);
-        entry.delta_emitted = true;
-        events.push(ModelEvent::TextDelta {
-            index,
-            delta: delta.to_string(),
-        });
+        entry.push_part_delta(part, delta, index, events, "\n", false);
+    }
+
+    fn sync_text_part(
+        &mut self,
+        output_index: usize,
+        part: usize,
+        text: &str,
+        events: &mut Vec<ModelEvent>,
+    ) {
+        if text.is_empty() {
+            return;
+        }
+        let Some(index) = self.slot_index(output_index, SlotKind::Text) else {
+            return;
+        };
+        let ResponsesSlot::Text(entry) = &mut self.slots[index] else {
+            return;
+        };
+        entry.sync_part(part, text, index, events, "\n", false);
     }
 
     fn sync_text(&mut self, output_index: usize, text: &str, events: &mut Vec<ModelEvent>) {
@@ -100,35 +236,13 @@ impl ResponsesState {
         let ResponsesSlot::Text(entry) = &mut self.slots[index] else {
             return;
         };
-        if entry.text == text {
-            return;
-        }
-        if entry.text.is_empty() {
-            entry.text = text.to_string();
-            if !entry.delta_emitted {
-                entry.delta_emitted = true;
-                events.push(ModelEvent::TextDelta {
-                    index,
-                    delta: text.to_string(),
-                });
-            }
-            return;
-        }
-        if let Some(rest) = text.strip_prefix(entry.text.as_str())
-            && !rest.is_empty()
-        {
-            entry.text.push_str(rest);
-            entry.delta_emitted = true;
-            events.push(ModelEvent::TextDelta {
-                index,
-                delta: rest.to_string(),
-            });
-        }
+        entry.sync_canonical(text, index, events, false);
     }
 
     fn push_thinking_delta(
         &mut self,
         output_index: usize,
+        part: usize,
         delta: &str,
         events: &mut Vec<ModelEvent>,
     ) {
@@ -141,12 +255,26 @@ impl ResponsesState {
         let ResponsesSlot::Thinking(entry) = &mut self.slots[index] else {
             return;
         };
-        entry.text.push_str(delta);
-        entry.delta_emitted = true;
-        events.push(ModelEvent::ThinkingDelta {
-            index,
-            delta: delta.to_string(),
-        });
+        entry.push_part_delta(part, delta, index, events, "\n\n", true);
+    }
+
+    fn sync_thinking_part(
+        &mut self,
+        output_index: usize,
+        part: usize,
+        text: &str,
+        events: &mut Vec<ModelEvent>,
+    ) {
+        if text.is_empty() {
+            return;
+        }
+        let Some(index) = self.slot_index(output_index, SlotKind::Thinking) else {
+            return;
+        };
+        let ResponsesSlot::Thinking(entry) = &mut self.slots[index] else {
+            return;
+        };
+        entry.sync_part(part, text, index, events, "\n\n", true);
     }
 
     fn sync_thinking(&mut self, output_index: usize, text: &str, events: &mut Vec<ModelEvent>) {
@@ -159,30 +287,7 @@ impl ResponsesState {
         let ResponsesSlot::Thinking(entry) = &mut self.slots[index] else {
             return;
         };
-        if entry.text == text {
-            return;
-        }
-        if entry.text.is_empty() {
-            entry.text = text.to_string();
-            if !entry.delta_emitted {
-                entry.delta_emitted = true;
-                events.push(ModelEvent::ThinkingDelta {
-                    index,
-                    delta: text.to_string(),
-                });
-            }
-            return;
-        }
-        if let Some(rest) = text.strip_prefix(entry.text.as_str())
-            && !rest.is_empty()
-        {
-            entry.text.push_str(rest);
-            entry.delta_emitted = true;
-            events.push(ModelEvent::ThinkingDelta {
-                index,
-                delta: rest.to_string(),
-            });
-        }
+        entry.sync_canonical(text, index, events, true);
     }
 
     fn register_tool(
@@ -288,9 +393,7 @@ impl ResponsesState {
         let ResponsesSlot::Text(entry) = &mut self.slots[index] else {
             return;
         };
-        if entry.text.is_empty() || text.starts_with(entry.text.as_str()) {
-            entry.text = text.to_string();
-        }
+        entry.text = text.to_string();
     }
 
     fn set_thinking_silent(&mut self, output_index: usize, text: &str) {
@@ -303,9 +406,7 @@ impl ResponsesState {
         let ResponsesSlot::Thinking(entry) = &mut self.slots[index] else {
             return;
         };
-        if entry.text.is_empty() || text.starts_with(entry.text.as_str()) {
-            entry.text = text.to_string();
-        }
+        entry.text = text.to_string();
     }
 
     fn set_tool_silent(&mut self, output_index: usize, call_id: &str, name: &str, arguments: &str) {
@@ -343,6 +444,21 @@ fn output_index(value: &Value) -> usize {
         .unwrap_or(0) as usize
 }
 
+fn content_part_index(value: &Value) -> usize {
+    value
+        .get("content_index")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize
+}
+
+fn reasoning_part_index(value: &Value) -> usize {
+    value
+        .get("summary_index")
+        .or_else(|| value.get("content_index"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize
+}
+
 fn function_call_id(item: &Value) -> &str {
     item.get("call_id")
         .and_then(Value::as_str)
@@ -373,35 +489,58 @@ pub(crate) fn handle_responses_payload(
     match event_type {
         "response.output_text.delta" | "response.refusal.delta" => {
             let index = output_index(&value);
+            let part = content_part_index(&value);
             let delta = value.get("delta").and_then(Value::as_str).unwrap_or("");
-            state.push_text_delta(index, delta, &mut events);
+            state.push_text_delta(index, part, delta, &mut events);
         }
         "response.output_text.done" => {
             let index = output_index(&value);
+            let part = content_part_index(&value);
             let text = value.get("text").and_then(Value::as_str).unwrap_or("");
-            state.sync_text(index, text, &mut events);
+            state.sync_text_part(index, part, text, &mut events);
         }
         "response.refusal.done" => {
             let index = output_index(&value);
+            let part = content_part_index(&value);
             let text = value.get("refusal").and_then(Value::as_str).unwrap_or("");
-            state.sync_text(index, text, &mut events);
+            state.sync_text_part(index, part, text, &mut events);
+        }
+        "response.content_part.done" => {
+            let index = output_index(&value);
+            if let Some(part) = value.get("part") {
+                let text = match part.get("type").and_then(Value::as_str) {
+                    Some("output_text") | Some("text") => {
+                        part.get("text").and_then(Value::as_str).unwrap_or("")
+                    }
+                    Some("refusal") => part.get("refusal").and_then(Value::as_str).unwrap_or(""),
+                    _ => "",
+                };
+                let part_index = content_part_index(&value);
+                state.sync_text_part(index, part_index, text, &mut events);
+            }
         }
         "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
             let index = output_index(&value);
+            let part = reasoning_part_index(&value);
             let delta = value.get("delta").and_then(Value::as_str).unwrap_or("");
-            state.push_thinking_delta(index, delta, &mut events);
+            state.push_thinking_delta(index, part, delta, &mut events);
         }
         "response.reasoning_summary_part.done" => {
             let index = output_index(&value);
-            let has_slot = state.output_slots.contains_key(&index);
-            if has_slot {
-                state.push_thinking_delta(index, "\n\n", &mut events);
-            }
+            let part_index = reasoning_part_index(&value);
+            let text = value
+                .get("part")
+                .and_then(|part| part.get("text"))
+                .and_then(Value::as_str)
+                .or_else(|| value.get("text").and_then(Value::as_str))
+                .unwrap_or("");
+            state.sync_thinking_part(index, part_index, text, &mut events);
         }
         "response.reasoning_summary_text.done" | "response.reasoning_text.done" => {
             let index = output_index(&value);
+            let part_index = reasoning_part_index(&value);
             let text = value.get("text").and_then(Value::as_str).unwrap_or("");
-            state.sync_thinking(index, text, &mut events);
+            state.sync_thinking_part(index, part_index, text, &mut events);
         }
         "response.output_item.added" => {
             let index = output_index(&value);
@@ -435,25 +574,29 @@ pub(crate) fn handle_responses_payload(
             return finalize_responses(response, incomplete, state);
         }
         "response.failed" => {
-            let error = value
-                .get("response")
-                .and_then(|response| response.get("error"))
+            let response = value.get("response").unwrap_or(&value);
+            let error = response
+                .get("error")
                 .filter(|error| !error.is_null())
                 .or_else(|| value.get("error").filter(|error| !error.is_null()));
-            let (message, code) = responses_stream_error_fields(error, &value);
-            events.push(ModelEvent::Error(provider_error_from_message(
-                format!("openai-responses stream error: {message}"),
-                code,
-            )));
+            if let Some(error) = error {
+                events.push(ModelEvent::Error(responses_stream_error(
+                    Some(error),
+                    &value,
+                )));
+            } else {
+                events.push(ModelEvent::Error(stream_protocol_error(
+                    "openai-responses response failed",
+                )));
+            }
             return (events, true);
         }
         "error" => {
             let nested = value.get("error").filter(|error| !error.is_null());
             let error = nested.unwrap_or(&value);
-            let (message, code) = responses_stream_error_fields(Some(error), &value);
-            events.push(ModelEvent::Error(provider_error_from_message(
-                format!("openai-responses stream error: {message}"),
-                code,
+            events.push(ModelEvent::Error(responses_stream_error(
+                Some(error),
+                &value,
             )));
             return (events, true);
         }
@@ -535,10 +678,23 @@ fn reasoning_item_text(item: &Value) -> String {
     }
 }
 
-fn responses_stream_error_fields<'a>(
-    error: Option<&'a Value>,
-    fallback: &'a Value,
-) -> (String, Option<&'a str>) {
+#[derive(Debug, Default)]
+struct ResponsesErrorParts {
+    message: String,
+    code: Option<String>,
+    error_type: Option<String>,
+    status: Option<u16>,
+}
+
+fn non_empty_string(value: Option<&Value>) -> Option<String> {
+    match value? {
+        Value::String(text) if !text.is_empty() => Some(text.clone()),
+        Value::Number(number) => Some(number.to_string()),
+        _ => None,
+    }
+}
+
+fn responses_error_parts(error: Option<&Value>, fallback: &Value) -> ResponsesErrorParts {
     let message = error
         .and_then(|error| error.get("message"))
         .and_then(Value::as_str)
@@ -555,29 +711,42 @@ fn responses_stream_error_fields<'a>(
                 .map(|error| error.to_string())
                 .unwrap_or_else(|| fallback.to_string())
         });
-    let code = error
-        .and_then(|error| error.get("code"))
+    let error_type = error
+        .and_then(|error| error.get("type"))
         .and_then(Value::as_str)
-        .filter(|code| !code.is_empty())
-        .or_else(|| {
-            error
-                .and_then(|error| error.get("type"))
-                .and_then(Value::as_str)
-                .filter(|code| !code.is_empty())
-        })
-        .or_else(|| {
-            fallback
-                .get("code")
-                .and_then(Value::as_str)
-                .filter(|code| !code.is_empty())
-        })
+        .filter(|value| !value.is_empty() && *value != "error")
+        .map(str::to_string);
+    let code = error
+        .and_then(|error| non_empty_string(error.get("code")))
+        .or_else(|| error_type.clone())
+        .or_else(|| non_empty_string(fallback.get("code")))
         .or_else(|| {
             fallback
                 .get("type")
                 .and_then(Value::as_str)
                 .filter(|code| !code.is_empty() && *code != "error")
+                .map(str::to_string)
         });
-    (message, code)
+    let status = json_status(error).or_else(|| json_status(Some(fallback)));
+    ResponsesErrorParts {
+        message,
+        code,
+        error_type,
+        status,
+    }
+}
+
+fn responses_stream_error(error: Option<&Value>, fallback: &Value) -> LoomError {
+    let parts = responses_error_parts(error, fallback);
+    let meta = StreamErrorMeta {
+        code: parts.code.as_deref(),
+        error_type: parts.error_type.as_deref(),
+        status: parts.status,
+    };
+    provider_error_from_message(
+        format!("openai-responses stream error: {}", parts.message),
+        meta,
+    )
 }
 
 fn finalize_responses(
@@ -587,6 +756,22 @@ fn finalize_responses(
 ) -> (Vec<ModelEvent>, bool) {
     let usage = responses_usage(response.get("usage"));
     let status = response.get("status").and_then(Value::as_str);
+    if status == Some("failed") {
+        let error = response.get("error").filter(|error| !error.is_null());
+        let error = error.map_or_else(
+            || stream_protocol_error("openai-responses response failed"),
+            |error| responses_stream_error(Some(error), response),
+        );
+        return (vec![ModelEvent::Error(error)], true);
+    }
+    if status == Some("cancelled") {
+        return (
+            vec![ModelEvent::Error(stream_protocol_error(
+                "openai-responses response cancelled",
+            ))],
+            true,
+        );
+    }
     let incomplete_reason = response
         .get("incomplete_details")
         .and_then(|details| details.get("reason"))
@@ -596,16 +781,29 @@ fn finalize_responses(
         || response
             .get("incomplete_details")
             .is_some_and(|details| !details.is_null());
-    if incomplete
-        && let Some(reason) = incomplete_reason
-        && reason != "max_output_tokens"
-    {
-        return (
-            vec![ModelEvent::Error(stream_protocol_error(format!(
-                "openai-responses response incomplete: {reason}"
-            )))],
-            true,
-        );
+    if incomplete {
+        match incomplete_reason {
+            Some("max_output_tokens") => {}
+            Some(reason) => {
+                return (
+                    vec![ModelEvent::Error(
+                        stream_protocol_error(format!(
+                            "openai-responses response incomplete: {reason}"
+                        ))
+                        .with_provider_code(reason),
+                    )],
+                    true,
+                );
+            }
+            None => {
+                return (
+                    vec![ModelEvent::Error(stream_protocol_error(
+                        "openai-responses response incomplete without a provider reason",
+                    ))],
+                    true,
+                );
+            }
+        }
     }
 
     // Merge the terminal response's output items into the streamed slots so
@@ -634,21 +832,26 @@ fn finalize_responses(
     }
 
     let mut content = Vec::new();
+    let mut events = Vec::new();
     for slot in &state.slots {
         match slot {
             ResponsesSlot::Thinking(entry) => {
                 if !entry.text.is_empty() {
+                    let index = content.len();
                     content.push(ContentBlock::Thinking {
                         thinking: entry.text.clone(),
                         signature: None,
                     });
+                    events.push(ModelEvent::BlockEnd { index });
                 }
             }
             ResponsesSlot::Text(entry) => {
                 if !entry.text.is_empty() {
+                    let index = content.len();
                     content.push(ContentBlock::Text {
                         text: entry.text.clone(),
                     });
+                    events.push(ModelEvent::BlockEnd { index });
                 }
             }
             ResponsesSlot::Tool(tool) => {
@@ -662,11 +865,13 @@ fn finalize_responses(
                     Ok(value) => value,
                     Err(error) => return (vec![ModelEvent::Error(error)], true),
                 };
+                let index = content.len();
                 content.push(ContentBlock::ToolCall {
                     id: tool.call_id.clone(),
                     name: tool.name.clone(),
                     arguments,
                 });
+                events.push(ModelEvent::BlockEnd { index });
             }
         }
     }
@@ -685,17 +890,15 @@ fn finalize_responses(
         StopReason::EndTurn
     };
 
-    (
-        vec![ModelEvent::Message(Message {
-            role: Role::Assistant,
-            content,
-            stop_reason: Some(stop_reason),
-            usage: Some(usage),
-            provider: Some("openai-responses".to_string()),
-            model: Some(state.model.clone()),
-        })],
-        true,
-    )
+    events.push(ModelEvent::Message(Message {
+        role: Role::Assistant,
+        content,
+        stop_reason: Some(stop_reason),
+        usage: Some(usage),
+        provider: Some("openai-responses".to_string()),
+        model: Some(state.model.clone()),
+    }));
+    (events, true)
 }
 
 fn parse_tool_arguments(arguments: &str) -> Result<Value, LoomError> {

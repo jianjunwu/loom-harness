@@ -12,8 +12,8 @@ use crate::errors::{SendOutcome, classify_stream_read_error, send_once};
 use crate::images::{ANTHROPIC_MEDIA_LIMITS, validate_request_media};
 use crate::params::{insert_anthropic_tool_choice, insert_stop, insert_top_p, merge_extra};
 use crate::shared::{
-    NextOutcome, json_f32, media_kind_label, next_stream_or_cancel, outbound_blocks,
-    provider_error_from_message, stream_protocol_error, unsupported_media,
+    NextOutcome, StreamErrorMeta, json_f32, json_status, media_kind_label, next_stream_or_cancel,
+    outbound_blocks, provider_error_from_message, stream_protocol_error, unsupported_media,
 };
 use crate::sse::SseDecoder;
 
@@ -307,30 +307,59 @@ pub fn build_anthropic_request_with_cache(
     }
 
     let mut mapped_messages: Vec<(String, Vec<Value>)> = Vec::new();
-
-    for message in &request.messages {
+    let mut message_index = 0;
+    while message_index < request.messages.len() {
+        let message = &request.messages[message_index];
         match message.role {
             // v2 carries the canonical system prompt in `ModelRequest::system`;
             // legacy `Role::System` entries are ignored to avoid double-sending it.
-            Role::System => {}
+            Role::System => {
+                message_index += 1;
+            }
             Role::User => {
-                let content = map_anthropic_user_blocks(&message.content, true)?;
-                push_mapped_message(&mut mapped_messages, "user", content);
+                let mut mapped = map_anthropic_user_blocks(&message.content, true)?;
+                append_detached_media(&mut mapped.content, mapped.detached_media);
+                push_mapped_message(&mut mapped_messages, "user", mapped.content);
+                message_index += 1;
             }
             Role::Tool => {
-                let content = map_anthropic_user_blocks(&message.content, false)?;
+                // Consecutive tool messages merge into one user message with
+                // every tool_result first and detached media captions afterward.
+                let mut tool_results = Vec::new();
+                let mut other_content = Vec::new();
+                let mut detached_media = Vec::new();
+                while message_index < request.messages.len()
+                    && request.messages[message_index].role == Role::Tool
+                {
+                    let mapped =
+                        map_anthropic_user_blocks(&request.messages[message_index].content, false)?;
+                    for block in mapped.content {
+                        if block.get("type").and_then(Value::as_str) == Some("tool_result") {
+                            tool_results.push(block);
+                        } else {
+                            other_content.push(block);
+                        }
+                    }
+                    detached_media.extend(mapped.detached_media);
+                    message_index += 1;
+                }
+                let mut content = tool_results;
+                content.extend(other_content);
+                append_detached_media(&mut content, detached_media);
                 push_mapped_message(&mut mapped_messages, "user", content);
             }
             Role::Assistant => {
                 let mut content = Vec::new();
                 for block in outbound_blocks(message, "anthropic", &request.model) {
                     match block {
-                        ContentBlock::Text { text } => {
+                        ContentBlock::Text { text } if !text.trim().is_empty() => {
                             content.push(json!({"type": "text", "text": text}));
                         }
-                        ContentBlock::Hint { hint } => {
+                        ContentBlock::Text { .. } => {}
+                        ContentBlock::Hint { hint } if !hint.trim().is_empty() => {
                             content.push(json!({"type": "text", "text": hint}));
                         }
+                        ContentBlock::Hint { .. } => {}
                         ContentBlock::Custom { .. } => {}
                         ContentBlock::Thinking {
                             thinking,
@@ -367,6 +396,7 @@ pub fn build_anthropic_request_with_cache(
                     }
                 }
                 push_mapped_message(&mut mapped_messages, "assistant", content);
+                message_index += 1;
             }
         }
     }
@@ -398,7 +428,7 @@ pub fn build_anthropic_request_with_cache(
     body.insert("messages".into(), Value::Array(messages));
 
     if !request.tools.is_empty() {
-        let tools: Vec<Value> = request
+        let mut tools: Vec<Value> = request
             .tools
             .iter()
             .map(|tool| {
@@ -409,6 +439,9 @@ pub fn build_anthropic_request_with_cache(
                 })
             })
             .collect();
+        if prompt_cache && let Some(last_tool) = tools.last_mut().and_then(Value::as_object_mut) {
+            last_tool.insert("cache_control".into(), json!({"type": "ephemeral"}));
+        }
         body.insert("tools".into(), Value::Array(tools));
     }
 
@@ -417,31 +450,43 @@ pub fn build_anthropic_request_with_cache(
     Ok(Value::Object(body))
 }
 
+/// Anthropic only accepts `cache_control` on text/image/document/tool_result
+/// (and the server-tool mutation blocks) inside user/system turns. Walk back
+/// from the end of the transcript to the last allowed block so trailing
+/// assistant content (including thinking and tool_use) is never marked.
 fn add_last_message_cache_breakpoint(messages: &mut [Value]) {
-    let Some(last_message) = messages.last_mut() else {
-        return;
-    };
-    let Some(content) = last_message
-        .get_mut("content")
-        .and_then(Value::as_array_mut)
-    else {
-        return;
-    };
-    let Some(last_block) = content.last_mut() else {
-        return;
-    };
-    let Some(block) = last_block.as_object_mut() else {
-        return;
-    };
-    let is_empty_text = block.get("type").and_then(Value::as_str) == Some("text")
-        && block
-            .get("text")
-            .and_then(Value::as_str)
-            .is_some_and(str::is_empty);
-    if is_empty_text || block.contains_key("cache_control") {
-        return;
+    for message in messages.iter_mut().rev() {
+        let role = message.get("role").and_then(Value::as_str).unwrap_or("");
+        if role != "user" && role != "system" {
+            continue;
+        }
+        let Some(content) = message.get_mut("content").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for block in content.iter_mut().rev() {
+            let Some(block) = block.as_object_mut() else {
+                continue;
+            };
+            let block_type = block.get("type").and_then(Value::as_str).unwrap_or("");
+            let allowed = matches!(
+                block_type,
+                "text" | "image" | "document" | "tool_result" | "tool_addition" | "tool_removal"
+            );
+            if !allowed || block.contains_key("cache_control") {
+                continue;
+            }
+            if block_type == "text"
+                && block
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .is_some_and(|text| text.trim().is_empty())
+            {
+                continue;
+            }
+            block.insert("cache_control".into(), json!({"type": "ephemeral"}));
+            return;
+        }
     }
-    block.insert("cache_control".into(), json!({"type": "ephemeral"}));
 }
 
 fn push_mapped_message(messages: &mut Vec<(String, Vec<Value>)>, role: &str, content: Vec<Value>) {
@@ -457,6 +502,19 @@ fn push_mapped_message(messages: &mut Vec<(String, Vec<Value>)>, role: &str, con
     messages.push((role.to_string(), content));
 }
 
+struct MappedAnthropicContent {
+    content: Vec<Value>,
+    detached_media: Vec<Value>,
+}
+
+fn append_detached_media(content: &mut Vec<Value>, detached_media: Vec<Value>) {
+    if detached_media.is_empty() {
+        return;
+    }
+    content.push(json!({"type": "text", "text": DETACHED_MEDIA_CAPTION}));
+    content.extend(detached_media);
+}
+
 /// Map a user-role block list (user content or tool results) into Anthropic
 /// content blocks. Tool results whose `is_error` is set have their media
 /// detached and appended after all tool_result blocks in the same message,
@@ -464,17 +522,19 @@ fn push_mapped_message(messages: &mut Vec<(String, Vec<Value>)>, role: &str, con
 fn map_anthropic_user_blocks(
     blocks: &[ContentBlock],
     allow_plain_media: bool,
-) -> Result<Vec<Value>, LoomError> {
+) -> Result<MappedAnthropicContent, LoomError> {
     let mut content = Vec::new();
     let mut detached = Vec::new();
     for block in blocks {
         match block {
-            ContentBlock::Text { text } => {
+            ContentBlock::Text { text } if !text.trim().is_empty() => {
                 content.push(json!({"type": "text", "text": text}));
             }
-            ContentBlock::Hint { hint } => {
+            ContentBlock::Text { .. } => {}
+            ContentBlock::Hint { hint } if !hint.trim().is_empty() => {
                 content.push(json!({"type": "text", "text": hint}));
             }
+            ContentBlock::Hint { .. } => {}
             ContentBlock::Media {
                 kind,
                 media_type,
@@ -496,11 +556,10 @@ fn map_anthropic_user_blocks(
             _ => {}
         }
     }
-    if !detached.is_empty() {
-        content.push(json!({"type": "text", "text": DETACHED_MEDIA_CAPTION}));
-        content.extend(detached);
-    }
-    Ok(content)
+    Ok(MappedAnthropicContent {
+        content,
+        detached_media: detached,
+    })
 }
 
 struct MappedToolResult {
@@ -517,12 +576,14 @@ fn anthropic_tool_result(
     let mut detached_media = Vec::new();
     for block in content {
         match block {
-            ContentBlock::Text { text } => {
+            ContentBlock::Text { text } if !text.trim().is_empty() => {
                 blocks.push(json!({"type": "text", "text": text}));
             }
-            ContentBlock::Hint { hint } => {
+            ContentBlock::Text { .. } => {}
+            ContentBlock::Hint { hint } if !hint.trim().is_empty() => {
                 blocks.push(json!({"type": "text", "text": hint}));
             }
+            ContentBlock::Hint { .. } => {}
             ContentBlock::Media {
                 kind,
                 media_type,
@@ -547,9 +608,6 @@ fn anthropic_tool_result(
             }
             _ => {}
         }
-    }
-    if blocks.is_empty() {
-        blocks.push(json!({"type": "text", "text": ""}));
     }
     let mut object = Map::new();
     object.insert("type".into(), json!("tool_result"));
@@ -677,13 +735,17 @@ impl AnthropicState {
     }
 }
 
-fn map_anthropic_stop_reason(reason: &str) -> StopReason {
+fn map_anthropic_stop_reason(reason: &str) -> Result<StopReason, String> {
     match reason {
-        "end_turn" => StopReason::EndTurn,
-        "tool_use" => StopReason::ToolUse,
-        "max_tokens" => StopReason::MaxTokens,
-        "stop_sequence" => StopReason::StopSequence,
-        _ => StopReason::EndTurn,
+        "end_turn" => Ok(StopReason::EndTurn),
+        "tool_use" => Ok(StopReason::ToolUse),
+        "max_tokens" => Ok(StopReason::MaxTokens),
+        "stop_sequence" => Ok(StopReason::StopSequence),
+        // A paused turn is a recoverable stop the caller can continue.
+        "pause_turn" => Ok(StopReason::EndTurn),
+        // `refusal`, `sensitive`, and future unknown reasons are terminal
+        // provider errors, never successful empty replies.
+        _ => Err(reason.to_string()),
     }
 }
 
@@ -870,7 +932,18 @@ fn handle_anthropic_payload(payload: &str, state: &mut AnthropicState) -> (Vec<M
                 .and_then(|delta| delta.get("stop_reason"))
                 .and_then(Value::as_str)
             {
-                state.stop_reason = Some(map_anthropic_stop_reason(stop_reason));
+                match map_anthropic_stop_reason(stop_reason) {
+                    Ok(mapped) => state.stop_reason = Some(mapped),
+                    Err(reason) => {
+                        events.push(ModelEvent::Error(
+                            stream_protocol_error(format!(
+                                "anthropic stream stop_reason: {reason}"
+                            ))
+                            .with_provider_code(reason),
+                        ));
+                        return (events, true);
+                    }
+                }
             }
             if let Some(usage) = value.get("usage") {
                 state.usage.apply(usage);
@@ -931,19 +1004,25 @@ fn handle_anthropic_payload(payload: &str, state: &mut AnthropicState) -> (Vec<M
             let error_type = error
                 .and_then(|error| error.get("type"))
                 .and_then(Value::as_str)
-                .unwrap_or("unknown");
+                .filter(|kind| !kind.is_empty() && *kind != "unknown");
+            let error_code = error
+                .and_then(|error| error.get("code"))
+                .and_then(Value::as_str)
+                .filter(|code| !code.is_empty());
             let message = error
                 .and_then(|error| error.get("message"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            let code = if error_type == "unknown" {
-                None
-            } else {
-                Some(error_type)
+            let status = json_status(error).or_else(|| json_status(Some(&value)));
+            let meta = StreamErrorMeta {
+                code: error_code,
+                error_type,
+                status,
             };
+            let label = error_type.unwrap_or("unknown");
             events.push(ModelEvent::Error(provider_error_from_message(
-                format!("anthropic stream error ({error_type}): {message}"),
-                code,
+                format!("anthropic stream error ({label}): {message}"),
+                meta,
             )));
             return (events, true);
         }

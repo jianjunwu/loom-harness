@@ -152,11 +152,11 @@ impl SubagentHost {
             .map(|tool| ToolDefinition::from(&tool.spec()))
             .collect();
         let tool_names = crate::session_build::tool_names_from_definitions(&definitions);
-        let mut system_prompt = crate::prompt::build_system_prompt_sections_with_plan(
+        let mut system_prompt = crate::prompt::build_system_prompt_sections_with_trust(
             &child_workspace,
             &definitions,
             &ResourceSet::default(),
-            None,
+            context.config.trust_project,
         );
         system_prompt.push(PromptSection::new("subagent", "Subagent", SUBAGENT_PROMPT));
         let bypass = PermissionMode::new(PermissionMode::BYPASS);
@@ -199,31 +199,59 @@ impl SubagentHost {
 
         let mut stream = agent.run(Vec::new(), prompt, cancel);
         let mut tool_results: Vec<ContentBlock> = Vec::new();
+        let mut result_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut pending_calls: Vec<(String, String)> = Vec::new();
         let mut last_assistant_text = String::new();
         let mut end_reason: Option<AgentEndReason> = None;
         let mut stream_error: Option<LoomError> = None;
         while let Some(event) = stream.next().await {
             match &event {
                 AgentEvent::MessageEnd { message } => {
-                    if message.role == Role::Assistant {
-                        let text = assistant_text(message);
-                        if !text.is_empty() {
-                            last_assistant_text = text;
+                    // The host persists the child prompt itself; ignore the
+                    // core agent's echoed user message event.
+                    if message.role != Role::User {
+                        if message.role == Role::Assistant {
+                            let text = assistant_text(message);
+                            if !text.is_empty() {
+                                last_assistant_text = text;
+                            }
+                            for block in &message.content {
+                                if let ContentBlock::ToolCall { id, name, .. } = block {
+                                    pending_calls.push((id.clone(), name.clone()));
+                                }
+                            }
                         }
-                    }
-                    store.append(
-                        child_session_id,
-                        EntryKind::Message {
-                            message: message.clone(),
-                        },
-                    )?;
-                    if let Some(usage) = message.usage {
-                        record_usage(
-                            store.as_ref(),
+                        if message.role == Role::Tool {
+                            let mut delivered = Vec::new();
+                            for block in &message.content {
+                                if let ContentBlock::ToolResult { tool_call_id, .. } = block {
+                                    result_ids.insert(tool_call_id.clone());
+                                    delivered.push(tool_call_id.clone());
+                                }
+                            }
+                            if !delivered.is_empty() {
+                                tool_results.retain(|block| match block {
+                                    ContentBlock::ToolResult { tool_call_id, .. } => {
+                                        !delivered.contains(tool_call_id)
+                                    }
+                                    _ => true,
+                                });
+                            }
+                        }
+                        store.append(
                             child_session_id,
-                            &usage,
-                            Some(context.model.as_str()),
+                            EntryKind::Message {
+                                message: message.clone(),
+                            },
                         )?;
+                        if let Some(usage) = message.usage {
+                            record_usage(
+                                store.as_ref(),
+                                child_session_id,
+                                &usage,
+                                Some(context.model.as_str()),
+                            )?;
+                        }
                     }
                 }
                 AgentEvent::ToolExecutionUpdate {
@@ -250,12 +278,14 @@ impl SubagentHost {
                             "is_error": is_error,
                         }));
                     }
-                    tool_results.push(ContentBlock::tool_result(
-                        tool_call_id.clone(),
-                        Some(tool_name.clone()),
-                        result.content.clone(),
-                        *is_error,
-                    ));
+                    if result_ids.insert(tool_call_id.clone()) {
+                        tool_results.push(ContentBlock::tool_result(
+                            tool_call_id.clone(),
+                            Some(tool_name.clone()),
+                            result.content.clone(),
+                            *is_error,
+                        ));
+                    }
                 }
                 AgentEvent::TurnEnd { .. } => {
                     if !tool_results.is_empty() {
@@ -267,6 +297,7 @@ impl SubagentHost {
                             },
                         )?;
                     }
+                    pending_calls.retain(|(id, _)| !result_ids.contains(id));
                 }
                 AgentEvent::AgentEnd { reason } => {
                     end_reason = Some(reason.clone());
@@ -276,6 +307,43 @@ impl SubagentHost {
                 }
                 _ => {}
             }
+        }
+        // Finalize any pending tool calls so the persisted child session
+        // remains provider-valid and can be inspected after delegation returns.
+        if !tool_results.is_empty() {
+            let blocks = std::mem::take(&mut tool_results);
+            store.append(
+                child_session_id,
+                EntryKind::Message {
+                    message: Message::tool_results(blocks),
+                },
+            )?;
+        }
+        let synthetic_reason = match end_reason {
+            Some(AgentEndReason::Cancelled) => "tool call cancelled",
+            Some(AgentEndReason::Error) => "tool call aborted: agent run ended with error",
+            Some(AgentEndReason::MaxTurns) => "tool call not completed: maximum turns reached",
+            Some(AgentEndReason::Completed) | None => "tool call ended without a result",
+        };
+        let synthetic: Vec<ContentBlock> = pending_calls
+            .into_iter()
+            .filter(|(id, _)| !result_ids.contains(id))
+            .map(|(id, name)| {
+                ContentBlock::tool_result(
+                    id,
+                    Some(name),
+                    vec![ContentBlock::text(synthetic_reason)],
+                    true,
+                )
+            })
+            .collect();
+        if !synthetic.is_empty() {
+            store.append(
+                child_session_id,
+                EntryKind::Message {
+                    message: Message::tool_results(synthetic),
+                },
+            )?;
         }
         if let Some(error) = stream_error {
             return Err(error);

@@ -367,6 +367,58 @@ fn agent_with_toolkit_keeps_tools_active_groups_and_final_answer() {
 }
 
 #[test]
+fn invalid_final_answer_retry_includes_tool_result_for_the_failed_call() {
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        vec![ModelEvent::Message(Message::assistant(vec![
+            ContentBlock::tool_call(
+                "call_final_bad",
+                "final_answer",
+                json!({"answer": 999999999999i64}),
+            ),
+        ]))],
+        vec![ModelEvent::Message(Message::assistant(vec![
+            ContentBlock::tool_call("call_final_good", "final_answer", json!({"answer": 7})),
+        ]))],
+    ]));
+    let agent = Agent::builder(provider.clone(), "test-model").build();
+
+    let answer: Answer = block_on(loom_structured::run_structured(
+        &agent,
+        vec![],
+        "give me an answer",
+        CancellationToken::new(),
+    ))
+    .unwrap();
+    assert_eq!(answer, Answer { answer: 7 });
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 2);
+    let messages = &requests[1].messages;
+    let assistant_pos = messages
+        .iter()
+        .position(|message| {
+            message.role == Role::Assistant
+                && message.content.iter().any(|block| {
+                    matches!(block, ContentBlock::ToolCall { id, .. } if id == "call_final_bad")
+                })
+        })
+        .expect("failed final_answer assistant message in retry request");
+    assert_eq!(messages[assistant_pos + 1].role, Role::Tool);
+    assert!(matches!(
+        messages[assistant_pos + 1].content.first(),
+        Some(ContentBlock::ToolResult {
+            tool_call_id,
+            ..
+        }) if tool_call_id == "call_final_bad"
+    ));
+    assert_eq!(messages.last().unwrap().role, Role::User);
+    assert!(message_contains(
+        messages.last().unwrap(),
+        "Your previous answer did not match the required JSON schema"
+    ));
+}
+
+#[test]
 fn cancelled_token_before_start_returns_cancelled_error() {
     let provider = Arc::new(ScriptedProvider::new(vec![]));
     let agent = Agent::builder(provider.clone(), "test-model").build();

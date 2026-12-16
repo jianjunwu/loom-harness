@@ -656,3 +656,23 @@ fn file_blob_store_len_reports_stored_size_and_maps_missing_to_not_found() {
     assert_eq!(error.kind, loom_core::ErrorKind::NotFound);
     std::fs::remove_dir_all(root).ok();
 }
+
+#[test]
+fn file_blob_store_normalizes_uppercase_artifact_ids() {
+    let root = std::env::temp_dir().join(format!("loom-artifacts-upper-{}", uuid::Uuid::new_v4()));
+    let store = loom_artifacts::FileBlobStore::new(root.clone());
+    let reference = block_on(store.put(b"hello".to_vec())).unwrap();
+    assert_eq!(reference.id, reference.id.to_ascii_lowercase());
+    let upper = ArtifactRef {
+        id: reference.id.to_ascii_uppercase(),
+        ..reference.clone()
+    };
+
+    assert_eq!(block_on(store.len(&upper)).unwrap(), 5);
+    assert_eq!(block_on(store.read(&upper, 1, 3)).unwrap(), b"ell".to_vec());
+    assert_eq!(
+        block_on(store.read(&upper, 0, usize::MAX)).unwrap(),
+        b"hello".to_vec()
+    );
+    std::fs::remove_dir_all(root).ok();
+}

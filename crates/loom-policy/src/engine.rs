@@ -25,11 +25,11 @@ pub struct PermissionRule {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
     /// Glob over the `path` argument of a file tool, after stripping a leading
-    /// `./`. `*` and `?` stay within one path segment (never crossing `/`);
-    /// `**` matches across segments, and `**/` may match zero segments, so
-    /// `src/**` covers `src/a.rs` and `**/*.lock` covers `Cargo.lock`. A
-    /// request without a string `path` argument never matches a rule that
-    /// specifies this field.
+    /// `./` from both the pattern and the request path. `*` and `?` stay within
+    /// one path segment (never crossing `/`); `**` matches across segments, and
+    /// `**/` may match zero segments, so `src/**` covers `src/a.rs` and
+    /// `**/*.lock` covers `Cargo.lock`. A request without a string `path`
+    /// argument never matches a rule that specifies this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
     pub decision: PermissionDecision,
@@ -83,13 +83,24 @@ impl PermissionRule {
             let Some(path) = request.arguments.get("path").and_then(|v| v.as_str()) else {
                 return false;
             };
-            let path = path.strip_prefix("./").unwrap_or(path);
+            let path = strip_leading_dot_slash(path);
+            let pattern = strip_leading_escaped_dot_slash(strip_leading_dot_slash(pattern));
             if !glob_match(pattern, path, GlobMode::Path) {
                 return false;
             }
         }
         true
     }
+}
+
+fn strip_leading_dot_slash(path: &str) -> &str {
+    path.strip_prefix("./").unwrap_or(path)
+}
+
+/// Hand-written glob patterns may escape the literal dot as `\./`; normalize it
+/// the same way as an unescaped leading `./` so the rule still round-trips.
+fn strip_leading_escaped_dot_slash(pattern: &str) -> &str {
+    pattern.strip_prefix("\\./").unwrap_or(pattern)
 }
 
 #[derive(Debug, Clone)]

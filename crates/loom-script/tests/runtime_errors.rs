@@ -4,7 +4,7 @@ use loom_core::{
     AgentInput, CancellationToken, ContentBlock, Hook, Message, Tool, ToolCallContext, ToolContext,
     ToolResult,
 };
-use loom_script::{ExtensionHost, ExtensionSet};
+use loom_script::{ExtensionHost, ExtensionOptions, ExtensionSet};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -21,7 +21,11 @@ fn write_script(workspace: &Path, name: &str, source: &str) {
 fn host_with_script(source: &str) -> (TempDir, ExtensionHost) {
     let dir = tempfile::tempdir().unwrap();
     write_script(dir.path(), "ext.lua", source);
-    let host = ExtensionHost::load(dir.path(), None);
+    let host = ExtensionHost::load_with_options(
+        dir.path(),
+        None,
+        ExtensionOptions::default().with_workspace_trusted(true),
+    );
     (dir, host)
 }
 

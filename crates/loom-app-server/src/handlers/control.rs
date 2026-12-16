@@ -259,17 +259,29 @@ pub(super) async fn session_set_name(
     if params.name.trim().is_empty() {
         return Err(RpcError::invalid_params("name must not be empty"));
     }
-    let store = resolve_store_for(state, &params.session_id).await?;
-    store.load(&params.session_id).map_err(map_store_error)?;
-    store
-        .append(
-            &params.session_id,
-            EntryKind::Custom {
-                data: json!({"name": params.name}),
-                namespace: Some(NAME_NAMESPACE.to_string()),
-            },
-        )
-        .map_err(map_store_error)?;
+    let append_name = |store: Arc<dyn SessionStore>| -> Result<(), RpcError> {
+        store.load(&params.session_id).map_err(map_store_error)?;
+        store
+            .append(
+                &params.session_id,
+                EntryKind::Custom {
+                    data: json!({"name": params.name}),
+                    namespace: Some(NAME_NAMESPACE.to_string()),
+                },
+            )
+            .map_err(map_store_error)?;
+        Ok(())
+    };
+    if let Some(runtime) = get_registered(state, &params.session_id).await {
+        ensure_idle(&runtime, "cannot rename session while a turn is running").await?;
+        let _backend = runtime.backend.lock().await;
+        ensure_idle(&runtime, "cannot rename session while a turn is running").await?;
+        append_name(runtime.shared.store.clone())?;
+        drop(_backend);
+    } else {
+        let store = resolve_store_for(state, &params.session_id).await?;
+        append_name(store)?;
+    }
     to_value(SessionSetNameResult {
         session_id: params.session_id,
         name: params.name,
@@ -285,21 +297,33 @@ pub(super) async fn session_delete(
     store.load(&params.session_id).map_err(map_store_error)?;
     let runtime = {
         let mut sessions = state.sessions.lock().await;
-        let runtime = sessions.remove(&params.session_id);
-        if let Some(runtime) = &runtime {
-            runtime.shared.mark_deleted();
-        }
-        runtime
+        sessions.remove(&params.session_id)
     };
     if let Some(runtime) = runtime {
-        {
+        let task = {
             let mut runtime_state = runtime.shared.state.lock().await;
-            if let Some(active) = runtime_state.active.take() {
-                active.cancel.cancel();
-            }
             runtime_state.follow_ups.clear();
-        }
+            match runtime_state.active.take() {
+                Some(active) => {
+                    active.cancel.cancel();
+                    active.task
+                }
+                None => None,
+            }
+        };
+        // Resolve pending interactions while suppression is still off so
+        // `interaction_resolved` reaches the client and the turn unblocks.
         let _ = crate::broker::resolve_all_pending(&runtime.shared, "cancelled").await;
+        // Wait for the turn task (bounded) so no in-flight store append can
+        // recreate the session file after deletion; abort if it does not stop.
+        if let Some(mut task) = task {
+            let timeout = std::time::Duration::from_secs(1);
+            if tokio::time::timeout(timeout, &mut task).await.is_err() {
+                task.abort();
+                let _ = task.await;
+            }
+        }
+        runtime.shared.mark_deleted();
         runtime.shared.close_journal();
     }
     match store.delete(&params.session_id) {

@@ -501,6 +501,123 @@ async fn init_command_returns_instruct_prompt_and_repl_sends_it() {
 }
 
 #[tokio::test]
+async fn deleting_system_md_restores_default_role_and_guidelines_sections() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::write(workspace.join("SYSTEM.md"), "custom system prompt").unwrap();
+
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        assistant_text("one"),
+        assistant_text("two"),
+    ]));
+    let mut config = test_config();
+    config.trust_project = true;
+    let mut session =
+        CodingSession::new_with_provider(&workspace, config, provider.clone()).unwrap();
+
+    assert_eq!(run(&mut session, "first").await, AgentEndReason::Completed);
+    std::fs::remove_file(workspace.join("SYSTEM.md")).unwrap();
+    assert_eq!(run(&mut session, "second").await, AgentEndReason::Completed);
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 2);
+    let first = requests[0].system.as_deref().unwrap();
+    assert!(first.contains("custom system prompt"), "{first}");
+    assert!(!first.contains("# Role\n"), "{first}");
+    let second = requests[1].system.as_deref().unwrap();
+    assert!(second.contains("# Role\n"), "{second}");
+    assert!(second.contains("# Guidelines\n"), "{second}");
+    assert!(!second.contains("custom system prompt"), "{second}");
+
+    let loaded = session.load_session().unwrap();
+    let snapshot = latest_prompt_snapshot(&loaded).unwrap().unwrap();
+    assert_eq!(
+        snapshot
+            .sections
+            .iter()
+            .map(|section| section.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["role", "workspace", "tools", "guidelines"]
+    );
+    assert_eq!(snapshot.prompt, second);
+}
+
+#[tokio::test]
+async fn sessions_with_opposite_trust_keep_coherent_snapshots_and_requests() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::write(workspace.join("SYSTEM.md"), "trusted system prompt").unwrap();
+    std::fs::write(workspace.join("AGENTS.md"), "shared agents rules").unwrap();
+
+    let trusted_provider = Arc::new(ScriptedProvider::new(vec![assistant_text("trusted")]));
+    let mut trusted_config = test_config();
+    trusted_config.trust_project = true;
+    let mut trusted =
+        CodingSession::new_with_provider(&workspace, trusted_config, trusted_provider.clone())
+            .unwrap();
+
+    let untrusted_provider = Arc::new(ScriptedProvider::new(vec![assistant_text("untrusted")]));
+    let mut untrusted_config = test_config();
+    untrusted_config.trust_project = false;
+    let mut untrusted =
+        CodingSession::new_with_provider(&workspace, untrusted_config, untrusted_provider.clone())
+            .unwrap();
+
+    assert_eq!(
+        run(&mut trusted, "trusted turn").await,
+        AgentEndReason::Completed
+    );
+    assert_eq!(
+        run(&mut untrusted, "untrusted turn").await,
+        AgentEndReason::Completed
+    );
+
+    let trusted_requests = trusted_provider.requests();
+    assert_eq!(trusted_requests.len(), 1);
+    let trusted_system = trusted_requests[0].system.as_deref().unwrap();
+    assert!(
+        trusted_system.contains("trusted system prompt"),
+        "{trusted_system}"
+    );
+    assert!(
+        trusted_system.contains("shared agents rules"),
+        "{trusted_system}"
+    );
+    let trusted_loaded = trusted.load_session().unwrap();
+    let trusted_snapshot = latest_prompt_snapshot(&trusted_loaded).unwrap().unwrap();
+    assert_eq!(trusted_snapshot.prompt, trusted_system);
+    assert!(
+        trusted_snapshot
+            .sections
+            .iter()
+            .any(|section| section.id == "system" && section.body == "trusted system prompt")
+    );
+
+    let untrusted_requests = untrusted_provider.requests();
+    assert_eq!(untrusted_requests.len(), 1);
+    let untrusted_system = untrusted_requests[0].system.as_deref().unwrap();
+    assert!(
+        !untrusted_system.contains("trusted system prompt"),
+        "{untrusted_system}"
+    );
+    assert!(
+        untrusted_system.contains("shared agents rules"),
+        "{untrusted_system}"
+    );
+    let untrusted_loaded = untrusted.load_session().unwrap();
+    let untrusted_snapshot = latest_prompt_snapshot(&untrusted_loaded).unwrap().unwrap();
+    assert_eq!(untrusted_snapshot.prompt, untrusted_system);
+    assert!(
+        !untrusted_snapshot
+            .sections
+            .iter()
+            .any(|section| section.id == "system")
+    );
+}
+
+#[tokio::test]
 async fn max_turns_config_stops_tool_loop_with_max_turns_reason() {
     let dir = tempfile::tempdir().unwrap();
     let workspace = dir.path().join("ws");

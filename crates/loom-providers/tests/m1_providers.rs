@@ -89,16 +89,19 @@ fn builtin_catalog_capabilities() {
     ] {
         let info = catalog.get(id).unwrap();
         assert_eq!(info.declared, info.effective, "model {id}");
-        assert_eq!(
-            info.declared.input_modalities,
+        let expects_file = id.starts_with("claude-");
+        let expected_modalities = if expects_file {
+            vec![Modality::Text, Modality::Image, Modality::File]
+        } else {
             vec![Modality::Text, Modality::Image]
-        );
+        };
+        assert_eq!(info.declared.input_modalities, expected_modalities);
         assert_eq!(info.declared.output_modalities, vec![Modality::Text]);
         assert!(info.declared.supports_input(Modality::Text));
         assert!(info.declared.supports_input(Modality::Image));
         assert!(!info.declared.supports_input(Modality::Audio));
         assert!(!info.declared.supports_input(Modality::Video));
-        assert!(!info.declared.supports_input(Modality::File));
+        assert_eq!(info.declared.supports_input(Modality::File), expects_file);
         assert!(info.declared.tool_call);
         assert!(info.declared.prompt_caching);
         assert!(info.declared.pricing.is_some());

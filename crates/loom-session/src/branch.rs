@@ -165,15 +165,16 @@ pub async fn fork_with_summary(
         Some(summarize_non_empty(summarizer, &messages).await?)
     };
 
-    store.fork(session_id, &fork_entry_id)?;
     let Some(summary) = summary else {
+        store.fork(session_id, &fork_entry_id)?;
         return Ok(ForkOutcome {
             summary_entry: None,
             leaf: fork_entry_id,
         });
     };
-    let summary_entry = store.append(
+    let summary_entry = store.fork_and_append(
         session_id,
+        &fork_entry_id,
         EntryKind::BranchSummary {
             summary,
             from_leaf: old_leaf,

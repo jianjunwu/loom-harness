@@ -868,7 +868,13 @@ fn hook_emit_error_during_turn_ends_run_with_error_event() {
     let events = run_all(&agent, vec![], "hi");
     assert_eq!(
         tags(&events),
-        vec!["agent_start", "turn_start:1", "error", "agent_end:error"]
+        vec![
+            "agent_start",
+            "turn_start:1",
+            "error",
+            "turn_end:1",
+            "agent_end:error"
+        ]
     );
     assert_eq!(
         events[2],

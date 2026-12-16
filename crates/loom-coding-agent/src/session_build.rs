@@ -16,6 +16,9 @@ use crate::config::{self, Config, ResolvedModel};
 use crate::media::MediaMiddleware;
 use crate::permission::{CodingPermissionPolicy, PlanModeState};
 use crate::prompt::system_prompt_for_with_trust;
+use crate::prompt_capture::{
+    ModelRequestCaptureMiddleware, PromptCapture, SystemPromptCaptureMiddleware,
+};
 use crate::tools;
 
 pub const SESSIONS_SUBDIR: &str = ".loom/sessions";
@@ -176,12 +179,19 @@ pub(crate) struct AgentBuild<'a> {
     pub(crate) permission_rules: &'a [PermissionRule],
     pub(crate) permission_broker: Option<&'a Arc<dyn PermissionBroker>>,
     pub(crate) plan: &'a PlanModeState,
+    pub(crate) prompt_capture: &'a PromptCapture,
+    /// Tool group names dynamically activated for this session (for example
+    /// via `tool_search`) that must be re-applied on every rebuild.
+    pub(crate) activated_groups: &'a [String],
 }
 
 pub(crate) fn rebuild_agent(build: AgentBuild<'_>) -> (Agent, Toolkit, SystemPrompt) {
     let mut groups = builtin_groups(&build.config.tools);
     groups.extend(build.extra_groups.iter().cloned());
     let toolkit = tools::toolkit_with_tool_search(build.tools.to_vec(), groups);
+    for group in build.activated_groups {
+        let _ = toolkit.activate_group(group);
+    }
     let definitions = toolkit.active_definitions();
     crate::context_files::record_workspace_trust(build.workspace, build.config.trust_project);
     let system_prompt = system_prompt_for_with_trust(
@@ -220,6 +230,9 @@ fn build_agent(build: &AgentBuild<'_>, toolkit: Toolkit, system_prompt: SystemPr
         .system_prompt(system_prompt)
         .permission_mode(build.permission_mode.clone())
         .permission_policy(policy)
+        .middleware(Arc::new(SystemPromptCaptureMiddleware::new(
+            build.prompt_capture.clone(),
+        )))
         .middleware(Arc::new(media))
         .middleware(Arc::new(retry));
     for middleware in build.builtin_middlewares {
@@ -239,6 +252,9 @@ fn build_agent(build: &AgentBuild<'_>, toolkit: Toolkit, system_prompt: SystemPr
     for middleware in build.extension_middlewares {
         builder = builder.middleware(Arc::clone(middleware));
     }
+    builder = builder.middleware(Arc::new(ModelRequestCaptureMiddleware::new(
+        build.prompt_capture.clone(),
+    )));
     if let Some(max_turns) = build.config.max_turns {
         builder = builder.max_turns(max_turns);
     }

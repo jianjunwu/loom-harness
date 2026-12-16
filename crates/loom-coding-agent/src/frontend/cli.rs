@@ -137,6 +137,11 @@ pub async fn run(args: Vec<String>) -> i32 {
         Err(error) => return fail(error),
     };
     let session = match &parsed.resume {
+        Some(id) if parsed.model.is_some() => {
+            CodingSession::resume_with_config_and_resolved_explicit_model(
+                &workspace, config, id, resolved,
+            )
+        }
         Some(id) => {
             CodingSession::resume_with_config_and_resolved(&workspace, config, id, resolved)
         }
@@ -183,6 +188,9 @@ async fn run_print(workspace: PathBuf, parsed: CliArgs, prompt: String) -> i32 {
         }
     };
     let session = match parsed.session.as_deref() {
+        Some(id) if parsed.model.is_some() => {
+            CodingSession::resume_with_provider_explicit_model(&workspace, config, id, provider)
+        }
         Some(id) => CodingSession::resume_with_provider(&workspace, config, id, provider),
         None => CodingSession::new_with_provider(&workspace, config, provider),
     };

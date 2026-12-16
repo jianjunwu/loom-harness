@@ -10,7 +10,8 @@ use loom_core::{
     ToolContext, ToolDefinition, ToolResult,
 };
 use loom_script::{
-    ExtensionCommandInfo, ExtensionHost, ExtensionSet, default_config_dir, extension_dirs,
+    ExtensionCommandInfo, ExtensionHost, ExtensionOptions, ExtensionSet, default_config_dir,
+    extension_dirs,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -30,7 +31,11 @@ fn write_script(workspace: &Path, name: &str, source: &str) -> PathBuf {
 fn host_with_script(source: &str) -> (TempDir, ExtensionHost) {
     let dir = tempfile::tempdir().unwrap();
     write_script(dir.path(), "ext.lua", source);
-    let host = ExtensionHost::load(dir.path(), None);
+    let host = ExtensionHost::load_with_options(
+        dir.path(),
+        None,
+        ExtensionOptions::default().with_workspace_trusted(true),
+    );
     (dir, host)
 }
 
@@ -796,7 +801,11 @@ loom.register_tool{
         "partial.lua",
         "loom.register_tool{ name = \"temp\", execute = function() return \"t\" end }\nerror(\"late failure\")\n",
     );
-    let host = ExtensionHost::load(dir.path(), None);
+    let host = ExtensionHost::load_with_options(
+        dir.path(),
+        None,
+        ExtensionOptions::default().with_workspace_trusted(true),
+    );
     let set = host.current();
     let load_errors = set.load_errors();
     assert_eq!(load_errors.len(), 5, "{load_errors:?}");
@@ -816,7 +825,7 @@ loom.register_tool{
     assert!(set.commands().is_empty());
     let tools = set.tools();
     let names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
-    assert_eq!(names, vec!["good_tool", "temp"]);
+    assert_eq!(names, vec!["good_tool"]);
     let good = tools
         .iter()
         .find(|t| t.name() == "good_tool")
@@ -937,7 +946,11 @@ loom.register_tool{
 "#,
     )
     .unwrap();
-    let host = ExtensionHost::load(&workspace, Some(config_dir));
+    let host = ExtensionHost::load_with_options(
+        &workspace,
+        Some(config_dir),
+        ExtensionOptions::default().with_workspace_trusted(true),
+    );
     let set = host.current();
     assert!(set.load_errors().is_empty(), "{:?}", set.load_errors());
     let tools = set.tools();

@@ -72,7 +72,7 @@ pub async fn run_scenario(scenario: &Scenario) -> ScenarioResult {
     while let Some(event) = stream.next().await {
         match event {
             AgentEvent::MessageEnd { message } if message.role == Role::Assistant => {
-                final_text = message
+                let text = message
                     .content
                     .iter()
                     .filter_map(|block| match block {
@@ -80,6 +80,11 @@ pub async fn run_scenario(scenario: &Scenario) -> ScenarioResult {
                         _ => None,
                     })
                     .collect::<String>();
+                // A tool-call-only assistant message must not erase text from
+                // an earlier assistant turn; keep the last non-empty text.
+                if !text.is_empty() {
+                    final_text = text;
+                }
             }
             AgentEvent::ToolExecutionStart { tool_name, .. } => tool_calls.push(tool_name),
             AgentEvent::ToolExecutionEnd { is_error, .. } => {

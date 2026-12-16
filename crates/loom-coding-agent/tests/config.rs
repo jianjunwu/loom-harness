@@ -356,7 +356,10 @@ fn build_catalog_builtin_known_and_unknown() {
     assert_eq!(overridden.provider, "anthropic");
     assert_eq!(overridden.declared.context_window, 200_000);
     assert_eq!(overridden.declared.max_output_tokens, 64_000);
-    assert_eq!(overridden.effective.context_window, 300_000);
+    assert_eq!(
+        overridden.effective.context_window, 200_000,
+        "overrides cannot raise limits above declared capabilities"
+    );
     assert_eq!(overridden.effective.max_output_tokens, 64_000);
 
     let custom = catalog.get("my-custom").expect("custom");
@@ -400,6 +403,91 @@ fn build_catalog_builtin_known_and_unknown() {
         mystery.effective.max_output_tokens,
         FALLBACK_MAX_OUTPUT_TOKENS
     );
+}
+
+#[test]
+fn build_catalog_clamps_overrides_to_declared_limits() {
+    let mut models = BTreeMap::new();
+    models.insert(
+        "gpt-4o".to_string(),
+        ModelOverride {
+            provider: None,
+            context_window: Some(500_000),
+            max_output_tokens: Some(500_000),
+        },
+    );
+    models.insert(
+        "claude-sonnet-4-5".to_string(),
+        ModelOverride {
+            provider: None,
+            context_window: Some(32_000),
+            max_output_tokens: Some(2_000),
+        },
+    );
+    let config = Config {
+        models,
+        ..Config::default()
+    };
+    let catalog = build_catalog(&config);
+
+    let raised = catalog.get("gpt-4o").expect("gpt-4o");
+    assert_eq!(raised.declared.context_window, 128_000);
+    assert_eq!(raised.declared.max_output_tokens, 16_384);
+    assert_eq!(raised.effective.context_window, 128_000);
+    assert_eq!(raised.effective.max_output_tokens, 16_384);
+
+    let lowered = catalog.get("claude-sonnet-4-5").expect("claude-sonnet-4-5");
+    assert_eq!(lowered.declared.context_window, 200_000);
+    assert_eq!(lowered.declared.max_output_tokens, 64_000);
+    assert_eq!(lowered.effective.context_window, 32_000);
+    assert_eq!(lowered.effective.max_output_tokens, 2_000);
+}
+
+#[test]
+fn config_load_rejects_unknown_provider_kind_and_missing_compatible_base_url() {
+    let dir = tempfile::tempdir().unwrap();
+    let user_path = dir.path().join("user.toml");
+
+    std::fs::write(
+        &user_path,
+        r#"
+[providers.mystery]
+kind = "frobnicate"
+"#,
+    )
+    .unwrap();
+    let error = Config::load_paths(None, Some(&user_path)).unwrap_err();
+    assert_eq!(error.kind, loom_core::ErrorKind::Config);
+    assert!(
+        error.message.contains("unknown provider kind"),
+        "{}",
+        error.message
+    );
+    assert!(error.message.contains("mystery"), "{}", error.message);
+
+    std::fs::write(
+        &user_path,
+        r#"
+[providers.compat]
+kind = "openai-compatible"
+"#,
+    )
+    .unwrap();
+    let error = Config::load_paths(None, Some(&user_path)).unwrap_err();
+    assert_eq!(error.kind, loom_core::ErrorKind::Config);
+    assert!(error.message.contains("base_url"), "{}", error.message);
+    assert!(error.message.contains("compat"), "{}", error.message);
+
+    for kind in ["anthropic", "openai", "openai-responses"] {
+        std::fs::write(&user_path, format!("[providers.ok]\nkind = \"{kind}\"\n")).unwrap();
+        Config::load_paths(None, Some(&user_path)).unwrap();
+    }
+    std::fs::write(
+        &user_path,
+        "[providers.compat]\nkind = \"openai-compatible\"\nbase_url = \"https://local.invalid/v1\"\n",
+    )
+    .unwrap();
+    Config::load_paths(None, Some(&user_path)).unwrap();
 }
 
 #[test]

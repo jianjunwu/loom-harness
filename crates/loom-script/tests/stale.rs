@@ -90,7 +90,9 @@ async fn stale_generation_rejects_every_host_mutating_operation() {
     let host = ExtensionHost::load_with_options(
         dir.path(),
         None,
-        ExtensionOptions::default().with_entry_sink(sink_dyn),
+        ExtensionOptions::default()
+            .with_entry_sink(sink_dyn)
+            .with_workspace_trusted(true),
     );
     let set_v1 = host.current();
     let old_tool = set_v1

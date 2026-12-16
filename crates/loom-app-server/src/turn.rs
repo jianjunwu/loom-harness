@@ -27,14 +27,41 @@ pub async fn emit_user_message(shared: &Arc<RuntimeShared>, turn_id: &str, input
         .await;
 }
 
-pub fn spawn_turn(
+/// Spawns the turn task into the runtime outside the async helper so awaiting
+/// `spawn_turn` from `run_turn_task` does not create a recursive future type.
+fn spawn_turn_task(
+    runtime: Arc<SessionRuntime>,
+    turn_id: String,
+    input: AgentInput,
+    cancel: CancellationToken,
+    index: Arc<AtomicUsize>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(run_turn_task(runtime, turn_id, input, cancel, index))
+}
+
+/// Spawns the turn task and records its handle on the matching active turn.
+/// The runtime state lock prevents `session/delete` from missing a task that
+/// is starting concurrently.
+pub async fn spawn_turn(
     runtime: Arc<SessionRuntime>,
     turn_id: String,
     input: AgentInput,
     cancel: CancellationToken,
     index: Arc<AtomicUsize>,
 ) {
-    tokio::spawn(run_turn_task(runtime, turn_id, input, cancel, index));
+    let shared = runtime.shared.clone();
+    let mut state = shared.state.lock().await;
+    if shared.is_deleted() {
+        return;
+    }
+    let Some(active) = state.active.as_mut() else {
+        return;
+    };
+    if active.turn_id != turn_id {
+        return;
+    }
+    let handle = spawn_turn_task(runtime, turn_id, input, cancel, index);
+    active.task = Some(handle);
 }
 
 async fn run_turn_task(
@@ -93,13 +120,15 @@ async fn run_turn_task(
                 biased;
                 maybe_event = rx.recv() => {
                     match maybe_event {
-                        Some(event) => emit_translated(&shared, &mut translator, &event).await,
+                        Some(event) => {
+                            emit_translated(&shared, &mut translator, &turn_id, &event).await
+                        }
                         None => break (&mut run_fut).await,
                     }
                 }
                 result = &mut run_fut => {
                     while let Ok(event) = rx.try_recv() {
-                        emit_translated(&shared, &mut translator, &event).await;
+                        emit_translated(&shared, &mut translator, &turn_id, &event).await;
                     }
                     break result;
                 }
@@ -109,6 +138,16 @@ async fn run_turn_task(
     if shared.is_deleted() {
         drop(backend);
         return;
+    }
+    // The backend turn is over even if no AgentEnd event was emitted; stop
+    // accepting steers for it before any failure/promotion cleanup runs.
+    {
+        let mut state = shared.state.lock().await;
+        if let Some(active) = state.active.as_mut()
+            && active.turn_id == turn_id
+        {
+            active.accepting_steer = false;
+        }
     }
     if let Err(error) = &result {
         for event in translator.fail(error.clone()) {
@@ -152,15 +191,26 @@ async fn run_turn_task(
         && !shared.is_deleted()
     {
         emit_user_message(&shared, &next_turn_id, &next_input).await;
-        spawn_turn(runtime, next_turn_id, next_input, next_cancel, next_index);
+        spawn_turn(runtime, next_turn_id, next_input, next_cancel, next_index).await;
     }
 }
 
 async fn emit_translated(
     shared: &Arc<RuntimeShared>,
     translator: &mut Translator,
+    turn_id: &str,
     event: &AgentEvent,
 ) {
+    if matches!(event, AgentEvent::AgentEnd { .. }) {
+        // Clear steer acceptance before emitting the terminal events; outbound
+        // backpressure may keep the task (and active slot) alive afterwards.
+        let mut state = shared.state.lock().await;
+        if let Some(active) = state.active.as_mut()
+            && active.turn_id == turn_id
+        {
+            active.accepting_steer = false;
+        }
+    }
     for protocol_event in translator.translate(event) {
         shared.emit(protocol_event).await;
     }

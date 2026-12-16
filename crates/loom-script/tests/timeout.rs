@@ -59,7 +59,9 @@ loom.register_provider{
     let host = ExtensionHost::load_with_options(
         dir.path(),
         None,
-        ExtensionOptions::default().with_callback_timeout(Duration::from_millis(50)),
+        ExtensionOptions::default()
+            .with_callback_timeout(Duration::from_millis(50))
+            .with_workspace_trusted(true),
     );
     let set = host.current();
     let tools = set.tools();

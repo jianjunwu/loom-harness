@@ -14,6 +14,16 @@ pub const GUIDELINES: [&str; 6] = [
     "- Report what changed.",
 ];
 
+const ROLE_BODY: &str = "You are loom, a coding agent working in the user's workspace.";
+
+pub(crate) fn default_role_section() -> PromptSection {
+    PromptSection::new("role", "Role", ROLE_BODY)
+}
+
+pub(crate) fn default_guidelines_section() -> PromptSection {
+    PromptSection::new("guidelines", "Guidelines", GUIDELINES.join("\n"))
+}
+
 /// Structured, deterministic system prompt. Sections stay addressable so
 /// snapshots can report per-section changes; the wire prompt is `render()`.
 /// Uses recorded workspace trust and fails closed when none was recorded.
@@ -67,11 +77,7 @@ fn build_system_prompt_sections_inner(
         .join("\n");
 
     let mut prompt = SystemPrompt::new();
-    prompt.push(PromptSection::new(
-        "role",
-        "Role",
-        "You are loom, a coding agent working in the user's workspace.",
-    ));
+    prompt.push(default_role_section());
     prompt.push(PromptSection::new(
         "workspace",
         "Workspace",
@@ -86,11 +92,7 @@ fn build_system_prompt_sections_inner(
     if let Some(skills) = resources.skills_metadata_body() {
         prompt.push(PromptSection::new("skills", "Skills", skills));
     }
-    prompt.push(PromptSection::new(
-        "guidelines",
-        "Guidelines",
-        GUIDELINES.join("\n"),
-    ));
+    prompt.push(default_guidelines_section());
     crate::context_files::apply_context_sections_with_trust(
         &mut prompt.sections,
         workspace,
@@ -155,16 +157,6 @@ pub fn build_system_prompt(
     resources: &ResourceSet,
 ) -> String {
     build_system_prompt_sections(workspace, tools, resources).render()
-}
-
-pub(crate) fn system_prompt_for(
-    workspace: &Path,
-    definitions: &[ToolDefinition],
-    resources: &ResourceSet,
-    plan: &PlanModeState,
-) -> SystemPrompt {
-    let trust_project = crate::context_files::workspace_is_trusted(workspace);
-    build_system_prompt_sections_inner(workspace, definitions, resources, Some(plan), trust_project)
 }
 
 pub(crate) fn system_prompt_for_with_trust(

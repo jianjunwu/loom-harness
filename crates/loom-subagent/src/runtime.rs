@@ -76,7 +76,10 @@ pub struct SubagentRuntime {
 
 impl SubagentRuntime {
     pub fn new(limits: SubagentLimits) -> Self {
-        let semaphore = Semaphore::new(limits.max_concurrent.max(1));
+        // Public fields allow constructing zero values directly; normalize
+        // through the clamping constructor so limits and semaphore agree.
+        let limits = SubagentLimits::new(limits.max_concurrent, limits.max_turns);
+        let semaphore = Semaphore::new(limits.max_concurrent);
         Self { limits, semaphore }
     }
 

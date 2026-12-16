@@ -470,19 +470,28 @@ fn capability_gating_rejects_undeclared_input_modalities() {
     );
 
     let catalog = ModelCatalog::builtin();
-    let builtin = catalog
+    let anthropic = catalog
         .get("claude-sonnet-4-5")
         .unwrap()
         .effective_capabilities();
     for (kind, media_type) in [
         (MediaKind::Audio, "audio/mpeg"),
         (MediaKind::Video, "video/mp4"),
-        (MediaKind::File, "application/pdf"),
     ] {
         let req = text_request(vec![media(kind, media_type, base64("YWJj"))]);
-        let err = validate_request_capabilities(&req, builtin).unwrap_err();
+        let err = validate_request_capabilities(&req, anthropic).unwrap_err();
         assert_eq!(err.kind, ErrorKind::UnsupportedMedia, "kind {kind:?}");
     }
+    let pdf = text_request(vec![media(
+        MediaKind::File,
+        "application/pdf",
+        base64("JVBERg=="),
+    )]);
+    assert!(validate_request_capabilities(&pdf, anthropic).is_ok());
+    let openai = catalog.get("gpt-4o").unwrap().effective_capabilities();
+    let err = validate_request_capabilities(&pdf, openai).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::UnsupportedMedia);
+    assert_eq!(err.phase, Some(ErrorPhase::Setup));
     // A capability declaration is honored even outside the builtin defaults.
     let video_req = text_request(vec![media(MediaKind::Video, "video/mp4", base64("YWJj"))]);
     assert!(

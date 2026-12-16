@@ -333,6 +333,7 @@ data: {"type":"response.completed","response":{"id":"resp_1","status":"completed
             index: 0,
             delta: "world".into(),
         },
+        ModelEvent::BlockEnd { index: 0 },
         ModelEvent::Message(Message {
             provider: Some("openai-responses".to_string()),
             model: Some("gpt-4.1".to_string()),
@@ -404,6 +405,7 @@ data: {"type":"response.completed","response":{"id":"resp_2","status":"completed
             index: 0,
             delta: "\"a.txt\"}".into(),
         },
+        ModelEvent::BlockEnd { index: 0 },
         ModelEvent::Message(Message {
             provider: Some("openai-responses".to_string()),
             model: Some("gpt-4.1".to_string()),
@@ -572,6 +574,7 @@ data: {"type":"response.incomplete","response":{"status":"incomplete","incomplet
             index: 0,
             delta: "partial".into(),
         },
+        ModelEvent::BlockEnd { index: 0 },
         ModelEvent::Message(Message {
             provider: Some("openai-responses".to_string()),
             model: Some("gpt-4.1".to_string()),

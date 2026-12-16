@@ -150,6 +150,9 @@ impl Middleware for RetryMiddleware {
                                 attempt,
                                 outcome: RetryOutcome::Exhausted,
                             };
+                            yield ModelEvent::Error(LoomError::provider(
+                                "model stream ended without events",
+                            ));
                         }
                         break;
                     };

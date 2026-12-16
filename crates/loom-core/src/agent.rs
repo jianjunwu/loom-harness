@@ -6,12 +6,13 @@ use futures::future::Either;
 use futures::{FutureExt, StreamExt};
 use tracing::Instrument;
 
+use crate::assistant::PartialAssistant;
 use crate::cancellation::CancellationToken;
 use crate::error::{ErrorPhase, LoomError};
 use crate::event::{AgentEndReason, AgentEvent, ModelEvent};
 use crate::guard::{guard_hook, guarded, panic_error};
 use crate::hooks::{ContextTransform, Hook, HookDecision, HookEvent, HookRegistry};
-use crate::message::{AgentInput, ContentBlock, Message};
+use crate::message::{AgentInput, ContentBlock, Message, StopReason};
 use crate::middleware::{Middleware, MiddlewareRegistry};
 use crate::permission::{PermissionBroker, PermissionMode, PermissionPolicy};
 use crate::prompt::SystemPrompt;
@@ -271,6 +272,14 @@ impl Agent {
                 config,
                 steering,
             } = agent;
+            // With no middleware registered the stream definitely comes from
+            // the provider; otherwise a poll panic may originate in a
+            // middleware-returned stream, so keep the attribution neutral.
+            let stream_owner = if middlewares.is_empty() {
+                "model provider"
+            } else {
+                "model stream"
+            };
 
             yield AgentEvent::AgentStart;
             if let Err(e) = guard_hook(hooks.emit(&HookEvent::AgentStart)).await {
@@ -298,11 +307,19 @@ impl Agent {
             }
 
             let mut messages = context;
-            if !input.is_empty() {
-                messages.push(input.to_user_message());
-            }
+            let mut initial_message = if !input.is_empty() {
+                let message = input.to_user_message();
+                messages.push(message.clone());
+                Some(message)
+            } else {
+                None
+            };
+            let mut pending_user_events: Vec<Message> = Vec::new();
 
             let mut turn: usize = 0;
+            let mut assistant: Option<PartialAssistant> = None;
+            let mut turn_open = false;
+            let mut open_turn = 0usize;
 
             let end_reason = 'run: loop {
                 if cancel.is_cancelled() {
@@ -424,6 +441,8 @@ impl Agent {
                 }
 
                 yield AgentEvent::TurnStart { turn };
+                turn_open = true;
+                open_turn = turn;
                 if let Err(e) = guard_hook(hooks.emit(&HookEvent::TurnStart { turn }))
                     .instrument(turn_span.clone())
                     .await
@@ -431,6 +450,22 @@ impl Agent {
                     yield AgentEvent::Error { error: e };
                     break 'run AgentEndReason::Error;
                 }
+                if turn == 1 {
+                    if let Some(message) = initial_message.take() {
+                        yield AgentEvent::MessageStart {
+                            message: message.clone(),
+                        };
+                        yield AgentEvent::MessageEnd { message };
+                    }
+                } else {
+                    for message in std::mem::take(&mut pending_user_events) {
+                        yield AgentEvent::MessageStart {
+                            message: message.clone(),
+                        };
+                        yield AgentEvent::MessageEnd { message };
+                    }
+                }
+                assistant = Some(PartialAssistant::default());
                 yield AgentEvent::MessageStart {
                     message: Message::assistant(Vec::new()),
                 };
@@ -495,7 +530,7 @@ impl Agent {
                 };
 
                 'stream: loop {
-                    match next_or_cancel(&mut model_stream, &cancel)
+                    match next_or_cancel(&mut model_stream, &cancel, stream_owner)
                         .instrument(model_span.clone())
                         .await
                     {
@@ -515,12 +550,18 @@ impl Agent {
                         }
                         NextEvent::Event(event) => match event {
                             ModelEvent::Message(mut msg) => {
+                                if let Some(partial) = assistant.as_mut() {
+                                    *partial = PartialAssistant::from_message(&msg);
+                                }
                                 if let Err(e) = guard_hook(hooks.after_provider_response(&mut msg))
                                     .instrument(turn_span.clone())
                                     .await
                                 {
                                     yield AgentEvent::Error { error: e };
                                     break 'run AgentEndReason::Error;
+                                }
+                                if let Some(partial) = assistant.as_mut() {
+                                    *partial = PartialAssistant::from_message(&msg);
                                 }
                                 if let Err(e) = guard_hook(hooks.emit(&HookEvent::ModelCallEnd {
                                     message: msg.clone(),
@@ -535,6 +576,7 @@ impl Agent {
                                 yield AgentEvent::MessageEnd {
                                     message: msg.clone(),
                                 };
+                                assistant = None;
                                 break 'stream msg;
                             }
                             ModelEvent::Error(error) => {
@@ -572,6 +614,9 @@ impl Agent {
                             }
                             other => {
                                 if let Some(delta) = other.to_delta() {
+                                    if let Some(partial) = assistant.as_mut() {
+                                        partial.apply(&delta);
+                                    }
                                     yield AgentEvent::MessageUpdate { delta };
                                 }
                             }
@@ -579,10 +624,6 @@ impl Agent {
                     }
                 }
                 };
-
-                if cancel.is_cancelled() {
-                    break 'run AgentEndReason::Cancelled;
-                }
 
                 let tool_calls: Vec<ToolCallSpec> = assistant
                     .content
@@ -601,6 +642,10 @@ impl Agent {
                     })
                     .collect();
                 let has_tool_calls = !tool_calls.is_empty();
+
+                if cancel.is_cancelled() && !has_tool_calls {
+                    break 'run AgentEndReason::Cancelled;
+                }
 
                 if has_tool_calls {
                     // Snapshot active tools once per batch so every call sees a
@@ -622,16 +667,15 @@ impl Agent {
                         assistant.stop_reason.clone(),
                         turn_span.clone(),
                     );
-                    let blocks = loop {
+                    let batch_result = loop {
                         match batch.next().await {
                             Some(ToolBatchEvent::Event(event)) => yield event,
-                            Some(ToolBatchEvent::Done { blocks }) => break blocks,
-                            Some(ToolBatchEvent::Cancelled) => {
-                                break 'run AgentEndReason::Cancelled;
+                            Some(ToolBatchEvent::Done { blocks }) => break Ok((blocks, None)),
+                            Some(ToolBatchEvent::Cancelled { blocks }) => {
+                                break Ok((blocks, Some(AgentEndReason::Cancelled)));
                             }
-                            Some(ToolBatchEvent::Failed(error)) => {
-                                yield AgentEvent::Error { error };
-                                break 'run AgentEndReason::Error;
+                            Some(ToolBatchEvent::Failed { error, blocks }) => {
+                                break Err((error, blocks));
                             }
                             None => {
                                 let error = LoomError::new(
@@ -643,12 +687,39 @@ impl Agent {
                             }
                         }
                     };
-                    messages.push(Message::tool_results(blocks));
+                    let (blocks, end_reason) = match batch_result {
+                        Ok((blocks, reason)) => (blocks, reason),
+                        Err((error, blocks)) => {
+                            if !blocks.is_empty() {
+                                let message = Message::tool_results(blocks);
+                                messages.push(message.clone());
+                                yield AgentEvent::MessageStart {
+                                    message: message.clone(),
+                                };
+                                yield AgentEvent::MessageEnd { message };
+                            }
+                            yield AgentEvent::Error { error };
+                            break 'run AgentEndReason::Error;
+                        }
+                    };
+                    if !blocks.is_empty() {
+                        let message = Message::tool_results(blocks);
+                        messages.push(message.clone());
+                        yield AgentEvent::MessageStart {
+                            message: message.clone(),
+                        };
+                        yield AgentEvent::MessageEnd { message };
+                    }
+                    if let Some(reason) = end_reason {
+                        break 'run reason;
+                    }
                 }
 
                 let steered = steering.drain_all();
                 for input in &steered {
-                    messages.push(input.to_user_message());
+                    let message = input.to_user_message();
+                    messages.push(message.clone());
+                    pending_user_events.push(message);
                 }
 
                 if let Err(e) = guard_hook(hooks.emit(&HookEvent::TurnEnd { turn }))
@@ -658,6 +729,7 @@ impl Agent {
                     yield AgentEvent::Error { error: e };
                     break 'run AgentEndReason::Error;
                 }
+                turn_open = false;
                 yield AgentEvent::TurnEnd { turn };
 
                 if has_tool_calls || !steered.is_empty() {
@@ -666,6 +738,19 @@ impl Agent {
 
                 break 'run AgentEndReason::Completed;
             };
+
+            if let Some(partial) = assistant.take() {
+                let stop_reason = match &end_reason {
+                    AgentEndReason::Cancelled => StopReason::Cancelled,
+                    _ => StopReason::Error,
+                };
+                let message = partial.finish(stop_reason);
+                messages.push(message.clone());
+                yield AgentEvent::MessageEnd { message };
+            }
+            if turn_open {
+                yield AgentEvent::TurnEnd { turn: open_turn };
+            }
 
             match guard_hook(hooks.emit(&HookEvent::AgentEnd {
                 reason: end_reason.clone(),
@@ -705,7 +790,11 @@ enum NextEvent {
     Panicked(LoomError),
 }
 
-async fn next_or_cancel(stream: &mut ModelStream, cancel: &CancellationToken) -> NextEvent {
+async fn next_or_cancel(
+    stream: &mut ModelStream,
+    cancel: &CancellationToken,
+    what: &str,
+) -> NextEvent {
     // `select` is left-biased, so a ready stream event (for example the
     // terminal cancellation error emitted after `RetryEnd`) would otherwise
     // win over an already-cancelled token and be treated as a real error.
@@ -720,9 +809,7 @@ async fn next_or_cancel(stream: &mut ModelStream, cancel: &CancellationToken) ->
         Either::Left((result, _)) => match result {
             Ok(Some(event)) => NextEvent::Event(event),
             Ok(None) => NextEvent::Ended,
-            Err(payload) => {
-                NextEvent::Panicked(panic_error(ErrorPhase::Stream, "model provider", payload))
-            }
+            Err(payload) => NextEvent::Panicked(panic_error(ErrorPhase::Stream, what, payload)),
         },
         Either::Right((_, _)) => NextEvent::Cancelled,
     }

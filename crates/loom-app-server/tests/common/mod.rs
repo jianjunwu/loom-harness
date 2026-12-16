@@ -98,6 +98,10 @@ pub enum RunBehavior {
         started: Arc<Notify>,
         release: Arc<Notify>,
     },
+    GatedEnd {
+        emitted: Arc<Notify>,
+        release: Arc<Notify>,
+    },
     Fail(LoomError),
 }
 
@@ -338,6 +342,16 @@ impl SessionBackend for TestBackend {
                 emit(AgentEvent::AgentEnd {
                     reason: AgentEndReason::Completed,
                 });
+                Ok(AgentEndReason::Completed)
+            }
+            RunBehavior::GatedEnd { emitted, release } => {
+                emit(AgentEvent::AgentStart);
+                emit(AgentEvent::TurnStart { turn: 0 });
+                emit(AgentEvent::AgentEnd {
+                    reason: AgentEndReason::Completed,
+                });
+                emitted.notify_one();
+                release.notified().await;
                 Ok(AgentEndReason::Completed)
             }
             RunBehavior::Fail(error) => Err(error),

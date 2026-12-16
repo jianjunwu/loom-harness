@@ -257,6 +257,10 @@ data: [DONE]
             index: 3,
             delta: "\"b.txt\"}".into(),
         },
+        ModelEvent::BlockEnd { index: 0 },
+        ModelEvent::BlockEnd { index: 1 },
+        ModelEvent::BlockEnd { index: 2 },
+        ModelEvent::BlockEnd { index: 3 },
         ModelEvent::Message(Message {
             provider: Some("openai".to_string()),
             model: Some("gpt-4o".to_string()),

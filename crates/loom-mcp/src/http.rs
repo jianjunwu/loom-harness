@@ -11,12 +11,12 @@ use loom_providers::{attach_http_status, http_status_of, parse_retry_after};
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderName, HeaderValue, RETRY_AFTER};
 use reqwest::{Client, Response};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::transport::{
     DEFAULT_REQUEST_TIMEOUT_MS, PROTOCOL_VERSION, ProgressSink, Transport, dispatch_progress,
     initialize_params, parse_response, progress_token, response_matches, rpc_notification,
-    rpc_request, truncate,
+    rpc_request, truncate, validate_initialize_protocol_version,
 };
 
 const SESSION_HEADER: &str = "mcp-session-id";
@@ -175,6 +175,10 @@ fn malformed_json(message: impl Into<String>) -> LoomError {
     LoomError::new(ErrorKind::Internal, message).with_phase(ErrorPhase::Transport)
 }
 
+fn request_timeout_error(message: &str) -> LoomError {
+    LoomError::new(ErrorKind::Timeout, message).with_phase(ErrorPhase::Transport)
+}
+
 /// Classify a non-2xx HTTP status the same way providers do so retry and
 /// protocol layers can branch on `kind` without parsing messages.
 fn status_error(status: u16, retry_after: Option<&str>, body: &str) -> LoomError {
@@ -193,7 +197,7 @@ fn status_error(status: u16, retry_after: Option<&str>, body: &str) -> LoomError
         LoomError::new(kind, message).with_phase(ErrorPhase::Transport),
         status,
     );
-    if status == 429
+    if matches!(status, 408 | 429)
         && let Some(ms) = retry_after
             .and_then(parse_retry_after)
             .and_then(|d| u64::try_from(d.as_millis()).ok())
@@ -224,6 +228,22 @@ pub struct HttpTransport {
     next_id: AtomicU64,
     reconnect: ReconnectConfig,
     initialized: AtomicBool,
+    in_flight: Mutex<Vec<(u64, String)>>,
+}
+
+/// Removes an in-flight request id even when the request future is dropped.
+struct InFlightGuard<'a> {
+    in_flight: &'a Mutex<Vec<(u64, String)>>,
+    id: u64,
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|(id, _)| *id != self.id);
+    }
 }
 
 impl HttpTransport {
@@ -243,6 +263,7 @@ impl HttpTransport {
             next_id: AtomicU64::new(1),
             reconnect: config.reconnect,
             initialized: AtomicBool::new(false),
+            in_flight: Mutex::new(Vec::new()),
         }
     }
 
@@ -332,17 +353,14 @@ impl HttpTransport {
     }
 
     async fn send(&self, payload: &Value) -> Result<Response, LoomError> {
-        let mut request = self
-            .client
-            .post(&self.endpoint)
-            .timeout(self.request_timeout());
+        let timeout = self.request_timeout();
+        let mut request = self.client.post(&self.endpoint);
         for (name, value) in self.build_headers()? {
             request = request.header(name, value);
         }
-        let response = request
-            .json(payload)
-            .send()
+        let response = tokio::time::timeout(timeout, request.json(payload).send())
             .await
+            .map_err(|_| request_timeout_error("mcp http request failed: request timed out"))?
             .map_err(|e| transport_error("mcp http request failed", &e))?;
 
         if let Some(session_id) = response
@@ -360,9 +378,11 @@ impl HttpTransport {
                 .get(RETRY_AFTER)
                 .and_then(|value| value.to_str().ok())
                 .map(str::to_string);
-            let body = response
-                .text()
+            let body = tokio::time::timeout(timeout, response.text())
                 .await
+                .map_err(|_| {
+                    request_timeout_error("mcp http error body read failed: request timed out")
+                })?
                 .map_err(|e| transport_error("mcp http error body read failed", &e))?;
             return Err(status_error(status.as_u16(), retry_after.as_deref(), &body));
         }
@@ -387,25 +407,27 @@ impl HttpTransport {
             .is_some_and(|value| value.to_ascii_lowercase().contains("text/event-stream"));
 
         let result = if is_sse {
-            read_sse_response(response, id, token.as_ref(), sink.as_ref()).await?
+            read_sse_response(
+                response,
+                id,
+                token.as_ref(),
+                sink.as_ref(),
+                self.request_timeout(),
+            )
+            .await?
         } else {
-            let body = response
-                .text()
+            let body = tokio::time::timeout(self.request_timeout(), response.text())
                 .await
+                .map_err(|_| request_timeout_error("mcp http body read failed: request timed out"))?
                 .map_err(|e| transport_error("mcp http body read failed", &e))?;
             let value: Value = serde_json::from_str(&body)
                 .map_err(|e| malformed_json(format!("invalid JSON from mcp http server: {e}")))?;
             parse_response(id, value)?
         };
         if method == "initialize" {
+            let negotiated = validate_initialize_protocol_version(&result)?;
+            self.set_protocol_version(Some(negotiated));
             self.initialized.store(true, Ordering::SeqCst);
-            let negotiated = result
-                .get("protocolVersion")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|version| !version.is_empty())
-                .map(str::to_string);
-            self.set_protocol_version(negotiated);
         }
         Ok(result)
     }
@@ -414,6 +436,14 @@ impl HttpTransport {
         http_status_of(error) == Some(404)
             && error.kind == ErrorKind::NotFound
             && self.session_id().is_some()
+    }
+
+    async fn send_cancelled(&self, id: u64, reason: &str) {
+        let payload = rpc_notification(
+            "notifications/cancelled",
+            Some(json!({"requestId": id, "reason": reason})),
+        );
+        let _ = self.send(&payload).await;
     }
 
     async fn reinitialize(&self) -> Result<(), LoomError> {
@@ -438,16 +468,30 @@ impl HttpTransport {
 
     async fn reinitialize_once(&self) -> Result<(), LoomError> {
         // The old session is gone; drop its header and negotiated protocol
-        // version so initialize starts a fresh handshake.
+        // version so initialize starts a fresh handshake. A failed handshake
+        // restores the stale state so a later 404 can still trigger recovery.
+        let previous_session = self.session_id();
+        let previous_protocol = self.protocol_version();
         self.clear_session_id();
         self.set_protocol_version(None);
-        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
-        let params = initialize_params();
-        self.send_rpc_request(id, "initialize", &params, None)
-            .await?;
-        let payload = rpc_notification("notifications/initialized", None);
-        self.send(&payload).await?;
-        Ok(())
+        let result = async {
+            let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+            let params = initialize_params();
+            self.send_rpc_request(id, "initialize", &params, None)
+                .await?;
+            let payload = rpc_notification("notifications/initialized", None);
+            self.send(&payload).await?;
+            Ok(())
+        }
+        .await;
+        if result.is_err() {
+            *self
+                .session_id
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = previous_session;
+            self.set_protocol_version(previous_protocol);
+        }
+        result
     }
 }
 
@@ -490,12 +534,33 @@ impl Transport for HttpTransport {
         loop {
             attempt += 1;
             let id = self.next_id.fetch_add(1, Ordering::SeqCst);
-            match self
+            self.in_flight
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push((id, method.to_string()));
+            let guard = InFlightGuard {
+                in_flight: &self.in_flight,
+                id,
+            };
+            let outcome = self
                 .send_rpc_request(id, method, &params, sink.clone())
-                .await
-            {
-                Ok(value) => return Ok(value),
+                .await;
+            match outcome {
+                Ok(value) => {
+                    drop(guard);
+                    return Ok(value);
+                }
                 Err(error) => {
+                    if error.kind == ErrorKind::Timeout
+                        && http_status_of(&error).is_none()
+                        && method != "initialize"
+                    {
+                        // Keep the in-flight entry registered while the
+                        // cancellation notification is in flight so a
+                        // concurrent client-side timeout can send it too.
+                        self.send_cancelled(id, "Request timed out").await;
+                    }
+                    drop(guard);
                     if initialized && !reinitialized && self.is_session_not_found(&error) {
                         self.reinitialize().await?;
                         reinitialized = true;
@@ -523,26 +588,60 @@ impl Transport for HttpTransport {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = timeout;
     }
+
+    async fn cancel_request(&self, method: &str, reason: &str) {
+        if method == "initialize" {
+            return;
+        }
+        let id = {
+            let in_flight = self
+                .in_flight
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            in_flight
+                .iter()
+                .rev()
+                .find(|(_, pending_method)| pending_method == method)
+                .map(|(id, _)| *id)
+        };
+        let Some(id) = id else {
+            return;
+        };
+        self.send_cancelled(id, reason).await;
+    }
+}
+
+enum SseStep {
+    Continue,
+    Progress,
+    Response(Value),
 }
 
 /// Read a minimal SSE stream incrementally so progress notifications are
 /// forwarded as chunks arrive and the matching response returns without
 /// waiting for the server to close the stream. `data:` lines are accumulated
-/// until a blank line, then parsed as one JSON message; other notifications
-/// and comments are skipped.
+/// until a blank line, then parsed as one JSON message; empty or non-JSON
+/// keepalive frames, other notifications, and comments are skipped. Matching
+/// progress resets the idle read deadline.
 async fn read_sse_response(
     mut response: Response,
     id: u64,
     token: Option<&Value>,
     sink: Option<&ProgressSink>,
+    timeout: Duration,
 ) -> Result<Value, LoomError> {
     let mut data_lines: Vec<String> = Vec::new();
     let mut pending: Vec<u8> = Vec::new();
+    let mut deadline = tokio::time::Instant::now() + timeout;
     loop {
-        let chunk = response
-            .chunk()
-            .await
-            .map_err(|e| transport_error("mcp http stream read failed", &e))?;
+        let chunk = match tokio::time::timeout_at(deadline, response.chunk()).await {
+            Ok(result) => result.map_err(|e| transport_error("mcp http stream read failed", &e))?,
+            Err(_) => {
+                return Err(request_timeout_error(
+                    "mcp http stream read failed: request timed out",
+                ));
+            }
+        };
         let Some(chunk) = chunk else {
             break;
         };
@@ -550,18 +649,21 @@ async fn read_sse_response(
         while let Some(newline) = pending.iter().position(|byte| *byte == b'\n') {
             let line: Vec<u8> = pending.drain(..=newline).collect();
             let line = sse_line_text(&line[..line.len() - 1]);
-            if let Some(result) = feed_sse_line(&line, &mut data_lines, id, token, sink)? {
-                return Ok(result);
+            match feed_sse_line(&line, &mut data_lines, id, token, sink)? {
+                SseStep::Continue => {}
+                SseStep::Progress => deadline = tokio::time::Instant::now() + timeout,
+                SseStep::Response(result) => return Ok(result),
             }
         }
     }
     if !pending.is_empty() {
         let line = sse_line_text(&pending);
-        if let Some(result) = feed_sse_line(&line, &mut data_lines, id, token, sink)? {
-            return Ok(result);
+        match feed_sse_line(&line, &mut data_lines, id, token, sink)? {
+            SseStep::Continue | SseStep::Progress => {}
+            SseStep::Response(result) => return Ok(result),
         }
     }
-    if let Some(result) = dispatch_sse_event(&mut data_lines, id, token, sink)? {
+    if let SseStep::Response(result) = dispatch_sse_event(&mut data_lines, id, token, sink)? {
         return Ok(result);
     }
     Err(LoomError::new(
@@ -582,19 +684,19 @@ fn feed_sse_line(
     id: u64,
     token: Option<&Value>,
     sink: Option<&ProgressSink>,
-) -> Result<Option<Value>, LoomError> {
+) -> Result<SseStep, LoomError> {
     if line.is_empty() {
         return dispatch_sse_event(data_lines, id, token, sink);
     }
     if line.starts_with(':') {
-        return Ok(None);
+        return Ok(SseStep::Continue);
     }
     if let Some(rest) = line.strip_prefix("data:") {
         let rest = rest.strip_prefix(' ').unwrap_or(rest);
         data_lines.push(rest.to_string());
     }
     // `event:`, `id:` and `retry:` fields do not affect the payload.
-    Ok(None)
+    Ok(SseStep::Continue)
 }
 
 fn dispatch_sse_event(
@@ -602,18 +704,24 @@ fn dispatch_sse_event(
     id: u64,
     token: Option<&Value>,
     sink: Option<&ProgressSink>,
-) -> Result<Option<Value>, LoomError> {
+) -> Result<SseStep, LoomError> {
     if data_lines.is_empty() {
-        return Ok(None);
+        return Ok(SseStep::Continue);
     }
     let payload = data_lines.join("\n");
     data_lines.clear();
-    let value: Value = serde_json::from_str(&payload)
-        .map_err(|e| malformed_json(format!("invalid JSON from mcp http stream: {e}")))?;
+    if payload.trim().is_empty() {
+        return Ok(SseStep::Continue);
+    }
+    let Ok(value) = serde_json::from_str::<Value>(&payload) else {
+        // Non-JSON keepalive frames are ignored so the stream stays open.
+        return Ok(SseStep::Continue);
+    };
     if response_matches(&value, id) {
-        parse_response(id, value).map(Some)
+        parse_response(id, value).map(SseStep::Response)
+    } else if dispatch_progress(&value, token, sink) {
+        Ok(SseStep::Progress)
     } else {
-        dispatch_progress(&value, token, sink);
-        Ok(None)
+        Ok(SseStep::Continue)
     }
 }

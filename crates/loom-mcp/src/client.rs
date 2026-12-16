@@ -17,6 +17,7 @@ use crate::http::{HttpConfig, HttpTransport};
 use crate::stdio::{StdioConfig, StdioTransport};
 use crate::transport::{
     DEFAULT_REQUEST_TIMEOUT_MS, ProgressSink, ServerNotification, Transport, initialize_params,
+    validate_initialize_protocol_version,
 };
 use crate::types::{
     McpCallResult, McpResource, McpServerInfo, McpTool, parse_call_result,
@@ -30,6 +31,8 @@ pub struct McpClient {
     next_progress_token: AtomicU64,
     notifications: Mutex<Option<UnboundedReceiver<ServerNotification>>>,
 }
+
+const MAX_LIST_PAGES: usize = 1000;
 
 #[derive(Deserialize)]
 struct ToolsListResult {
@@ -54,21 +57,44 @@ async fn request_with_timeout(
     sink: Option<ProgressSink>,
     timeout: Duration,
 ) -> Result<Value, LoomError> {
-    match tokio::time::timeout(
-        timeout,
-        transport.request_with_progress(method, params, sink),
-    )
-    .await
-    {
-        Ok(result) => result,
-        Err(_) => Err(LoomError::new(
-            ErrorKind::Timeout,
-            format!(
-                "mcp request `{method}` timed out after {}ms",
-                timeout.as_millis()
-            ),
-        )
-        .with_phase(ErrorPhase::Transport)),
+    let (progress_tx, mut progress_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let wrapped_sink = sink.map(|sink| {
+        let progress_tx = progress_tx.clone();
+        Arc::new(move |params: Value| {
+            sink(params);
+            let _ = progress_tx.send(());
+        }) as ProgressSink
+    });
+    let future = transport.request_with_progress(method, params, wrapped_sink);
+    tokio::pin!(future);
+    let sleep = tokio::time::sleep(timeout);
+    tokio::pin!(sleep);
+    loop {
+        tokio::select! {
+            result = &mut future => return result,
+            _ = progress_rx.recv() => {
+                // Progress means the server is still working: give the request
+                // a fresh idle window instead of a fixed whole-exchange limit.
+                sleep.as_mut().reset(tokio::time::Instant::now() + timeout);
+            }
+            _ = &mut sleep => {
+                if method != "initialize" {
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(1),
+                        transport.cancel_request(method, "Request timed out"),
+                    )
+                    .await;
+                }
+                return Err(LoomError::new(
+                    ErrorKind::Timeout,
+                    format!(
+                        "mcp request `{method}` timed out after {}ms",
+                        timeout.as_millis()
+                    ),
+                )
+                .with_phase(ErrorPhase::Transport));
+            }
+        }
     }
 }
 
@@ -110,6 +136,7 @@ impl McpClient {
             request_timeout,
         )
         .await?;
+        validate_initialize_protocol_version(&result)?;
         let server_info = McpServerInfo::from_initialize_result(&result);
         let notifications = transport.take_notifications();
         let client = Self {
@@ -193,7 +220,16 @@ impl McpClient {
         let mut items = Vec::new();
         let mut cursor: Option<String> = None;
         let mut seen: HashSet<String> = HashSet::new();
+        let mut pages = 0usize;
         loop {
+            if pages >= MAX_LIST_PAGES {
+                return Err(LoomError::new(
+                    ErrorKind::Internal,
+                    format!("mcp `{method}` pagination exceeded {MAX_LIST_PAGES} pages"),
+                )
+                .with_phase(ErrorPhase::Protocol));
+            }
+            pages += 1;
             let params = match &cursor {
                 Some(cursor) => json!({ "cursor": cursor }),
                 None => json!({}),

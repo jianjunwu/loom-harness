@@ -1,8 +1,11 @@
 //! Session turns, compaction, and branching.
 
+use std::collections::HashSet;
+
 use futures::StreamExt;
 use loom_core::{
     AgentEndReason, AgentEvent, AgentInput, CancellationToken, ContentBlock, LoomError, Message,
+    Role,
 };
 use loom_session::compaction::compact_session_with_options_and_cancel;
 use loom_session::{
@@ -12,7 +15,7 @@ use loom_session::{
 
 use crate::compaction::latest_relevant_usage;
 use crate::config;
-use crate::prompt::system_prompt_for;
+use crate::prompt::system_prompt_for_with_trust;
 use crate::session_build::tool_names_from_definitions;
 
 use super::{CodingSession, ProviderSummarizer};
@@ -63,17 +66,6 @@ impl CodingSession {
             self.config.media.resolved_max_context_images(),
         );
 
-        let definitions = self.toolkit.active_definitions();
-        let sections =
-            system_prompt_for(&self.workspace, &definitions, &self.resources, &self.plan);
-        record_prompt_snapshot(
-            self.store.as_ref(),
-            &self.session_id,
-            &sections.render(),
-            &sections.sections,
-            &tool_names_from_definitions(&definitions),
-        )?;
-
         let store = self.store.clone();
         let session_id = self.session_id.clone();
         store.append(
@@ -85,8 +77,11 @@ impl CodingSession {
 
         let agent = self.agent.clone();
         let pending = self.pending_steering.clone();
+        self.prompt_capture.reset();
         let mut stream = agent.run(context, input, cancel);
         let mut turn_tool_results: Vec<ContentBlock> = Vec::new();
+        let mut result_ids: HashSet<String> = HashSet::new();
+        let mut pending_calls: Vec<(String, String)> = Vec::new();
         let mut end_reason: Option<AgentEndReason> = None;
 
         while let Some(event) = stream.next().await {
@@ -97,27 +92,59 @@ impl CodingSession {
                     result,
                     is_error,
                 } => {
-                    turn_tool_results.push(ContentBlock::tool_result(
-                        tool_call_id.clone(),
-                        Some(tool_name.clone()),
-                        result.content.clone(),
-                        *is_error,
-                    ));
+                    if result_ids.insert(tool_call_id.clone()) {
+                        turn_tool_results.push(ContentBlock::tool_result(
+                            tool_call_id.clone(),
+                            Some(tool_name.clone()),
+                            result.content.clone(),
+                            *is_error,
+                        ));
+                    }
                 }
                 AgentEvent::MessageEnd { message } => {
-                    store.append(
-                        &session_id,
-                        EntryKind::Message {
-                            message: message.clone(),
-                        },
-                    )?;
-                    if let Some(usage) = message.usage {
-                        record_usage(
-                            store.as_ref(),
+                    // The core agent echoes the initial input and steered user
+                    // messages back as user MessageEnd events; this host
+                    // already persisted them, so only transcript messages
+                    // produced by the model or tool batch are recorded here.
+                    if message.role != Role::User {
+                        if message.role == Role::Assistant {
+                            for block in &message.content {
+                                if let ContentBlock::ToolCall { id, name, .. } = block {
+                                    pending_calls.push((id.clone(), name.clone()));
+                                }
+                            }
+                        }
+                        if message.role == Role::Tool {
+                            let mut delivered = Vec::new();
+                            for block in &message.content {
+                                if let ContentBlock::ToolResult { tool_call_id, .. } = block {
+                                    result_ids.insert(tool_call_id.clone());
+                                    delivered.push(tool_call_id.clone());
+                                }
+                            }
+                            if !delivered.is_empty() {
+                                turn_tool_results.retain(|block| match block {
+                                    ContentBlock::ToolResult { tool_call_id, .. } => {
+                                        !delivered.contains(tool_call_id)
+                                    }
+                                    _ => true,
+                                });
+                            }
+                        }
+                        store.append(
                             &session_id,
-                            &usage,
-                            Some(self.resolved.model.as_str()),
+                            EntryKind::Message {
+                                message: message.clone(),
+                            },
                         )?;
+                        if let Some(usage) = message.usage {
+                            record_usage(
+                                store.as_ref(),
+                                &session_id,
+                                &usage,
+                                Some(self.resolved.model.as_str()),
+                            )?;
+                        }
                     }
                 }
                 AgentEvent::TurnEnd { .. } => {
@@ -130,6 +157,7 @@ impl CodingSession {
                             },
                         )?;
                     }
+                    pending_calls.retain(|(id, _)| !result_ids.contains(id));
                     let steered: Vec<AgentInput> = {
                         let mut queue = pending.lock().unwrap_or_else(|e| e.into_inner());
                         queue.drain(..).collect()
@@ -150,6 +178,80 @@ impl CodingSession {
             }
             on_event(&event);
         }
+
+        // Some run-end paths can leave persisted assistant tool calls
+        // unanswered. Flush any results that were observed, then synthesize an
+        // error result for every call still without one so the session
+        // transcript and model-visible projection remain provider-valid.
+        if !turn_tool_results.is_empty() {
+            let blocks = std::mem::take(&mut turn_tool_results);
+            store.append(
+                &session_id,
+                EntryKind::Message {
+                    message: Message::tool_results(blocks),
+                },
+            )?;
+        }
+        let synthetic_reason = match end_reason {
+            Some(AgentEndReason::Cancelled) => "tool call cancelled",
+            Some(AgentEndReason::Error) => "tool call aborted: agent run ended with error",
+            Some(AgentEndReason::MaxTurns) => "tool call not completed: maximum turns reached",
+            Some(AgentEndReason::Completed) | None => "tool call ended without a result",
+        };
+        let synthetic: Vec<ContentBlock> = pending_calls
+            .into_iter()
+            .filter(|(id, _)| !result_ids.contains(id))
+            .map(|(id, name)| {
+                ContentBlock::tool_result(
+                    id,
+                    Some(name),
+                    vec![ContentBlock::text(synthetic_reason)],
+                    true,
+                )
+            })
+            .collect();
+        if !synthetic.is_empty() {
+            store.append(
+                &session_id,
+                EntryKind::Message {
+                    message: Message::tool_results(synthetic),
+                },
+            )?;
+        }
+
+        // Record the prompt that was actually sent to the provider (after
+        // request-time hooks and middleware), not a pre-run static rebuild.
+        let (prompt, sections, tools) = match self.prompt_capture.snapshot() {
+            Some(captured) => {
+                let tools = captured.tools.unwrap_or_else(|| {
+                    let definitions = self.toolkit.active_definitions();
+                    tool_names_from_definitions(&definitions)
+                });
+                (captured.prompt, captured.sections, tools)
+            }
+            None => {
+                let definitions = self.toolkit.active_definitions();
+                let prompt = system_prompt_for_with_trust(
+                    &self.workspace,
+                    &definitions,
+                    &self.resources,
+                    &self.plan,
+                    self.config.trust_project,
+                );
+                (
+                    prompt.render(),
+                    prompt.sections,
+                    tool_names_from_definitions(&definitions),
+                )
+            }
+        };
+        record_prompt_snapshot(
+            self.store.as_ref(),
+            &self.session_id,
+            &prompt,
+            &sections,
+            &tools,
+        )?;
 
         end_reason.ok_or_else(|| LoomError::session("agent stream ended without agent_end"))
     }

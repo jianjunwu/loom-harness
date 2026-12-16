@@ -419,6 +419,85 @@ fn fork_with_summary_empty_summary_errors_without_moving_leaf() {
     assert_eq!(store.load(&id).unwrap(), before);
 }
 
+struct FailingAppendStore {
+    inner: FileSessionStore,
+}
+
+impl SessionStore for FailingAppendStore {
+    fn create(&self) -> Result<Session, LoomError> {
+        self.inner.create()
+    }
+
+    fn load(&self, id: &str) -> Result<Session, LoomError> {
+        self.inner.load(id)
+    }
+
+    fn list(&self) -> Result<Vec<loom_session::SessionSummary>, LoomError> {
+        self.inner.list()
+    }
+
+    fn append(&self, id: &str, kind: EntryKind) -> Result<SessionEntry, LoomError> {
+        if matches!(kind, EntryKind::BranchSummary { .. }) {
+            return Err(LoomError::session("injected append failure"));
+        }
+        self.inner.append(id, kind)
+    }
+
+    fn append_from(
+        &self,
+        id: &str,
+        parent_id: &loom_session::EntryId,
+        kind: EntryKind,
+    ) -> Result<SessionEntry, LoomError> {
+        self.inner.append_from(id, parent_id, kind)
+    }
+
+    fn set_leaf(&self, id: &str, leaf: &loom_session::EntryId) -> Result<(), LoomError> {
+        self.inner.set_leaf(id, leaf)
+    }
+
+    fn fork(&self, id: &str, entry_id: &loom_session::EntryId) -> Result<Session, LoomError> {
+        self.inner.fork(id, entry_id)
+    }
+}
+
+#[test]
+fn fork_with_summary_append_failure_leaves_leaf_unchanged() {
+    let tmp = TempDir::new();
+    let root = tmp.path().join("sessions");
+    let inner = FileSessionStore::new(root);
+    let id = inner.create().unwrap().id;
+    let entries = append_messages(
+        &inner,
+        &id,
+        &[
+            Message::user("q1"),
+            Message::assistant_text("r1"),
+            Message::user("q2"),
+            Message::assistant_text("r2"),
+        ],
+    );
+    let a1 = &entries[1];
+    let a2 = &entries[3];
+    let store = FailingAppendStore { inner };
+
+    let summarizer = MockSummarizer::new("ABANDONED WORK");
+    let error = block_on(fork_with_summary(&store, &id, &a1.id, &summarizer)).unwrap_err();
+    assert!(error.to_string().contains("injected append failure"));
+    let reloaded = store.load(&id).unwrap();
+    assert_eq!(reloaded.leaf.as_deref(), Some(a2.id.as_str()));
+    assert_eq!(reloaded.entries.len(), entries.len());
+    assert_eq!(
+        reloaded.project().unwrap(),
+        vec![
+            Message::user("q1"),
+            Message::assistant_text("r1"),
+            Message::user("q2"),
+            Message::assistant_text("r2"),
+        ]
+    );
+}
+
 #[test]
 fn fork_with_summary_skips_summary_when_tail_has_no_messages() {
     let tmp = TempDir::new();

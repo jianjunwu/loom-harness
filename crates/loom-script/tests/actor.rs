@@ -97,7 +97,9 @@ fn serial_host(dir: &tempfile::TempDir, sink: Arc<GatedSink>) -> ExtensionHost {
     ExtensionHost::load_with_options(
         dir.path(),
         None,
-        ExtensionOptions::default().with_entry_sink(sink_dyn),
+        ExtensionOptions::default()
+            .with_entry_sink(sink_dyn)
+            .with_workspace_trusted(true),
     )
 }
 
@@ -177,7 +179,11 @@ loom.register_tool{
 }
 "#,
     );
-    let host_two = ExtensionHost::load(dir_two.path(), None);
+    let host_two = ExtensionHost::load_with_options(
+        dir_two.path(),
+        None,
+        ExtensionOptions::default().with_workspace_trusted(true),
+    );
     let fast = host_two
         .current()
         .tools()

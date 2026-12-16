@@ -484,6 +484,10 @@ async fn control_methods_refuse_while_turn_is_active() {
             "session/plan",
             json!({"session_id": session_id, "active": true}),
         ),
+        (
+            "session/set_name",
+            json!({"session_id": session_id, "name": "mid-turn"}),
+        ),
         ("extension/reload", json!({"session_id": session_id})),
     ] {
         let error = tokio::time::timeout(
@@ -507,6 +511,13 @@ async fn control_methods_refuse_while_turn_is_active() {
         )
         .await;
     assert_eq!(result["model"], "control-a");
+    let renamed = client
+        .call(
+            "session/set_name",
+            json!({"session_id": session_id, "name": "after turn"}),
+        )
+        .await;
+    assert_eq!(renamed["name"], "after turn");
 }
 
 #[tokio::test]

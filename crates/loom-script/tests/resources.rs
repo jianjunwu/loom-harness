@@ -72,7 +72,9 @@ loom.register_command{
     let host = ExtensionHost::load_with_options(
         dir.path(),
         None,
-        ExtensionOptions::default().with_entry_sink(sink_dyn),
+        ExtensionOptions::default()
+            .with_entry_sink(sink_dyn)
+            .with_workspace_trusted(true),
     );
     let set = host.current();
     assert!(set.load_errors().is_empty(), "{:?}", set.load_errors());
@@ -128,7 +130,11 @@ loom.register_skill{ name = "shared", description = "second", instructions = "tw
 loom.register_template{ name = "shared", description = "second", template = "two" }
 "#,
     );
-    let host = ExtensionHost::load(dir.path(), None);
+    let host = ExtensionHost::load_with_options(
+        dir.path(),
+        None,
+        ExtensionOptions::default().with_workspace_trusted(true),
+    );
     let set = host.current();
     assert_eq!(
         set.skills(),
@@ -161,7 +167,11 @@ loom.register_template{ name = "pkg_template", template = "pkg $1" }
 loom.register_command{ name = "pkg_cmd", execute = function() return "pkg" end }
 "#,
     );
-    let host = ExtensionHost::load(dir.path(), None);
+    let host = ExtensionHost::load_with_options(
+        dir.path(),
+        None,
+        ExtensionOptions::default().with_workspace_trusted(true),
+    );
     let set = host.current();
     assert!(set.load_errors().is_empty(), "{:?}", set.load_errors());
     assert_eq!(set.skills().len(), 1);

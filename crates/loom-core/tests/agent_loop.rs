@@ -12,7 +12,7 @@ use loom_core::cancellation::CancellationToken;
 use loom_core::error::LoomError;
 use loom_core::event::{AgentEndReason, AgentEvent, MessageDelta, ModelEvent};
 use loom_core::hooks::{ContextTransform, Hook, HookDecision, ToolCallContext};
-use loom_core::message::{AgentInput, ContentBlock, Message, Role, ToolResult};
+use loom_core::message::{AgentInput, ContentBlock, Message, Role, StopReason, ToolResult};
 use loom_core::provider::{ModelProvider, ModelRequest, ModelStream};
 use loom_core::tool::{ExecutionMode, Tool, ToolContext};
 use loom_testing::ScriptedProvider;
@@ -146,11 +146,15 @@ fn multi_turn_loop_with_tool_call_preserves_system_context() {
             "agent_start",
             "turn_start:1",
             "message_start",
+            "message_end",
+            "message_start",
             "message_update",
             "message_update",
             "message_end",
             "tool_start:echo",
             "tool_end:echo:false",
+            "message_start",
+            "message_end",
             "turn_end:1",
             "turn_start:2",
             "message_start",
@@ -331,7 +335,8 @@ fn parallel_batch_runs_concurrently_and_records_results_in_source_order() {
     assert_eq!(state.max.load(Ordering::SeqCst), 2);
     assert_eq!(*state.order.lock().unwrap(), vec!["fast_b", "slow_a"]);
 
-    // Both starts precede any end; ends are emitted in source order.
+    // Both starts precede any end; ends follow completion order while the
+    // final tool-result blocks stay in source order.
     assert_eq!(
         tags(&events),
         vec![
@@ -339,10 +344,14 @@ fn parallel_batch_runs_concurrently_and_records_results_in_source_order() {
             "turn_start:1",
             "message_start",
             "message_end",
+            "message_start",
+            "message_end",
             "tool_start:slow_a",
             "tool_start:fast_b",
-            "tool_end:slow_a:false",
             "tool_end:fast_b:false",
+            "tool_end:slow_a:false",
+            "message_start",
+            "message_end",
             "turn_end:1",
             "turn_start:2",
             "message_start",
@@ -551,24 +560,40 @@ fn cancellation_during_model_stream_ends_cancelled() {
         block_on(run.next()),
         Some(AgentEvent::TurnStart { turn: 1 })
     );
-    assert!(matches!(
-        block_on(run.next()),
-        Some(AgentEvent::MessageStart { .. })
-    ));
-    match block_on(run.next()) {
-        Some(AgentEvent::MessageUpdate {
-            delta: MessageDelta::TextDelta { delta, .. },
-        }) => assert_eq!(delta, "partial"),
-        other => panic!("expected text delta update, got {other:?}"),
+    loop {
+        match block_on(run.next()) {
+            Some(AgentEvent::MessageUpdate {
+                delta: MessageDelta::TextDelta { delta, .. },
+            }) => {
+                assert_eq!(delta, "partial");
+                break;
+            }
+            Some(AgentEvent::AgentEnd { .. }) => panic!("run ended before delta"),
+            Some(_) => {}
+            None => panic!("run ended before delta"),
+        }
     }
 
     cancel.cancel();
     let rest: Vec<AgentEvent> = block_on(run.collect());
     assert_eq!(
         rest,
-        vec![AgentEvent::AgentEnd {
-            reason: AgentEndReason::Cancelled
-        }]
+        vec![
+            AgentEvent::MessageEnd {
+                message: Message {
+                    role: Role::Assistant,
+                    content: vec![ContentBlock::text("partial")],
+                    stop_reason: Some(StopReason::Cancelled),
+                    usage: None,
+                    provider: None,
+                    model: None,
+                },
+            },
+            AgentEvent::TurnEnd { turn: 1 },
+            AgentEvent::AgentEnd {
+                reason: AgentEndReason::Cancelled
+            },
+        ]
     );
     assert!(!rest.iter().any(|event| matches!(
         event,
@@ -631,16 +656,30 @@ fn cancellation_during_tool_execution_ends_cancelled() {
     }
 
     let rest: Vec<AgentEvent> = block_on(run.collect());
+    let end = rest
+        .iter()
+        .find_map(|event| match event {
+            AgentEvent::ToolExecutionEnd {
+                tool_call_id,
+                result,
+                is_error,
+                ..
+            } => Some((tool_call_id.clone(), result.clone(), *is_error)),
+            _ => None,
+        })
+        .expect("started tool must be closed on cancellation");
+    assert_eq!(end.0, "c1");
+    assert!(end.2);
+    assert_eq!(end.1.error_kind_of(), Some(loom_core::ErrorKind::Cancelled));
+    assert!(rest.iter().any(
+        |event| matches!(event, AgentEvent::MessageEnd { message } if message.role == Role::Tool)
+    ));
+    assert!(rest.contains(&AgentEvent::TurnEnd { turn: 1 }));
     assert_eq!(
-        rest,
-        vec![AgentEvent::AgentEnd {
+        rest.last(),
+        Some(&AgentEvent::AgentEnd {
             reason: AgentEndReason::Cancelled
-        }]
-    );
-    assert!(
-        !rest
-            .iter()
-            .any(|event| matches!(event, AgentEvent::ToolExecutionEnd { .. }))
+        })
     );
     assert_eq!(provider.requests().len(), 1);
 }
@@ -933,7 +972,7 @@ fn hooks_are_invoked_and_can_mutate_lifecycle_data() {
     let message_ends: Vec<&Message> = events
         .iter()
         .filter_map(|event| match event {
-            AgentEvent::MessageEnd { message } => Some(message),
+            AgentEvent::MessageEnd { message } if message.role == Role::Assistant => Some(message),
             _ => None,
         })
         .collect();
@@ -1075,8 +1114,12 @@ fn max_turns_ends_with_max_turns_reason_without_another_model_call() {
             "turn_start:1",
             "message_start",
             "message_end",
+            "message_start",
+            "message_end",
             "tool_start:echo",
             "tool_end:echo:false",
+            "message_start",
+            "message_end",
             "turn_end:1",
             "agent_end:max_turns",
         ]

@@ -137,9 +137,15 @@ impl SessionBackend for CodingSessionBackend {
     }
 
     async fn fork(&mut self, from_entry_id: Option<String>) -> Result<(), LoomError> {
-        if let Some(entry_id) = from_entry_id {
-            self.session.fork(&entry_id).await?;
-        }
+        let entry_id = match from_entry_id {
+            Some(entry_id) => entry_id,
+            None => self
+                .session
+                .load_session()?
+                .leaf
+                .ok_or_else(|| LoomError::session("session has no leaf to fork"))?,
+        };
+        self.session.fork(&entry_id).await?;
         Ok(())
     }
 
@@ -219,12 +225,21 @@ pub fn app_server_factory(
         };
         match request.session_id {
             Some(session_id) => {
-                let session = CodingSession::resume_with_provider(
-                    workspace.clone(),
-                    session_config,
-                    &session_id,
-                    provider,
-                )
+                let session = if request.model.is_some() {
+                    CodingSession::resume_with_provider_explicit_model(
+                        workspace.clone(),
+                        session_config,
+                        &session_id,
+                        provider,
+                    )
+                } else {
+                    CodingSession::resume_with_provider(
+                        workspace.clone(),
+                        session_config,
+                        &session_id,
+                        provider,
+                    )
+                }
                 .map_err(map_missing_session)?;
                 Ok(Box::new(CodingSessionBackend { session }))
             }

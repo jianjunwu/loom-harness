@@ -38,7 +38,7 @@ pub enum RegistrySource {
 
 impl RegistrySource {
     /// `http://`/`https://` locators are fetched; everything else is a local
-    /// path (an optional `local:` prefix is stripped).
+    /// path (an optional `file://` or `local:` prefix is stripped).
     pub fn parse(locator: &str) -> PackageResult<Self> {
         let trimmed = locator.trim();
         if trimmed.is_empty() {
@@ -47,7 +47,13 @@ impl RegistrySource {
         if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
             return Ok(Self::Url(trimmed.to_string()));
         }
-        let path = trimmed.strip_prefix("local:").unwrap_or(trimmed);
+        let path = trimmed
+            .strip_prefix("file://")
+            .or_else(|| trimmed.strip_prefix("local:"))
+            .unwrap_or(trimmed);
+        if path.is_empty() {
+            return Err(config_error("registry locator path must not be empty"));
+        }
         Ok(Self::Path(PathBuf::from(path)))
     }
 }

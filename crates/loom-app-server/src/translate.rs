@@ -27,7 +27,14 @@ pub struct Translator {
     current_message_id: Option<String>,
     last_usage: Option<Usage>,
     last_stop_reason: Option<StopReason>,
+    pending_turn_end: Option<PendingTurnEnd>,
     tool_starts: HashMap<String, Instant>,
+}
+
+struct PendingTurnEnd {
+    index: usize,
+    usage: Option<Usage>,
+    stop_reason: Option<StopReason>,
 }
 
 impl Translator {
@@ -39,12 +46,30 @@ impl Translator {
             current_message_id: None,
             last_usage: None,
             last_stop_reason: None,
+            pending_turn_end: None,
             tool_starts: HashMap::new(),
         }
     }
 
     pub fn translate(&mut self, event: &AgentEvent) -> Vec<SessionEvent> {
-        match event {
+        let mut events = Vec::new();
+        if !matches!(event, AgentEvent::TurnEnd { .. })
+            && let Some(pending) = self.pending_turn_end.take()
+        {
+            // The core loop emits turn_end without an end reason before
+            // agent_end; hold it until the next event so abnormal terminal
+            // turns can carry their reason on the final turn_end.
+            let reason = match event {
+                AgentEvent::AgentEnd { reason } => match reason {
+                    AgentEndReason::Cancelled | AgentEndReason::Error => Some(reason.clone()),
+                    AgentEndReason::Completed | AgentEndReason::MaxTurns => None,
+                },
+                AgentEvent::Error { .. } => Some(AgentEndReason::Error),
+                _ => None,
+            };
+            events.push(self.turn_end_event(pending, reason));
+        }
+        let translated = match event {
             AgentEvent::AgentStart => vec![SessionEvent::AgentStart],
             AgentEvent::TurnStart { turn } => {
                 self.index.store(*turn, Ordering::SeqCst);
@@ -165,25 +190,30 @@ impl Translator {
             }],
             AgentEvent::TurnEnd { turn } => {
                 self.turn_open = false;
-                vec![SessionEvent::TurnEnd {
-                    turn_id: self.turn_id.clone(),
+                self.pending_turn_end = Some(PendingTurnEnd {
                     index: *turn,
                     usage: self.last_usage,
                     stop_reason: self.last_stop_reason.clone(),
-                    reason: None,
-                }]
+                });
+                Vec::new()
             }
             AgentEvent::AgentEnd { reason } => {
                 let mut events = Vec::new();
                 if self.turn_open {
                     self.turn_open = false;
                     let index = self.index.load(Ordering::SeqCst);
+                    // Only terminal abnormal ends are attributed to the
+                    // synthesized turn_end; normal completion leaves reason unset.
+                    let reason = match reason {
+                        AgentEndReason::Cancelled | AgentEndReason::Error => Some(reason.clone()),
+                        AgentEndReason::Completed | AgentEndReason::MaxTurns => None,
+                    };
                     events.push(SessionEvent::TurnEnd {
                         turn_id: self.turn_id.clone(),
                         index,
                         usage: self.last_usage,
                         stop_reason: self.last_stop_reason.clone(),
-                        reason: Some(reason.clone()),
+                        reason,
                     });
                 }
                 events.push(SessionEvent::AgentEnd {
@@ -196,6 +226,22 @@ impl Translator {
                 turn_id: Some(self.turn_id.clone()),
             }],
             AgentEvent::Custom(_) => Vec::new(),
+        };
+        events.extend(translated);
+        events
+    }
+
+    fn turn_end_event(
+        &self,
+        pending: PendingTurnEnd,
+        reason: Option<AgentEndReason>,
+    ) -> SessionEvent {
+        SessionEvent::TurnEnd {
+            turn_id: self.turn_id.clone(),
+            index: pending.index,
+            usage: pending.usage,
+            stop_reason: pending.stop_reason,
+            reason,
         }
     }
 
@@ -207,7 +253,9 @@ impl Translator {
             error,
             turn_id: Some(self.turn_id.clone()),
         }];
-        if self.turn_open {
+        if let Some(pending) = self.pending_turn_end.take() {
+            events.push(self.turn_end_event(pending, Some(AgentEndReason::Error)));
+        } else if self.turn_open {
             self.turn_open = false;
             let index = self.index.load(Ordering::SeqCst);
             events.push(SessionEvent::TurnEnd {
@@ -459,6 +507,89 @@ mod tests {
     }
 
     #[test]
+    fn turn_end_before_abnormal_agent_end_carries_terminal_reason() {
+        for reason in [
+            AgentEndReason::Cancelled,
+            AgentEndReason::Error,
+            AgentEndReason::Completed,
+            AgentEndReason::MaxTurns,
+        ] {
+            let mut translator = translator();
+            translator.translate(&AgentEvent::TurnStart { turn: 0 });
+            assert!(
+                translator
+                    .translate(&AgentEvent::TurnEnd { turn: 0 })
+                    .is_empty(),
+                "turn_end waits for the following event to determine terminal reason"
+            );
+            let events = translator.translate(&AgentEvent::AgentEnd {
+                reason: reason.clone(),
+            });
+            assert_eq!(events.len(), 2, "turn_end + agent_end for {reason:?}");
+            let expected = match reason {
+                AgentEndReason::Cancelled | AgentEndReason::Error => Some(reason.clone()),
+                AgentEndReason::Completed | AgentEndReason::MaxTurns => None,
+            };
+            assert!(
+                matches!(
+                    &events[0],
+                    SessionEvent::TurnEnd {
+                        reason: actual,
+                        ..
+                    } if *actual == expected
+                ),
+                "unexpected reason for {reason:?}: {:?}",
+                events[0]
+            );
+            assert_eq!(events[1], SessionEvent::AgentEnd { reason });
+        }
+    }
+
+    #[test]
+    fn intermediate_turn_end_flushes_on_next_turn_start() {
+        let mut translator = translator();
+        translator.translate(&AgentEvent::TurnStart { turn: 0 });
+        assert!(
+            translator
+                .translate(&AgentEvent::TurnEnd { turn: 0 })
+                .is_empty()
+        );
+        let events = translator.translate(&AgentEvent::TurnStart { turn: 1 });
+        assert_eq!(events.len(), 2);
+        assert!(matches!(
+            &events[0],
+            SessionEvent::TurnEnd {
+                index: 0,
+                reason: None,
+                ..
+            }
+        ));
+        assert_eq!(
+            events[1],
+            SessionEvent::TurnStart {
+                turn_id: "turn-1".into(),
+                index: 1
+            }
+        );
+        assert!(
+            translator
+                .translate(&AgentEvent::TurnEnd { turn: 1 })
+                .is_empty()
+        );
+        let events = translator.translate(&AgentEvent::AgentEnd {
+            reason: AgentEndReason::Error,
+        });
+        assert!(matches!(
+            &events[0],
+            SessionEvent::TurnEnd {
+                index: 1,
+                reason: Some(AgentEndReason::Error),
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn agent_end_closes_open_turn_with_reason() {
         let mut translator = translator();
         translator.translate(&AgentEvent::TurnStart { turn: 2 });
@@ -485,6 +616,36 @@ mod tests {
             reason: AgentEndReason::Completed,
         });
         assert_eq!(events.len(), 1);
+    }
+
+    #[test]
+    fn agent_end_closes_open_turn_without_reason_on_normal_completion() {
+        for reason in [AgentEndReason::Completed, AgentEndReason::MaxTurns] {
+            let mut translator = translator();
+            translator.translate(&AgentEvent::TurnStart { turn: 0 });
+            let events = translator.translate(&AgentEvent::AgentEnd {
+                reason: reason.clone(),
+            });
+            assert_eq!(events.len(), 2, "turn_end + agent_end for {reason:?}");
+            assert!(
+                matches!(&events[0], SessionEvent::TurnEnd { reason: None, .. }),
+                "normal agent end must not synthesize a terminal turn reason: {:?}",
+                events[0]
+            );
+        }
+        // Error is also a terminal reason attributed to the synthesized turn end.
+        let mut translator = translator();
+        translator.translate(&AgentEvent::TurnStart { turn: 0 });
+        let events = translator.translate(&AgentEvent::AgentEnd {
+            reason: AgentEndReason::Error,
+        });
+        assert!(matches!(
+            &events[0],
+            SessionEvent::TurnEnd {
+                reason: Some(AgentEndReason::Error),
+                ..
+            }
+        ));
     }
 
     #[test]

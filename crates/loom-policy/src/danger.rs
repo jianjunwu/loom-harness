@@ -7,17 +7,24 @@ use serde_json::Value;
 pub fn dangerous_command_reason(arguments: &Value) -> Option<String> {
     let command = extract_command(arguments)?;
     let lower = command.to_lowercase();
-    let tokens = shell_tokens(&lower);
+    let cleaned = strip_quotes(&lower);
+    let tokens = shell_tokens(&cleaned);
     if tokens.is_empty() {
         return None;
     }
-    let normalized = normalize_shell(&lower);
+    let normalized = normalize_shell(&cleaned);
+    let items = shell_items(&lower);
+    let plain_items = shell_items(&cleaned);
+    let segments = command_segments(&plain_items);
 
-    if is_recursive_rm_matching(&tokens, is_root_or_home_target) {
+    if is_recursive_rm_matching(&segments, is_root_or_home_target) {
         return Some("recursive removal of root or home".to_string());
     }
-    if is_recursive_rm_matching(&tokens, is_system_dir_target) {
+    if is_recursive_rm_matching(&segments, is_system_dir_target) {
         return Some("recursive removal of system directory".to_string());
+    }
+    if pipes_download_into_shell(&items) {
+        return Some("pipes downloaded content into a shell".to_string());
     }
     if is_sudo_command(&tokens, &normalized) {
         return Some("privilege escalation via sudo".to_string());
@@ -31,16 +38,13 @@ pub fn dangerous_command_reason(arguments: &Value) -> Option<String> {
     if lower.contains(":(){") {
         return Some("fork bomb".to_string());
     }
-    if pipes_download_into_shell(&normalized) {
-        return Some("pipes downloaded content into a shell".to_string());
-    }
     if normalized.contains("> /dev/sd")
         || normalized.contains(">/dev/sd")
         || normalized.contains("of=/dev/sd")
     {
         return Some("write to raw block device".to_string());
     }
-    if is_recursive_chmod_777_root(&normalized) {
+    if is_recursive_chmod_777_root(&segments) {
         return Some("recursive permission change on root".to_string());
     }
     None
@@ -54,7 +58,16 @@ fn extract_command(arguments: &Value) -> Option<&str> {
 }
 
 /// Quoted or wrapped arguments (`rm -rf "/"`, `sh -c 'rm -rf ~'`) must still
-/// match, so tokens are compared after stripping shell punctuation.
+/// match. Quotes are removed before tokenization so partially quoted words such
+/// as `"$HOME"/` or `"$HOME"/*` collapse to the same token as their unquoted
+/// form.
+fn strip_quotes(lower: &str) -> String {
+    lower
+        .chars()
+        .filter(|ch| !matches!(ch, '"' | '\'' | '`'))
+        .collect()
+}
+
 fn strip_token_punctuation(token: &str) -> &str {
     token.trim_matches(|c| matches!(c, '"' | '\'' | '`' | ';' | '(' | ')' | ','))
 }
@@ -72,6 +85,84 @@ fn shell_tokens(lower: &str) -> Vec<&str> {
         .map(strip_token_punctuation)
         .filter(|token| !token.is_empty())
         .collect()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ShellItem {
+    Word(String),
+    Pipe,
+    Sep,
+}
+
+/// Splits a lowercase command into quote-aware words while preserving pipe
+/// separators (`|`) and command separators (`;`, `&&`, `||`, newlines). Quote
+/// characters are removed from words but shell operators inside quotes stay
+/// literal text.
+fn shell_items(text: &str) -> Vec<ShellItem> {
+    let mut items = Vec::new();
+    let mut word = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = text.char_indices().peekable();
+    while let Some((_, ch)) = chars.next() {
+        if let Some(active) = quote {
+            if ch == active {
+                quote = None;
+            } else {
+                word.push(ch);
+            }
+            continue;
+        }
+        if matches!(ch, '"' | '\'' | '`') {
+            quote = Some(ch);
+            continue;
+        }
+        let is_operator = matches!(ch, ';' | '&' | '|' | '\n' | '\r' | '(' | ')' | ',');
+        if !ch.is_whitespace() && !is_operator {
+            word.push(ch);
+            continue;
+        }
+        if !word.is_empty() {
+            items.push(ShellItem::Word(std::mem::take(&mut word)));
+        }
+        match ch {
+            '|' => match chars.peek().copied() {
+                Some((_, '|')) => {
+                    chars.next();
+                    items.push(ShellItem::Sep);
+                }
+                Some((_, '&')) => {
+                    chars.next();
+                    items.push(ShellItem::Pipe);
+                }
+                _ => items.push(ShellItem::Pipe),
+            },
+            ';' | '&' | '\n' | '\r' | '(' | ')' | ',' => items.push(ShellItem::Sep),
+            _ => {}
+        }
+    }
+    if !word.is_empty() {
+        items.push(ShellItem::Word(word));
+    }
+    items
+}
+
+fn command_segments<'a>(items: &'a [ShellItem]) -> Vec<Vec<&'a str>> {
+    let mut segments = Vec::new();
+    let mut current: Vec<&'a str> = Vec::new();
+    for item in items {
+        match item {
+            ShellItem::Word(word) => current.push(word.as_str()),
+            ShellItem::Pipe | ShellItem::Sep => {
+                if !current.is_empty() {
+                    segments.push(std::mem::take(&mut current));
+                }
+            }
+        }
+    }
+    if !current.is_empty() {
+        segments.push(current);
+    }
+    segments
 }
 
 /// Whitespace-normalized command with quotes/punctuation stripped and shell
@@ -131,37 +222,258 @@ fn is_system_dir_target(token: &str) -> bool {
     })
 }
 
-fn is_recursive_rm_matching(tokens: &[&str], target_matches: impl Fn(&str) -> bool) -> bool {
-    let has_rm = tokens.iter().any(|t| basename(t) == "rm");
-    if !has_rm {
+fn is_recursive_rm_matching(segments: &[Vec<&str>], target_matches: impl Fn(&str) -> bool) -> bool {
+    segments.iter().any(|segment| {
+        let has_rm = segment.iter().any(|t| basename(t) == "rm");
+        if !has_rm {
+            return false;
+        }
+        let has_recursive_flag = segment.iter().any(|t| is_recursive_flag(t));
+        let has_target = segment
+            .iter()
+            .any(|t| !t.starts_with('-') && basename(t) != "rm" && target_matches(t));
+        has_recursive_flag && has_target
+    })
+}
+
+/// Short-option clusters are recursive when any flag is `r`/`R`; long options
+/// only count when they are exactly `--recursive`, so `--force` is not treated
+/// as recursive.
+fn is_recursive_flag(token: &str) -> bool {
+    if token == "--recursive" {
+        return true;
+    }
+    if token.starts_with("--") {
         return false;
     }
-    let has_recursive_flag = tokens.iter().any(|t| t.starts_with('-') && t.contains('r'));
-    let has_target = tokens
-        .iter()
-        .any(|t| !t.starts_with('-') && basename(t) != "rm" && target_matches(t));
-    has_recursive_flag && has_target
+    token
+        .strip_prefix('-')
+        .is_some_and(|shorts| shorts.chars().any(|ch| ch.eq_ignore_ascii_case(&'r')))
 }
 
 fn is_sudo_command(tokens: &[&str], normalized: &str) -> bool {
     tokens.first() == Some(&"sudo") || normalized.contains(" sudo ")
 }
 
-fn pipes_download_into_shell(normalized: &str) -> bool {
-    let downloads = normalized.contains("curl ") || normalized.contains("wget ");
-    if !downloads {
-        return false;
+const SHELL_NAMES: [&str; 7] = ["sh", "bash", "zsh", "dash", "ksh", "fish", "ash"];
+
+fn pipes_download_into_shell(items: &[ShellItem]) -> bool {
+    let mut chain: Vec<Vec<&str>> = vec![Vec::new()];
+    for item in items {
+        match item {
+            ShellItem::Word(word) => {
+                if let Some(command) = chain.last_mut() {
+                    command.push(word.as_str());
+                }
+            }
+            ShellItem::Pipe => {
+                if !chain.last().is_some_and(Vec::is_empty) {
+                    chain.push(Vec::new());
+                }
+            }
+            ShellItem::Sep => {
+                if chain_downloads_into_shell(&chain) {
+                    return true;
+                }
+                chain.clear();
+                chain.push(Vec::new());
+            }
+        }
     }
-    ["| sh", "| bash", "|sh", "|bash"]
-        .iter()
-        .any(|needle| normalized.contains(needle))
+    chain_downloads_into_shell(&chain)
 }
 
-fn is_recursive_chmod_777_root(normalized: &str) -> bool {
-    let needle = "chmod -r 777 /";
-    let Some(pos) = normalized.find(needle) else {
+fn chain_downloads_into_shell(chain: &[Vec<&str>]) -> bool {
+    let mut seen_download = false;
+    for command in chain {
+        if command.is_empty() {
+            continue;
+        }
+        if seen_download && is_shell_invocation(command) {
+            return true;
+        }
+        if is_download_command(command) {
+            seen_download = true;
+        }
+    }
+    false
+}
+
+fn is_download_command(command: &[&str]) -> bool {
+    let Some(first) = skip_command_prefix(command).first() else {
         return false;
     };
-    let rest = &normalized[pos + needle.len()..];
-    rest.is_empty() || rest.starts_with(' ') || rest.starts_with(';')
+    matches!(basename(first), "curl" | "wget")
+}
+
+fn is_shell_invocation(command: &[&str]) -> bool {
+    let resolved = skip_command_prefix(command);
+    let Some((first, rest)) = resolved.split_first() else {
+        return false;
+    };
+    let name = basename(first);
+    if name == "busybox" {
+        let index = skip_wrapper_options(rest, 0, &[]);
+        return rest
+            .get(index)
+            .is_some_and(|token| is_shell_name(basename(token)));
+    }
+    is_shell_name(name)
+}
+
+fn is_shell_name(name: &str) -> bool {
+    SHELL_NAMES.contains(&name)
+}
+
+fn is_env_assignment(token: &str) -> bool {
+    match token.split_once('=') {
+        Some((name, _)) => {
+            !name.is_empty()
+                && name
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+        }
+        None => false,
+    }
+}
+
+/// Skips wrappers (`env`, `sudo`, `nice`, `xargs`) and their options so the
+/// real command name is inspected for download and shell detection.
+fn skip_command_prefix<'s, 'a>(command: &'s [&'a str]) -> &'s [&'a str] {
+    let mut index = 0;
+    while index < command.len() {
+        let token = command[index];
+        if is_env_assignment(token) {
+            index += 1;
+            continue;
+        }
+        let name = basename(token);
+        match name {
+            "env" => {
+                index = skip_wrapper_options(
+                    command,
+                    index + 1,
+                    &["-u", "-c", "-s", "--unset", "--chdir", "--split-string"],
+                );
+            }
+            "sudo" => {
+                index = skip_wrapper_options(
+                    command,
+                    index + 1,
+                    &[
+                        "-u",
+                        "-g",
+                        "-c",
+                        "-d",
+                        "-h",
+                        "-p",
+                        "-r",
+                        "-t",
+                        "-U",
+                        "-C",
+                        "-D",
+                        "-T",
+                        "--user",
+                        "--group",
+                        "--close-from",
+                        "--chdir",
+                        "--host",
+                        "--prompt",
+                        "--role",
+                        "--type",
+                        "--other-user",
+                    ],
+                );
+            }
+            "nice" => {
+                index = skip_wrapper_options(command, index + 1, &["-n", "--adjustment"]);
+            }
+            "xargs" => {
+                index = skip_wrapper_options(
+                    command,
+                    index + 1,
+                    &[
+                        "-i",
+                        "-l",
+                        "-p",
+                        "-n",
+                        "-d",
+                        "-e",
+                        "-s",
+                        "-a",
+                        "-I",
+                        "-L",
+                        "-P",
+                        "-E",
+                        "-o",
+                        "--replace",
+                        "--max-lines",
+                        "--max-args",
+                        "--max-procs",
+                        "--delimiter",
+                        "--eof",
+                        "--max-chars",
+                        "--arg-file",
+                    ],
+                );
+            }
+            _ => return &command[index..],
+        }
+    }
+    &[]
+}
+
+fn skip_wrapper_options(command: &[&str], mut index: usize, with_value: &[&str]) -> usize {
+    while index < command.len() && command[index].starts_with('-') {
+        let option = command[index];
+        index += 1;
+        if option == "--" {
+            break;
+        }
+        if with_value.contains(&option) && index < command.len() {
+            index += 1;
+        }
+    }
+    index
+}
+
+fn is_recursive_chmod_777_root(segments: &[Vec<&str>]) -> bool {
+    for segment in segments {
+        for (position, token) in segment.iter().enumerate() {
+            if basename(token) != "chmod" {
+                continue;
+            }
+            let mut recursive = false;
+            let mut has_777_mode = false;
+            let mut has_root = false;
+            for arg in &segment[position + 1..] {
+                if arg.starts_with('-') {
+                    if is_recursive_flag(arg) {
+                        recursive = true;
+                    }
+                    continue;
+                }
+                if is_mode_777(arg) {
+                    has_777_mode = true;
+                }
+                if is_chmod_root_target(arg) {
+                    has_root = true;
+                }
+            }
+            if recursive && has_777_mode && has_root {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_mode_777(token: &str) -> bool {
+    token.len() >= 3
+        && token.bytes().all(|byte| (b'0'..=b'7').contains(&byte))
+        && token.ends_with("777")
+}
+
+fn is_chmod_root_target(token: &str) -> bool {
+    matches!(token, "/" | "/*")
 }

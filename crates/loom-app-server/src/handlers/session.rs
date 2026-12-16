@@ -265,6 +265,11 @@ async fn try_prompt(
     if params.content.is_empty() {
         return Err(RpcError::invalid_params("content must not be empty"));
     }
+    // Resolve the session before touching attachment blobs so an unregistered
+    // session is reported as session_not_found even with a missing blob.
+    let runtime = get_registered(state, &params.session_id)
+        .await
+        .ok_or_else(|| RpcError::session_not_found(&params.session_id))?;
     let mut blocks = Vec::with_capacity(params.content.len());
     for item in &params.content {
         match item {
@@ -295,9 +300,6 @@ async fn try_prompt(
         }
     }
     let input = AgentInput::new(blocks);
-    let runtime = get_registered(state, &params.session_id)
-        .await
-        .ok_or_else(|| RpcError::session_not_found(&params.session_id))?;
     let shared = runtime.shared.clone();
     let action = {
         let mut runtime_state = shared.state.lock().await;
@@ -318,7 +320,12 @@ async fn try_prompt(
                 index,
                 input,
             }
-        } else if params.streaming_behavior == StreamingBehavior::Steer {
+        } else if params.streaming_behavior == StreamingBehavior::Steer
+            && runtime_state
+                .active
+                .as_ref()
+                .is_some_and(|active| active.accepting_steer)
+        {
             let active = runtime_state.active.as_mut().expect("active turn checked");
             let turn_id = active.turn_id.clone();
             match active.steer.as_ref() {
@@ -355,7 +362,7 @@ async fn try_prompt(
             .expect("session prompt result serializes");
             state.send_result(request_id.clone(), value).await;
             emit_user_message(&shared, &turn_id, &input).await;
-            spawn_turn(runtime, turn_id, input, cancel, index);
+            spawn_turn(runtime, turn_id, input, cancel, index).await;
         }
         PromptAction::Respond { turn_id, queued } => {
             let value = serde_json::to_value(SessionPromptResult {

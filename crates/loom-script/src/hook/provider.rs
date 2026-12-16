@@ -101,21 +101,23 @@ pub(super) async fn before_provider_request(
                 }
             }
         }
-        // Legacy returns fully specify the system prompt: omitting it clears
-        // the current request system prompt.
-        candidate.system = match map.get("system") {
-            None | Some(JsonValue::Null) => None,
-            Some(JsonValue::String(system)) => Some(system.clone()),
-            Some(other) => {
-                return Err(hook.fail(
-                    reg,
-                    format!(
-                        "invalid `system` value: expected string, got {}",
-                        json_type_name(other)
-                    ),
-                ));
-            }
-        };
+        // Legacy tables update only the keys they contain; `system` absent keeps
+        // the current prompt and an explicit null clears it.
+        if let Some(value) = map.get("system") {
+            candidate.system = match value {
+                JsonValue::Null => None,
+                JsonValue::String(system) => Some(system.clone()),
+                other => {
+                    return Err(hook.fail(
+                        reg,
+                        format!(
+                            "invalid `system` value: expected string, got {}",
+                            json_type_name(other)
+                        ),
+                    ));
+                }
+            };
+        }
         if let Some(value) = map.get("params") {
             candidate.params = parse_model_params(value.clone()).map_err(|e| hook.fail(reg, e))?;
         }

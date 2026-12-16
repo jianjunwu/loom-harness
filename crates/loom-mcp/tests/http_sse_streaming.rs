@@ -203,3 +203,66 @@ async fn http_sse_returns_as_soon_as_response_arrives_before_stream_eof() {
     assert_eq!(result.content, vec![ContentBlock::text("early")]);
     server.join().expect("server thread");
 }
+
+#[tokio::test]
+async fn http_sse_progress_extends_request_timeout() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let server = thread::spawn(move || {
+        for _ in 0..3 {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let request = read_request(&mut stream);
+            match request.method.as_str() {
+                "initialize" => {
+                    write_json_response(&mut stream, &request.body["id"], initialize_result());
+                }
+                "notifications/initialized" => write_accepted(&mut stream),
+                "tools/call" => {
+                    write_sse_headers(&mut stream);
+                    for progress in 1..=5 {
+                        thread::sleep(Duration::from_millis(40));
+                        let event = json!({
+                            "jsonrpc": "2.0",
+                            "method": "notifications/progress",
+                            "params": {
+                                "progressToken": "loom-progress-1",
+                                "progress": progress,
+                                "total": 5,
+                            },
+                        });
+                        write_chunk(&mut stream, &format!("data: {event}\n\n"));
+                    }
+                    let response = json!({
+                        "jsonrpc": "2.0",
+                        "id": request.body["id"],
+                        "result": {"content": [{"type": "text", "text": "done"}], "isError": false},
+                    });
+                    write_chunk(&mut stream, &format!("data: {response}\n\n"));
+                    write!(stream, "0\r\n\r\n").expect("write terminating chunk");
+                    stream.flush().expect("flush terminating chunk");
+                }
+                other => panic!("unexpected method {other}"),
+            }
+        }
+    });
+
+    let config = HttpConfig::new(format!("http://{addr}/mcp"))
+        .with_request_timeout(Duration::from_millis(120));
+    let client = McpClient::connect_http(config).await.expect("connect");
+    let sink: ProgressSink = Arc::new(|_| {});
+    let started = std::time::Instant::now();
+    let result = tokio::time::timeout(
+        Duration::from_secs(3),
+        client.call_tool_with_progress("x", json!({}), Some(sink)),
+    )
+    .await
+    .expect("progress must keep the stream alive")
+    .expect("call result");
+    assert_eq!(result.content, vec![ContentBlock::text("done")]);
+    assert!(
+        started.elapsed() >= Duration::from_millis(150),
+        "call should outlive the original 120ms timeout, took {:?}",
+        started.elapsed()
+    );
+    server.join().expect("server thread");
+}

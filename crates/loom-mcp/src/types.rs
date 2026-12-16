@@ -77,8 +77,11 @@ pub struct McpCallResult {
 /// Map an MCP `tools/call` result onto loom content blocks.
 ///
 /// Text, image, and audio blocks map natively (media becomes a base64
-/// [`ContentBlock::Media`]); any other content type is preserved as compact
-/// JSON text so the model still sees it.
+/// [`ContentBlock::Media`]); embedded resources and resource links are
+/// unwrapped into text or media, and other content types are preserved as
+/// compact JSON text. When `content` is absent or empty and the server returns
+/// non-null `structuredContent`, it is serialized as a pretty-printed JSON
+/// text block so structured-only results remain visible to the model.
 pub(crate) fn parse_call_result(result: Value) -> Result<McpCallResult, LoomError> {
     let obj = result
         .as_object()
@@ -94,7 +97,7 @@ pub(crate) fn parse_call_result(result: Value) -> Result<McpCallResult, LoomErro
         }
     };
 
-    let content = match obj.get("content") {
+    let mut content = match obj.get("content") {
         None | Some(Value::Null) => Vec::new(),
         Some(Value::Array(items)) => items
             .iter()
@@ -106,6 +109,14 @@ pub(crate) fn parse_call_result(result: Value) -> Result<McpCallResult, LoomErro
             )));
         }
     };
+
+    if content.is_empty()
+        && let Some(structured) = obj
+            .get("structuredContent")
+            .filter(|value| !value.is_null())
+    {
+        content.push(ContentBlock::text(pretty(structured)));
+    }
 
     Ok(McpCallResult { content, is_error })
 }
@@ -148,17 +159,55 @@ fn map_content_item(item: &Value) -> Result<ContentBlock, LoomError> {
         }
         Some("image") => media_block(MediaKind::Image, item, "image"),
         Some("audio") => media_block(MediaKind::Audio, item, "audio"),
+        Some("resource_link") => {
+            let uri = obj.get("uri").and_then(Value::as_str).unwrap_or("");
+            let name = obj
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|name| !name.is_empty())
+                .unwrap_or(uri);
+            Ok(ContentBlock::text(format!("{name}: {uri}")))
+        }
+        Some("resource") => map_embedded_resource(item),
         _ => Ok(ContentBlock::text(compact(item))),
     }
 }
 
+fn map_embedded_resource(item: &Value) -> Result<ContentBlock, LoomError> {
+    let Some(resource) = item.get("resource").and_then(Value::as_object) else {
+        return Ok(ContentBlock::text(compact(item)));
+    };
+    if let Some(text) = resource.get("text").and_then(Value::as_str) {
+        return Ok(ContentBlock::text(text));
+    }
+    let uri = resource.get("uri").and_then(Value::as_str).unwrap_or("");
+    let mime_type = resource.get("mimeType").and_then(Value::as_str);
+    if let Some(mime_type) = mime_type
+        && mime_kind(mime_type) == MediaKind::Image
+        && let Some(data) = resource.get("blob").and_then(Value::as_str)
+    {
+        return Ok(ContentBlock::media(
+            MediaKind::Image,
+            mime_type,
+            MediaSource::Base64 {
+                data: data.to_string(),
+            },
+        ));
+    }
+    let mime_label = mime_type.unwrap_or("unknown type");
+    Ok(ContentBlock::text(format!(
+        "[binary resource {uri} ({mime_label}) omitted]"
+    )))
+}
+
 /// Map an MCP `resources/read` result onto loom content blocks.
 ///
-/// Each `contents` entry carries either `text` or a base64 `blob` with a
-/// `mimeType`; blobs become [`ContentBlock::Media`] with the kind selected
-/// from the MIME type prefix (`image/`, `audio/`, `video/`, otherwise file).
+/// Each `contents` entry carries either `text` or a base64 `blob` with an
+/// optional `mimeType`; blobs become [`ContentBlock::Media`] with the kind
+/// selected from the MIME type prefix (`image/`, `audio/`, `video/`, otherwise
+/// file), defaulting to `application/octet-stream` when `mimeType` is absent.
 /// An entry with both `text` and `blob` is rejected rather than silently
-/// choosing one, as is a blob without a MIME type or an entry with neither.
+/// choosing one, as is an entry with neither.
 pub fn parse_resource_read_result(result: Value) -> Result<Vec<ContentBlock>, LoomError> {
     let obj = result
         .as_object()
@@ -223,11 +272,15 @@ fn map_resource_content(entry: &Value) -> Result<ContentBlock, LoomError> {
                     "invalid resources/read result: blob content must be a string: {entry}"
                 ))
             })?;
-            let mime_type = obj.get("mimeType").and_then(Value::as_str).ok_or_else(|| {
-                protocol_error(format!(
-                    "invalid resources/read result: blob content missing string mimeType: {entry}"
-                ))
-            })?;
+            let mime_type = match obj.get("mimeType") {
+                None | Some(Value::Null) => "application/octet-stream",
+                Some(Value::String(mime_type)) => mime_type.as_str(),
+                Some(other) => {
+                    return Err(protocol_error(format!(
+                        "invalid resources/read result: blob content mimeType must be a string, got {other}: {entry}"
+                    )));
+                }
+            };
             Ok(ContentBlock::media(
                 mime_kind(mime_type),
                 mime_type,
@@ -244,4 +297,8 @@ fn map_resource_content(entry: &Value) -> Result<ContentBlock, LoomError> {
 
 fn compact(value: &Value) -> String {
     serde_json::to_string(value).unwrap_or_else(|_| value.to_string())
+}
+
+fn pretty(value: &Value) -> String {
+    serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())
 }

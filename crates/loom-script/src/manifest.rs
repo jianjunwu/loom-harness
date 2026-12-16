@@ -2,7 +2,8 @@
 //!
 //! Packages are immediate subdirectories of an extension directory containing a
 //! `manifest.toml`; loose top-level `*.lua` files are user-trusted single-file
-//! extensions. Validation uses `loom_ext` manifest parsing, API-version range
+//! extensions whose synthesized manifest name sanitizes disallowed filename
+//! characters to `_`. Validation uses `loom_ext` manifest parsing, API-version range
 //! checks, and fail-closed capability checks. Invalid entries and unsatisfied
 //! requirements become load errors instead of failing the whole load.
 
@@ -223,14 +224,33 @@ fn sha256_file_hex(path: &Path) -> Result<String, String> {
     Ok(out)
 }
 
+fn loose_script_name(path: &Path) -> String {
+    let raw = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("script");
+    let sanitized: String = raw
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if sanitized.is_empty() {
+        "script".to_string()
+    } else {
+        sanitized
+    }
+}
+
 fn loose_script(
     path: &Path,
     host_capabilities: &HostCapabilities,
 ) -> Result<PlannedExtension, ExtensionError> {
-    let stem = path
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .unwrap_or("script");
+    let name = loose_script_name(path);
     let file_name = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -238,7 +258,7 @@ fn loose_script(
     // Loose scripts are user-trusted: they receive every capability the host
     // supports without writing a manifest.
     let manifest = ExtensionManifest {
-        name: stem.to_string(),
+        name: name.clone(),
         version: "0.0.0".to_string(),
         api_version: Some(EXTENSION_API_VERSION.to_string()),
         entry: file_name.to_string(),
@@ -255,7 +275,7 @@ fn loose_script(
         .check_api_version(EXTENSION_API_VERSION)
         .map_err(|e| manifest_error(path, e.message))?;
     Ok(PlannedExtension {
-        id: stem.to_string(),
+        id: name,
         manifest,
         entry_path: path.to_path_buf(),
         source: path.to_string_lossy().into_owned(),

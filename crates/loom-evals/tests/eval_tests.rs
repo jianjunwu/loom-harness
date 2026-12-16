@@ -56,6 +56,34 @@ fn all_repo_evals_pass() {
 }
 
 #[test]
+fn tool_call_only_assistant_message_does_not_clear_final_text() {
+    let scenario = parse_scenario(
+        r#"
+name = "retain earlier text"
+prompt = "Say hello and then call a tool"
+
+[[responses]]
+text = "hello"
+[[responses.tool_calls]]
+name = "echo"
+arguments = { text = "first" }
+
+[[responses]]
+[[responses.tool_calls]]
+name = "echo"
+arguments = { text = "second" }
+
+[expect]
+final_text_contains = ["hello"]
+"#,
+    )
+    .expect("scenario parses");
+
+    let result = block_on(run_scenario(&scenario));
+    assert!(result.passed, "failures: {:?}", result.failures);
+}
+
+#[test]
 fn failing_assertion_is_reported() {
     let scenario = parse_scenario(
         r#"

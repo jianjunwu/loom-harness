@@ -106,7 +106,7 @@ async fn bash_streams_split_multibyte_utf8_without_replacement_chars() {
     let mut streamed = String::new();
     while let Ok(update) = updates.try_recv() {
         if kind_of(&update) == "stdout_delta" {
-            streamed.push_str(&update["delta"].as_str().unwrap_or_default());
+            streamed.push_str(update["delta"].as_str().unwrap_or_default());
         }
     }
     assert_eq!(streamed, "é");
@@ -179,6 +179,66 @@ async fn bash_without_update_channel_still_returns_output() {
     let result = tool.execute(json!({"command": "printf hi"}), ctx).await;
     assert!(!result.is_error);
     assert_eq!(text_of(&result), "hi");
+}
+
+#[tokio::test]
+async fn bash_completes_when_background_descendant_keeps_pipes_open() {
+    let dir = tempdir().unwrap();
+    let tool = BashTool::new(dir.path());
+    let (ctx, _updates) = streaming_ctx();
+    let started = std::time::Instant::now();
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        tool.execute(json!({"command": "(sleep 10) & echo done"}), ctx),
+    )
+    .await
+    .expect("bash must not wait for a background descendant holding its pipes");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(3),
+        "background descendant must not keep the tool open"
+    );
+    assert!(!result.is_error, "{result:?}");
+    assert_eq!(text_of(&result), "done");
+}
+
+#[tokio::test]
+async fn bash_timeout_includes_partial_output() {
+    let dir = tempdir().unwrap();
+    let tool = BashTool::new(dir.path());
+    let (ctx, _updates) = streaming_ctx();
+    let result = tool
+        .execute(
+            json!({"command": "printf 'partial-before-timeout'; sleep 5", "timeout": 1}),
+            ctx,
+        )
+        .await;
+    assert!(result.is_error);
+    let text = text_of(&result);
+    assert!(text.contains("timed out"), "{text}");
+    assert!(text.contains("partial-before-timeout"), "{text}");
+}
+
+#[tokio::test]
+async fn bash_cancel_includes_partial_output() {
+    let dir = tempdir().unwrap();
+    let tool = BashTool::new(dir.path());
+    let (ctx, _updates) = streaming_ctx();
+    let cancel = ctx.cancel.clone();
+    let handle = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        cancel.cancel();
+    });
+    let result = tool
+        .execute(
+            json!({"command": "printf 'partial-before-cancel'; sleep 5"}),
+            ctx,
+        )
+        .await;
+    handle.await.unwrap();
+    assert!(result.is_error);
+    let text = text_of(&result);
+    assert!(text.contains("cancelled"), "{text}");
+    assert!(text.contains("partial-before-cancel"), "{text}");
 }
 
 #[tokio::test]

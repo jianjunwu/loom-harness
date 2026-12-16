@@ -82,6 +82,12 @@ pub struct ActiveTurnState {
     pub index: Arc<AtomicUsize>,
     pub steer: Option<Box<dyn SteerSink>>,
     pub pending_steers: Vec<AgentInput>,
+    /// Cleared once the backend turn ends (`AgentEnd` observed or `run_turn`
+    /// returned) while cleanup/follow-up promotion still owns the active slot.
+    pub accepting_steer: bool,
+    /// Task handle for the active turn so `session/delete` can cancel and
+    /// await/abort it before removing session storage.
+    pub task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl ActiveTurnState {
@@ -92,6 +98,8 @@ impl ActiveTurnState {
             index: Arc::new(AtomicUsize::new(0)),
             steer: None,
             pending_steers: Vec::new(),
+            accepting_steer: true,
+            task: None,
         }
     }
 }
@@ -117,7 +125,7 @@ impl RuntimeShared {
             session_id,
             store,
             outbound,
-            max_journal_events,
+            max_journal_events.max(1),
             None,
             None,
             next_log_epoch(),
@@ -324,4 +332,31 @@ pub fn resolve_stale_pending(
         resolved += 1;
     }
     Ok(resolved)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use loom_protocol::SessionEvent;
+    use loom_session::FileSessionStore;
+
+    #[tokio::test]
+    async fn new_runtime_clamps_zero_journal_limit_to_one() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(dir.path()));
+        let (outbound, _rx) = mpsc::channel(4);
+        let shared = RuntimeShared::new("session-1".to_string(), store, outbound, 0);
+        shared
+            .emit(SessionEvent::AgentEnd {
+                reason: loom_core::AgentEndReason::Completed,
+            })
+            .await;
+        let state = shared.state.lock().await;
+        assert_eq!(
+            state.journal.len(),
+            1,
+            "bounded journal must retain one event"
+        );
+        assert_eq!(state.seq, 1);
+    }
 }

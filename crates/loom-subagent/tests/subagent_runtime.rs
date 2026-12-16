@@ -574,4 +574,33 @@ fn limits_defaults_and_new_clamps_to_at_least_one() {
     ))
     .unwrap();
     assert_eq!(runner.calls()[0].max_turns, 1);
+
+    // Public struct fields allow constructing zero limits without calling
+    // `new`; the runtime normalizes them too.
+    let literal_zero = SubagentLimits {
+        max_concurrent: 0,
+        max_turns: 0,
+    };
+    assert_eq!(
+        *SubagentRuntime::new(literal_zero).limits(),
+        SubagentLimits {
+            max_concurrent: 1,
+            max_turns: 1
+        }
+    );
+
+    let runtime = SubagentRuntime::new(literal_zero);
+    let launcher = MockLauncher::new("child-1");
+    let runner = MockRunner::ok(ok_result("ok", None));
+    block_on(runtime.delegate(
+        &launcher,
+        &runner,
+        fresh_spec(),
+        "prompt",
+        CancellationToken::new(),
+        None,
+        None,
+    ))
+    .unwrap();
+    assert_eq!(runner.calls()[0].max_turns, 1);
 }

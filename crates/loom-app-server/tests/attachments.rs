@@ -534,10 +534,23 @@ async fn prompt_attachment_builds_media_block_and_validates_blob() {
             "session/prompt",
             json!({
                 "session_id": session_id,
-                "content": [Value::Object(bogus_content)],
+                "content": [Value::Object(bogus_content.clone())],
                 "streaming_behavior": "follow_up"
             }),
         )
         .await;
     assert_eq!(missing["code"], -32007);
+
+    // An unregistered session is reported before attachment blob validation.
+    let unregistered = client
+        .call_err(
+            "session/prompt",
+            json!({
+                "session_id": "unregistered-session",
+                "content": [Value::Object(bogus_content)],
+                "streaming_behavior": "follow_up"
+            }),
+        )
+        .await;
+    assert_eq!(unregistered["code"], -32002);
 }

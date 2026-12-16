@@ -207,7 +207,7 @@ fn stale_context_and_handle_writes_fail_after_generation_advance() {
         Generation::new(1),
         Arc::clone(&clock),
         &[SESSION_WRITE],
-        host.host_capabilities(),
+        &host.host_capabilities(),
     )
     .unwrap()
     .with_entry_sink(sink.clone());
@@ -216,7 +216,7 @@ fn stale_context_and_handle_writes_fail_after_generation_advance() {
         Generation::new(2),
         Arc::clone(&clock),
         &[SESSION_WRITE],
-        host.host_capabilities(),
+        &host.host_capabilities(),
     )
     .unwrap()
     .with_entry_sink(sink.clone());
@@ -235,7 +235,7 @@ fn stale_context_and_handle_writes_fail_after_generation_advance() {
         Generation::new(2),
         clock,
         &[SESSION_WRITE],
-        host.host_capabilities(),
+        &host.host_capabilities(),
     )
     .unwrap()
     .with_entry_sink(sink);
@@ -513,6 +513,20 @@ fn event_handler_context_can_append_entries_with_session_write() {
             vec![("events".to_string(), json!({ "ext": "ext" }))]
         );
     });
+}
+
+#[test]
+fn set_host_capabilities_updates_getter_and_builder() {
+    let host = ExtensionHost::new(HostCapabilities::standard());
+    assert!(!host.host_capabilities().supports("mode:plan"));
+    let updated = HostCapabilities::standard().with_modes(["plan"]);
+    host.set_host_capabilities(updated.clone());
+    assert!(host.host_capabilities().supports("mode:plan"));
+    let mut builder = host.begin_generation();
+    assert!(builder.host_capabilities().supports("mode:plan"));
+    let _api = builder
+        .begin_extension("planned", manifest_with_requires("planned", &["mode:plan"]))
+        .unwrap();
 }
 
 #[test]

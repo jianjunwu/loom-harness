@@ -52,7 +52,11 @@ fn partial_json(raw: &str) -> Option<Value> {
     if let Ok(value) = serde_json::from_str::<Value>(raw) {
         return Some(value);
     }
-    let mut parser = PartialParser { input: raw, pos: 0 };
+    let mut parser = PartialParser {
+        input: raw,
+        pos: 0,
+        depth: 0,
+    };
     parser.skip_ws();
     if parser.at_end() {
         return None;
@@ -71,9 +75,14 @@ enum ParsedValue {
     Incomplete,
 }
 
+/// Matches serde_json's default recursion limit so the repair fallback never
+/// recurses deeper than the strict parser allows.
+const MAX_DEPTH: usize = 128;
+
 struct PartialParser<'a> {
     input: &'a str,
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> PartialParser<'a> {
@@ -109,8 +118,19 @@ impl<'a> PartialParser<'a> {
         self.skip_ws();
         let ch = self.peek()?;
         match ch {
-            '{' => self.parse_object(),
-            '[' => self.parse_array(),
+            '{' | '[' => {
+                if self.depth >= MAX_DEPTH {
+                    return None;
+                }
+                self.depth += 1;
+                let parsed = if ch == '{' {
+                    self.parse_object()
+                } else {
+                    self.parse_array()
+                };
+                self.depth -= 1;
+                parsed
+            }
             '"' => {
                 let (string, _) = self.parse_string()?;
                 Some(ParsedValue::Value(Value::String(string)))

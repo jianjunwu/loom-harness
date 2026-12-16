@@ -344,6 +344,7 @@ impl Config {
         {
             config = config.merged_with(&project_config);
         }
+        validate_providers(&config)?;
         Ok(config)
     }
 
@@ -749,10 +750,11 @@ pub fn build_catalog(config: &Config) -> ModelCatalog {
                 }
                 let mut effective = existing.effective.clone();
                 if let Some(context_window) = model_override.context_window {
-                    effective.context_window = context_window;
+                    effective.context_window = context_window.min(existing.declared.context_window);
                 }
                 if let Some(max_output_tokens) = model_override.max_output_tokens {
-                    effective.max_output_tokens = max_output_tokens;
+                    effective.max_output_tokens =
+                        max_output_tokens.min(existing.declared.max_output_tokens);
                 }
                 info.with_effective(effective)
             }
@@ -779,6 +781,31 @@ pub fn build_catalog(config: &Config) -> ModelCatalog {
         catalog.insert(info);
     }
     catalog
+}
+
+fn validate_providers(config: &Config) -> Result<(), LoomError> {
+    for (name, settings) in &config.providers {
+        match settings.kind.trim() {
+            "anthropic" | "openai" | "openai-responses" => {}
+            "openai-compatible" => {
+                if settings
+                    .base_url
+                    .as_deref()
+                    .is_none_or(|url| url.trim().is_empty())
+                {
+                    return Err(LoomError::config(format!(
+                        "provider `{name}` with kind `openai-compatible` requires `base_url`"
+                    )));
+                }
+            }
+            other => {
+                return Err(LoomError::config(format!(
+                    "unknown provider kind `{other}` for provider `{name}`"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Prefix heuristic only.

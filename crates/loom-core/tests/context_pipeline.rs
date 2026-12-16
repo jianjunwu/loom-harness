@@ -328,10 +328,12 @@ fn transform_context_sees_full_context_in_pipeline_order_and_mutates_transcript(
     let message_end = events
         .iter()
         .find_map(|event| match event {
-            AgentEvent::MessageEnd { message } => Some(message.clone()),
+            AgentEvent::MessageEnd { message } if message.role == Role::Assistant => {
+                Some(message.clone())
+            }
             _ => None,
         })
-        .expect("message end event");
+        .expect("assistant message end event");
     assert_eq!(message_text(&message_end), "ok-after");
 }
 

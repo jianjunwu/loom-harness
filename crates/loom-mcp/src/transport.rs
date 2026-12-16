@@ -18,6 +18,64 @@ pub const DEFAULT_REQUEST_TIMEOUT_MS: u64 = 120_000;
 
 pub(crate) const PROTOCOL_VERSION: &str = "2025-06-18";
 
+/// MCP revisions this client accepts from a server's `initialize` result.
+pub(crate) const SUPPORTED_PROTOCOL_VERSIONS: &[&str] =
+    &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+
+/// Parse a JSON-RPC id that is either a non-negative integer or a canonical
+/// decimal numeric string. Strings with leading zeros or signs are not
+/// integer echoes and normalize to `None`.
+pub(crate) fn normalize_rpc_id(value: &Value) -> Option<u64> {
+    match value {
+        Value::Number(number) => number.as_u64(),
+        Value::String(text) => {
+            let bytes = text.as_bytes();
+            if bytes.is_empty() || (bytes.len() > 1 && bytes[0] == b'0') {
+                return None;
+            }
+            if !bytes.iter().all(u8::is_ascii_digit) {
+                return None;
+            }
+            text.parse::<u64>().ok()
+        }
+        _ => None,
+    }
+}
+
+/// Compare two JSON-RPC ids/tokens, treating a canonical numeric string as
+/// equal to its integer value (`"7"` matches `7` but `"07"` does not).
+pub(crate) fn ids_match(left: &Value, right: &Value) -> bool {
+    match (normalize_rpc_id(left), normalize_rpc_id(right)) {
+        (Some(left), Some(right)) => left == right,
+        _ => left == right,
+    }
+}
+
+/// Validate an `initialize` result's `protocolVersion` and return the
+/// negotiated version. Missing, empty, or unsupported versions fail closed.
+pub(crate) fn validate_initialize_protocol_version(result: &Value) -> Result<String, LoomError> {
+    let Some(version) = result
+        .get("protocolVersion")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|version| !version.is_empty())
+    else {
+        return Err(LoomError::new(
+            ErrorKind::Internal,
+            "invalid initialize result: missing string protocolVersion",
+        )
+        .with_phase(ErrorPhase::Protocol));
+    };
+    if !SUPPORTED_PROTOCOL_VERSIONS.contains(&version) {
+        return Err(LoomError::new(
+            ErrorKind::Internal,
+            format!("unsupported protocol version `{version}`"),
+        )
+        .with_phase(ErrorPhase::Protocol));
+    }
+    Ok(version.to_string())
+}
+
 /// Initialize request parameters shared by the initial handshake and HTTP
 /// transport reconnection.
 pub(crate) fn initialize_params() -> Value {
@@ -73,6 +131,10 @@ pub trait Transport: Send + Sync {
     fn take_notifications(&self) -> Option<UnboundedReceiver<ServerNotification>> {
         None
     }
+
+    /// Tell the server to abandon the outstanding non-initialize request for
+    /// `method` after a timeout or cancellation (`notifications/cancelled`).
+    async fn cancel_request(&self, _method: &str, _reason: &str) {}
 }
 
 /// Recognize a server-initiated notification: no `id`, string `method`.
@@ -129,7 +191,11 @@ pub(crate) fn dispatch_progress(
     let Some(params) = value.get("params") else {
         return false;
     };
-    let matches = expected.is_some_and(|expected| params.get("progressToken") == Some(expected));
+    let matches = expected.is_some_and(|expected| {
+        params
+            .get("progressToken")
+            .is_some_and(|token| ids_match(token, expected))
+    });
     if !matches {
         return false;
     }
@@ -140,8 +206,14 @@ pub(crate) fn dispatch_progress(
 }
 
 /// True when the JSON value is a JSON-RPC response carrying the given id.
+/// Requests from the server also carry an `id`, so a `method` field means the
+/// message is not a response even on an id collision.
 pub(crate) fn response_matches(value: &Value, id: u64) -> bool {
-    value.get("id").and_then(Value::as_u64) == Some(id)
+    value.get("method").is_none()
+        && value
+            .get("id")
+            .and_then(normalize_rpc_id)
+            .is_some_and(|response_id| response_id == id)
 }
 
 /// Parse a JSON-RPC response for `expected_id` into its result value.
@@ -163,7 +235,7 @@ pub fn parse_response(expected_id: u64, value: Value) -> Result<Value, LoomError
 
     if let Some(response_id) = obj.get("id")
         && !response_id.is_null()
-        && response_id.as_u64() != Some(expected_id)
+        && normalize_rpc_id(response_id) != Some(expected_id)
     {
         return Err(LoomError::new(
             ErrorKind::Internal,

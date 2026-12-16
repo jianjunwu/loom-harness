@@ -14,6 +14,7 @@ pub mod media;
 pub mod packages;
 pub mod permission;
 pub mod prompt;
+mod prompt_capture;
 pub mod session;
 mod session_build;
 pub mod subagent;

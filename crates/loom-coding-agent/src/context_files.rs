@@ -235,6 +235,19 @@ pub fn apply_context_sections_with_trust(
     if let Some(section) = system {
         let index = role_position.unwrap_or(0).min(sections.len());
         sections.insert(index, section);
+    } else {
+        // Removing a previously loaded SYSTEM.md restores the canonical
+        // default sections instead of leaving the prompt mutated forever.
+        if !sections.iter().any(|section| section.id == "role") {
+            sections.insert(0, crate::prompt::default_role_section());
+        }
+        if !sections.iter().any(|section| section.id == "guidelines") {
+            let index = sections
+                .iter()
+                .position(|section| section.id == "system_append")
+                .unwrap_or(sections.len());
+            sections.insert(index, crate::prompt::default_guidelines_section());
+        }
     }
     if let Some(section) = context {
         let index = sections

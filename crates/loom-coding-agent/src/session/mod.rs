@@ -10,7 +10,7 @@ use loom_core::{
 use loom_policy::PermissionRule;
 use loom_providers::ModelCatalog;
 use loom_resources::{ResourceSet, load_resources};
-use loom_session::{FileSessionStore, Session, SessionStore, SessionSummary};
+use loom_session::{EntryKind, FileSessionStore, Session, SessionStore, SessionSummary};
 
 use crate::approval::{
     ApprovalRequest, ChannelPermissionBroker, ChannelUserInputBroker, UserInputRequest,
@@ -27,6 +27,7 @@ use crate::extensions::{
 };
 use crate::mcp::{McpManager, McpServerStatus};
 use crate::permission::PlanModeState;
+use crate::prompt_capture::PromptCapture;
 use crate::session_build::{
     AgentBuild, UserInputSlot, append_initial_entries, assemble_tools, rebuild_agent,
     resolve_session_settings, tool_names_from_definitions,
@@ -72,6 +73,8 @@ pub struct CodingSession {
     extension_generation_reported: u64,
     package_dirs: Vec<PathBuf>,
     reported_resource_errors: Vec<String>,
+    prompt_capture: PromptCapture,
+    activated_groups: Vec<String>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -266,6 +269,7 @@ impl CodingSession {
         let hooks = extension_hooks(&builtins, &extensions);
         let builtin_middlewares = builtins.middlewares();
         let extension_middlewares = extension_middlewares(&extensions);
+        let prompt_capture = PromptCapture::new();
         let (agent, toolkit, system_prompt) = rebuild_agent(AgentBuild {
             workspace: &workspace,
             provider: &provider,
@@ -281,6 +285,8 @@ impl CodingSession {
             permission_rules: &permission_rules,
             permission_broker: None,
             plan: &plan,
+            prompt_capture: &prompt_capture,
+            activated_groups: &[],
         });
         append_initial_entries(
             store.as_ref(),
@@ -318,6 +324,8 @@ impl CodingSession {
             extension_generation_reported: 0,
             package_dirs,
             reported_resource_errors: Vec::new(),
+            prompt_capture,
+            activated_groups: Vec::new(),
         })
     }
 
@@ -326,7 +334,9 @@ impl CodingSession {
         let config = Config::load(&workspace)?;
         let catalog = config::build_catalog(&config);
         let resolved = config::resolve_model(&config, &catalog)?;
-        Self::resume_with(workspace, config, catalog, session_id, resolved, None, None)
+        Self::resume_with(
+            workspace, config, catalog, session_id, resolved, None, None, true,
+        )
     }
 
     pub fn resume_with_provider(
@@ -347,6 +357,32 @@ impl CodingSession {
             resolved,
             Some(provider.clone()),
             Some(provider),
+            true,
+        )
+    }
+
+    /// Resumes a session while pinning the caller-selected model (an explicit
+    /// CLI `--model` or protocol request model) instead of restoring a
+    /// persisted `ModelChange`.
+    pub fn resume_with_provider_explicit_model(
+        workspace: impl Into<PathBuf>,
+        config: Config,
+        session_id: &str,
+        provider: Arc<dyn ModelProvider>,
+    ) -> Result<Self, LoomError> {
+        let workspace = workspace.into();
+        let catalog = config::build_catalog(&config);
+        let resolved =
+            resolve_explicit_model_with_env(&config, &catalog, &|key| std::env::var(key).ok())?;
+        Self::resume_with(
+            workspace,
+            config,
+            catalog,
+            session_id,
+            resolved,
+            Some(provider.clone()),
+            Some(provider),
+            false,
         )
     }
 
@@ -360,18 +396,37 @@ impl CodingSession {
     ) -> Result<Self, LoomError> {
         let workspace = workspace.into();
         let catalog = config::build_catalog(&config);
-        Self::resume_with(workspace, config, catalog, session_id, resolved, None, None)
+        Self::resume_with(
+            workspace, config, catalog, session_id, resolved, None, None, true,
+        )
+    }
+
+    /// Resumes a session from an already resolved caller-selected model (for
+    /// example an explicit CLI `--model`), which overrides a persisted
+    /// `ModelChange`.
+    pub fn resume_with_config_and_resolved_explicit_model(
+        workspace: impl Into<PathBuf>,
+        config: Config,
+        session_id: &str,
+        resolved: ResolvedModel,
+    ) -> Result<Self, LoomError> {
+        let workspace = workspace.into();
+        let catalog = config::build_catalog(&config);
+        Self::resume_with(
+            workspace, config, catalog, session_id, resolved, None, None, false,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
     fn resume_with(
         workspace: PathBuf,
-        config: Config,
+        mut config: Config,
         catalog: ModelCatalog,
         session_id: &str,
         mut resolved: ResolvedModel,
         explicit_provider: Option<Arc<dyn ModelProvider>>,
         provider_override: Option<Arc<dyn ModelProvider>>,
+        honor_persisted_model: bool,
     ) -> Result<Self, LoomError> {
         resolved.params.thinking = config::resolved_thinking(&config)?;
         let permission_mode = config::resolved_permission_mode(&config)?;
@@ -379,7 +434,42 @@ impl CodingSession {
             resolve_session_settings(&config, &workspace)?;
         let store: Arc<dyn SessionStore> =
             Arc::new(FileSessionStore::new(sessions_dir(&workspace)));
-        store.load(session_id)?;
+        let loaded_session = store.load(session_id)?;
+        // A persisted model change is session state and wins over the
+        // configured default, unless an environment override selects the
+        // model or the recorded model cannot be resolved any more.
+        let env_model_override = std::env::var("LOOM_MODEL")
+            .ok()
+            .is_some_and(|value| !value.trim().is_empty());
+        if honor_persisted_model && !env_model_override {
+            let persisted = loaded_session
+                .current_path()?
+                .into_iter()
+                .rev()
+                .find_map(|entry| match &entry.kind {
+                    EntryKind::ModelChange { model, provider } => {
+                        Some((model.clone(), provider.clone()))
+                    }
+                    _ => None,
+                });
+            if let Some((model, provider)) = persisted
+                && !model.trim().is_empty()
+            {
+                let mut temp_config = config.clone();
+                temp_config.model = Some(model);
+                if let Some(provider) = provider {
+                    temp_config.provider = Some(provider);
+                }
+                if let Ok(persisted_resolved) =
+                    config::resolve_model_with_env(&temp_config, &catalog, &|key| {
+                        std::env::var(key).ok()
+                    })
+                {
+                    resolved = persisted_resolved;
+                    config.model = Some(resolved.model.clone());
+                }
+            }
+        }
         let session_id_shared = Arc::new(Mutex::new(session_id.to_string()));
         let user_config_dir = config_dir(&workspace);
         let base_resources = Arc::new(load_resources(
@@ -438,6 +528,7 @@ impl CodingSession {
         let hooks = extension_hooks(&builtins, &extensions);
         let builtin_middlewares = builtins.middlewares();
         let extension_middlewares = extension_middlewares(&extensions);
+        let prompt_capture = PromptCapture::new();
         let (agent, toolkit, _system_prompt) = rebuild_agent(AgentBuild {
             workspace: &workspace,
             provider: &provider,
@@ -453,6 +544,8 @@ impl CodingSession {
             permission_rules: &permission_rules,
             permission_broker: None,
             plan: &plan,
+            prompt_capture: &prompt_capture,
+            activated_groups: &[],
         });
         Ok(Self {
             workspace,
@@ -483,6 +576,8 @@ impl CodingSession {
             extension_generation_reported: 0,
             package_dirs,
             reported_resource_errors: Vec::new(),
+            prompt_capture,
+            activated_groups: Vec::new(),
         })
     }
 

@@ -12,9 +12,9 @@ use crate::errors::{SendOutcome, classify_stream_read_error, send_once};
 use crate::images::{OPENAI_MEDIA_LIMITS, validate_request_media};
 use crate::params::{insert_openai_tool_choice, insert_stop_openai, insert_top_p, merge_extra};
 use crate::shared::{
-    NextOutcome, join_text_blocks, join_text_blocks_iter, json_f32, media_kind_label,
-    next_stream_or_cancel, outbound_blocks, provider_error_from_message, reasoning_effort,
-    stream_protocol_error, unsupported_media,
+    NextOutcome, StreamErrorMeta, join_text_blocks, join_text_blocks_iter, json_f32, json_status,
+    media_kind_label, next_stream_or_cancel, outbound_blocks, provider_error_from_message,
+    reasoning_effort, stream_protocol_error, unsupported_media,
 };
 use crate::sse::SseDecoder;
 
@@ -503,6 +503,7 @@ struct OpenAiToolCallState {
     id: String,
     name: String,
     arguments: String,
+    pending_args: Vec<String>,
     start_emitted: bool,
 }
 
@@ -510,7 +511,7 @@ struct OpenAiToolCallState {
 enum OpenAiBlockKind {
     Thinking,
     Text,
-    Tool(usize),
+    Tool,
 }
 
 #[derive(Debug, Default)]
@@ -520,12 +521,17 @@ struct OpenAiState {
     /// Block indices are assigned by first appearance so streamed deltas line
     /// up with the blocks emitted in the final `Message`; `blocks` records the
     /// kind occupying each assigned index so final content follows that order.
-    block_count: usize,
     blocks: Vec<OpenAiBlockKind>,
     thinking_block: Option<usize>,
     text_block: Option<usize>,
-    tool_blocks: BTreeMap<usize, usize>,
+    /// Tool calls are keyed by their assigned block index. Correlation maps
+    /// provider indices/ids/array positions to that block so compatible
+    /// providers omitting or duplicating indices still keep parallel calls
+    /// separate.
     tool_calls: BTreeMap<usize, OpenAiToolCallState>,
+    tool_call_by_id: BTreeMap<String, usize>,
+    tool_call_by_index: BTreeMap<usize, Vec<usize>>,
+    tool_call_by_position: BTreeMap<usize, usize>,
     stop_reason: Option<StopReason>,
     input_tokens: u64,
     output_tokens: u64,
@@ -539,8 +545,7 @@ impl OpenAiState {
         if let Some(index) = self.thinking_block {
             index
         } else {
-            let index = self.block_count;
-            self.block_count += 1;
+            let index = self.blocks.len();
             self.thinking_block = Some(index);
             self.blocks.push(OpenAiBlockKind::Thinking);
             index
@@ -551,24 +556,85 @@ impl OpenAiState {
         if let Some(index) = self.text_block {
             index
         } else {
-            let index = self.block_count;
-            self.block_count += 1;
+            let index = self.blocks.len();
             self.text_block = Some(index);
             self.blocks.push(OpenAiBlockKind::Text);
             index
         }
     }
 
-    fn tool_block(&mut self, tool_index: usize) -> usize {
-        if let Some(&index) = self.tool_blocks.get(&tool_index) {
-            index
-        } else {
-            let index = self.block_count;
-            self.block_count += 1;
-            self.tool_blocks.insert(tool_index, index);
-            self.blocks.push(OpenAiBlockKind::Tool(tool_index));
-            index
+    fn allocate_tool_call(&mut self, provider_index: Option<usize>, position: usize) -> usize {
+        let index = self.blocks.len();
+        self.blocks.push(OpenAiBlockKind::Tool);
+        self.tool_calls
+            .insert(index, OpenAiToolCallState::default());
+        if let Some(provider_index) = provider_index {
+            self.tool_call_by_index
+                .entry(provider_index)
+                .or_default()
+                .push(index);
         }
+        self.tool_call_by_position.insert(position, index);
+        index
+    }
+
+    fn resolve_tool_call(
+        &mut self,
+        position: usize,
+        provider_index: Option<usize>,
+        occurrence: usize,
+        id: Option<&str>,
+    ) -> usize {
+        let block = if let Some(id) = id {
+            if let Some(&block) = self.tool_call_by_id.get(id) {
+                block
+            } else if let Some(provider_index) = provider_index {
+                let reusable = self
+                    .tool_call_by_index
+                    .get(&provider_index)
+                    .and_then(|calls| {
+                        calls.iter().copied().find(|block| {
+                            self.tool_calls
+                                .get(block)
+                                .is_some_and(|call| call.id.is_empty())
+                        })
+                    });
+                reusable.unwrap_or_else(|| self.allocate_tool_call(Some(provider_index), position))
+            } else if let Some(&block) = self.tool_call_by_position.get(&position) {
+                if self
+                    .tool_calls
+                    .get(&block)
+                    .is_some_and(|call| call.id.is_empty())
+                {
+                    block
+                } else {
+                    self.allocate_tool_call(None, position)
+                }
+            } else {
+                self.allocate_tool_call(None, position)
+            }
+        } else if let Some(provider_index) = provider_index {
+            let existing = self
+                .tool_call_by_index
+                .get(&provider_index)
+                .and_then(|calls| calls.get(occurrence).copied());
+            existing.unwrap_or_else(|| self.allocate_tool_call(Some(provider_index), position))
+        } else if let Some(&block) = self.tool_call_by_position.get(&position) {
+            block
+        } else {
+            self.allocate_tool_call(None, position)
+        };
+        if let Some(id) = id {
+            self.tool_call_by_id.insert(id.to_string(), block);
+        }
+        if let Some(provider_index) = provider_index {
+            let calls = self.tool_call_by_index.entry(provider_index).or_default();
+            if !calls.contains(&block) {
+                calls.push(block);
+            }
+        }
+        self.tool_call_by_position.insert(position, block);
+        block
     }
 
     fn usage(&self) -> Usage {
@@ -582,25 +648,32 @@ impl OpenAiState {
 
     fn finalize(&self) -> Vec<ModelEvent> {
         let mut content = Vec::new();
-        for kind in &self.blocks {
+        let mut block_ends = Vec::new();
+        for (block_index, kind) in self.blocks.iter().enumerate() {
             match *kind {
                 OpenAiBlockKind::Thinking => {
-                    if !self.thinking.is_empty() {
-                        content.push(ContentBlock::Thinking {
-                            thinking: self.thinking.clone(),
-                            signature: None,
-                        });
+                    if self.thinking.is_empty() {
+                        continue;
                     }
+                    let index = content.len();
+                    content.push(ContentBlock::Thinking {
+                        thinking: self.thinking.clone(),
+                        signature: None,
+                    });
+                    block_ends.push(ModelEvent::BlockEnd { index });
                 }
                 OpenAiBlockKind::Text => {
-                    if !self.text.is_empty() {
-                        content.push(ContentBlock::Text {
-                            text: self.text.clone(),
-                        });
+                    if self.text.is_empty() {
+                        continue;
                     }
+                    let index = content.len();
+                    content.push(ContentBlock::Text {
+                        text: self.text.clone(),
+                    });
+                    block_ends.push(ModelEvent::BlockEnd { index });
                 }
-                OpenAiBlockKind::Tool(tool_index) => {
-                    let Some(tool_call) = self.tool_calls.get(&tool_index) else {
+                OpenAiBlockKind::Tool => {
+                    let Some(tool_call) = self.tool_calls.get(&block_index) else {
                         continue;
                     };
                     let trimmed = tool_call.arguments.trim();
@@ -616,32 +689,36 @@ impl OpenAiState {
                             }
                         }
                     };
+                    let index = content.len();
                     content.push(ContentBlock::ToolCall {
                         id: tool_call.id.clone(),
                         name: tool_call.name.clone(),
                         arguments,
                     });
+                    block_ends.push(ModelEvent::BlockEnd { index });
                 }
             }
         }
-        vec![ModelEvent::Message(Message {
+        block_ends.push(ModelEvent::Message(Message {
             role: Role::Assistant,
             content,
             stop_reason: Some(self.stop_reason.clone().unwrap_or(StopReason::EndTurn)),
             usage: Some(self.usage()),
             provider: Some("openai".to_string()),
             model: Some(self.model.clone()),
-        })]
+        }));
+        block_ends
     }
 }
 
-fn map_openai_finish_reason(reason: &str) -> Option<StopReason> {
+fn map_openai_finish_reason(reason: &str) -> Result<StopReason, String> {
     match reason {
-        "stop" => Some(StopReason::EndTurn),
-        "tool_calls" | "function_call" => Some(StopReason::ToolUse),
-        "length" => Some(StopReason::MaxTokens),
-        "content_filter" => Some(StopReason::EndTurn),
-        _ => None,
+        "stop" | "end" => Ok(StopReason::EndTurn),
+        "tool_calls" | "function_call" => Ok(StopReason::ToolUse),
+        "length" => Ok(StopReason::MaxTokens),
+        // `content_filter`, `network_error`, and unknown values are provider
+        // failure stop reasons, never successful replies.
+        _ => Err(reason.to_string()),
     }
 }
 
@@ -666,19 +743,23 @@ fn handle_openai_payload(payload: &str, state: &mut OpenAiState) -> Vec<ModelEve
             .map(str::to_string)
             .or_else(|| error.as_str().map(str::to_string))
             .unwrap_or_else(|| error.to_string());
-        let code = error
-            .get("code")
+        let code = error.get("code").and_then(|code| match code {
+            Value::String(code) if !code.is_empty() => Some(code.clone()),
+            Value::Number(code) => Some(code.to_string()),
+            _ => None,
+        });
+        let error_type = error
+            .get("type")
             .and_then(Value::as_str)
-            .filter(|code| !code.is_empty())
-            .or_else(|| {
-                error
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .filter(|code| !code.is_empty())
-            });
+            .filter(|kind| !kind.is_empty());
+        let status = json_status(Some(error)).or_else(|| json_status(Some(&value)));
         return vec![ModelEvent::Error(provider_error_from_message(
             format!("openai stream error: {message}"),
-            code,
+            StreamErrorMeta {
+                code: code.as_deref(),
+                error_type,
+                status,
+            },
         ))];
     }
 
@@ -744,13 +825,20 @@ fn handle_openai_payload(payload: &str, state: &mut OpenAiState) -> Vec<ModelEve
                     });
                 }
                 if let Some(tool_calls) = delta.get("tool_calls").and_then(Value::as_array) {
+                    let mut index_occurrences: BTreeMap<usize, usize> = BTreeMap::new();
                     for (position, tool_call) in tool_calls.iter().enumerate() {
-                        let tool_index = tool_call
+                        let provider_index = tool_call
                             .get("index")
                             .and_then(Value::as_u64)
-                            .map(|index| index as usize)
-                            .unwrap_or(position);
-                        let block_index = state.tool_block(tool_index);
+                            .map(|index| index as usize);
+                        let occurrence = if let Some(provider_index) = provider_index {
+                            let count = index_occurrences.entry(provider_index).or_insert(0);
+                            let occurrence = *count;
+                            *count += 1;
+                            occurrence
+                        } else {
+                            position
+                        };
                         let id = tool_call
                             .get("id")
                             .and_then(Value::as_str)
@@ -763,8 +851,12 @@ fn handle_openai_payload(payload: &str, state: &mut OpenAiState) -> Vec<ModelEve
                         let arguments = function
                             .and_then(|function| function.get("arguments"))
                             .and_then(Value::as_str);
-
-                        let entry = state.tool_calls.entry(tool_index).or_default();
+                        let block_index =
+                            state.resolve_tool_call(position, provider_index, occurrence, id);
+                        let entry = state
+                            .tool_calls
+                            .get_mut(&block_index)
+                            .expect("resolved tool call exists");
                         if let Some(id) = id {
                             entry.id = id.to_string();
                         }
@@ -778,31 +870,40 @@ fn handle_openai_payload(payload: &str, state: &mut OpenAiState) -> Vec<ModelEve
                                 id: entry.id.clone(),
                                 name: entry.name.clone(),
                             });
+                            for pending in entry.pending_args.drain(..) {
+                                events.push(ModelEvent::ToolCallArgsDelta {
+                                    index: block_index,
+                                    delta: pending,
+                                });
+                            }
                         }
                         if let Some(arguments) = arguments
                             && !arguments.is_empty()
                         {
-                            if !entry.start_emitted {
-                                entry.start_emitted = true;
-                                events.push(ModelEvent::ToolCallStart {
-                                    index: block_index,
-                                    id: entry.id.clone(),
-                                    name: entry.name.clone(),
-                                });
-                            }
                             entry.arguments.push_str(arguments);
-                            events.push(ModelEvent::ToolCallArgsDelta {
-                                index: block_index,
-                                delta: arguments.to_string(),
-                            });
+                            if entry.start_emitted {
+                                events.push(ModelEvent::ToolCallArgsDelta {
+                                    index: block_index,
+                                    delta: arguments.to_string(),
+                                });
+                            } else {
+                                entry.pending_args.push(arguments.to_string());
+                            }
                         }
                     }
                 }
             }
-            if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str)
-                && let Some(stop_reason) = map_openai_finish_reason(reason)
-            {
-                state.stop_reason = Some(stop_reason);
+            if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
+                match map_openai_finish_reason(reason) {
+                    Ok(stop_reason) => state.stop_reason = Some(stop_reason),
+                    Err(reason) => {
+                        events.push(ModelEvent::Error(
+                            stream_protocol_error(format!("openai stream finish_reason: {reason}"))
+                                .with_provider_code(reason),
+                        ));
+                        return events;
+                    }
+                }
             }
         }
     }

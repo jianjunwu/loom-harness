@@ -143,11 +143,11 @@ fn coerce_string(text: &str, types: &[&str]) -> Option<Value> {
             return Some(Value::Number(Number::from(integer)));
         }
     }
-    if types.contains(&"number") {
-        let parsed = serde_json::from_str::<Value>(trimmed).ok()?;
-        if parsed.is_number() {
-            return Some(parsed);
-        }
+    if types.contains(&"number")
+        && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
+        && parsed.is_number()
+    {
+        return Some(parsed);
     }
     if types.contains(&"boolean") {
         if trimmed.eq_ignore_ascii_case("true") {

@@ -25,8 +25,7 @@ use crate::registry::{ExtensionError, ExtensionInfo, ExtensionRegistry, Extensio
 pub struct ExtensionHost {
     clock: Arc<GenerationClock>,
     snapshot: RwLock<Arc<ExtensionSnapshot>>,
-    host_capabilities: HostCapabilities,
-    active_capabilities: RwLock<HostCapabilities>,
+    host_capabilities: RwLock<HostCapabilities>,
     entry_sink: Option<Arc<dyn EntrySink>>,
 }
 
@@ -44,8 +43,7 @@ impl ExtensionHost {
         Self {
             clock: Arc::new(GenerationClock::new(Generation::ZERO)),
             snapshot: RwLock::new(Arc::new(ExtensionSnapshot::empty(Generation::ZERO))),
-            active_capabilities: RwLock::new(host_capabilities.clone()),
-            host_capabilities,
+            host_capabilities: RwLock::new(host_capabilities),
             entry_sink: None,
         }
     }
@@ -55,24 +53,22 @@ impl ExtensionHost {
         self
     }
 
-    pub fn host_capabilities(&self) -> &HostCapabilities {
-        &self.host_capabilities
+    /// Capabilities currently used to validate extensions added to future
+    /// generations.
+    pub fn host_capabilities(&self) -> HostCapabilities {
+        self.host_capabilities
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
     }
 
     /// Replaces the capabilities used to validate extensions added to future
     /// generations. Existing generations keep the grants they were built with.
     pub fn set_host_capabilities(&self, capabilities: HostCapabilities) {
         *self
-            .active_capabilities
+            .host_capabilities
             .write()
             .unwrap_or_else(|error| error.into_inner()) = capabilities;
-    }
-
-    fn effective_host_capabilities(&self) -> HostCapabilities {
-        self.active_capabilities
-            .read()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone()
     }
 
     pub fn entry_sink(&self) -> Option<Arc<dyn EntrySink>> {
@@ -135,7 +131,7 @@ impl fmt::Debug for ExtensionHost {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ExtensionHost")
             .field("generation", &self.generation())
-            .field("host_capabilities", &self.host_capabilities)
+            .field("host_capabilities", &self.host_capabilities())
             .field("has_entry_sink", &self.entry_sink.is_some())
             .finish()
     }
@@ -154,7 +150,7 @@ impl<'a> ExtensionBuilder<'a> {
         self.generation
     }
 
-    pub fn host_capabilities(&self) -> &HostCapabilities {
+    pub fn host_capabilities(&self) -> HostCapabilities {
         self.host.host_capabilities()
     }
 
@@ -197,7 +193,7 @@ impl<'a> ExtensionBuilder<'a> {
         id: &ExtensionId,
         manifest: &ExtensionManifest,
     ) -> Result<(ExtensionContext, ExtensionInfo), LoomError> {
-        let capabilities = self.host.effective_host_capabilities();
+        let capabilities = self.host.host_capabilities();
         let grant = CapabilityGrant::from_manifest(manifest, &capabilities)?;
         let context = ExtensionContext::new(
             id.clone(),

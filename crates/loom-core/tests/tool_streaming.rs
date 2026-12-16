@@ -235,7 +235,7 @@ fn sequential_batch_runs_whole_batch_in_source_order() {
 }
 
 #[test]
-fn parallel_emits_starts_first_streams_updates_and_ends_in_source_order() {
+fn parallel_emits_starts_first_orders_updates_before_own_end_and_ends_by_completion() {
     let (events, _provider) = run_agent(
         vec![
             Arc::new(StreamingTool::new(
@@ -269,22 +269,12 @@ fn parallel_emits_starts_first_streams_updates_and_ends_in_source_order() {
         AgentEvent::ToolExecutionStart { tool_call_id, .. } if tool_call_id == "c2"
     ));
 
-    let first_end = tool
-        .iter()
-        .position(|event| matches!(event, AgentEvent::ToolExecutionEnd { .. }))
-        .expect("at least one end");
     let updates: Vec<&AgentEvent> = tool
         .iter()
         .filter(|event| matches!(event, AgentEvent::ToolExecutionUpdate { .. }))
         .copied()
         .collect();
     assert_eq!(updates.len(), 3);
-    // Every update is emitted before any terminal end.
-    let last_update = tool
-        .iter()
-        .rposition(|event| matches!(event, AgentEvent::ToolExecutionUpdate { .. }))
-        .unwrap();
-    assert!(last_update < first_end, "update emitted after an end");
 
     let a_updates: Vec<Value> = updates
         .iter()
@@ -303,7 +293,34 @@ fn parallel_emits_starts_first_streams_updates_and_ends_in_source_order() {
         AgentEvent::ToolExecutionUpdate { tool_call_id, .. } if tool_call_id == "c2"
     )));
 
-    // Ends follow source order regardless of completion order.
+    // Each call's updates precede its own terminal end; another call's later
+    // updates may interleave after an earlier completion.
+    for event in &updates {
+        let AgentEvent::ToolExecutionUpdate { tool_call_id, .. } = event else {
+            unreachable!()
+        };
+        let update_pos = tool
+            .iter()
+            .position(|candidate| std::ptr::eq(*candidate, *event))
+            .unwrap();
+        let end_pos = tool
+            .iter()
+            .position(|candidate| {
+                matches!(
+                    candidate,
+                    AgentEvent::ToolExecutionEnd { tool_call_id: end_id, .. }
+                        if end_id == tool_call_id
+                )
+            })
+            .unwrap();
+        assert!(
+            update_pos < end_pos,
+            "update for {tool_call_id} emitted after its end"
+        );
+    }
+
+    // Ends follow completion order: the zero-delay tool finishes before the
+    // tool that delays between updates.
     let ends: Vec<(&str, &str)> = tool
         .iter()
         .filter_map(|event| match event {
@@ -315,7 +332,7 @@ fn parallel_emits_starts_first_streams_updates_and_ends_in_source_order() {
             _ => None,
         })
         .collect();
-    assert_eq!(ends, vec![("c1", "a"), ("c2", "b")]);
+    assert_eq!(ends, vec![("c2", "b"), ("c1", "a")]);
 }
 
 #[test]

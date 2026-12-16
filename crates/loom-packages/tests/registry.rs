@@ -1,6 +1,7 @@
 mod support;
 
 use std::fs;
+use std::path::PathBuf;
 
 use loom_core::ErrorKind;
 use loom_packages::{InstallOptions, PackageManager, PackageScope, RegistryIndex, RegistrySource};
@@ -504,6 +505,100 @@ async fn malformed_registry_and_http_failures_are_structured_without_mutation() 
         .await
         .unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Config);
+}
+
+#[tokio::test]
+async fn bare_name_resolves_registry_instead_of_cwd_directory() {
+    let temp = TempDir::new().unwrap();
+    let cwd_package = temp.path().join("demo");
+    write_package(&cwd_package, "demo", "0.0.1", &[]);
+    let registry_package = temp.path().join("registry-source/demo");
+    write_package(&registry_package, "demo", "2.0.0", &["tool:register"]);
+    let index_path = temp.path().join("index.json");
+    let index = json!({
+        "packages": [
+            {
+                "name": "demo",
+                "versions": [{
+                    "version": "2.0.0",
+                    "source": local_spec(&registry_package)
+                }]
+            }
+        ]
+    })
+    .to_string();
+    fs::write(&index_path, index).unwrap();
+
+    let original_dir = std::env::current_dir().unwrap();
+    std::env::set_current_dir(temp.path()).unwrap();
+    let manager = PackageManager::new(test_config(temp.path()).with_registry_path(&index_path));
+    let registry_result = manager
+        .install(PackageScope::User, "demo", &InstallOptions::new())
+        .await;
+    let local_result = manager
+        .install(PackageScope::User, "local:demo", &InstallOptions::new())
+        .await;
+    std::env::set_current_dir(&original_dir).unwrap();
+
+    let from_registry = registry_result.unwrap();
+    assert_eq!(from_registry.version, "2.0.0");
+    assert_eq!(from_registry.source, local_spec(&registry_package));
+
+    let from_local = local_result.unwrap();
+    assert_eq!(from_local.version, "0.0.1");
+    let expected_local = format!(
+        "local:{}",
+        fs::canonicalize(&cwd_package).unwrap().display()
+    );
+    assert_eq!(from_local.source, expected_local);
+}
+
+#[tokio::test]
+async fn file_url_registry_locator_parses_and_loads() {
+    let temp = TempDir::new().unwrap();
+    let package_dir = temp.path().join("source/filepkg");
+    write_package(&package_dir, "filepkg", "1.0.0", &[]);
+    let index_path = temp.path().join("index.json");
+    let index = json!({
+        "packages": [
+            {
+                "name": "filepkg",
+                "versions": [{
+                    "version": "1.0.0",
+                    "source": local_spec(&package_dir)
+                }]
+            }
+        ]
+    })
+    .to_string();
+    fs::write(&index_path, index).unwrap();
+
+    assert_eq!(
+        RegistrySource::parse("file:///tmp/index.json").unwrap(),
+        RegistrySource::Path(PathBuf::from("/tmp/index.json"))
+    );
+    assert_eq!(
+        RegistrySource::parse("file://relative/index.json").unwrap(),
+        RegistrySource::Path(PathBuf::from("relative/index.json"))
+    );
+    assert_eq!(
+        RegistrySource::parse("file://").unwrap_err().kind(),
+        ErrorKind::Config
+    );
+    assert_eq!(
+        RegistrySource::parse("local:").unwrap_err().kind(),
+        ErrorKind::Config
+    );
+
+    let locator = format!("file://{}", index_path.display());
+    let source = RegistrySource::parse(&locator).unwrap();
+    let manager = PackageManager::new(test_config(temp.path()).with_registry(source));
+    let locked = manager
+        .install(PackageScope::User, "filepkg", &InstallOptions::new())
+        .await
+        .unwrap();
+    assert_eq!(locked.name, "filepkg");
+    assert_eq!(locked.version, "1.0.0");
 }
 
 #[tokio::test]

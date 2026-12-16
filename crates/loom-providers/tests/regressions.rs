@@ -235,6 +235,8 @@ data: {"type":"response.completed","response":{"id":"resp_1","status":"completed
                 index: 1,
                 delta: "answer".into(),
             },
+            ModelEvent::BlockEnd { index: 0 },
+            ModelEvent::BlockEnd { index: 1 },
             ModelEvent::Message(Message {
                 provider: Some("openai-responses".into()),
                 model: Some("gpt-5".into()),
@@ -291,6 +293,7 @@ data: {"type":"response.completed","response":{"id":"resp_2","status":"completed
                 index: 0,
                 delta: "{\"path\":\"a.txt\"}".into(),
             },
+            ModelEvent::BlockEnd { index: 0 },
             ModelEvent::Message(Message {
                 provider: Some("openai-responses".into()),
                 model: Some("gpt-5".into()),
@@ -730,6 +733,8 @@ data: [DONE]
                 index: 1,
                 delta: "ans".into(),
             },
+            ModelEvent::BlockEnd { index: 0 },
+            ModelEvent::BlockEnd { index: 1 },
             ModelEvent::Message(Message {
                 provider: Some("openai".into()),
                 model: Some("gpt-4o".into()),

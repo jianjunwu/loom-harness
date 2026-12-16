@@ -1,6 +1,7 @@
 mod common;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use common::{MockTransport, initialize_result};
@@ -46,7 +47,9 @@ async fn initialize_handshake_order_and_params() {
 
 #[tokio::test]
 async fn initialize_tolerates_missing_server_info_and_propagates_errors() {
-    let minimal = Arc::new(MockTransport::new(|_, _| Ok(json!({}))));
+    let minimal = Arc::new(MockTransport::new(|_, _| {
+        Ok(json!({"protocolVersion": "2025-06-18"}))
+    }));
     let client = McpClient::from_transport(minimal).await.unwrap();
     assert_eq!(client.server_info().name, "unknown");
     assert_eq!(client.server_info().version, None);
@@ -61,6 +64,34 @@ async fn initialize_tolerates_missing_server_info_and_propagates_errors() {
     assert_eq!(err.kind, ErrorKind::ToolError);
     assert!(!err.retryable);
     assert_eq!(err.message, "mcp error -32601: method not found");
+}
+
+#[tokio::test]
+async fn initialize_validates_protocol_version() {
+    for result in [
+        json!({}),
+        json!({"protocolVersion": 7}),
+        json!({"protocolVersion": ""}),
+        json!({"protocolVersion": "1999-01-01"}),
+    ] {
+        let value = result.clone();
+        let transport = Arc::new(MockTransport::new(move |_, _| Ok(value.clone())));
+        let err = McpClient::from_transport(transport)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("result {result} must be rejected"));
+        assert_eq!(err.kind, ErrorKind::Internal, "{result}: {err}");
+        assert_eq!(err.phase, Some(ErrorPhase::Protocol));
+    }
+
+    for supported in ["2025-06-18", "2025-03-26", "2024-11-05"] {
+        let transport = Arc::new(MockTransport::new(move |_, _| {
+            Ok(json!({"protocolVersion": supported}))
+        }));
+        McpClient::from_transport(transport)
+            .await
+            .unwrap_or_else(|e| panic!("{supported} must be accepted: {e}"));
+    }
 }
 
 #[tokio::test]
@@ -143,11 +174,21 @@ async fn call_tool_maps_content_blocks() {
                     {"type": "text", "text": "hello"},
                     {"type": "image", "data": "aGVsbG8=", "mimeType": "image/png"},
                     {"type": "audio", "data": "aGk=", "mimeType": "audio/wav"},
-                    {"type": "resource", "uri": "file:///x", "text": "raw"}
+                    {"type": "resource", "resource": {"uri": "file:///x", "text": "raw"}}
                 ],
                 "isError": true
             })),
             Some("empty") => Ok(json!({})),
+            Some("structured-only") => Ok(json!({"structuredContent": {"answer": 42}})),
+            Some("structured-empty-content") => Ok(json!({
+                "content": [],
+                "structuredContent": [1, 2]
+            })),
+            Some("structured-null") => Ok(json!({"structuredContent": null})),
+            Some("structured-with-content") => Ok(json!({
+                "content": [{"type": "text", "text": "text wins"}],
+                "structuredContent": {"ignored": true}
+            })),
             Some("bad") => Ok(json!({"content": "not-an-array"})),
             Some("bad-error-flag") => Ok(json!({"content": [], "isError": "yes"})),
             Some("bad-image") => Ok(json!({"content": [{"type": "image", "data": "aGk="}]})),
@@ -165,13 +206,50 @@ async fn call_tool_maps_content_blocks() {
             ContentBlock::text("hello"),
             media(MediaKind::Image, "image/png", "aGVsbG8="),
             media(MediaKind::Audio, "audio/wav", "aGk="),
-            ContentBlock::text(r#"{"text":"raw","type":"resource","uri":"file:///x"}"#),
+            ContentBlock::text("raw"),
         ]
     );
 
     let empty = client.call_tool("empty", json!({})).await.unwrap();
     assert!(!empty.is_error);
     assert!(empty.content.is_empty());
+
+    let structured = client
+        .call_tool("structured-only", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(
+        structured.content,
+        vec![ContentBlock::text(
+            serde_json::to_string_pretty(&json!({"answer": 42})).unwrap()
+        )]
+    );
+
+    let structured = client
+        .call_tool("structured-empty-content", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(
+        structured.content,
+        vec![ContentBlock::text(
+            serde_json::to_string_pretty(&json!([1, 2])).unwrap()
+        )]
+    );
+
+    let structured_null = client
+        .call_tool("structured-null", json!({}))
+        .await
+        .unwrap();
+    assert!(structured_null.content.is_empty());
+
+    let structured_with_content = client
+        .call_tool("structured-with-content", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(
+        structured_with_content.content,
+        vec![ContentBlock::text("text wins")]
+    );
 
     let err = client.call_tool("bad", json!({})).await.unwrap_err();
     assert_eq!(err.kind, ErrorKind::Internal);
@@ -200,6 +278,43 @@ async fn call_tool_maps_content_blocks() {
     assert_eq!(err.message, "mcp error -32000: boom");
 }
 
+#[tokio::test]
+async fn call_tool_maps_embedded_resources_and_resource_links() {
+    let transport = Arc::new(MockTransport::new(|method, _params| {
+        if method == "initialize" {
+            return Ok(initialize_result("mock", "0.1.0"));
+        }
+        assert_eq!(method, "tools/call");
+        Ok(json!({
+            "content": [
+                {"type": "resource_link", "uri": "file:///a.txt", "name": "a.txt"},
+                {"type": "resource", "resource": {"uri": "file:///t", "text": "embedded"}},
+                {
+                    "type": "resource",
+                    "resource": {"uri": "file:///pic.png", "mimeType": "image/png", "blob": "aGk="}
+                },
+                {
+                    "type": "resource",
+                    "resource": {"uri": "file:///doc.pdf", "mimeType": "application/pdf", "blob": "JVBERi0="}
+                },
+                {"type": "resource", "resource": {"uri": "file:///bin", "blob": "Yg=="}}
+            ]
+        }))
+    }));
+    let client = McpClient::from_transport(transport).await.unwrap();
+    let result = client.call_tool("resources", json!({})).await.unwrap();
+    assert_eq!(
+        result.content,
+        vec![
+            ContentBlock::text("a.txt: file:///a.txt"),
+            ContentBlock::text("embedded"),
+            media(MediaKind::Image, "image/png", "aGk="),
+            ContentBlock::text("[binary resource file:///doc.pdf (application/pdf) omitted]"),
+            ContentBlock::text("[binary resource file:///bin (unknown type) omitted]"),
+        ]
+    );
+}
+
 #[test]
 fn json_rpc_helpers_and_error_rendering() {
     let request = transport::rpc_request(7, "tools/list", json!({"cursor": "c"}));
@@ -220,6 +335,19 @@ fn json_rpc_helpers_and_error_rendering() {
     )
     .unwrap();
     assert_eq!(ok, json!({"ok": true}));
+
+    // JSON-RPC permits string ids; numeric strings that echo an integer id
+    // match the same request.
+    let ok = parse_response(
+        7,
+        json!({"jsonrpc": "2.0", "id": "7", "result": {"ok": true}}),
+    )
+    .unwrap();
+    assert_eq!(ok, json!({"ok": true}));
+    let err = parse_response(7, json!({"jsonrpc": "2.0", "id": "8", "result": {}})).unwrap_err();
+    assert!(err.message.contains("id mismatch"));
+    let err = parse_response(7, json!({"jsonrpc": "2.0", "id": "07", "result": {}})).unwrap_err();
+    assert!(err.message.contains("id mismatch"));
 
     let err = parse_response(
         7,
@@ -321,6 +449,124 @@ async fn with_request_timeout_overrides_default() {
     assert_eq!(client.request_timeout(), Duration::from_millis(25));
     let err = client.call_tool("slow", json!({})).await.unwrap_err();
     assert_eq!(err.kind, ErrorKind::Timeout);
+}
+
+/// Answers initialize immediately, then emits `ticks` progress notifications
+/// spaced by `tick` before returning from `tools/call`.
+struct ProgressingTransport {
+    tick: Duration,
+    ticks: usize,
+}
+
+#[async_trait::async_trait]
+impl Transport for ProgressingTransport {
+    async fn request(&self, method: &str, params: Value) -> Result<Value, LoomError> {
+        self.request_with_progress(method, params, None).await
+    }
+
+    async fn request_with_progress(
+        &self,
+        method: &str,
+        params: Value,
+        sink: Option<loom_mcp::ProgressSink>,
+    ) -> Result<Value, LoomError> {
+        match method {
+            "initialize" => Ok(initialize_result("progress", "1.0")),
+            "tools/call" => {
+                let token = params["_meta"]["progressToken"].clone();
+                for index in 1..=self.ticks {
+                    tokio::time::sleep(self.tick).await;
+                    if let Some(sink) = &sink {
+                        sink(json!({"progressToken": token, "progress": index}));
+                    }
+                }
+                Ok(json!({"content": [{"type": "text", "text": "done"}]}))
+            }
+            _ => Ok(json!({})),
+        }
+    }
+
+    async fn notify(&self, _method: &str, _params: Option<Value>) -> Result<(), LoomError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn progress_notifications_extend_the_request_timeout() {
+    let transport = Arc::new(ProgressingTransport {
+        tick: Duration::from_millis(40),
+        ticks: 5,
+    });
+    let client = McpClient::from_transport_with_timeout(transport, Duration::from_millis(120))
+        .await
+        .unwrap();
+    let seen = Arc::new(AtomicUsize::new(0));
+    let sink: loom_mcp::ProgressSink = {
+        let seen = seen.clone();
+        Arc::new(move |_| {
+            seen.fetch_add(1, Ordering::SeqCst);
+        })
+    };
+    let started = Instant::now();
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        client.call_tool_with_progress("slow", json!({}), Some(sink)),
+    )
+    .await
+    .expect("call must not hang")
+    .expect("progress must keep the request alive past the original deadline");
+    assert_eq!(result.content, vec![ContentBlock::text("done")]);
+    assert_eq!(seen.load(Ordering::SeqCst), 5);
+    assert!(
+        started.elapsed() >= Duration::from_millis(150),
+        "call should outlive the original 120ms timeout, took {:?}",
+        started.elapsed()
+    );
+}
+
+/// Endless unique-cursor pagination so the client's page cap is exercised.
+struct EndlessPagesTransport {
+    pages: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl Transport for EndlessPagesTransport {
+    async fn request(&self, method: &str, _params: Value) -> Result<Value, LoomError> {
+        if method == "initialize" {
+            return Ok(initialize_result("pages", "1.0"));
+        }
+        tokio::task::yield_now().await;
+        let page = self.pages.fetch_add(1, Ordering::SeqCst);
+        Ok(json!({
+            "tools": [{"name": format!("tool-{page}")}],
+            "nextCursor": format!("cursor-{}", page + 1),
+        }))
+    }
+
+    async fn notify(&self, _method: &str, _params: Option<Value>) -> Result<(), LoomError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn list_tools_stops_at_the_page_cap() {
+    let pages = Arc::new(AtomicUsize::new(0));
+    let client = McpClient::from_transport(Arc::new(EndlessPagesTransport {
+        pages: pages.clone(),
+    }))
+    .await
+    .unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(2), client.list_tools())
+        .await
+        .expect("pagination must terminate");
+    let err = result.unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Internal);
+    assert_eq!(err.phase, Some(ErrorPhase::Protocol));
+    assert!(
+        err.message.contains("1000") || err.message.contains("pages"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(pages.load(Ordering::SeqCst), 1000);
 }
 
 #[test]

@@ -6,7 +6,7 @@ use loom_core::{
     HookDecision, HookEvent, Message, ModelParams, ModelRequest, PromptSection, SystemPrompt,
     ToolCallContext, ToolDefinition, ToolResult,
 };
-use loom_script::{ExtensionHost, ExtensionSet};
+use loom_script::{ExtensionHost, ExtensionOptions, ExtensionSet};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -19,7 +19,11 @@ fn write_script(workspace: &Path, name: &str, source: &str) {
 fn host_with_script(source: &str) -> (TempDir, ExtensionHost) {
     let dir = tempfile::tempdir().unwrap();
     write_script(dir.path(), "ext.lua", source);
-    let host = ExtensionHost::load(dir.path(), None);
+    let host = ExtensionHost::load_with_options(
+        dir.path(),
+        None,
+        ExtensionOptions::default().with_workspace_trusted(true),
+    );
     (dir, host)
 }
 
@@ -555,7 +559,7 @@ end)
         HookDecision::Continue
     );
     assert_eq!(req.model, "legacy-model");
-    assert_eq!(req.system, None);
+    assert_eq!(req.system, Some("orig system".to_string()));
     assert!(set.take_runtime_errors().is_empty());
 }
 
@@ -785,6 +789,68 @@ end)
             .iter()
             .all(|e| e.message.contains("invalid `reason` value"))
     );
+}
+
+#[tokio::test]
+async fn legacy_wrapper_tables_replace_messages_for_context_and_convert() {
+    let (_dir, host) = host_with_script(
+        r#"
+loom.on("transform_context", function(ev)
+  local first = ev.messages[1].content[1].text
+  if first == "legacy_wrap" then
+    return { messages = { { role = "user", content = { { type = "text", text = "context-wrapped" } } } } }
+  end
+end)
+
+loom.on("convert_to_llm", function(ev)
+  local first = ev.messages[1].content[1].text
+  if first == "legacy_wrap" then
+    return { messages = { { role = "user", content = { { type = "text", text = "convert-wrapped" } } } } }
+  end
+end)
+"#,
+    );
+    let set = host.current();
+    let hook = hook_of(&set);
+
+    let prompt = SystemPrompt::new();
+    let tools: &[ToolDefinition] = &[];
+    let params = ModelParams::default();
+    let mut messages = vec![Message::user("legacy_wrap")];
+    let mut context = ContextTransform {
+        messages: &mut messages,
+        system_prompt: &prompt,
+        tools,
+        params: &params,
+    };
+    hook.transform_context(&mut context).await.unwrap();
+    assert_eq!(messages, vec![Message::user("context-wrapped")]);
+
+    let mut messages = vec![Message::user("legacy_wrap")];
+    hook.convert_to_llm(&mut messages).await.unwrap();
+    assert_eq!(messages, vec![Message::user("convert-wrapped")]);
+    assert!(set.take_runtime_errors().is_empty());
+}
+
+#[tokio::test]
+async fn legacy_before_model_call_preserves_system_when_key_absent() {
+    let (_dir, host) = host_with_script(
+        r#"
+loom.on("before_model_call", function(ev)
+  return { model = "changed" }
+end)
+"#,
+    );
+    let set = host.current();
+    let hook = hook_of(&set);
+    let mut req = request("orig", Some("keep system"));
+    assert_eq!(
+        hook.before_provider_request(&mut req).await.unwrap(),
+        HookDecision::Continue
+    );
+    assert_eq!(req.model, "changed");
+    assert_eq!(req.system, Some("keep system".to_string()));
+    assert!(set.take_runtime_errors().is_empty());
 }
 
 #[tokio::test]

@@ -1,6 +1,8 @@
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use loom_core::LoomError;
 use uuid::Uuid;
@@ -33,6 +35,32 @@ pub trait SessionStore: Send + Sync {
     fn set_leaf(&self, id: &str, leaf: &EntryId) -> Result<(), LoomError>;
     /// Fork: verify `entry_id` exists in the session, set the leaf to it, and return the reloaded session.
     fn fork(&self, id: &str, entry_id: &EntryId) -> Result<Session, LoomError>;
+    /// Fork at `entry_id` and append `kind` as its child as one coherent
+    /// transaction. Stores may override this with a single locked/batched
+    /// write; the default rolls the leaf back when the append fails.
+    fn fork_and_append(
+        &self,
+        id: &str,
+        entry_id: &EntryId,
+        kind: EntryKind,
+    ) -> Result<SessionEntry, LoomError> {
+        let before = self.load(id)?;
+        let previous_leaf = before.leaf.clone();
+        self.fork(id, entry_id)?;
+        match self.append(id, kind) {
+            Ok(entry) => Ok(entry),
+            Err(error) => {
+                if let Some(leaf) = previous_leaf
+                    && let Err(rollback_error) = self.set_leaf(id, &leaf)
+                {
+                    return Err(LoomError::session(format!(
+                        "failed to append after fork: {error}; rollback failed: {rollback_error}"
+                    )));
+                }
+                Err(error)
+            }
+        }
+    }
     /// Delete a session and its history. Stores that cannot delete sessions
     /// inherit this default error so existing mocks keep compiling.
     fn delete(&self, _id: &str) -> Result<(), LoomError> {
@@ -58,14 +86,22 @@ impl FileSessionStore {
         self.root.join(format!("{id}.jsonl"))
     }
 
-    fn load_from_contents(id: &str, contents: &str) -> Result<Session, LoomError> {
+    fn parse_contents(id: &str, contents: &str) -> Result<(Session, usize), LoomError> {
         let mut entries: Vec<SessionEntry> = Vec::new();
         let mut leaf: Option<EntryId> = None;
-        for (idx, line) in contents.lines().enumerate() {
-            let line_number = idx + 1;
-            match parse_entry_line_at(line, line_number)? {
-                ParsedLine::Entry(entry) => entries.push(entry),
-                ParsedLine::Leaf(record) => {
+        let mut valid_bytes = 0usize;
+        let mut line_number = 0usize;
+        let mut rest = contents;
+        while !rest.is_empty() {
+            line_number += 1;
+            let (line, consumed) = match rest.find('\n') {
+                Some(pos) => (&rest[..pos], pos + 1),
+                None => (rest, rest.len()),
+            };
+            let unterminated = !rest.ends_with('\n');
+            match parse_entry_line_at(line, line_number) {
+                Ok(ParsedLine::Entry(entry)) => entries.push(entry),
+                Ok(ParsedLine::Leaf(record)) => {
                     if !entries.iter().any(|entry| entry.id == record.leaf_id) {
                         return Err(LoomError::session(format!(
                             "invalid session record at line {line_number}: leaf references unknown entry {}",
@@ -74,16 +110,36 @@ impl FileSessionStore {
                     }
                     leaf = Some(record.leaf_id);
                 }
+                Err(error) => {
+                    // Recover only an interrupted final write: the last line
+                    // has no newline terminator and is syntactically incomplete
+                    // JSON. Complete corrupt lines (even at EOF) stay errors.
+                    let truncated_tail =
+                        unterminated && consumed == rest.len() && json_is_incomplete(line);
+                    if !truncated_tail {
+                        return Err(error);
+                    }
+                    break;
+                }
             }
+            valid_bytes += consumed;
+            rest = &rest[consumed..];
         }
-        Ok(Session {
-            id: id.to_string(),
-            entries,
-            leaf,
-        })
+        Ok((
+            Session {
+                id: id.to_string(),
+                entries,
+                leaf,
+            },
+            valid_bytes,
+        ))
     }
 
-    fn write_lines(path: &Path, lines: &[String]) -> Result<(), LoomError> {
+    fn load_from_contents(id: &str, contents: &str) -> Result<Session, LoomError> {
+        Self::parse_contents(id, contents).map(|(session, _)| session)
+    }
+
+    fn write_append_buffer(path: &Path, buffer: &str) -> Result<(), LoomError> {
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
@@ -94,17 +150,108 @@ impl FileSessionStore {
                     path.display()
                 ))
             })?;
-        let mut buffer = String::new();
-        for line in lines {
-            buffer.push_str(line);
-            buffer.push('\n');
-        }
         file.write_all(buffer.as_bytes()).map_err(|err| {
             LoomError::session(format!(
                 "failed to write session file {}: {err}",
                 path.display()
             ))
         })
+    }
+
+    fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), LoomError> {
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("session");
+        let temp = parent.join(format!("{name}.tmp-{}", Uuid::new_v4().simple()));
+        fs::write(&temp, bytes).map_err(|err| {
+            LoomError::session(format!(
+                "failed to write session file {}: {err}",
+                temp.display()
+            ))
+        })?;
+        if let Err(err) = fs::rename(&temp, path) {
+            let _ = fs::remove_file(&temp);
+            return Err(LoomError::session(format!(
+                "failed to replace session file {}: {err}",
+                path.display()
+            )));
+        }
+        Ok(())
+    }
+
+    fn append_raw_lines(
+        path: &Path,
+        contents: &str,
+        valid_bytes: usize,
+        lines: &[String],
+    ) -> Result<(), LoomError> {
+        let mut buffer = String::new();
+        for line in lines {
+            buffer.push_str(line);
+            buffer.push('\n');
+        }
+        let needs_normalize =
+            valid_bytes != contents.len() || (!contents.is_empty() && !contents.ends_with('\n'));
+        if needs_normalize {
+            let mut normalized = String::from(&contents[..valid_bytes]);
+            if !normalized.is_empty() && !normalized.ends_with('\n') {
+                normalized.push('\n');
+            }
+            normalized.push_str(&buffer);
+            return Self::atomic_write(path, normalized.as_bytes());
+        }
+        Self::write_append_buffer(path, &buffer)
+    }
+
+    fn session_locks() -> &'static Mutex<HashMap<PathBuf, Arc<Mutex<()>>>> {
+        static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+        LOCKS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    fn session_lock(&self, path: &Path) -> Arc<Mutex<()>> {
+        let absolute = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(path))
+                .unwrap_or_else(|_| path.to_path_buf())
+        };
+        let key = fs::canonicalize(&absolute).unwrap_or(absolute);
+        let mut locks = Self::session_locks()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        locks
+            .entry(key)
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    fn read_contents(&self, id: &str) -> Result<String, LoomError> {
+        validate_session_id(id)?;
+        let path = self.session_path(id);
+        match fs::read_to_string(&path) {
+            Ok(contents) => Ok(contents),
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                Err(LoomError::session(format!("session not found: {id}")))
+            }
+            Err(err) => Err(LoomError::session(format!(
+                "failed to read session file {}: {err}",
+                path.display()
+            ))),
+        }
+    }
+
+    fn load_unlocked(&self, id: &str) -> Result<Session, LoomError> {
+        let contents = self.read_contents(id)?;
+        Self::load_from_contents(id, &contents)
+    }
+
+    fn load_for_mutation(&self, id: &str) -> Result<(Session, String, usize), LoomError> {
+        let contents = self.read_contents(id)?;
+        let (session, valid_bytes) = Self::parse_contents(id, &contents)?;
+        Ok((session, contents, valid_bytes))
     }
 
     fn generate_entry_id(session: &Session) -> EntryId {
@@ -116,11 +263,31 @@ impl FileSessionStore {
         }
     }
 
-    fn append_entry_lines(&self, id: &str, entry: SessionEntry) -> Result<SessionEntry, LoomError> {
+    fn append_entry_lines(
+        &self,
+        id: &str,
+        contents: &str,
+        valid_bytes: usize,
+        entry: SessionEntry,
+    ) -> Result<SessionEntry, LoomError> {
         let leaf = LeafRecord::new(entry.id.clone());
         let path = self.session_path(id);
-        Self::write_lines(&path, &[entry.to_json_line(), leaf.to_json_line()])?;
+        Self::append_raw_lines(
+            &path,
+            contents,
+            valid_bytes,
+            &[entry.to_json_line(), leaf.to_json_line()],
+        )?;
         Ok(entry)
+    }
+}
+
+/// True when `line` is not valid JSON because it ended before the document
+/// was complete, which is what an interrupted append leaves behind.
+fn json_is_incomplete(line: &str) -> bool {
+    match serde_json::from_str::<serde_json::Value>(line.trim()) {
+        Err(error) => error.is_eof(),
+        Ok(_) => false,
     }
 }
 
@@ -164,19 +331,9 @@ impl SessionStore for FileSessionStore {
     fn load(&self, id: &str) -> Result<Session, LoomError> {
         validate_session_id(id)?;
         let path = self.session_path(id);
-        let contents = match fs::read_to_string(&path) {
-            Ok(contents) => contents,
-            Err(err) if err.kind() == ErrorKind::NotFound => {
-                return Err(LoomError::session(format!("session not found: {id}")));
-            }
-            Err(err) => {
-                return Err(LoomError::session(format!(
-                    "failed to read session file {}: {err}",
-                    path.display()
-                )));
-            }
-        };
-        Self::load_from_contents(id, &contents)
+        let lock = self.session_lock(&path);
+        let _guard = lock.lock().unwrap_or_else(|err| err.into_inner());
+        self.load_unlocked(id)
     }
 
     fn list(&self) -> Result<Vec<SessionSummary>, LoomError> {
@@ -215,9 +372,11 @@ impl SessionStore for FileSessionStore {
             let id = file_name
                 .strip_suffix(".jsonl")
                 .expect("filtered to .jsonl files");
-            let session = self
-                .load(id)
-                .map_err(|err| LoomError::session(format!("failed to load session {id}: {err}")))?;
+            let Ok(session) = self.load(id) else {
+                // A single unreadable/corrupt session must not hide the other
+                // healthy sessions in the store.
+                continue;
+            };
             let message_count = session
                 .entries
                 .iter()
@@ -234,7 +393,11 @@ impl SessionStore for FileSessionStore {
     }
 
     fn append(&self, id: &str, kind: EntryKind) -> Result<SessionEntry, LoomError> {
-        let session = self.load(id)?;
+        validate_session_id(id)?;
+        let path = self.session_path(id);
+        let lock = self.session_lock(&path);
+        let _guard = lock.lock().unwrap_or_else(|err| err.into_inner());
+        let (session, contents, valid_bytes) = self.load_for_mutation(id)?;
         if let Some(leaf) = session.leaf.as_deref()
             && session.get(leaf).is_none()
         {
@@ -245,7 +408,7 @@ impl SessionStore for FileSessionStore {
         let parent_id = session.leaf.clone();
         let entry_id = Self::generate_entry_id(&session);
         let entry = SessionEntry::new(entry_id, parent_id, kind);
-        self.append_entry_lines(id, entry)
+        self.append_entry_lines(id, &contents, valid_bytes, entry)
     }
 
     fn append_from(
@@ -254,7 +417,11 @@ impl SessionStore for FileSessionStore {
         parent_id: &EntryId,
         kind: EntryKind,
     ) -> Result<SessionEntry, LoomError> {
-        let session = self.load(id)?;
+        validate_session_id(id)?;
+        let path = self.session_path(id);
+        let lock = self.session_lock(&path);
+        let _guard = lock.lock().unwrap_or_else(|err| err.into_inner());
+        let (session, contents, valid_bytes) = self.load_for_mutation(id)?;
         if session.get(parent_id).is_none() {
             return Err(LoomError::session(format!(
                 "unknown parent entry: {parent_id}"
@@ -262,36 +429,65 @@ impl SessionStore for FileSessionStore {
         }
         let entry_id = Self::generate_entry_id(&session);
         let entry = SessionEntry::new(entry_id, Some(parent_id.clone()), kind);
-        self.append_entry_lines(id, entry)
+        self.append_entry_lines(id, &contents, valid_bytes, entry)
     }
 
     fn set_leaf(&self, id: &str, leaf: &EntryId) -> Result<(), LoomError> {
-        let session = self.load(id)?;
+        validate_session_id(id)?;
+        let path = self.session_path(id);
+        let lock = self.session_lock(&path);
+        let _guard = lock.lock().unwrap_or_else(|err| err.into_inner());
+        let (session, contents, valid_bytes) = self.load_for_mutation(id)?;
         if session.get(leaf).is_none() {
             return Err(LoomError::session(format!("unknown leaf entry: {leaf}")));
         }
-        let path = self.session_path(id);
         let record = LeafRecord::new(leaf.clone());
-        Self::write_lines(&path, &[record.to_json_line()])
+        Self::append_raw_lines(&path, &contents, valid_bytes, &[record.to_json_line()])
     }
 
     fn fork(&self, id: &str, entry_id: &EntryId) -> Result<Session, LoomError> {
-        let mut session = self.load(id)?;
+        validate_session_id(id)?;
+        let path = self.session_path(id);
+        let lock = self.session_lock(&path);
+        let _guard = lock.lock().unwrap_or_else(|err| err.into_inner());
+        let (mut session, contents, valid_bytes) = self.load_for_mutation(id)?;
         if session.get(entry_id).is_none() {
             return Err(LoomError::session(format!(
                 "unknown fork entry: {entry_id}"
             )));
         }
-        let path = self.session_path(id);
         let record = LeafRecord::new(entry_id.clone());
-        Self::write_lines(&path, &[record.to_json_line()])?;
+        Self::append_raw_lines(&path, &contents, valid_bytes, &[record.to_json_line()])?;
         session.leaf = Some(entry_id.clone());
         Ok(session)
+    }
+
+    fn fork_and_append(
+        &self,
+        id: &str,
+        entry_id: &EntryId,
+        kind: EntryKind,
+    ) -> Result<SessionEntry, LoomError> {
+        validate_session_id(id)?;
+        let path = self.session_path(id);
+        let lock = self.session_lock(&path);
+        let _guard = lock.lock().unwrap_or_else(|err| err.into_inner());
+        let (session, contents, valid_bytes) = self.load_for_mutation(id)?;
+        if session.get(entry_id).is_none() {
+            return Err(LoomError::session(format!(
+                "unknown fork entry: {entry_id}"
+            )));
+        }
+        let new_id = Self::generate_entry_id(&session);
+        let entry = SessionEntry::new(new_id, Some(entry_id.clone()), kind);
+        self.append_entry_lines(id, &contents, valid_bytes, entry)
     }
 
     fn delete(&self, id: &str) -> Result<(), LoomError> {
         validate_session_id(id)?;
         let path = self.session_path(id);
+        let lock = self.session_lock(&path);
+        let _guard = lock.lock().unwrap_or_else(|err| err.into_inner());
         match fs::remove_file(&path) {
             Ok(()) => Ok(()),
             Err(err) if err.kind() == ErrorKind::NotFound => {

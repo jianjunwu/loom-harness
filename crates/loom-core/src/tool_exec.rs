@@ -241,7 +241,29 @@ pub(crate) async fn preflight_tool_call(
         return PreflightOutcome::Cancelled;
     }
     let request = permission_request(&ctx, config, effective_tool.is_read_only());
-    if let Some(reason) = hook_ask {
+    // Evaluate the hook ask and policy ask together so a policy deny wins
+    // before any broker prompt and a combined ask consults the broker once.
+    let policy_decision = match &config.permission_policy {
+        Some(policy) => policy.evaluate(&request),
+        None => PermissionDecision::Allow,
+    };
+    let ask_reason = match (hook_ask, policy_decision) {
+        (_, PermissionDecision::Deny { reason }) => {
+            return PreflightOutcome::Result {
+                result: denied(&reason),
+            };
+        }
+        (
+            Some(hook_reason),
+            PermissionDecision::Ask {
+                reason: policy_reason,
+            },
+        ) => Some(format!("{hook_reason}; {policy_reason}")),
+        (Some(hook_reason), PermissionDecision::Allow) => Some(hook_reason),
+        (None, PermissionDecision::Ask { reason }) => Some(reason),
+        (None, PermissionDecision::Allow) => None,
+    };
+    if let Some(reason) = ask_reason {
         let Some(broker) = &config.permission_broker else {
             return PreflightOutcome::Result {
                 result: approval_required(&reason),
@@ -254,30 +276,9 @@ pub(crate) async fn preflight_tool_call(
             return PreflightOutcome::Cancelled;
         }
     }
-    let decision = match &config.permission_policy {
-        Some(policy) => policy.evaluate(&request),
-        None => PermissionDecision::Allow,
-    };
-    match decision {
-        PermissionDecision::Allow => PreflightOutcome::Execute {
-            tool: effective_tool,
-            call: ctx,
-        },
-        PermissionDecision::Deny { reason } => PreflightOutcome::Result {
-            result: denied(&reason),
-        },
-        PermissionDecision::Ask { reason } => match &config.permission_broker {
-            None => PreflightOutcome::Result {
-                result: approval_required(&reason),
-            },
-            Some(broker) => match broker_decision(broker, &request, &tool_cancel).await {
-                Ok(()) => PreflightOutcome::Execute {
-                    tool: effective_tool,
-                    call: ctx,
-                },
-                Err(outcome) => outcome,
-            },
-        },
+    PreflightOutcome::Execute {
+        tool: effective_tool,
+        call: ctx,
     }
 }
 

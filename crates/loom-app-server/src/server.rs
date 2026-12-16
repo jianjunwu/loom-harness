@@ -160,7 +160,7 @@ where
     let (outbound_tx, mut outbound_rx) = mpsc::channel::<Outbound>(outbound_capacity);
     let state = Arc::new(ConnectionState::new(config, factory, outbound_tx));
     let mut writer = writer;
-    let writer_task = tokio::spawn(async move {
+    let mut writer_task = tokio::spawn(async move {
         while let Some(message) = outbound_rx.recv().await {
             let line = message.to_json();
             if loom_protocol::write_frame(&mut writer, &line)
@@ -173,6 +173,7 @@ where
     });
 
     let mut reader = BufReader::new(reader);
+    let mut read_error: Option<LoomError> = None;
     loop {
         match loom_protocol::read_frame(&mut reader, max_frame_bytes).await {
             Ok(None) => break,
@@ -230,21 +231,33 @@ where
                 break;
             }
             Err(loom_protocol::FrameError::Io(error)) => {
-                return Err(LoomError::new(
-                    ErrorKind::Internal,
-                    format!("transport read error: {error}"),
-                )
-                .with_phase(ErrorPhase::Transport));
+                read_error = Some(
+                    LoomError::new(
+                        ErrorKind::Internal,
+                        format!("transport read error: {error}"),
+                    )
+                    .with_phase(ErrorPhase::Transport),
+                );
+                break;
             }
         }
     }
     shutdown(&state).await;
     drop(state);
     // Give the writer task a bounded window to flush queued frames (e.g. the
-    // oversize-frame error) before returning; a stuck request handler must not
-    // hold connection shutdown open forever.
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(1), writer_task).await;
-    Ok(())
+    // oversize-frame error) before returning; a stuck writer must not keep
+    // running in the background after the connection is gone.
+    if tokio::time::timeout(std::time::Duration::from_secs(1), &mut writer_task)
+        .await
+        .is_err()
+    {
+        writer_task.abort();
+        let _ = writer_task.await;
+    }
+    match read_error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
 }
 
 async fn handle_incoming_request(state: Arc<ConnectionState>, request: Request) {

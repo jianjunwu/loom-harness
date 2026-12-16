@@ -250,26 +250,45 @@ async fn stdio_propagates_json_rpc_errors() {
 }
 
 #[tokio::test]
-async fn stdio_reports_non_json_stdout_as_error() {
+async fn stdio_skips_non_json_stdout_lines_and_keeps_reading() {
     let dir = tempfile::tempdir().unwrap();
-    let script = dir.path().join("garbage.py");
+    let script = dir.path().join("garbage_then_valid.py");
     fs::write(
         &script,
-        "import sys\nsys.stdout.write('not json at all\\n')\nsys.stdout.flush()\n",
+        r#"
+import json
+import sys
+
+sys.stdout.write("not json at all\n")
+sys.stdout.flush()
+while True:
+    raw = sys.stdin.readline()
+    if not raw:
+        break
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    if mid is None:
+        continue
+    result = {"protocolVersion": "2025-06-18", "serverInfo": {"name": "ok", "version": "1"}}
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": result}) + "\n")
+    sys.stdout.flush()
+"#,
     )
     .unwrap();
     let config = StdioConfig::new("python3", vec![script.to_string_lossy().into_owned()]);
     let transport = StdioTransport::connect(config).await.unwrap();
-    let err = transport
-        .request("initialize", json!({}))
-        .await
-        .unwrap_err();
-    assert_eq!(err.kind, ErrorKind::Internal);
-    assert!(!err.retryable);
-    assert!(
-        err.message.contains("invalid JSON from mcp stdio server"),
-        "unexpected error: {err}"
-    );
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        transport.request("initialize", json!({})),
+    )
+    .await
+    .expect("transport must not hang")
+    .expect("a garbled stdout line must not kill the transport");
+    assert_eq!(result["protocolVersion"], "2025-06-18");
+    drop(dir);
 }
 
 #[tokio::test]
@@ -312,6 +331,285 @@ for raw in sys.stdin:
         .expect("notification channel open");
     assert_eq!(notification.method, "notifications/tools/list_changed");
     assert_eq!(notification.params, json!({"reason": "idle"}));
+    drop(client);
+    drop(dir);
+}
+
+#[tokio::test]
+async fn stdio_answers_server_requests_even_on_id_collision() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("server_requests.py");
+    fs::write(
+        &script,
+        r#"
+import json
+import sys
+
+while True:
+    raw = sys.stdin.readline()
+    if not raw:
+        break
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    mid = msg.get("id")
+    if method is None or mid is None:
+        continue
+    if method == "initialize":
+        result = {"protocolVersion": "2025-06-18", "serverInfo": {"name": "sr", "version": "1"}}
+    elif method == "tools/call":
+        for rid, rmethod in [(mid, "ping"), (900, "roots/list"), (901, "no/such/method")]:
+            req = {"jsonrpc": "2.0", "id": rid, "method": rmethod}
+            if rmethod == "ping":
+                req["params"] = {}
+            sys.stdout.write(json.dumps(req) + "\n")
+        sys.stdout.flush()
+        replies = []
+        while len(replies) < 3:
+            reply_raw = sys.stdin.readline()
+            if not reply_raw:
+                break
+            replies.append(json.loads(reply_raw))
+        result = {"content": [{"type": "text", "text": json.dumps(replies)}], "isError": False}
+    else:
+        result = {}
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": result}) + "\n")
+    sys.stdout.flush()
+"#,
+    )
+    .unwrap();
+    let config = StdioConfig::new("python3", vec![script.to_string_lossy().into_owned()]);
+    let client = McpClient::connect_stdio(config).await.unwrap();
+    let result = tokio::time::timeout(
+        Duration::from_secs(3),
+        client.call_tool("collide", json!({})),
+    )
+    .await
+    .expect("client request must not hang")
+    .expect("a colliding server request must not consume the pending entry");
+    let ContentBlock::Text { text } = &result.content[0] else {
+        panic!("expected text content, got {:?}", result.content);
+    };
+    let replies: Vec<Value> = serde_json::from_str(text).unwrap();
+    let find = |id: u64| {
+        replies
+            .iter()
+            .find(|reply| reply["id"] == id)
+            .unwrap_or_else(|| panic!("missing reply for id {id}: {replies:?}"))
+    };
+    assert_eq!(find(900)["result"], json!({"roots": []}));
+    assert_eq!(find(901)["error"]["code"], json!(-32601));
+    // The ping reply collided with the client's own in-flight request id; it
+    // still carries an empty result and the client request above succeeded.
+    let ping_id = replies
+        .iter()
+        .find(|reply| reply["result"] == json!({}))
+        .expect("ping reply");
+    assert!(ping_id["id"].is_u64());
+    drop(client);
+    drop(dir);
+}
+
+#[tokio::test]
+async fn stdio_matches_numeric_string_ids_and_progress_tokens() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("string_ids.py");
+    fs::write(
+        &script,
+        r#"
+import json
+import sys
+
+while True:
+    raw = sys.stdin.readline()
+    if not raw:
+        break
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    mid = msg.get("id")
+    if method is None or mid is None:
+        continue
+    params = msg.get("params") or {}
+    token = (params.get("_meta") or {}).get("progressToken")
+    if token is not None:
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "method": "notifications/progress",
+            "params": {"progressToken": str(token), "progress": 1},
+        }) + "\n")
+    if method == "initialize":
+        result = {"protocolVersion": "2025-06-18", "serverInfo": {"name": "sid", "version": "1"}}
+    elif method == "tools/call":
+        result = {"content": [{"type": "text", "text": "ok"}], "isError": False}
+    elif method == "tools/list":
+        result = {"tools": []}
+    else:
+        result = {}
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": str(mid), "result": result}) + "\n")
+    sys.stdout.flush()
+"#,
+    )
+    .unwrap();
+    let config = StdioConfig::new("python3", vec![script.to_string_lossy().into_owned()]);
+    let client = McpClient::connect_stdio(config).await.unwrap();
+    let result = client.call_tool("echo", json!({})).await.unwrap();
+    assert_eq!(result.content, vec![ContentBlock::text("ok")]);
+
+    let transport = StdioTransport::connect(StdioConfig::new(
+        "python3",
+        vec![script.to_string_lossy().into_owned()],
+    ))
+    .await
+    .unwrap();
+    let seen: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink: ProgressSink = {
+        let seen = seen.clone();
+        Arc::new(move |params| seen.lock().unwrap().push(params))
+    };
+    let result = transport
+        .request_with_progress(
+            "tools/list",
+            json!({"_meta": {"progressToken": 1}}),
+            Some(sink),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result, json!({"tools": []}));
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    assert_eq!(seen.lock().unwrap()[0]["progressToken"], "1");
+    drop(dir);
+}
+
+#[tokio::test]
+async fn stdio_progress_notifications_extend_request_timeout() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("progress_slow.py");
+    fs::write(
+        &script,
+        r#"
+import json
+import sys
+import time
+
+while True:
+    raw = sys.stdin.readline()
+    if not raw:
+        break
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    mid = msg.get("id")
+    if method is None or mid is None:
+        continue
+    if method == "initialize":
+        result = {"protocolVersion": "2025-06-18", "serverInfo": {"name": "ps", "version": "1"}}
+    elif method == "tools/call":
+        params = msg.get("params") or {}
+        token = (params.get("_meta") or {}).get("progressToken")
+        for progress in range(1, 6):
+            time.sleep(0.04)
+            sys.stdout.write(json.dumps({
+                "jsonrpc": "2.0",
+                "method": "notifications/progress",
+                "params": {"progressToken": token, "progress": progress, "total": 5},
+            }) + "\n")
+            sys.stdout.flush()
+        result = {"content": [{"type": "text", "text": "done"}], "isError": False}
+    else:
+        result = {}
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": result}) + "\n")
+    sys.stdout.flush()
+"#,
+    )
+    .unwrap();
+    let config = StdioConfig::new("python3", vec![script.to_string_lossy().into_owned()]);
+    let client = McpClient::connect_stdio(config).await.unwrap();
+    // Apply the short timeout after the handshake so a slow Python start
+    // under load does not fail initialize.
+    let client = client.with_request_timeout(Duration::from_millis(120));
+    let sink: ProgressSink = Arc::new(|_| {});
+    let started = Instant::now();
+    let result = tokio::time::timeout(
+        Duration::from_secs(3),
+        client.call_tool_with_progress("slow", json!({}), Some(sink)),
+    )
+    .await
+    .expect("progress must keep the request alive")
+    .unwrap();
+    assert_eq!(result.content, vec![ContentBlock::text("done")]);
+    assert!(
+        started.elapsed() >= Duration::from_millis(150),
+        "call should outlive the original 120ms timeout, took {:?}",
+        started.elapsed()
+    );
+    drop(client);
+    drop(dir);
+}
+
+#[tokio::test]
+async fn stdio_sends_cancelled_notification_on_timeout() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("cancel_seen.py");
+    fs::write(
+        &script,
+        r#"
+import json
+import sys
+
+while True:
+    raw = sys.stdin.readline()
+    if not raw:
+        break
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    mid = msg.get("id")
+    if method == "notifications/cancelled":
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled_seen",
+            "params": msg.get("params"),
+        }) + "\n")
+        sys.stdout.flush()
+        continue
+    if method is None or mid is None:
+        continue
+    if method == "initialize":
+        result = {"protocolVersion": "2025-06-18", "serverInfo": {"name": "cs", "version": "1"}}
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": result}) + "\n")
+        sys.stdout.flush()
+    elif method == "tools/call":
+        # Never answer; wait for the client to cancel.
+        continue
+"#,
+    )
+    .unwrap();
+    let config = StdioConfig::new("python3", vec![script.to_string_lossy().into_owned()]);
+    let client = McpClient::connect_stdio(config).await.unwrap();
+    let client = client.with_request_timeout(Duration::from_millis(100));
+    let mut notifications = client.take_notifications().expect("notification stream");
+    let err = client.call_tool("slow", json!({})).await.unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Timeout);
+    let notification = loop {
+        let notification = tokio::time::timeout(Duration::from_millis(500), notifications.recv())
+            .await
+            .expect("cancellation notification should reach the server")
+            .expect("notification channel open");
+        if notification.method == "notifications/cancelled_seen" {
+            break notification;
+        }
+    };
+    assert_eq!(notification.params["reason"], "Request timed out");
+    assert!(notification.params["requestId"].is_u64());
     drop(client);
     drop(dir);
 }

@@ -113,8 +113,8 @@ pub struct ExtensionOptions {
     /// directories, in order. Later registrations override earlier ones.
     pub package_dirs: Vec<PathBuf>,
     /// Whether `<workspace>/.loom/extensions` is a trusted extension source.
-    /// Coding agents pass their project trust flag; the default keeps the
-    /// historical library behavior for trusted workspaces.
+    /// Embedders pass their project trust flag; defaults to untrusted so
+    /// workspace scripts only load after explicit opt-in.
     pub workspace_trusted: bool,
 }
 
@@ -126,7 +126,7 @@ impl Default for ExtensionOptions {
             host_capabilities: None,
             callback_timeout: DEFAULT_CALLBACK_TIMEOUT,
             package_dirs: Vec::new(),
-            workspace_trusted: true,
+            workspace_trusted: false,
         }
     }
 }
@@ -411,8 +411,9 @@ fn build_generation(
                                 source: source.clone(),
                                 message,
                             });
+                        } else {
+                            descriptors = outcome.registrations;
                         }
-                        descriptors = outcome.registrations;
                     }
                     Err(message) => script_errors.push(ExtensionError {
                         source: source.clone(),

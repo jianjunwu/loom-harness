@@ -6,6 +6,7 @@
 
 pub mod agent;
 pub mod artifact;
+mod assistant;
 pub mod cancellation;
 pub mod error;
 pub mod event;

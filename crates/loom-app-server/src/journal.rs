@@ -162,7 +162,9 @@ impl JournalFile {
         while entries.len() > max_events {
             entries.pop_front();
         }
-        let needs_rewrite = malformed || valid_count > entries.len();
+        let needs_rewrite = malformed
+            || valid_count > entries.len()
+            || (!contents.is_empty() && !contents.ends_with('\n'));
         if needs_rewrite {
             write_entries_atomically(dir, session_id, &entries)?;
         }
@@ -237,5 +239,55 @@ impl JournalFile {
             .map_err(|error| io_error("flush", &self.path, error))?;
         state.persisted += 1;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use loom_core::AgentEndReason;
+    use loom_protocol::SessionEvent;
+
+    fn params(seq: u64) -> SessionEventParams {
+        SessionEventParams {
+            session_id: "session-1".to_string(),
+            seq,
+            event_id: format!("event-{seq}"),
+            timestamp: seq,
+            event: SessionEvent::AgentEnd {
+                reason: AgentEndReason::Completed,
+            },
+        }
+    }
+
+    #[test]
+    fn append_after_missing_trailing_newline_keeps_each_event_on_its_own_line() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let first = serde_json::to_string(&params(1)).expect("serialize");
+        std::fs::write(dir.path().join("session-1.jsonl"), first.as_bytes()).expect("seed journal");
+
+        let (file, restore) = JournalFile::open(dir.path(), "session-1", 10).expect("open");
+        assert_eq!(restore.seq, 1);
+        let mut journal = restore.journal;
+        let second = params(2);
+        journal.push_back(second.clone());
+        file.record(&second, &journal).expect("record");
+
+        let contents =
+            std::fs::read_to_string(dir.path().join("session-1.jsonl")).expect("read journal");
+        assert!(contents.ends_with('\n'), "journal must end with newline");
+        let lines: Vec<&str> = contents.lines().collect();
+        assert_eq!(
+            lines.len(),
+            2,
+            "each event must stay on its own line: {contents:?}"
+        );
+        for line in lines {
+            serde_json::from_str::<SessionEventParams>(line).expect("valid journal line");
+        }
+
+        let (_file, restore) = JournalFile::open(dir.path(), "session-1", 10).expect("reopen");
+        assert_eq!(restore.seq, 2);
+        assert_eq!(restore.journal.len(), 2);
     }
 }

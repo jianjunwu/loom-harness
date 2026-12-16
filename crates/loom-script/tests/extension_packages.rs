@@ -54,7 +54,11 @@ fn text_of(result: &loom_core::ToolResult) -> String {
 }
 
 fn load_host(source_workspace: &TempDir) -> ExtensionHost {
-    ExtensionHost::load(source_workspace.path(), None)
+    ExtensionHost::load_with_options(
+        source_workspace.path(),
+        None,
+        ExtensionOptions::default().with_workspace_trusted(true),
+    )
 }
 
 #[test]
@@ -127,7 +131,9 @@ async fn package_with_satisfied_requirements_loads_in_order() {
     let host = ExtensionHost::load_with_options(
         dir.path(),
         None,
-        ExtensionOptions::default().with_capabilities(caps),
+        ExtensionOptions::default()
+            .with_capabilities(caps)
+            .with_workspace_trusted(true),
     );
     let set = host.current();
     assert!(set.load_errors().is_empty(), "{:?}", set.load_errors());
@@ -174,7 +180,8 @@ async fn unsatisfied_requirement_skips_package_and_records_error() {
         dir.path(),
         None,
         ExtensionOptions::default()
-            .with_capabilities(ExtensionCapabilities::new().with_modes(["plan"])),
+            .with_capabilities(ExtensionCapabilities::new().with_modes(["plan"]))
+            .with_workspace_trusted(true),
     );
     let set = host.current();
     assert!(set.load_errors().is_empty(), "{:?}", set.load_errors());
@@ -292,7 +299,8 @@ async fn reload_picks_up_manifest_and_package_file_changes() {
         dir.path(),
         None,
         ExtensionOptions::default()
-            .with_capabilities(ExtensionCapabilities::new().with_modes(["plan"])),
+            .with_capabilities(ExtensionCapabilities::new().with_modes(["plan"]))
+            .with_workspace_trusted(true),
     );
     let set = host.current();
     assert_eq!(set.generation(), 1);
@@ -375,7 +383,11 @@ async fn symlinked_entry_and_directory_loop_are_rejected() {
     symlink(&ext, ext.join("loop")).unwrap();
     write_script(dir.path(), "top.lua", &tool_source("top", "top"));
 
-    let host = ExtensionHost::load(dir.path(), None);
+    let host = ExtensionHost::load_with_options(
+        dir.path(),
+        None,
+        ExtensionOptions::default().with_workspace_trusted(true),
+    );
     let set = host.current();
     let names: Vec<String> = set.tools().iter().map(|t| t.name().to_string()).collect();
     assert!(names.contains(&"top".to_string()));

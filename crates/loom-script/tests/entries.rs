@@ -22,7 +22,9 @@ fn write_script(workspace: &Path, name: &str, source: &str) {
 fn host_with_sink(source: &str, sink: Arc<dyn EntrySink>) -> (TempDir, ExtensionHost) {
     let dir = tempfile::tempdir().unwrap();
     write_script(dir.path(), "ext.lua", source);
-    let options = ExtensionOptions::default().with_entry_sink(sink);
+    let options = ExtensionOptions::default()
+        .with_entry_sink(sink)
+        .with_workspace_trusted(true);
     let host = ExtensionHost::load_with_options(dir.path(), None, options);
     (dir, host)
 }
@@ -199,7 +201,11 @@ loom.on("before_tool_call", function(ev)
 end)
 "#,
     );
-    let host = ExtensionHost::load(dir.path(), None);
+    let host = ExtensionHost::load_with_options(
+        dir.path(),
+        None,
+        ExtensionOptions::default().with_workspace_trusted(true),
+    );
     let set = host.current();
     let tool = set.tools()[0].clone();
     let result = tool.execute(json!({}), tool_ctx("save")).await;

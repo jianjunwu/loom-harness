@@ -69,8 +69,8 @@
 //! API version [`EXTENSION_API_VERSION`] (`1`). A package's declared `requires`
 //! entries must all be supported by the host or loading fails closed with
 //! `missing requirement: <token>` recorded as a load error. Loose scripts are
-//! user-trusted and synthesized with name = file stem, version `0.0.0`, current
-//! API version, and every capability the host supports.
+//! user-trusted and synthesized with name = sanitized file stem, version
+//! `0.0.0`, current API version, and every capability the host supports.
 //!
 //! Runtime registration and mutation require operation tokens:
 //! `tool:register`, `command:register`, `provider:register`, `hook:register`,
@@ -225,7 +225,8 @@ pub struct ExtensionCommandInfo {
 /// Loaded extension metadata exposed for `extension/list`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ExtensionInfo {
-    /// Unique extension identifier (manifest name, or file stem for loose scripts).
+    /// Unique extension identifier (manifest name, or sanitized file stem for
+    /// loose scripts).
     pub id: String,
     pub name: String,
     pub version: String,

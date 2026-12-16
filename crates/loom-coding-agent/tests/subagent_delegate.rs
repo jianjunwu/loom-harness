@@ -721,3 +721,88 @@ async fn empty_delegate_prompt_returns_tool_error_without_child_session() {
     assert_eq!(session.sessions().unwrap().len(), 1);
     assert_eq!(provider.requests().len(), 2);
 }
+
+#[tokio::test]
+async fn delegate_child_prompt_respects_parent_session_workspace_trust() {
+    let (_dir, workspace) = make_workspace();
+    std::fs::write(
+        workspace.join("SYSTEM.md"),
+        "Workspace system marker TRUSTED-SYSTEM-MARKER.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        workspace.join("AGENTS.md"),
+        "Workspace agents marker TRUSTED-AGENTS-MARKER.\n",
+    )
+    .unwrap();
+
+    let script = || {
+        Arc::new(ScriptedProvider::new(vec![
+            assistant_calls(vec![(
+                "call_delegate",
+                "delegate",
+                json!({"prompt": "child task"}),
+            )]),
+            assistant_text("child done"),
+            assistant_text("parent done"),
+        ]))
+    };
+    let trusted_provider = script();
+    let untrusted_provider = script();
+    let mut trusted_config = test_config();
+    trusted_config.trust_project = true;
+    let untrusted_config = test_config();
+    assert!(!untrusted_config.trust_project);
+
+    // Create the untrusted session first, then the trusted one so the
+    // process-global trust record is overwritten with `true`; the untrusted
+    // session must still produce an untrusted request and child prompt.
+    let mut untrusted =
+        CodingSession::new_with_provider(&workspace, untrusted_config, untrusted_provider.clone())
+            .unwrap();
+    let mut trusted =
+        CodingSession::new_with_provider(&workspace, trusted_config, trusted_provider.clone())
+            .unwrap();
+
+    assert_eq!(
+        run(&mut untrusted, "delegate").await,
+        AgentEndReason::Completed
+    );
+    let untrusted_requests = untrusted_provider.requests();
+    assert_eq!(untrusted_requests.len(), 3);
+    let untrusted_parent = untrusted_requests[0].system.as_deref().unwrap_or_default();
+    let untrusted_child = untrusted_requests[1].system.as_deref().unwrap_or_default();
+    assert!(
+        !untrusted_child.contains("TRUSTED-SYSTEM-MARKER"),
+        "{untrusted_child}"
+    );
+    assert!(
+        untrusted_child.contains("TRUSTED-AGENTS-MARKER"),
+        "{untrusted_child}"
+    );
+    assert!(
+        !untrusted_parent.contains("TRUSTED-SYSTEM-MARKER"),
+        "{untrusted_parent}"
+    );
+
+    assert_eq!(
+        run(&mut trusted, "delegate").await,
+        AgentEndReason::Completed
+    );
+    let trusted_requests = trusted_provider.requests();
+    assert_eq!(trusted_requests.len(), 3);
+    let trusted_parent = trusted_requests[0].system.as_deref().unwrap_or_default();
+    let trusted_child = trusted_requests[1].system.as_deref().unwrap_or_default();
+    assert!(
+        trusted_child.contains("TRUSTED-SYSTEM-MARKER"),
+        "{trusted_child}"
+    );
+    assert!(
+        trusted_child.contains("TRUSTED-AGENTS-MARKER"),
+        "{trusted_child}"
+    );
+    assert!(
+        trusted_parent.contains("TRUSTED-SYSTEM-MARKER"),
+        "{trusted_parent}"
+    );
+}

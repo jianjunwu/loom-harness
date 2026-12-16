@@ -10,7 +10,7 @@ use futures::executor::block_on;
 use loom_core::{
     Agent, AgentEndReason, AgentEvent, CancellationToken, CompactionOutcome, CompactionTrigger,
     ErrorKind, LoomError, Message, Middleware, ModelCallNext, ModelEvent, ModelRequest,
-    RetryConfig, RetryMiddleware, RetryOutcome, backoff_delay,
+    RetryConfig, RetryMiddleware, RetryOutcome, Role, StopReason, backoff_delay,
 };
 
 fn request() -> ModelRequest {
@@ -321,12 +321,30 @@ fn cancel_during_retry_backoff_ends_agent_cancelled_without_error_event() {
     }
 
     let rest: Vec<AgentEvent> = block_on(run.collect());
+    assert!(
+        !rest
+            .iter()
+            .any(|event| matches!(event, AgentEvent::Error { .. })),
+        "cancellation during backoff must end cancelled without a terminal error"
+    );
     assert_eq!(
         rest,
-        vec![AgentEvent::AgentEnd {
-            reason: AgentEndReason::Cancelled
-        }],
-        "cancellation during backoff must end cancelled without a terminal error"
+        vec![
+            AgentEvent::MessageEnd {
+                message: Message {
+                    role: Role::Assistant,
+                    content: vec![],
+                    stop_reason: Some(StopReason::Cancelled),
+                    usage: None,
+                    provider: None,
+                    model: None,
+                },
+            },
+            AgentEvent::TurnEnd { turn: 1 },
+            AgentEvent::AgentEnd {
+                reason: AgentEndReason::Cancelled
+            },
+        ]
     );
 }
 

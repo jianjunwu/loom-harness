@@ -59,7 +59,8 @@ impl FileBlobStore {
     }
 
     fn blob_path(&self, id: &str) -> Option<PathBuf> {
-        is_blob_id(id).then(|| self.root.join(id))
+        let normalized = id.to_ascii_lowercase();
+        is_blob_id(&normalized).then(|| self.root.join(normalized))
     }
 }
 
@@ -143,5 +144,20 @@ impl BlobStore for FileBlobStore {
         file.read_exact(&mut out)
             .map_err(|err| io_error(format!("failed to read blob `{}`: {err}", path.display())))?;
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blob_path_normalizes_uppercase_ids_to_lowercase() {
+        let store = FileBlobStore::new("/tmp/blobs");
+        let id = "AB".repeat(32);
+        assert_eq!(
+            store.blob_path(&id),
+            Some(PathBuf::from("/tmp/blobs").join(id.to_ascii_lowercase()))
+        );
     }
 }

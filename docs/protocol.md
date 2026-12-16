@@ -204,7 +204,10 @@ Params:
 - While a turn is running, `"steer"` injects the input into the active turn:
   `{"turn_id": "<active turn id>", "queued": true}`. If the running agent has
   not exposed its steering handle yet, the input is buffered and drained once it
-  is.
+  is. Once the active turn's agent has ended (`agent_end` observed or the
+  backend run returned) the turn no longer accepts steers; a steer arriving
+  while that turn's cleanup still occupies the active slot is queued as a
+  follow-up turn with a new `turn_id` instead.
 - While a turn is running, `"follow_up"` queues a new turn:
   `{"turn_id": "<new turn id>", "queued": true}`. It runs after the active turn
   ends.
@@ -289,17 +292,22 @@ plan text"}`.
 
 Params: `{"session_id": "<id>", "name": "<name>"}`. Rejects an empty name.
 
-Result: `{"session_id": "<id>", "name": "<name>"}`. Appends a custom entry in
-the `session` namespace; `session/list` reports the latest one.
+Requires an idle session (`-32003` while a turn is running). Result:
+`{"session_id": "<id>", "name": "<name>"}`. Appends a custom entry in the
+`session` namespace; `session/list` reports the latest one. For a registered
+session the append is serialized with backend turn activity.
 
 ### `session/delete`
 
 Params: `{"session_id": "<id>"}`.
 
 Result: `{"session_id": "<id>", "deleted": true}`. Deletes the session from the
-store, cancels any active turn, resolves pending interactions with
-`"cancelled"`, closes and removes any durable journal files for the session,
-and drops the registered runtime. A missing session returns `-32002`.
+store, cancels any active turn, and resolves pending interactions with
+`"cancelled"` (emitting `interaction_resolved`). The server waits briefly for
+the cancelled turn task to stop and aborts it if needed before marking the
+runtime deleted, deleting the store entry, and closing and removing any durable
+journal files, so an in-flight turn append cannot recreate the deleted session.
+A missing session returns `-32002`.
 
 ### `model/list`
 
@@ -616,7 +624,7 @@ Every session event is one notification:
 | `agent_start` | — | The backend run began |
 | `agent_end` | `reason` | Run ended (`completed`, `cancelled`, `max_turns`, `error`) |
 | `turn_start` | `turn_id`, `index` | A turn started |
-| `turn_end` | `turn_id`, `index`, optional `usage`, `stop_reason`, `reason` | Turn terminal; `reason` appears only on a terminal `turn_end` synthesized for cancel/error |
+| `turn_end` | `turn_id`, `index`, optional `usage`, `stop_reason`, `reason` | Turn terminal; `reason` appears only on the terminal `turn_end` of a cancelled or errored run |
 | `message_start` | `message_id`, `role`, `turn_id` | A message began (assistant messages, and synthesized user messages for prompts/follow-ups) |
 | `message_delta` | `message_id`, `delta` | Streaming delta for an assistant message |
 | `message_end` | `message_id`, `message` | Completed transcript message |
@@ -702,11 +710,12 @@ On first use in a session the journal and epoch files are opened; the
 persisted epoch, the last `seq`, and the bounded event tail are restored. A
 malformed line is treated as a truncated tail: parsing stops at the first bad
 line and the valid prefix is rewritten atomically (`.jsonl.tmp` then rename).
-The file is append-and-flush while under the limit; once the persisted count
-reaches `max_journal_events`, each new event rewrites the file atomically with
-the retained tail. Journal write errors are ignored (the in-memory journal
-remains authoritative for the connection). `session/delete` closes the journal
-and removes the `.jsonl`, `.epoch`, and `.tmp` files.
+A non-empty file missing its final LF is also rewritten so later appends keep
+one event per line. The file is append-and-flush while under the limit; once
+the persisted count reaches `max_journal_events`, each new event rewrites the
+file atomically with the retained tail. Journal write errors are ignored (the
+in-memory journal remains authoritative for the connection). `session/delete`
+closes the journal and removes the `.jsonl`, `.epoch`, and `.tmp` files.
 
 Replay via `session/subscribe`/`session/resume` uses `log_epoch` and `after_seq`
 as described above. When the epoch does not match (a new server process

@@ -91,7 +91,7 @@ fn replacement_messages() -> Vec<Message> {
 
 fn message_text(event: &AgentEvent) -> Option<String> {
     match event {
-        AgentEvent::MessageEnd { message } => Some(
+        AgentEvent::MessageEnd { message } if message.role == loom_core::Role::Assistant => Some(
             message
                 .content
                 .iter()

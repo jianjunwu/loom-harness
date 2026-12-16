@@ -590,9 +590,11 @@ fn write_http_response(stream: &mut TcpStream, status: &str, body: Option<&Value
     stream.flush().unwrap();
 }
 
+type RecordedRequests = Arc<Mutex<Vec<(String, Option<String>)>>>;
+
 fn spawn_mcp_http_server() -> (
     String,
-    Arc<Mutex<Vec<(String, Option<String>)>>>,
+    RecordedRequests,
     Arc<AtomicBool>,
     thread::JoinHandle<()>,
 ) {

@@ -9,7 +9,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use loom_core::LoomError;
 use loom_core::error::{ErrorKind, ErrorPhase};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
@@ -19,7 +19,8 @@ use tokio::task::JoinHandle;
 
 use crate::transport::{
     DEFAULT_REQUEST_TIMEOUT_MS, ProgressSink, ServerNotification, Transport, dispatch_progress,
-    parse_response, parse_server_notification, progress_token, rpc_notification, rpc_request,
+    normalize_rpc_id, parse_response, parse_server_notification, progress_token, rpc_notification,
+    rpc_request,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,6 +65,8 @@ struct PendingRequest {
     token: Option<Value>,
     sink: Option<ProgressSink>,
     responder: oneshot::Sender<Result<Value, LoomError>>,
+    method: String,
+    sent: bool,
 }
 
 #[derive(Default)]
@@ -84,19 +87,34 @@ impl ReaderState {
 }
 
 /// Removes the pending entry if the request is cancelled or times out while
-/// waiting for the background reader.
+/// waiting for the background reader. If the request had already reached the
+/// server, tell the server to stop working on it unless an explicit
+/// cancellation notification was sent instead.
 struct PendingGuard {
     state: Arc<StdMutex<ReaderState>>,
+    stdin: Arc<Mutex<ChildStdin>>,
     id: u64,
 }
 
 impl Drop for PendingGuard {
     fn drop(&mut self) {
-        self.state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .pending
-            .remove(&self.id);
+        let pending = lock_state(&self.state).pending.remove(&self.id);
+        let Some(pending) = pending else {
+            return;
+        };
+        if !pending.sent || pending.method == "initialize" {
+            return;
+        }
+        let message = rpc_notification(
+            "notifications/cancelled",
+            Some(json!({"requestId": self.id, "reason": "Request cancelled"})),
+        );
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let stdin = self.stdin.clone();
+            handle.spawn(async move {
+                let _ = write_message(&stdin, &message).await;
+            });
+        }
     }
 }
 
@@ -110,17 +128,37 @@ fn fail_reader(state: &StdMutex<ReaderState>, error: LoomError) {
     lock_state(state).fail_all(error);
 }
 
-fn dispatch_reader_message(
+fn server_request_response(value: &Value, id: Value) -> Value {
+    match value.get("method").and_then(Value::as_str).unwrap_or("") {
+        "ping" => json!({"jsonrpc": "2.0", "id": id, "result": {}}),
+        "roots/list" => json!({"jsonrpc": "2.0", "id": id, "result": {"roots": []}}),
+        _ => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {"code": -32601, "message": "Method not found"},
+        }),
+    }
+}
+
+async fn dispatch_reader_message(
     state: &StdMutex<ReaderState>,
     notifications: &UnboundedSender<ServerNotification>,
+    stdin: &Mutex<ChildStdin>,
     value: Value,
 ) {
-    let response_id = value.get("id").and_then(Value::as_u64);
-    if let Some(id) = response_id {
-        let pending = lock_state(state).pending.remove(&id);
-        if let Some(pending) = pending {
-            let result = parse_response(id, value);
-            let _ = pending.responder.send(result);
+    if value.get("method").and_then(Value::as_str).is_some() {
+        if let Some(id) = value.get("id").filter(|id| !id.is_null()).cloned() {
+            let response = server_request_response(&value, id);
+            let _ = write_message(stdin, &response).await;
+            return;
+        }
+    } else if value.get("id").is_some() {
+        if let Some(id) = value.get("id").and_then(normalize_rpc_id) {
+            let pending = lock_state(state).pending.remove(&id);
+            if let Some(pending) = pending {
+                let result = parse_response(id, value);
+                let _ = pending.responder.send(result);
+            }
         }
         // Responses to unknown or already-cancelled ids are ignored.
         return;
@@ -172,7 +210,7 @@ async fn write_message(stdin: &Mutex<ChildStdin>, value: &Value) -> Result<(), L
 pub struct StdioTransport {
     /// Held so the child is killed on drop (`kill_on_drop`).
     _child: StdMutex<Child>,
-    stdin: Mutex<ChildStdin>,
+    stdin: Arc<Mutex<ChildStdin>>,
     /// Serializes requests while the background reader dispatches responses by
     /// id to the active waiter.
     request_lock: Mutex<()>,
@@ -210,12 +248,19 @@ impl StdioTransport {
             .ok_or_else(|| transport_error("mcp stdio server has no stdout pipe"))?;
         let (notifications, notification_rx) = unbounded_channel();
         let state = Arc::new(StdMutex::new(ReaderState::default()));
+        let stdin = Arc::new(Mutex::new(stdin));
         let reader_state = state.clone();
         let reader_notifications = notifications.clone();
-        let reader = tokio::spawn(read_stdout(stdout, reader_state, reader_notifications));
+        let reader_stdin = stdin.clone();
+        let reader = tokio::spawn(read_stdout(
+            stdout,
+            reader_state,
+            reader_notifications,
+            reader_stdin,
+        ));
         Ok(Self {
             _child: StdMutex::new(child),
-            stdin: Mutex::new(stdin),
+            stdin,
             request_lock: Mutex::new(()),
             state,
             reader: StdMutex::new(Some(reader)),
@@ -234,6 +279,7 @@ async fn read_stdout(
     stdout: ChildStdout,
     state: Arc<StdMutex<ReaderState>>,
     notifications: UnboundedSender<ServerNotification>,
+    stdin: Arc<Mutex<ChildStdin>>,
 ) {
     let mut stdout = BufReader::new(stdout);
     let mut line = String::new();
@@ -257,21 +303,12 @@ async fn read_stdout(
         if trimmed.is_empty() {
             continue;
         }
-        let value: Value = match serde_json::from_str(trimmed) {
-            Ok(value) => value,
-            Err(error) => {
-                fail_reader(
-                    &state,
-                    LoomError::new(
-                        ErrorKind::Internal,
-                        format!("invalid JSON from mcp stdio server: {error}"),
-                    )
-                    .with_phase(ErrorPhase::Transport),
-                );
-                return;
-            }
+        let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
+            // Servers sometimes write log noise to stdout; ignore unparseable
+            // lines instead of tearing down an otherwise healthy transport.
+            continue;
         };
-        dispatch_reader_message(&state, &notifications, value);
+        dispatch_reader_message(&state, &notifications, &stdin, value).await;
     }
 }
 
@@ -316,14 +353,20 @@ impl Transport for StdioTransport {
                     token,
                     sink,
                     responder,
+                    method: method.to_string(),
+                    sent: false,
                 },
             );
         }
         let _guard = PendingGuard {
             state: self.state.clone(),
+            stdin: self.stdin.clone(),
             id,
         };
         write_message(&self.stdin, &message).await?;
+        if let Some(pending) = lock_state(&self.state).pending.get_mut(&id) {
+            pending.sent = true;
+        }
         match receiver.await {
             Ok(result) => result,
             Err(_) => Err(self
@@ -342,5 +385,31 @@ impl Transport for StdioTransport {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take()
+    }
+
+    async fn cancel_request(&self, method: &str, reason: &str) {
+        if method == "initialize" {
+            return;
+        }
+        let id = {
+            let mut state = lock_state(&self.state);
+            let id = state
+                .pending
+                .iter()
+                .find(|(_, pending)| pending.method == method && pending.sent)
+                .map(|(id, _)| *id);
+            if let Some(id) = id {
+                state.pending.remove(&id);
+            }
+            id
+        };
+        let Some(id) = id else {
+            return;
+        };
+        let message = rpc_notification(
+            "notifications/cancelled",
+            Some(json!({"requestId": id, "reason": reason})),
+        );
+        let _ = write_message(&self.stdin, &message).await;
     }
 }
