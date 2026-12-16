@@ -46,36 +46,33 @@ pub fn record_prompt_snapshot(
     sections: &[PromptSection],
     tools: &[String],
 ) -> Result<Option<SessionEntry>, LoomError> {
-    let session = store.load(session_id)?;
-    let previous = latest_prompt_snapshot(&session)?;
-    let (changed_sections, tools_changed) = match &previous {
-        None => (None, false),
-        Some(prev) => {
-            if prev.prompt == prompt
-                && prev.sections.as_slice() == sections
-                && prev.tools.as_slice() == tools
-            {
-                return Ok(None);
+    store.append_transaction(session_id, &mut |session| {
+        let previous = latest_prompt_snapshot(session)?;
+        let (changed_sections, tools_changed) = match &previous {
+            None => (None, false),
+            Some(prev) => {
+                if prev.prompt == prompt
+                    && prev.sections.as_slice() == sections
+                    && prev.tools.as_slice() == tools
+                {
+                    return Ok(None);
+                }
+                let next = SystemPrompt {
+                    sections: sections.to_vec(),
+                };
+                let prev_prompt = SystemPrompt {
+                    sections: prev.sections.clone(),
+                };
+                let changed = next.diff(&prev_prompt).changed_sections;
+                (Some(changed), prev.tools.as_slice() != tools)
             }
-            let next = SystemPrompt {
-                sections: sections.to_vec(),
-            };
-            let prev_prompt = SystemPrompt {
-                sections: prev.sections.clone(),
-            };
-            let changed = next.diff(&prev_prompt).changed_sections;
-            (Some(changed), prev.tools.as_slice() != tools)
-        }
-    };
-    let entry = store.append(
-        session_id,
-        EntryKind::PromptSnapshot {
+        };
+        Ok(Some(EntryKind::PromptSnapshot {
             prompt: prompt.to_string(),
             sections: sections.to_vec(),
             tools: tools.to_vec(),
             changed_sections,
             tools_changed,
-        },
-    )?;
-    Ok(Some(entry))
+        }))
+    })
 }
