@@ -433,6 +433,27 @@ pub async fn compact_session_with_options_and_cancel(
     if summary.trim().is_empty() {
         return Err(LoomError::session("summarizer returned an empty summary"));
     }
+    // The branch may have moved while the summarizer ran; appending a plan
+    // computed for the old path would record a boundary from another branch.
+    let latest = store.load(session_id)?;
+    if latest.leaf != session.leaf {
+        return Err(LoomError::session(
+            "session changed during compaction; retry compaction",
+        ));
+    }
+    let boundary = plan
+        .first_kept_entry_id
+        .as_deref()
+        .unwrap_or(plan.replaces_up_to.as_str());
+    let boundary_on_path = latest
+        .current_path()?
+        .iter()
+        .any(|entry| entry.id == boundary);
+    if !boundary_on_path {
+        return Err(LoomError::session(
+            "compaction boundary is no longer on the session path",
+        ));
+    }
     let kind = EntryKind::Compaction {
         summary,
         replaces_up_to: plan.replaces_up_to,
