@@ -330,6 +330,10 @@ fn cancel_during_retry_backoff_ends_agent_cancelled_without_error_event() {
     assert_eq!(
         rest,
         vec![
+            AgentEvent::RetryEnd {
+                attempt: 1,
+                outcome: RetryOutcome::Cancelled,
+            },
             AgentEvent::MessageEnd {
                 message: Message {
                     role: Role::Assistant,

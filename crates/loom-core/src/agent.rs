@@ -795,11 +795,23 @@ async fn next_or_cancel(
     cancel: &CancellationToken,
     what: &str,
 ) -> NextEvent {
-    // `select` is left-biased, so a ready stream event (for example the
-    // terminal cancellation error emitted after `RetryEnd`) would otherwise
-    // win over an already-cancelled token and be treated as a real error.
+    // When cancellation is already requested, still drain the lifecycle
+    // notices a middleware may have queued to explain it (for example
+    // `RetryEnd(Cancelled)` after `RetryStart`) so the event stream never
+    // leaves a start event unbalanced. Everything else ends the run.
     if cancel.is_cancelled() {
-        return NextEvent::Cancelled;
+        let next_fut = AssertUnwindSafe(stream.next()).catch_unwind();
+        futures::pin_mut!(next_fut);
+        return match next_fut.now_or_never() {
+            Some(Ok(Some(event @ ModelEvent::RetryEnd { .. })))
+            | Some(Ok(Some(event @ ModelEvent::CompactionEnd { .. }))) => {
+                NextEvent::Event(event)
+            }
+            Some(Err(payload)) => {
+                NextEvent::Panicked(panic_error(ErrorPhase::Stream, what, payload))
+            }
+            _ => NextEvent::Cancelled,
+        };
     }
     let next_fut = AssertUnwindSafe(stream.next()).catch_unwind();
     futures::pin_mut!(next_fut);
