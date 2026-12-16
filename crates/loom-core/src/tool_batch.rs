@@ -16,6 +16,7 @@ use futures::{StreamExt, stream::BoxStream};
 use serde_json::Value;
 use tracing::Instrument;
 
+use crate::cancellation::CancellationToken;
 use crate::error::{ErrorKind, LoomError};
 use crate::event::AgentEvent;
 use crate::guard::guard_hook;
@@ -315,6 +316,7 @@ pub(crate) fn run_tool_batch(
                     futures::channel::mpsc::unbounded::<(usize, Value)>();
                 let mut pending = futures::stream::FuturesUnordered::new();
                 let mut pending_count = 0usize;
+                let mut call_tokens: Vec<Option<CancellationToken>> = vec![None; count];
                 for PreparedCall { index, state } in prepared {
                     match state {
                         PreparedState::Result(result) => {
@@ -346,6 +348,7 @@ pub(crate) fn run_tool_batch(
                         }
                         PreparedState::Execute { tool, call: ctx } => {
                             pending_count += 1;
+                            call_tokens[index] = Some(ctx.cancel.clone());
                             let exec = exec.clone();
                             let tool = tool.clone();
                             let shared_tx = update_tx.clone();
@@ -464,6 +467,19 @@ pub(crate) fn run_tool_batch(
                             });
                         }
                         ParallelStep::Update(None) => updates_open = false,
+                    }
+                }
+                // Aborting a parallel batch drops the remaining futures, so
+                // cancel their call tokens as well; otherwise a sibling tool
+                // that handed its token to background work keeps running.
+                if !matches!(&end, BatchEnd::Completed) {
+                    for index in 0..count {
+                        if started[index]
+                            && !ended[index]
+                            && let Some(token) = &call_tokens[index]
+                        {
+                            token.cancel();
+                        }
                     }
                 }
                 while let Ok((index, update)) = update_rx.try_recv() {

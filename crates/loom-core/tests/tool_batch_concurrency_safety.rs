@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
@@ -8,8 +8,8 @@ use futures::executor::block_on;
 use serde_json::{Value, json};
 
 use loom_core::{
-    Agent, AgentEvent, CancellationToken, ContentBlock, ExecutionMode, Message, ModelEvent, Tool,
-    ToolContext, ToolResult,
+    Agent, AgentEvent, CancellationToken, ContentBlock, ErrorKind, ExecutionMode, Hook, HookEvent,
+    LoomError, Message, ModelEvent, Tool, ToolContext, ToolResult,
 };
 use loom_testing::ScriptedProvider;
 
@@ -83,6 +83,112 @@ fn concurrency_unsafe_parallel_tool_forces_sequential_batch() {
         max_active.load(Ordering::SeqCst),
         1,
         "a tool reporting is_concurrency_safe() == false must serialize the batch"
+    );
+    assert!(matches!(events.last(), Some(AgentEvent::AgentEnd { .. })));
+}
+
+struct LateStartTool {
+    start_rx: Arc<Mutex<Option<futures::channel::oneshot::Receiver<()>>>>,
+}
+
+#[async_trait]
+impl Tool for LateStartTool {
+    fn name(&self) -> &str {
+        "a"
+    }
+
+    fn description(&self) -> &str {
+        "waits until the sibling started"
+    }
+
+    fn parameters(&self) -> Value {
+        json!({"type": "object"})
+    }
+
+    async fn execute(&self, _args: Value, _ctx: ToolContext) -> ToolResult {
+        let rx = self.start_rx.lock().unwrap().take();
+        if let Some(rx) = rx {
+            let _ = rx.await;
+        }
+        ToolResult::text("a done")
+    }
+}
+
+struct RecordCancelTool {
+    started: Arc<Mutex<Option<CancellationToken>>>,
+    start_tx: Arc<Mutex<Option<futures::channel::oneshot::Sender<()>>>>,
+}
+
+#[async_trait]
+impl Tool for RecordCancelTool {
+    fn name(&self) -> &str {
+        "b"
+    }
+
+    fn description(&self) -> &str {
+        "records its call token and waits for cancellation"
+    }
+
+    fn parameters(&self) -> Value {
+        json!({"type": "object"})
+    }
+
+    async fn execute(&self, _args: Value, ctx: ToolContext) -> ToolResult {
+        *self.started.lock().unwrap() = Some(ctx.cancel.clone());
+        if let Some(tx) = self.start_tx.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+        ctx.cancel.cancelled().await;
+        ToolResult::text("b cancelled")
+    }
+}
+
+struct FailToolEndHook;
+
+#[async_trait]
+impl Hook for FailToolEndHook {
+    async fn on_event(&self, event: &HookEvent) -> Result<(), LoomError> {
+        if let HookEvent::ToolCallEnd { tool_name, .. } = event
+            && tool_name == "a"
+        {
+            return Err(LoomError::new(ErrorKind::Internal, "tool end hook failed"));
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn parallel_batch_cancels_sibling_tokens_when_hook_fails() {
+    let (tx, rx) = futures::channel::oneshot::channel();
+    let started = Arc::new(Mutex::new(None));
+    let provider = Arc::new(ScriptedProvider::new(vec![vec![ModelEvent::Message(
+        Message::assistant(vec![
+            ContentBlock::tool_call("c1", "a", json!({})),
+            ContentBlock::tool_call("c2", "b", json!({})),
+        ]),
+    )]]));
+    let agent = Agent::builder(provider, "m")
+        .tool(Arc::new(LateStartTool {
+            start_rx: Arc::new(Mutex::new(Some(rx))),
+        }))
+        .tool(Arc::new(RecordCancelTool {
+            started: started.clone(),
+            start_tx: Arc::new(Mutex::new(Some(tx))),
+        }))
+        .hook(Arc::new(FailToolEndHook))
+        .build();
+
+    let cancel = CancellationToken::new();
+    let events: Vec<AgentEvent> = block_on(agent.run(vec![], "go", cancel).collect());
+
+    let token = started
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("sibling tool must have started");
+    assert!(
+        token.is_cancelled(),
+        "aborting a parallel batch must cancel sibling call tokens"
     );
     assert!(matches!(events.last(), Some(AgentEvent::AgentEnd { .. })));
 }
