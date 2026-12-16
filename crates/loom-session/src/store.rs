@@ -187,20 +187,13 @@ impl FileSessionStore {
             .and_then(|name| name.to_str())
             .unwrap_or("session");
         let temp = parent.join(format!("{name}.tmp-{}", Uuid::new_v4().simple()));
-        fs::write(&temp, bytes).map_err(|err| {
-            LoomError::session(format!(
-                "failed to write session file {}: {err}",
-                temp.display()
-            ))
-        })?;
-        if let Err(err) = fs::rename(&temp, path) {
-            let _ = fs::remove_file(&temp);
-            return Err(LoomError::session(format!(
-                "failed to replace session file {}: {err}",
-                path.display()
-            )));
-        }
-        Ok(())
+        write_file_atomically(path, &temp, bytes, |temp, bytes| fs::write(temp, bytes))
+            .map_err(|err| {
+                LoomError::session(format!(
+                    "failed to replace session file {}: {err}",
+                    path.display()
+                ))
+            })
     }
 
     fn append_raw_lines(
@@ -302,6 +295,25 @@ impl FileSessionStore {
         )?;
         Ok(entry)
     }
+}
+
+/// Write `bytes` through `temp` and rename it into `path`, removing the temp
+/// file on any failure so repeated errors do not leak partial files.
+fn write_file_atomically(
+    path: &Path,
+    temp: &Path,
+    bytes: &[u8],
+    write: impl FnOnce(&Path, &[u8]) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    if let Err(err) = write(temp, bytes) {
+        let _ = fs::remove_file(temp);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(temp, path) {
+        let _ = fs::remove_file(temp);
+        return Err(err);
+    }
+    Ok(())
 }
 
 /// True when `line` is not valid JSON because it ended before the document
@@ -547,5 +559,32 @@ impl SessionStore for FileSessionStore {
                 path.display()
             ))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_atomic_write_removes_temp_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "loom-session-atomic-write-test-{}-{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("session.jsonl");
+        let temp = dir.join("session.jsonl.tmp");
+        let error =
+            write_file_atomically(&path, &temp, b"data", |temp, bytes| {
+                fs::write(temp, &bytes[..1])?;
+                Err(std::io::Error::other("disk full"))
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("disk full"));
+        assert!(!temp.exists(), "partial temp file must be removed");
+        assert!(!path.exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }
