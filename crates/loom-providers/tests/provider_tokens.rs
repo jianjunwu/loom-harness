@@ -122,6 +122,29 @@ fn heuristic_uses_flat_media_budgets_and_nested_tool_media() {
     );
 }
 
+#[test]
+fn heuristic_counts_tool_definitions() {
+    let model = model(vec![Modality::Text]);
+    let parameters = serde_json::json!({
+        "type": "object",
+        "properties": {"query": {"type": "string"}}
+    });
+    let request = ModelRequest {
+        system: None,
+        tools: vec![loom_core::ToolDefinition {
+            name: "search".into(),
+            description: "search the docs".into(),
+            parameters: parameters.clone(),
+        }],
+        ..request(vec![])
+    };
+    let expected_chars = "search".len() + "search the docs".len() + parameters.to_string().len();
+    assert_eq!(
+        estimate_request_tokens(&model, &request),
+        expected_chars.div_ceil(4)
+    );
+}
+
 #[tokio::test]
 async fn anthropic_count_tokens_calls_endpoint_and_parses_result() {
     let server = MockServer::start().await;

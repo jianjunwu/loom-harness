@@ -61,6 +61,15 @@ pub fn estimate_request_tokens(_model: &ModelInfo, request: &ModelRequest) -> us
     for message in &request.messages {
         chars = chars.saturating_add(estimate_blocks_chars(&message.content));
     }
+    // Tool schemas are sent with every request and can dominate large
+    // toolkits; count them in the prompt budget as well.
+    for tool in &request.tools {
+        chars = chars.saturating_add(
+            tool.name.chars().count()
+                + tool.description.chars().count()
+                + tool.parameters.to_string().chars().count(),
+        );
+    }
     chars.div_ceil(CHARS_PER_TOKEN_ESTIMATE)
 }
 

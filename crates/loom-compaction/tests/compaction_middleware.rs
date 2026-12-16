@@ -164,6 +164,28 @@ fn context_overflow_classification() {
 }
 
 #[test]
+fn estimate_request_tokens_includes_tool_definitions() {
+    let parameters = json!({
+        "type": "object",
+        "properties": {"q": {"type": "string"}}
+    });
+    let request = ModelRequest {
+        tools: vec![loom_core::ToolDefinition {
+            name: "search".into(),
+            description: "search docs".into(),
+            parameters: parameters.clone(),
+        }],
+        ..sample_request(vec![])
+    };
+    let expected_chars =
+        "search".len() + "search docs".len() + parameters.to_string().len();
+    assert_eq!(
+        estimate_request_tokens(&request),
+        expected_chars.div_ceil(4)
+    );
+}
+
+#[test]
 fn estimate_request_tokens_is_monotonic_and_roughly_chars_over_four() {
     let empty = sample_request(vec![]);
     assert_eq!(estimate_request_tokens(&empty), 0);
