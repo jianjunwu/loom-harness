@@ -2,7 +2,9 @@ use std::pin::Pin;
 
 use futures::future::Either;
 use futures::{Stream, StreamExt};
-use loom_core::{CancellationToken, ContentBlock, ErrorKind, ErrorPhase, LoomError, MediaKind};
+use loom_core::{
+    CancellationToken, ContentBlock, ErrorKind, ErrorPhase, LoomError, MediaKind, Message, Role,
+};
 
 /// Structured error for media kinds/sources an adapter cannot encode. Raised
 /// during request validation (phase Setup) so the caller can surface it as a
@@ -113,6 +115,13 @@ pub(crate) fn text_of_block(block: &ContentBlock) -> Option<&str> {
 }
 
 pub(crate) fn join_text_blocks(blocks: &[ContentBlock], separator: &str) -> String {
+    join_text_blocks_iter(blocks.iter(), separator)
+}
+
+pub(crate) fn join_text_blocks_iter<'a>(
+    blocks: impl Iterator<Item = &'a ContentBlock>,
+    separator: &str,
+) -> String {
     let mut out = String::new();
     let mut first = true;
     for block in blocks {
@@ -125,4 +134,95 @@ pub(crate) fn join_text_blocks(blocks: &[ContentBlock], separator: &str) -> Stri
         }
     }
     out
+}
+
+/// True when an assistant message was produced by a different provider or
+/// model than the request target, so its thinking blocks (and signatures)
+/// cannot be replayed. Messages without metadata keep legacy behavior.
+pub(crate) fn has_foreign_source(message: &Message, provider: &str, model: &str) -> bool {
+    if message.role != Role::Assistant {
+        return false;
+    }
+    let provider_differs = message
+        .provider
+        .as_deref()
+        .is_some_and(|recorded| recorded != provider);
+    let model_differs = message
+        .model
+        .as_deref()
+        .is_some_and(|recorded| recorded != model);
+    provider_differs || model_differs
+}
+
+/// Iterate over the blocks of a message that may be encoded for the target
+/// provider/model, dropping foreign-thinking blocks without mutating the
+/// original message.
+pub(crate) fn outbound_blocks<'a>(
+    message: &'a Message,
+    provider: &str,
+    model: &str,
+) -> impl Iterator<Item = &'a ContentBlock> + 'a {
+    let drop_thinking = has_foreign_source(message, provider, model);
+    message
+        .content
+        .iter()
+        .filter(move |block| !(drop_thinking && matches!(block, ContentBlock::Thinking { .. })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assistant(provider: Option<&str>, model: Option<&str>) -> Message {
+        let mut message = Message::assistant(vec![
+            ContentBlock::Thinking {
+                thinking: "thought".into(),
+                signature: Some("sig".into()),
+            },
+            ContentBlock::text("text"),
+            ContentBlock::tool_call("call_1", "read", serde_json::json!({})),
+        ]);
+        message.provider = provider.map(str::to_string);
+        message.model = model.map(str::to_string);
+        message
+    }
+
+    fn has_thinking<'a>(mut blocks: impl Iterator<Item = &'a ContentBlock>) -> bool {
+        blocks.any(|block| matches!(block, ContentBlock::Thinking { .. }))
+    }
+
+    #[test]
+    fn outbound_blocks_keeps_same_source_and_legacy_thinking() {
+        for message in [
+            assistant(Some("anthropic"), Some("claude-sonnet-4-5")),
+            assistant(None, None),
+        ] {
+            assert!(!has_foreign_source(
+                &message,
+                "anthropic",
+                "claude-sonnet-4-5"
+            ));
+        }
+        let same = assistant(Some("anthropic"), Some("claude-sonnet-4-5"));
+        let blocks: Vec<&ContentBlock> =
+            outbound_blocks(&same, "anthropic", "claude-sonnet-4-5").collect();
+        assert_eq!(blocks.len(), 3);
+        assert!(has_thinking(blocks.iter().copied()));
+    }
+
+    #[test]
+    fn outbound_blocks_drops_foreign_thinking_and_preserves_rest() {
+        for (provider, model) in [
+            ("anthropic", "claude-sonnet-4-5"),
+            ("openai", "gpt-4o"),
+            ("openai-responses", "gpt-4.1"),
+        ] {
+            let foreign = assistant(Some("foreign-provider"), Some("foreign-model"));
+            assert!(has_foreign_source(&foreign, provider, model));
+            let blocks: Vec<&ContentBlock> = outbound_blocks(&foreign, provider, model).collect();
+            assert_eq!(blocks.len(), 2);
+            assert!(matches!(blocks[0], ContentBlock::Text { .. }));
+            assert!(matches!(blocks[1], ContentBlock::ToolCall { .. }));
+        }
+    }
 }

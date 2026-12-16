@@ -143,6 +143,8 @@ data: {"type":"message_stop"}
         },
         ModelEvent::BlockEnd { index: 2 },
         ModelEvent::Message(Message {
+            provider: Some("anthropic".to_string()),
+            model: Some("claude-sonnet-4-5".to_string()),
             role: loom_core::Role::Assistant,
             content: vec![
                 ContentBlock::Thinking {
@@ -256,6 +258,8 @@ data: [DONE]
             delta: "\"b.txt\"}".into(),
         },
         ModelEvent::Message(Message {
+            provider: Some("openai".to_string()),
+            model: Some("gpt-4o".to_string()),
             role: loom_core::Role::Assistant,
             content: vec![
                 ContentBlock::Thinking {

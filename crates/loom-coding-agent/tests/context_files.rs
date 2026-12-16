@@ -44,6 +44,8 @@ fn text_response(text: &str) -> Vec<ModelEvent> {
 
 fn assistant_tool_call(id: &str, name: &str, arguments: serde_json::Value) -> Vec<ModelEvent> {
     vec![ModelEvent::Message(Message {
+        provider: None,
+        model: None,
         role: Role::Assistant,
         content: vec![ContentBlock::tool_call(id, name, arguments)],
         stop_reason: None,

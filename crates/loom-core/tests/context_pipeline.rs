@@ -228,6 +228,7 @@ fn transform_context_sees_full_context_in_pipeline_order_and_mutates_transcript(
         temperature: Some(0.25),
         thinking: None,
         response_schema: None,
+        ..Default::default()
     };
     let provider = Arc::new(ScriptedProvider::new(vec![vec![ModelEvent::Message(
         Message::assistant_text("ok"),

@@ -7,16 +7,18 @@ use loom_core::{
 use serde_json::{Map, Value, json};
 use tracing::Instrument;
 
+use crate::auth::{AuthStyle, ProviderAuth, apply_headers, request_headers};
 use crate::errors::{SendOutcome, classify_stream_read_error, send_once};
 use crate::images::{ANTHROPIC_MEDIA_LIMITS, validate_request_media};
+use crate::params::{insert_anthropic_tool_choice, insert_stop, insert_top_p, merge_extra};
 use crate::shared::{
-    NextOutcome, json_f32, media_kind_label, next_stream_or_cancel, provider_error_from_message,
-    stream_protocol_error, unsupported_media,
+    NextOutcome, json_f32, media_kind_label, next_stream_or_cancel, outbound_blocks,
+    provider_error_from_message, stream_protocol_error, unsupported_media,
 };
 use crate::sse::SseDecoder;
 
 const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
-const ANTHROPIC_VERSION: &str = "2023-06-01";
+pub(crate) const ANTHROPIC_VERSION: &str = "2023-06-01";
 const DEFAULT_MAX_TOKENS: u32 = 4096;
 const DEFAULT_THINKING_BUDGET: u32 = 1024;
 const PDF_MEDIA_TYPE: &str = "application/pdf";
@@ -26,10 +28,10 @@ const DETACHED_MEDIA_CAPTION: &str = "(media from failed tool results is attache
 
 #[derive(Clone)]
 pub struct AnthropicProvider {
-    client: reqwest::Client,
-    api_key: String,
-    base_url: String,
-    prompt_cache: bool,
+    pub(crate) client: reqwest::Client,
+    pub(crate) auth: ProviderAuth,
+    pub(crate) base_url: String,
+    pub(crate) prompt_cache: bool,
 }
 
 impl AnthropicProvider {
@@ -40,7 +42,7 @@ impl AnthropicProvider {
     pub fn from_api_key(api_key: impl Into<String>) -> Self {
         Self {
             client: reqwest::Client::new(),
-            api_key: api_key.into(),
+            auth: ProviderAuth::api_key(api_key),
             base_url: DEFAULT_BASE_URL.to_string(),
             prompt_cache: false,
         }
@@ -53,6 +55,28 @@ impl AnthropicProvider {
                 "ANTHROPIC_API_KEY is not set or is empty",
             )),
         }
+    }
+
+    /// Replace the provider authentication (API key or OAuth). An auth-level
+    /// base URL, when set, overrides the provider base URL.
+    pub fn with_auth(mut self, auth: ProviderAuth) -> Self {
+        if let Some(base_url) = auth.base_url() {
+            self.base_url = base_url.to_string();
+        }
+        self.auth = auth;
+        self
+    }
+
+    /// Add a custom request header; overrides colliding auth/default headers.
+    pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.auth = self.auth.with_header(name, value);
+        self
+    }
+
+    /// Add multiple custom request headers.
+    pub fn with_headers(mut self, headers: impl IntoIterator<Item = (String, String)>) -> Self {
+        self.auth = self.auth.with_headers(headers);
+        self
     }
 
     pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
@@ -85,7 +109,7 @@ impl ModelProvider for AnthropicProvider {
 
     fn stream(&self, request: ModelRequest) -> ModelStream {
         let client = self.client.clone();
-        let api_key = self.api_key.clone();
+        let auth = self.auth.clone();
         let base_url = self.base_url.clone();
         let prompt_cache = self.prompt_cache;
 
@@ -110,17 +134,29 @@ impl ModelProvider for AnthropicProvider {
                 }
             };
             let cancel = request.cancel.clone();
+            let headers = match request_headers(
+                &auth,
+                &client,
+                AuthStyle::XApiKey,
+                &[
+                    ("anthropic-version", ANTHROPIC_VERSION),
+                    ("content-type", "application/json"),
+                ],
+            )
+            .await
+            {
+                Ok(headers) => headers,
+                Err(error) => {
+                    yield ModelEvent::Error(error);
+                    return;
+                }
+            };
             let body_text = serde_json::to_string(&body).unwrap_or_else(|_| "{}".to_string());
             let url = format!("{}/v1/messages", base_url.trim_end_matches('/'));
 
             // One attempt only: retries are owned by the core RetryMiddleware.
             let outcome = send_once("anthropic", &cancel, || {
-                client
-                    .post(&url)
-                    .header("x-api-key", &api_key)
-                    .header("anthropic-version", ANTHROPIC_VERSION)
-                    .header("content-type", "application/json")
-                    .body(body_text.clone())
+                apply_headers(client.post(&url), &headers).body(body_text.clone())
             })
             .instrument(request_span.clone())
             .await;
@@ -144,7 +180,10 @@ impl ModelProvider for AnthropicProvider {
                 }
             };
 
-            let mut state = AnthropicState::default();
+            let mut state = AnthropicState {
+                model: request.model.clone(),
+                ..Default::default()
+            };
             let mut decoder = SseDecoder::new();
             let byte_stream = response.bytes_stream();
             futures::pin_mut!(byte_stream);
@@ -234,6 +273,9 @@ pub fn build_anthropic_request_with_cache(
     if let Some(temperature) = request.params.temperature {
         body.insert("temperature".into(), json_f32(temperature));
     }
+    insert_top_p(&mut body, request.params.top_p);
+    insert_stop(&mut body, request.params.stop.as_deref());
+    insert_anthropic_tool_choice(&mut body, request.params.tool_choice.as_ref());
     if let Some(thinking) = &request.params.thinking
         && thinking.enabled
     {
@@ -263,7 +305,7 @@ pub fn build_anthropic_request_with_cache(
             }
             Role::Assistant => {
                 let mut content = Vec::new();
-                for block in &message.content {
+                for block in outbound_blocks(message, "anthropic", &request.model) {
                     match block {
                         ContentBlock::Text { text } => {
                             content.push(json!({"type": "text", "text": text}));
@@ -342,6 +384,8 @@ pub fn build_anthropic_request_with_cache(
             .collect();
         body.insert("tools".into(), Value::Array(tools));
     }
+
+    merge_extra(&mut body, request.params.extra.as_ref());
 
     Ok(Value::Object(body))
 }
@@ -597,6 +641,7 @@ struct AnthropicState {
     blocks: BTreeMap<usize, BlockState>,
     usage: AnthropicUsageState,
     stop_reason: Option<StopReason>,
+    model: String,
 }
 
 impl AnthropicState {
@@ -833,6 +878,8 @@ fn handle_anthropic_payload(payload: &str, state: &mut AnthropicState) -> (Vec<M
                 content,
                 stop_reason: Some(state.stop_reason.clone().unwrap_or(StopReason::EndTurn)),
                 usage: Some(state.usage.finish()),
+                provider: Some("anthropic".to_string()),
+                model: Some(state.model.clone()),
             }));
             return (events, true);
         }

@@ -27,6 +27,8 @@ fn new_content_blocks_roundtrip_and_tags() {
         content: vec![hint, custom],
         stop_reason: None,
         usage: None,
+        provider: None,
+        model: None,
     };
     assert_roundtrip(&msg);
 

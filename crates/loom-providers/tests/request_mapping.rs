@@ -34,6 +34,8 @@ fn anthropic_request_mapping_full() {
     let messages = vec![
         Message::system("system one"),
         Message {
+            provider: None,
+            model: None,
             role: Role::System,
             content: vec![ContentBlock::text("system two")],
             stop_reason: None,
@@ -41,6 +43,8 @@ fn anthropic_request_mapping_full() {
         },
         Message::user("hello"),
         Message {
+            provider: None,
+            model: None,
             role: Role::Assistant,
             content: vec![
                 ContentBlock::Thinking {
@@ -95,6 +99,7 @@ fn anthropic_request_mapping_full() {
             budget_tokens: None,
         }),
         response_schema: None,
+        ..Default::default()
     };
     let req = request_with_system(Some("system one\n\nsystem two"), messages, tools, params);
     let body = build_anthropic_request(&req).unwrap();
@@ -180,6 +185,8 @@ fn anthropic_request_mapping_full() {
 fn anthropic_images_params_and_empty_message_dropping() {
     let messages = vec![
         Message {
+            provider: None,
+            model: None,
             role: Role::User,
             content: vec![
                 ContentBlock::text("see image"),
@@ -190,6 +197,8 @@ fn anthropic_images_params_and_empty_message_dropping() {
         },
         // Maps to empty because unsigned thinking is skipped and no other blocks survive.
         Message {
+            provider: None,
+            model: None,
             role: Role::Assistant,
             content: vec![ContentBlock::Thinking {
                 thinking: "orphan".into(),
@@ -208,6 +217,7 @@ fn anthropic_images_params_and_empty_message_dropping() {
             budget_tokens: Some(2048),
         }),
         response_schema: None,
+        ..Default::default()
     };
     let body = build_anthropic_request(&request(messages, vec![], params)).unwrap();
 
@@ -244,6 +254,7 @@ fn anthropic_thinking_budget_override_and_no_system_when_empty() {
             budget_tokens: Some(2048),
         }),
         response_schema: None,
+        ..Default::default()
     };
     let body =
         build_anthropic_request(&request(vec![Message::user("hi")], vec![], params)).unwrap();
@@ -267,6 +278,8 @@ fn anthropic_thinking_budget_override_and_no_system_when_empty() {
 fn openai_request_mapping_full() {
     let messages = vec![
         Message {
+            provider: None,
+            model: None,
             role: Role::System,
             content: vec![ContentBlock::text("sys a"), ContentBlock::text("sys b")],
             stop_reason: None,
@@ -274,6 +287,8 @@ fn openai_request_mapping_full() {
         },
         Message::user("plain user text"),
         Message {
+            provider: None,
+            model: None,
             role: Role::User,
             content: vec![
                 ContentBlock::text("look"),
@@ -283,6 +298,8 @@ fn openai_request_mapping_full() {
             usage: None,
         },
         Message {
+            provider: None,
+            model: None,
             role: Role::Assistant,
             content: vec![
                 ContentBlock::thinking("internal"),
@@ -314,6 +331,8 @@ fn openai_request_mapping_full() {
         ]),
         // Tool message with no ToolResult blocks is skipped.
         Message {
+            provider: None,
+            model: None,
             role: Role::Tool,
             content: vec![ContentBlock::text("ignored")],
             stop_reason: None,
@@ -333,6 +352,7 @@ fn openai_request_mapping_full() {
             budget_tokens: None,
         }),
         response_schema: None,
+        ..Default::default()
     };
     let req = request_with_system(Some("canonical system"), messages, tools, params);
     let body = build_openai_request(&req).unwrap();
@@ -471,6 +491,8 @@ fn anthropic_system_only_from_request_system_and_legacy_system_messages_ignored(
 fn anthropic_hint_renders_as_text_and_custom_is_skipped() {
     let messages = vec![
         Message {
+            provider: None,
+            model: None,
             role: Role::User,
             content: vec![
                 ContentBlock::text("user text"),
@@ -532,6 +554,8 @@ fn openai_system_prepended_legacy_system_ignored_hint_text_and_custom_skipped() 
     let messages = vec![
         Message::system("legacy system"),
         Message {
+            provider: None,
+            model: None,
             role: Role::User,
             content: vec![
                 ContentBlock::text("look"),

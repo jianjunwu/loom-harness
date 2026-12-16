@@ -7,11 +7,14 @@ use loom_core::{
 use serde_json::{Map, Value, json};
 use tracing::Instrument;
 
+use crate::auth::{AuthStyle, ProviderAuth, apply_headers, request_headers};
 use crate::errors::{SendOutcome, classify_stream_read_error, send_once};
 use crate::images::{OPENAI_MEDIA_LIMITS, validate_request_media};
+use crate::params::{insert_openai_tool_choice, insert_stop_openai, insert_top_p, merge_extra};
 use crate::shared::{
-    NextOutcome, join_text_blocks, json_f32, media_kind_label, next_stream_or_cancel,
-    provider_error_from_message, stream_protocol_error, unsupported_media,
+    NextOutcome, join_text_blocks, join_text_blocks_iter, json_f32, media_kind_label,
+    next_stream_or_cancel, outbound_blocks, provider_error_from_message, stream_protocol_error,
+    unsupported_media,
 };
 use crate::sse::SseDecoder;
 
@@ -26,7 +29,7 @@ const TOOL_MEDIA_CAPTION: &str = "(images attached from the preceding tool resul
 #[derive(Clone)]
 pub struct OpenAiProvider {
     client: reqwest::Client,
-    api_key: String,
+    auth: ProviderAuth,
     base_url: String,
 }
 
@@ -38,7 +41,7 @@ impl OpenAiProvider {
     pub fn from_api_key(api_key: impl Into<String>) -> Self {
         Self {
             client: reqwest::Client::new(),
-            api_key: api_key.into(),
+            auth: ProviderAuth::api_key(api_key),
             base_url: DEFAULT_BASE_URL.to_string(),
         }
     }
@@ -48,6 +51,28 @@ impl OpenAiProvider {
             Ok(api_key) if !api_key.trim().is_empty() => Ok(Self::from_api_key(api_key)),
             _ => Err(LoomError::config("OPENAI_API_KEY is not set or is empty")),
         }
+    }
+
+    /// Replace the provider authentication (API key or OAuth). An auth-level
+    /// base URL, when set, overrides the provider base URL.
+    pub fn with_auth(mut self, auth: ProviderAuth) -> Self {
+        if let Some(base_url) = auth.base_url() {
+            self.base_url = base_url.to_string();
+        }
+        self.auth = auth;
+        self
+    }
+
+    /// Add a custom request header; overrides colliding auth/default headers.
+    pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.auth = self.auth.with_header(name, value);
+        self
+    }
+
+    /// Add multiple custom request headers.
+    pub fn with_headers(mut self, headers: impl IntoIterator<Item = (String, String)>) -> Self {
+        self.auth = self.auth.with_headers(headers);
+        self
     }
 
     pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
@@ -72,7 +97,7 @@ impl ModelProvider for OpenAiProvider {
 
     fn stream(&self, request: ModelRequest) -> ModelStream {
         let client = self.client.clone();
-        let api_key = self.api_key.clone();
+        let auth = self.auth.clone();
         let base_url = self.base_url.clone();
 
         Box::pin(async_stream::stream! {
@@ -96,16 +121,26 @@ impl ModelProvider for OpenAiProvider {
                 }
             };
             let cancel = request.cancel.clone();
+            let headers = match request_headers(
+                &auth,
+                &client,
+                AuthStyle::Bearer,
+                &[("content-type", "application/json")],
+            )
+            .await
+            {
+                Ok(headers) => headers,
+                Err(error) => {
+                    yield ModelEvent::Error(error);
+                    return;
+                }
+            };
             let body_text = serde_json::to_string(&body).unwrap_or_else(|_| "{}".to_string());
             let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
 
             // One attempt only: retries are owned by the core RetryMiddleware.
             let outcome = send_once("openai", &cancel, || {
-                client
-                    .post(&url)
-                    .header("authorization", format!("Bearer {api_key}"))
-                    .header("content-type", "application/json")
-                    .body(body_text.clone())
+                apply_headers(client.post(&url), &headers).body(body_text.clone())
             })
             .instrument(request_span.clone())
             .await;
@@ -129,7 +164,10 @@ impl ModelProvider for OpenAiProvider {
                 }
             };
 
-            let mut state = OpenAiState::default();
+            let mut state = OpenAiState {
+                model: request.model.clone(),
+                ..Default::default()
+            };
             let mut decoder = SseDecoder::new();
             let byte_stream = response.bytes_stream();
             futures::pin_mut!(byte_stream);
@@ -209,6 +247,9 @@ pub fn build_openai_request(request: &ModelRequest) -> Result<Value, LoomError> 
     if let Some(temperature) = request.params.temperature {
         body.insert("temperature".into(), json_f32(temperature));
     }
+    insert_top_p(&mut body, request.params.top_p);
+    insert_stop_openai(&mut body, request.params.stop.as_deref());
+    insert_openai_tool_choice(&mut body, request.params.tool_choice.as_ref());
     if let Some(schema) = &request.params.response_schema {
         // Strict mode is left off so schemas with optional fields stay valid.
         body.insert(
@@ -246,11 +287,12 @@ pub fn build_openai_request(request: &ModelRequest) -> Result<Value, LoomError> 
                 index += 1;
             }
             Role::Assistant => {
-                let content_text = join_text_blocks(&message.content, "\n");
-                let tool_calls: Vec<Value> = message
-                    .content
+                let blocks: Vec<&ContentBlock> =
+                    outbound_blocks(message, "openai", &request.model).collect();
+                let content_text = join_text_blocks_iter(blocks.iter().copied(), "\n");
+                let tool_calls: Vec<Value> = blocks
                     .iter()
-                    .filter_map(|block| match block {
+                    .filter_map(|block| match *block {
                         ContentBlock::ToolCall {
                             id,
                             name,
@@ -336,6 +378,8 @@ pub fn build_openai_request(request: &ModelRequest) -> Result<Value, LoomError> 
             .collect();
         body.insert("tools".into(), Value::Array(tools));
     }
+
+    merge_extra(&mut body, request.params.extra.as_ref());
 
     Ok(Value::Object(body))
 }
@@ -465,6 +509,7 @@ struct OpenAiState {
     input_tokens: u64,
     output_tokens: u64,
     cache_read_input_tokens: Option<u64>,
+    model: String,
 }
 
 impl OpenAiState {
@@ -548,6 +593,8 @@ impl OpenAiState {
             content,
             stop_reason: Some(self.stop_reason.clone().unwrap_or(StopReason::EndTurn)),
             usage: Some(self.usage()),
+            provider: Some("openai".to_string()),
+            model: Some(self.model.clone()),
         })]
     }
 }

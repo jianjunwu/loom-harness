@@ -5,7 +5,7 @@ use loom_coding_agent::config::{
     build_catalog, build_provider, compaction_config, infer_provider_from_id,
     resolve_model_with_env, resolved_permission_mode,
 };
-use loom_core::{ModelParams, PermissionMode, ThinkingConfig};
+use loom_core::{ModelParams, PermissionMode, ThinkingConfig, ToolChoice};
 use loom_providers::{Modality, ModelCapabilities, ModelCatalog, ModelInfo};
 
 const FULL_TOML: &str = r#"
@@ -162,6 +162,56 @@ fn load_paths_only_user_and_only_project() {
     let both = Config::load_paths(Some(&project_path), Some(&user_path)).unwrap();
     assert_eq!(both.model.as_deref(), Some("user-model"));
     assert_eq!(both.provider.as_deref(), Some("openai"));
+}
+
+#[test]
+fn params_extended_fields_parse_and_merge() {
+    let dir = tempfile::tempdir().unwrap();
+    let user_path = dir.path().join("user.toml");
+    let project_path = dir.path().join("project.toml");
+    std::fs::write(
+        &user_path,
+        r#"
+[params]
+top_p = 0.8
+stop = ["END"]
+
+[params.tool_choice]
+type = "tool"
+name = "read"
+
+[params.extra]
+shared = "base"
+user_only = true
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &project_path,
+        r#"
+[params]
+top_p = 0.5
+
+[params.extra]
+shared = "overlay"
+project_only = 7
+"#,
+    )
+    .unwrap();
+
+    let config = Config::load_paths(Some(&project_path), Some(&user_path)).unwrap();
+    assert_eq!(config.params.top_p, Some(0.5));
+    assert_eq!(config.params.stop, Some(vec!["END".to_string()]));
+    assert_eq!(
+        config.params.tool_choice,
+        Some(ToolChoice::Tool {
+            name: "read".into()
+        })
+    );
+    let extra = config.params.extra.expect("extra map");
+    assert_eq!(extra.get("shared"), Some(&serde_json::json!("overlay")));
+    assert_eq!(extra.get("user_only"), Some(&serde_json::json!(true)));
+    assert_eq!(extra.get("project_only"), Some(&serde_json::json!(7)));
 }
 
 #[test]
@@ -334,6 +384,7 @@ fn resolve_env_overrides_config() {
                 budget_tokens: Some(999),
             }),
             response_schema: None,
+            ..Default::default()
         },
         ..Config::default()
     };

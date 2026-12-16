@@ -32,6 +32,8 @@ fn sample_request() -> ModelRequest {
             Message::user("first"),
             Message::assistant_text("reply"),
             Message {
+                provider: None,
+                model: None,
                 role: Role::User,
                 content: vec![ContentBlock::text("one"), ContentBlock::hint("two")],
                 stop_reason: None,

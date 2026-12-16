@@ -7,8 +7,8 @@ use futures::executor::block_on;
 use loom_core::{
     AgentEndReason, AgentEvent, CancellationToken, ContentBlock, ErrorKind, ExecutionMode,
     LoomError, MediaKind, Message, MessageDelta, ModelEvent, ModelParams, ModelProvider,
-    ModelRequest, Role, StopReason, Tool, ToolContext, ToolDefinition, ToolResult, Usage,
-    parse_tool_args, schema_for,
+    ModelRequest, Role, StopReason, Tool, ToolChoice, ToolContext, ToolDefinition, ToolResult,
+    Usage, parse_tool_args, schema_for,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -27,6 +27,8 @@ where
 fn message_serde_roundtrip_and_tags() {
     let msg = Message {
         role: Role::Assistant,
+        provider: None,
+        model: None,
         content: vec![
             ContentBlock::text("hello"),
             ContentBlock::thinking("hmm"),
@@ -151,6 +153,8 @@ fn agent_event_serde_roundtrip_and_tags() {
         content: vec![ContentBlock::text("done")],
         stop_reason: Some(StopReason::EndTurn),
         usage: None,
+        provider: None,
+        model: None,
     };
     let events = vec![
         AgentEvent::AgentStart,
@@ -387,4 +391,60 @@ fn scripted_provider_contract() {
             if err.kind == ErrorKind::Upstream && err.message == "no scripted response"
     ));
     let _ = MediaKind::Image;
+}
+
+#[test]
+fn message_source_metadata_roundtrip_and_legacy_omission() {
+    let sourced = Message::assistant_text("hello").with_source("anthropic", "claude-sonnet-4-5");
+    assert_eq!(sourced.source(), Some(("anthropic", "claude-sonnet-4-5")));
+    assert_roundtrip(&sourced);
+    let value = serde_json::to_value(&sourced).unwrap();
+    assert_eq!(value["provider"], "anthropic");
+    assert_eq!(value["model"], "claude-sonnet-4-5");
+
+    let legacy = Message::assistant_text("hello");
+    assert_eq!(legacy.source(), None);
+    let value = serde_json::to_value(&legacy).unwrap();
+    assert!(value.get("provider").is_none());
+    assert!(value.get("model").is_none());
+    let back: Message = serde_json::from_str(r#"{"role":"assistant","content":[]}"#).unwrap();
+    assert_eq!(back.provider, None);
+    assert_eq!(back.model, None);
+}
+
+#[test]
+fn model_params_extended_fields_roundtrip() {
+    let mut extra = serde_json::Map::new();
+    extra.insert("custom".into(), json!({"flag": true}));
+    let params = ModelParams {
+        top_p: Some(0.9),
+        stop: Some(vec!["STOP".into()]),
+        tool_choice: Some(ToolChoice::Tool {
+            name: "read".into(),
+        }),
+        extra: Some(extra),
+        ..Default::default()
+    };
+    assert_roundtrip(&params);
+    let value = serde_json::to_value(&params).unwrap();
+    assert_eq!(
+        value["tool_choice"],
+        json!({"type": "tool", "name": "read"})
+    );
+
+    let defaults = serde_json::to_value(ModelParams::default()).unwrap();
+    for key in ["top_p", "stop", "tool_choice", "extra"] {
+        assert!(
+            defaults.get(key).is_none(),
+            "unexpected {key} in {defaults}"
+        );
+    }
+    for choice in [
+        ToolChoice::Auto,
+        ToolChoice::None,
+        ToolChoice::Required,
+        ToolChoice::Tool { name: "x".into() },
+    ] {
+        assert_roundtrip(&choice);
+    }
 }

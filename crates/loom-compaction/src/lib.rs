@@ -39,6 +39,23 @@ pub trait CompactionHandler: Send + Sync {
     async fn compact(&self, trigger: CompactionTrigger) -> Result<Option<Vec<Message>>, LoomError>;
 }
 
+/// Pluggable request token estimator used by `CompactionMiddleware`'s
+/// proactive threshold check. Implementations stay synchronous and dependency
+/// light; apps may inject a model-aware counter.
+pub trait TokenEstimator: Send + Sync {
+    fn estimate_request_tokens(&self, request: &ModelRequest) -> usize;
+}
+
+/// Default estimator: deterministic chars/4 plus flat media budgets.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HeuristicTokenEstimator;
+
+impl TokenEstimator for HeuristicTokenEstimator {
+    fn estimate_request_tokens(&self, request: &ModelRequest) -> usize {
+        estimate_request_tokens(request)
+    }
+}
+
 /// Rough chars/4 token estimate. Deterministic and provider-agnostic: good
 /// enough to decide when to try compaction before a call.
 pub fn estimate_request_tokens(request: &ModelRequest) -> usize {
@@ -78,6 +95,7 @@ pub struct CompactionMiddleware {
     handler: Arc<dyn CompactionHandler>,
     max_overflow_retries: usize,
     check_before_call: bool,
+    estimator: Arc<dyn TokenEstimator>,
 }
 
 impl CompactionMiddleware {
@@ -86,6 +104,7 @@ impl CompactionMiddleware {
             handler,
             max_overflow_retries: 1,
             check_before_call: true,
+            estimator: Arc::new(HeuristicTokenEstimator),
         }
     }
 
@@ -96,6 +115,12 @@ impl CompactionMiddleware {
 
     pub fn with_check_before_call(mut self, check: bool) -> Self {
         self.check_before_call = check;
+        self
+    }
+
+    /// Replace the proactive token estimator; defaults to the chars/4 heuristic.
+    pub fn with_estimator(mut self, estimator: Arc<dyn TokenEstimator>) -> Self {
+        self.estimator = estimator;
         self
     }
 
@@ -114,13 +139,14 @@ impl Middleware for CompactionMiddleware {
         let handler = self.handler.clone();
         let max_retries = self.max_overflow_retries;
         let check_before_call = self.check_before_call;
+        let estimator = self.estimator.clone();
 
         Box::pin(
             async_stream::stream! {
                 let mut request = request;
                 if check_before_call {
                     let trigger = CompactionTrigger::Threshold {
-                        estimated_tokens: estimate_request_tokens(&request),
+                        estimated_tokens: estimator.estimate_request_tokens(&request),
                     };
                     yield ModelEvent::CompactionStart { trigger: trigger.clone() };
                     // A failing proactive check must not block the call: the

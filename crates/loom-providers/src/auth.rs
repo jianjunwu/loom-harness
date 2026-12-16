@@ -1,0 +1,415 @@
+//! Provider-owned authentication: API keys, OAuth token refresh, and custom
+//! headers.
+//!
+//! Custom `extra_headers` are applied after the auth header and win on a
+//! case-insensitive name collision; provider static headers (content type,
+//! Anthropic version) are only added when no custom/resolved header already
+//! uses that name.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use async_trait::async_trait;
+use futures::lock::Mutex as AsyncMutex;
+use loom_core::{ErrorKind, ErrorPhase, LoomError};
+use serde::{Deserialize, Serialize};
+
+/// Refresh an OAuth token when it expires within this skew window.
+const EXPIRY_SKEW_MS: u64 = 60_000;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OAuthToken {
+    pub access_token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_type: Option<String>,
+}
+
+impl OAuthToken {
+    pub fn new(access_token: impl Into<String>) -> Self {
+        Self {
+            access_token: access_token.into(),
+            refresh_token: None,
+            expires_at_ms: None,
+            token_type: None,
+        }
+    }
+
+    /// Tokens without an expiry are treated as non-expiring; tokens within the
+    /// refresh skew window count as expired.
+    pub fn is_expired_at(&self, now_ms: u64) -> bool {
+        self.expires_at_ms
+            .is_some_and(|expires_at| expires_at <= now_ms.saturating_add(EXPIRY_SKEW_MS))
+    }
+}
+
+/// Async persistence hook for OAuth tokens keyed by an identifier. Apps own
+/// the storage backend; the crate ships [`MemoryCredentialStore`] for tests.
+#[async_trait]
+pub trait CredentialStore: Send + Sync {
+    async fn get(&self, key: &str) -> Option<OAuthToken>;
+
+    async fn set(&self, key: &str, token: &OAuthToken) -> Result<(), LoomError>;
+
+    async fn clear(&self, _key: &str) -> Result<(), LoomError> {
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+pub struct MemoryCredentialStore {
+    tokens: Mutex<HashMap<String, OAuthToken>>,
+}
+
+impl MemoryCredentialStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn insert(&self, key: impl Into<String>, token: OAuthToken) {
+        lock_tokens(&self.tokens).insert(key.into(), token);
+    }
+
+    pub fn snapshot(&self, key: &str) -> Option<OAuthToken> {
+        lock_tokens(&self.tokens).get(key).cloned()
+    }
+}
+
+#[async_trait]
+impl CredentialStore for MemoryCredentialStore {
+    async fn get(&self, key: &str) -> Option<OAuthToken> {
+        self.snapshot(key)
+    }
+
+    async fn set(&self, key: &str, token: &OAuthToken) -> Result<(), LoomError> {
+        self.insert(key, token.clone());
+        Ok(())
+    }
+
+    async fn clear(&self, key: &str) -> Result<(), LoomError> {
+        lock_tokens(&self.tokens).remove(key);
+        Ok(())
+    }
+}
+
+fn lock_tokens(
+    tokens: &Mutex<HashMap<String, OAuthToken>>,
+) -> std::sync::MutexGuard<'_, HashMap<String, OAuthToken>> {
+    tokens
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OAuthConfig {
+    pub token_url: String,
+    pub client_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_secret: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scopes: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+}
+
+impl OAuthConfig {
+    pub fn new(token_url: impl Into<String>, client_id: impl Into<String>) -> Self {
+        Self {
+            token_url: token_url.into(),
+            client_id: client_id.into(),
+            client_secret: None,
+            scopes: None,
+            key: None,
+        }
+    }
+
+    pub fn with_client_secret(mut self, client_secret: impl Into<String>) -> Self {
+        self.client_secret = Some(client_secret.into());
+        self
+    }
+
+    pub fn with_scopes(mut self, scopes: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.scopes = Some(scopes.into_iter().map(Into::into).collect());
+        self
+    }
+
+    pub fn with_key(mut self, key: impl Into<String>) -> Self {
+        self.key = Some(key.into());
+        self
+    }
+
+    /// Identifier used to load and persist the token in the credential store.
+    pub fn credential_key(&self) -> &str {
+        self.key.as_deref().unwrap_or(self.client_id.as_str())
+    }
+}
+
+/// Wire shape for API-key authentication. OAuth always uses
+/// `Authorization: Bearer <token>` regardless of this style.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthStyle {
+    /// Anthropic-style `x-api-key: <key>`.
+    XApiKey,
+    /// OpenAI-style `Authorization: Bearer <key>`.
+    Bearer,
+}
+
+#[derive(Clone)]
+pub enum AuthMode {
+    ApiKey(String),
+    OAuth {
+        config: OAuthConfig,
+        store: Arc<dyn CredentialStore>,
+    },
+}
+
+#[derive(Clone)]
+pub struct ProviderAuth {
+    mode: AuthMode,
+    extra_headers: Vec<(String, String)>,
+    base_url: Option<String>,
+    refresh_lock: Arc<AsyncMutex<()>>,
+}
+
+impl ProviderAuth {
+    pub fn api_key(api_key: impl Into<String>) -> Self {
+        Self::new(AuthMode::ApiKey(api_key.into()))
+    }
+
+    pub fn oauth(config: OAuthConfig, store: Arc<dyn CredentialStore>) -> Self {
+        Self::new(AuthMode::OAuth { config, store })
+    }
+
+    pub fn new(mode: AuthMode) -> Self {
+        Self {
+            mode,
+            extra_headers: Vec::new(),
+            base_url: None,
+            refresh_lock: Arc::new(AsyncMutex::new(())),
+        }
+    }
+
+    pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.extra_headers.push((name.into(), value.into()));
+        self
+    }
+
+    pub fn with_headers(mut self, headers: impl IntoIterator<Item = (String, String)>) -> Self {
+        self.extra_headers.extend(headers);
+        self
+    }
+
+    pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
+        self.base_url = Some(base_url.into());
+        self
+    }
+
+    pub fn base_url(&self) -> Option<&str> {
+        self.base_url.as_deref()
+    }
+
+    pub fn extra_headers(&self) -> &[(String, String)] {
+        &self.extra_headers
+    }
+
+    pub fn mode(&self) -> &AuthMode {
+        &self.mode
+    }
+
+    /// Resolve request headers for one provider call. Returns the auth header
+    /// followed by custom headers (which override colliding auth headers).
+    pub async fn resolve_headers(
+        &self,
+        client: &reqwest::Client,
+        style: AuthStyle,
+    ) -> Result<Vec<(String, String)>, LoomError> {
+        let auth_header = match &self.mode {
+            AuthMode::ApiKey(key) => match style {
+                AuthStyle::XApiKey => ("x-api-key".to_string(), key.clone()),
+                AuthStyle::Bearer => ("authorization".to_string(), format!("Bearer {key}")),
+            },
+            AuthMode::OAuth { config, store } => {
+                let token = resolve_oauth_token(config, store, &self.refresh_lock, client).await?;
+                (
+                    "authorization".to_string(),
+                    format!("Bearer {}", token.access_token),
+                )
+            }
+        };
+        let mut headers = vec![auth_header];
+        for (name, value) in &self.extra_headers {
+            set_header(&mut headers, name, value);
+        }
+        Ok(headers)
+    }
+}
+
+/// Insert or replace a header by case-insensitive name.
+pub(crate) fn set_header(headers: &mut Vec<(String, String)>, name: &str, value: &str) {
+    if let Some(existing) = headers
+        .iter_mut()
+        .find(|(existing, _)| existing.eq_ignore_ascii_case(name))
+    {
+        *existing = (name.to_string(), value.to_string());
+    } else {
+        headers.push((name.to_string(), value.to_string()));
+    }
+}
+
+/// Add a provider default header only when nothing else already supplies it.
+pub(crate) fn ensure_header(headers: &mut Vec<(String, String)>, name: &str, value: &str) {
+    if !headers
+        .iter()
+        .any(|(existing, _)| existing.eq_ignore_ascii_case(name))
+    {
+        headers.push((name.to_string(), value.to_string()));
+    }
+}
+
+/// Resolve auth/custom headers and append provider defaults that are not
+/// already present. Custom headers therefore win over both auth and defaults.
+pub(crate) async fn request_headers(
+    auth: &ProviderAuth,
+    client: &reqwest::Client,
+    style: AuthStyle,
+    defaults: &[(&str, &str)],
+) -> Result<Vec<(String, String)>, LoomError> {
+    let mut headers = auth.resolve_headers(client, style).await?;
+    for (name, value) in defaults {
+        ensure_header(&mut headers, name, value);
+    }
+    Ok(headers)
+}
+
+/// Apply a resolved header list to a request builder.
+pub(crate) fn apply_headers(
+    mut request: reqwest::RequestBuilder,
+    headers: &[(String, String)],
+) -> reqwest::RequestBuilder {
+    for (name, value) in headers {
+        request = request.header(name.as_str(), value.as_str());
+    }
+    request
+}
+
+async fn resolve_oauth_token(
+    config: &OAuthConfig,
+    store: &Arc<dyn CredentialStore>,
+    lock: &Arc<AsyncMutex<()>>,
+    client: &reqwest::Client,
+) -> Result<OAuthToken, LoomError> {
+    let key = config.credential_key();
+    let token = load_token(store, key).await?;
+    if !token.is_expired_at(now_ms()) {
+        return Ok(token);
+    }
+    // Serialize refresh attempts; after waiting, re-read the store because a
+    // concurrent task may have refreshed the token already.
+    let _guard = lock.lock().await;
+    let token = load_token(store, key).await?;
+    if !token.is_expired_at(now_ms()) {
+        return Ok(token);
+    }
+    let refreshed = refresh_token(config, &token, client).await?;
+    store.set(key, &refreshed).await?;
+    Ok(refreshed)
+}
+
+async fn load_token(store: &Arc<dyn CredentialStore>, key: &str) -> Result<OAuthToken, LoomError> {
+    store
+        .get(key)
+        .await
+        .ok_or_else(|| auth_error(format!("no stored OAuth token for `{key}`")))
+}
+
+#[derive(Deserialize)]
+struct RefreshResponse {
+    access_token: String,
+    #[serde(default)]
+    refresh_token: Option<String>,
+    #[serde(default)]
+    expires_in: Option<u64>,
+    #[serde(default)]
+    token_type: Option<String>,
+}
+
+async fn refresh_token(
+    config: &OAuthConfig,
+    token: &OAuthToken,
+    client: &reqwest::Client,
+) -> Result<OAuthToken, LoomError> {
+    let refresh_token = token.refresh_token.clone().ok_or_else(|| {
+        auth_error(format!(
+            "OAuth token for `{}` is expired and has no refresh token",
+            config.credential_key()
+        ))
+    })?;
+    let mut form: Vec<(&str, String)> = vec![
+        ("grant_type", "refresh_token".to_string()),
+        ("refresh_token", refresh_token.clone()),
+        ("client_id", config.client_id.clone()),
+    ];
+    if let Some(client_secret) = &config.client_secret {
+        form.push(("client_secret", client_secret.clone()));
+    }
+    if let Some(scopes) = &config.scopes
+        && !scopes.is_empty()
+    {
+        form.push(("scope", scopes.join(" ")));
+    }
+    let response = client
+        .post(&config.token_url)
+        .form(&form)
+        .send()
+        .await
+        .map_err(|error| crate::errors::classify_transport_error("oauth token refresh", &error))?;
+    let status = response.status();
+    let body = response.text().await.map_err(|error| {
+        crate::errors::classify_stream_read_error("oauth token refresh", &error)
+    })?;
+    if !status.is_success() {
+        let message = crate::errors::format_http_error("oauth token refresh", status, &body);
+        return Err(crate::errors::attach_http_status(
+            LoomError::new(ErrorKind::Auth, message)
+                .with_retryable(false)
+                .with_phase(ErrorPhase::Transport),
+            status.as_u16(),
+        ));
+    }
+    let payload: RefreshResponse = serde_json::from_str(&body).map_err(|error| {
+        auth_error(format!(
+            "oauth token refresh returned invalid JSON: {error}"
+        ))
+    })?;
+    if payload.access_token.trim().is_empty() {
+        return Err(auth_error(
+            "oauth token refresh response is missing access_token",
+        ));
+    }
+    let expires_at_ms = payload
+        .expires_in
+        .map(|seconds| now_ms().saturating_add(seconds.saturating_mul(1000)));
+    Ok(OAuthToken {
+        access_token: payload.access_token,
+        refresh_token: payload.refresh_token.or(Some(refresh_token)),
+        expires_at_ms,
+        token_type: payload.token_type.or_else(|| token.token_type.clone()),
+    })
+}
+
+fn auth_error(message: impl Into<String>) -> LoomError {
+    LoomError::new(ErrorKind::Auth, message)
+        .with_retryable(false)
+        .with_phase(ErrorPhase::Setup)
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}

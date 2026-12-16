@@ -54,6 +54,8 @@ fn responses_request_mapping_full() {
         Message::system("legacy system"),
         Message::user("hello"),
         Message {
+            provider: None,
+            model: None,
             role: Role::User,
             content: vec![
                 ContentBlock::text("look"),
@@ -95,6 +97,8 @@ fn responses_request_mapping_full() {
         ]),
         // Tool message with no ToolResult blocks is skipped.
         Message {
+            provider: None,
+            model: None,
             role: Role::Tool,
             content: vec![ContentBlock::text("ignored")],
             stop_reason: None,
@@ -114,6 +118,7 @@ fn responses_request_mapping_full() {
             budget_tokens: None,
         }),
         response_schema: None,
+        ..Default::default()
     };
     let req = request_with_system(Some("canonical system"), messages, tools, params);
     let body = build_responses_request(&req).unwrap();
@@ -247,6 +252,8 @@ fn responses_request_optional_params_omitted_and_media_rejected() {
     ];
     for block in cases {
         let err = build_responses_request(&request(vec![Message {
+            provider: None,
+            model: None,
             role: Role::User,
             content: vec![block],
             stop_reason: None,
@@ -327,6 +334,8 @@ data: {"type":"response.completed","response":{"id":"resp_1","status":"completed
             delta: "world".into(),
         },
         ModelEvent::Message(Message {
+            provider: Some("openai-responses".to_string()),
+            model: Some("gpt-4.1".to_string()),
             role: Role::Assistant,
             content: vec![ContentBlock::Text {
                 text: "Hello world".into(),
@@ -396,6 +405,8 @@ data: {"type":"response.completed","response":{"id":"resp_2","status":"completed
             delta: "\"a.txt\"}".into(),
         },
         ModelEvent::Message(Message {
+            provider: Some("openai-responses".to_string()),
+            model: Some("gpt-4.1".to_string()),
             role: Role::Assistant,
             content: vec![ContentBlock::ToolCall {
                 id: "call_1".into(),
@@ -562,6 +573,8 @@ data: {"type":"response.incomplete","response":{"status":"incomplete","incomplet
             delta: "partial".into(),
         },
         ModelEvent::Message(Message {
+            provider: Some("openai-responses".to_string()),
+            model: Some("gpt-4.1".to_string()),
             role: Role::Assistant,
             content: vec![ContentBlock::Text {
                 text: "partial".into(),

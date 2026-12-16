@@ -38,6 +38,8 @@ fn assistant_text(text: &str) -> Vec<ModelEvent> {
 
 fn assistant_tool_call(id: &str, name: &str, arguments: Value) -> Vec<ModelEvent> {
     vec![ModelEvent::Message(Message {
+        provider: None,
+        model: None,
         role: Role::Assistant,
         content: vec![ContentBlock::tool_call(id, name, arguments)],
         stop_reason: Some(StopReason::ToolUse),

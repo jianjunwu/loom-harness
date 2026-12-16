@@ -1,5 +1,11 @@
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
 use loom_core::{ContentBlock, ErrorKind, ErrorPhase, LoomError, MediaKind, ModelRequest, Usage};
 use serde::{Deserialize, Serialize};
+
+use crate::anthropic::AnthropicProvider;
+use crate::openai::OpenAiProvider;
+use crate::openai_responses::OpenAiResponsesProvider;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -172,101 +178,64 @@ impl ModelInfo {
     }
 }
 
+/// Remote catalog document shape: `{ "models": [ModelInfo, ...] }`. Reuses the
+/// `ModelInfo` serde representation so documents round-trip with `ModelCatalog`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CatalogDocument {
+    #[serde(default)]
+    pub models: Vec<ModelInfo>,
+}
+
+/// HTTP cache validators and fetch timestamp carried across catalog refreshes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogCacheState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub etag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_modified: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fetched_at_ms: Option<u64>,
+}
+
+impl CatalogCacheState {
+    /// Optional TTL check: true when a successful fetch was recorded within
+    /// `ttl`, letting callers skip a refresh entirely.
+    pub fn is_fresh(&self, ttl: Duration) -> bool {
+        let Some(fetched_at_ms) = self.fetched_at_ms else {
+            return false;
+        };
+        now_ms().saturating_sub(fetched_at_ms) < duration_ms(ttl)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CatalogMergeStats {
+    pub added: usize,
+    pub replaced: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CatalogRefreshOutcome {
+    Updated(CatalogMergeStats),
+    NotModified,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ModelCatalog {
     models: Vec<ModelInfo>,
 }
 
 impl ModelCatalog {
+    /// Builtin catalog composed from each adapter's owned default models.
+    /// Duplicate ids (OpenAI Chat and Responses share ids) collapse via insert.
     pub fn builtin() -> Self {
         let mut catalog = Self::new();
-        for (id, provider, capabilities) in [
-            (
-                "claude-sonnet-4-5",
-                "anthropic",
-                anthropic_capabilities(
-                    200_000,
-                    64_000,
-                    ModelPricing {
-                        input_per_million: Some(3.0),
-                        output_per_million: Some(15.0),
-                        cache_read_per_million: Some(0.3),
-                        cache_write_per_million: Some(3.75),
-                    },
-                ),
-            ),
-            (
-                "claude-haiku-4-5",
-                "anthropic",
-                anthropic_capabilities(
-                    200_000,
-                    64_000,
-                    ModelPricing {
-                        input_per_million: Some(1.0),
-                        output_per_million: Some(5.0),
-                        cache_read_per_million: Some(0.1),
-                        cache_write_per_million: Some(1.25),
-                    },
-                ),
-            ),
-            (
-                "claude-opus-4-1",
-                "anthropic",
-                anthropic_capabilities(
-                    200_000,
-                    32_000,
-                    ModelPricing {
-                        input_per_million: Some(15.0),
-                        output_per_million: Some(75.0),
-                        cache_read_per_million: Some(1.5),
-                        cache_write_per_million: Some(18.75),
-                    },
-                ),
-            ),
-            (
-                "gpt-4o",
-                "openai",
-                openai_capabilities(
-                    128_000,
-                    16_384,
-                    ModelPricing {
-                        input_per_million: Some(2.5),
-                        output_per_million: Some(10.0),
-                        cache_read_per_million: Some(1.25),
-                        cache_write_per_million: None,
-                    },
-                ),
-            ),
-            (
-                "gpt-4o-mini",
-                "openai",
-                openai_capabilities(
-                    128_000,
-                    16_384,
-                    ModelPricing {
-                        input_per_million: Some(0.15),
-                        output_per_million: Some(0.6),
-                        cache_read_per_million: Some(0.075),
-                        cache_write_per_million: None,
-                    },
-                ),
-            ),
-            (
-                "gpt-4.1",
-                "openai",
-                openai_capabilities(
-                    1_047_576,
-                    32_768,
-                    ModelPricing {
-                        input_per_million: Some(2.0),
-                        output_per_million: Some(8.0),
-                        cache_read_per_million: Some(0.5),
-                        cache_write_per_million: None,
-                    },
-                ),
-            ),
-        ] {
-            catalog.insert(ModelInfo::new(id, provider, capabilities));
+        for info in AnthropicProvider::default_models()
+            .into_iter()
+            .chain(OpenAiProvider::default_models())
+            .chain(OpenAiResponsesProvider::default_models())
+        {
+            catalog.insert(info);
         }
         catalog
     }
@@ -304,9 +273,107 @@ impl ModelCatalog {
     pub fn iter(&self) -> impl Iterator<Item = &ModelInfo> {
         self.models.iter()
     }
+
+    /// Merge a catalog document into this catalog. Entries replace existing
+    /// definitions with the same id, so a refreshed document overrides builtin
+    /// definitions; callers can apply app/config overrides afterwards with
+    /// `insert`.
+    pub fn merge_document(&mut self, document: &CatalogDocument) -> CatalogMergeStats {
+        let mut stats = CatalogMergeStats::default();
+        for info in &document.models {
+            if self.models.iter().any(|model| model.id == info.id) {
+                stats.replaced += 1;
+            } else {
+                stats.added += 1;
+            }
+            self.insert(info.clone());
+        }
+        stats
+    }
+
+    /// Fetch a catalog document over HTTP with conditional GET validators from
+    /// `cache_state`. A 304 response returns `NotModified` without touching the
+    /// catalog; malformed JSON or HTTP failures return a structured error and
+    /// leave both the catalog and cache state unchanged.
+    pub async fn refresh_from_url(
+        &mut self,
+        url: &str,
+        client: &reqwest::Client,
+        cache_state: &mut CatalogCacheState,
+    ) -> Result<CatalogRefreshOutcome, LoomError> {
+        let mut request = client.get(url);
+        if let Some(etag) = &cache_state.etag {
+            request = request.header(reqwest::header::IF_NONE_MATCH, etag);
+        }
+        if let Some(last_modified) = &cache_state.last_modified {
+            request = request.header(reqwest::header::IF_MODIFIED_SINCE, last_modified);
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|error| crate::errors::classify_transport_error("catalog", &error))?;
+        let status = response.status();
+        if status == reqwest::StatusCode::NOT_MODIFIED {
+            cache_state.fetched_at_ms = Some(now_ms());
+            return Ok(CatalogRefreshOutcome::NotModified);
+        }
+        if !status.is_success() {
+            let retry_after = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string);
+            let body = response.text().await.unwrap_or_default();
+            return Err(crate::errors::classify_http_error(
+                "catalog",
+                status,
+                retry_after.as_deref(),
+                &body,
+            ));
+        }
+        let etag = header_string(response.headers(), reqwest::header::ETAG);
+        let last_modified = header_string(response.headers(), reqwest::header::LAST_MODIFIED);
+        let body = response
+            .text()
+            .await
+            .map_err(|error| crate::errors::classify_stream_read_error("catalog", &error))?;
+        let document: CatalogDocument = serde_json::from_str(&body).map_err(|error| {
+            LoomError::new(
+                ErrorKind::InvalidRequest,
+                format!("catalog document is not valid JSON: {error}"),
+            )
+            .with_phase(ErrorPhase::Setup)
+        })?;
+        let stats = self.merge_document(&document);
+        cache_state.etag = etag;
+        cache_state.last_modified = last_modified;
+        cache_state.fetched_at_ms = Some(now_ms());
+        Ok(CatalogRefreshOutcome::Updated(stats))
+    }
 }
 
-fn anthropic_capabilities(
+fn header_string(
+    headers: &reqwest::header::HeaderMap,
+    name: reqwest::header::HeaderName,
+) -> Option<String> {
+    headers
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string)
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+fn duration_ms(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+pub(crate) fn anthropic_capabilities(
     context_window: usize,
     max_output_tokens: usize,
     pricing: ModelPricing,
@@ -323,7 +390,7 @@ fn anthropic_capabilities(
     }
 }
 
-fn openai_capabilities(
+pub(crate) fn openai_capabilities(
     context_window: usize,
     max_output_tokens: usize,
     pricing: ModelPricing,

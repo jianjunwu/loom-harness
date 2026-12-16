@@ -382,6 +382,14 @@ pub struct Message {
     pub stop_reason: Option<StopReason>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<Usage>,
+    /// Provider that produced an assistant message (`None` for legacy or
+    /// synthetic messages). Used to drop foreign thinking blocks before
+    /// re-encoding a transcript for another provider or model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    /// Model id that produced an assistant message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 impl Message {
@@ -391,6 +399,23 @@ impl Message {
             content,
             stop_reason: None,
             usage: None,
+            provider: None,
+            model: None,
+        }
+    }
+
+    /// Record the provider/model that produced this message.
+    pub fn with_source(mut self, provider: impl Into<String>, model: impl Into<String>) -> Self {
+        self.provider = Some(provider.into());
+        self.model = Some(model.into());
+        self
+    }
+
+    /// Recorded `(provider, model)` source when both are present.
+    pub fn source(&self) -> Option<(&str, &str)> {
+        match (&self.provider, &self.model) {
+            (Some(provider), Some(model)) => Some((provider.as_str(), model.as_str())),
+            _ => None,
         }
     }
 

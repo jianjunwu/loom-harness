@@ -48,7 +48,9 @@ pub use permission::{
     PermissionBroker, PermissionDecision, PermissionMode, PermissionPolicy, PermissionRequest,
 };
 pub use prompt::{PromptDiff, PromptSection, SystemPrompt};
-pub use provider::{ModelParams, ModelProvider, ModelRequest, ModelStream, ThinkingConfig};
+pub use provider::{
+    ModelParams, ModelProvider, ModelRequest, ModelStream, ThinkingConfig, ToolChoice,
+};
 pub use retry::{RetryConfig, RetryMiddleware, backoff_delay};
 pub use streaming_json::{StreamingJsonParser, parse_partial_json};
 pub use tool::{

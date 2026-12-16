@@ -632,6 +632,18 @@ fn merge_params(base: &ModelParams, overlay: &ModelParams) -> ModelParams {
         (None, Some(overlay)) => Some(overlay.clone()),
         (None, None) => None,
     };
+    let extra = match (&base.extra, &overlay.extra) {
+        (Some(base), Some(overlay)) => {
+            let mut merged = base.clone();
+            for (key, value) in overlay {
+                merged.insert(key.clone(), value.clone());
+            }
+            Some(merged)
+        }
+        (Some(base), None) => Some(base.clone()),
+        (None, Some(overlay)) => Some(overlay.clone()),
+        (None, None) => None,
+    };
     ModelParams {
         max_tokens: overlay.max_tokens.or(base.max_tokens),
         temperature: overlay.temperature.or(base.temperature),
@@ -640,6 +652,13 @@ fn merge_params(base: &ModelParams, overlay: &ModelParams) -> ModelParams {
             .response_schema
             .clone()
             .or_else(|| base.response_schema.clone()),
+        top_p: overlay.top_p.or(base.top_p),
+        stop: overlay.stop.clone().or_else(|| base.stop.clone()),
+        tool_choice: overlay
+            .tool_choice
+            .clone()
+            .or_else(|| base.tool_choice.clone()),
+        extra,
     }
 }
 

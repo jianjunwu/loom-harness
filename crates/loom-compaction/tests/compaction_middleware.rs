@@ -6,7 +6,9 @@ use futures::executor::block_on;
 use loom_testing::ScriptedProvider;
 use serde_json::json;
 
-use loom_compaction::{CompactionHandler, CompactionMiddleware, estimate_request_tokens};
+use loom_compaction::{
+    CompactionHandler, CompactionMiddleware, TokenEstimator, estimate_request_tokens,
+};
 
 use loom_core::{
     Agent, AgentEndReason, AgentEvent, CancellationToken, CompactionTrigger, ContentBlock,
@@ -601,4 +603,40 @@ fn compaction_middleware_composes_with_other_middleware() {
     assert_eq!(requests[0].model, "rewritten");
     assert_eq!(requests[1].model, "rewritten");
     assert_eq!(requests[1].messages, replacement_messages());
+}
+
+struct FixedEstimator(usize);
+
+impl TokenEstimator for FixedEstimator {
+    fn estimate_request_tokens(&self, _request: &ModelRequest) -> usize {
+        self.0
+    }
+}
+
+#[test]
+fn compaction_middleware_uses_injected_token_estimator() {
+    let handler = Arc::new(TestHandler::new());
+    let middleware =
+        CompactionMiddleware::new(handler.clone()).with_estimator(Arc::new(FixedEstimator(4321)));
+    let provider = Arc::new(ScriptedProvider::new(vec![vec![ModelEvent::Message(
+        Message::assistant_text("ok"),
+    )]]));
+    let agent = Agent::builder(provider, "m")
+        .middleware(Arc::new(middleware))
+        .build();
+
+    let events = run_all(&agent, vec![], "hi");
+
+    assert_eq!(
+        events.last(),
+        Some(&AgentEvent::AgentEnd {
+            reason: AgentEndReason::Completed
+        })
+    );
+    assert_eq!(
+        handler.triggers(),
+        vec![CompactionTrigger::Threshold {
+            estimated_tokens: 4321
+        }]
+    );
 }

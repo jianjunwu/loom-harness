@@ -7,11 +7,13 @@ use loom_core::{
 use serde_json::{Map, Value, json};
 use tracing::Instrument;
 
+use crate::auth::{AuthStyle, ProviderAuth, apply_headers, request_headers};
 use crate::errors::{SendOutcome, classify_stream_read_error, send_once};
 use crate::images::{OPENAI_MEDIA_LIMITS, validate_request_media};
+use crate::params::{insert_responses_tool_choice, insert_top_p, merge_extra};
 use crate::shared::{
-    NextOutcome, json_f32, media_kind_label, next_stream_or_cancel, provider_error_from_message,
-    stream_protocol_error, unsupported_media,
+    NextOutcome, json_f32, media_kind_label, next_stream_or_cancel, outbound_blocks,
+    provider_error_from_message, stream_protocol_error, unsupported_media,
 };
 use crate::sse::SseDecoder;
 
@@ -21,7 +23,7 @@ const REASONING_EFFORT: &str = "medium";
 #[derive(Clone)]
 pub struct OpenAiResponsesProvider {
     client: reqwest::Client,
-    api_key: String,
+    auth: ProviderAuth,
     base_url: String,
 }
 
@@ -33,7 +35,7 @@ impl OpenAiResponsesProvider {
     pub fn from_api_key(api_key: impl Into<String>) -> Self {
         Self {
             client: reqwest::Client::new(),
-            api_key: api_key.into(),
+            auth: ProviderAuth::api_key(api_key),
             base_url: DEFAULT_BASE_URL.to_string(),
         }
     }
@@ -43,6 +45,28 @@ impl OpenAiResponsesProvider {
             Ok(api_key) if !api_key.trim().is_empty() => Ok(Self::from_api_key(api_key)),
             _ => Err(LoomError::config("OPENAI_API_KEY is not set or is empty")),
         }
+    }
+
+    /// Replace the provider authentication (API key or OAuth). An auth-level
+    /// base URL, when set, overrides the provider base URL.
+    pub fn with_auth(mut self, auth: ProviderAuth) -> Self {
+        if let Some(base_url) = auth.base_url() {
+            self.base_url = base_url.to_string();
+        }
+        self.auth = auth;
+        self
+    }
+
+    /// Add a custom request header; overrides colliding auth/default headers.
+    pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.auth = self.auth.with_header(name, value);
+        self
+    }
+
+    /// Add multiple custom request headers.
+    pub fn with_headers(mut self, headers: impl IntoIterator<Item = (String, String)>) -> Self {
+        self.auth = self.auth.with_headers(headers);
+        self
     }
 
     pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
@@ -67,7 +91,7 @@ impl ModelProvider for OpenAiResponsesProvider {
 
     fn stream(&self, request: ModelRequest) -> ModelStream {
         let client = self.client.clone();
-        let api_key = self.api_key.clone();
+        let auth = self.auth.clone();
         let base_url = self.base_url.clone();
 
         Box::pin(async_stream::stream! {
@@ -91,16 +115,26 @@ impl ModelProvider for OpenAiResponsesProvider {
                 }
             };
             let cancel = request.cancel.clone();
+            let headers = match request_headers(
+                &auth,
+                &client,
+                AuthStyle::Bearer,
+                &[("content-type", "application/json")],
+            )
+            .await
+            {
+                Ok(headers) => headers,
+                Err(error) => {
+                    yield ModelEvent::Error(error);
+                    return;
+                }
+            };
             let body_text = serde_json::to_string(&body).unwrap_or_else(|_| "{}".to_string());
             let url = format!("{}/responses", base_url.trim_end_matches('/'));
 
             // One attempt only: retries are owned by the core RetryMiddleware.
             let outcome = send_once("openai-responses", &cancel, || {
-                client
-                    .post(&url)
-                    .header("authorization", format!("Bearer {api_key}"))
-                    .header("content-type", "application/json")
-                    .body(body_text.clone())
+                apply_headers(client.post(&url), &headers).body(body_text.clone())
             })
             .instrument(request_span.clone())
             .await;
@@ -124,7 +158,10 @@ impl ModelProvider for OpenAiResponsesProvider {
                 }
             };
 
-            let mut state = ResponsesState::default();
+            let mut state = ResponsesState {
+                model: request.model.clone(),
+                ..Default::default()
+            };
             let mut decoder = SseDecoder::new();
             let byte_stream = response.bytes_stream();
             futures::pin_mut!(byte_stream);
@@ -208,6 +245,10 @@ pub fn build_responses_request(request: &ModelRequest) -> Result<Value, LoomErro
     if let Some(temperature) = request.params.temperature {
         body.insert("temperature".into(), json_f32(temperature));
     }
+    insert_top_p(&mut body, request.params.top_p);
+    // The Responses API has no `stop` parameter; `params.stop` is intentionally
+    // ignored and callers needing provider-specific options use `params.extra`.
+    insert_responses_tool_choice(&mut body, request.params.tool_choice.as_ref());
     if let Some(thinking) = &request.params.thinking
         && thinking.enabled
     {
@@ -238,7 +279,9 @@ pub fn build_responses_request(request: &ModelRequest) -> Result<Value, LoomErro
                     input.push(item);
                 }
             }
-            Role::Assistant => map_responses_assistant(&message.content, &mut input),
+            Role::Assistant => {
+                map_responses_assistant(message, "openai-responses", &request.model, &mut input)
+            }
             Role::Tool => map_responses_tool_results(&message.content, &mut input)?,
         }
     }
@@ -259,6 +302,8 @@ pub fn build_responses_request(request: &ModelRequest) -> Result<Value, LoomErro
             .collect();
         body.insert("tools".into(), Value::Array(tools));
     }
+
+    merge_extra(&mut body, request.params.extra.as_ref());
 
     Ok(Value::Object(body))
 }
@@ -291,9 +336,10 @@ fn responses_user_item(blocks: &[ContentBlock]) -> Result<Option<Value>, LoomErr
     }
 }
 
-fn map_responses_assistant(blocks: &[ContentBlock], input: &mut Vec<Value>) {
+fn map_responses_assistant(message: &Message, provider: &str, model: &str, input: &mut Vec<Value>) {
+    let blocks: Vec<&ContentBlock> = outbound_blocks(message, provider, model).collect();
     let mut texts = Vec::new();
-    for block in blocks {
+    for block in &blocks {
         match block {
             ContentBlock::Text { text } => texts.push(text.clone()),
             ContentBlock::Hint { hint } => texts.push(hint.clone()),
@@ -306,12 +352,12 @@ fn map_responses_assistant(blocks: &[ContentBlock], input: &mut Vec<Value>) {
             "content": [{"type": "output_text", "text": texts.join("\n")}],
         }));
     }
-    for block in blocks {
+    for block in &blocks {
         if let ContentBlock::ToolCall {
             id,
             name,
             arguments,
-        } = block
+        } = *block
         {
             let arguments = serde_json::to_string(arguments).unwrap_or_else(|_| "{}".to_string());
             input.push(json!({
@@ -431,6 +477,7 @@ struct ResponsesState {
     /// the final assistant content blocks line up in source order.
     texts: BTreeMap<usize, ResponsesTextState>,
     tools: BTreeMap<usize, ResponsesToolState>,
+    model: String,
 }
 
 impl ResponsesState {
@@ -825,6 +872,8 @@ fn finalize_responses(
             content,
             stop_reason: Some(stop_reason),
             usage: Some(usage),
+            provider: Some("openai-responses".to_string()),
+            model: Some(state.model.clone()),
         })],
         true,
     )

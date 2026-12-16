@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::cancellation::CancellationToken;
 use crate::error::LoomError;
@@ -45,6 +46,17 @@ impl ThinkingConfig {
     }
 }
 
+/// Provider-neutral tool selection instruction. Adapters map each variant to
+/// their wire representation (Anthropic `tool_choice`, OpenAI `tool_choice`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ToolChoice {
+    Auto,
+    None,
+    Required,
+    Tool { name: String },
+}
+
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct ModelParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -58,6 +70,17 @@ pub struct ModelParams {
     /// `loom_structured::run_structured` relies on its schema-carrying tool instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_schema: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_choice: Option<ToolChoice>,
+    /// Provider-specific body fields merged into the request body after the
+    /// standard fields. Extra entries win on collision, so callers can pass
+    /// arbitrary provider options and deliberately override mapped fields.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra: Option<serde_json::Map<String, Value>>,
 }
 
 #[derive(Debug, Clone)]
