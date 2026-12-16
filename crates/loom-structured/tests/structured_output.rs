@@ -500,6 +500,43 @@ fn final_answer_interrupt_keeps_sibling_tool_calls_paired_on_retry() {
     );
 }
 
+#[derive(Debug, Deserialize, JsonSchema, PartialEq)]
+struct BoundedAnswer {
+    #[schemars(length(min = 1))]
+    name: String,
+    #[schemars(range(min = 1.0, max = 100.0))]
+    score: f64,
+}
+
+#[test]
+fn text_fallback_validates_schema_only_constraints() {
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        text_response("{\"name\":\"\",\"score\":200}"),
+        text_response("{\"name\":\"ok\",\"score\":50}"),
+    ]));
+    let agent = Agent::builder(provider.clone(), "test-model").build();
+
+    let answer: BoundedAnswer = block_on(loom_structured::run_structured(
+        &agent,
+        vec![],
+        "give me an answer",
+        CancellationToken::new(),
+    ))
+    .unwrap();
+    assert_eq!(
+        answer,
+        BoundedAnswer {
+            name: "ok".into(),
+            score: 50.0
+        }
+    );
+    assert_eq!(
+        provider.requests().len(),
+        2,
+        "text answer violating schema-only constraints must be retried"
+    );
+}
+
 #[test]
 fn cancelled_token_before_start_returns_cancelled_error() {
     let provider = Arc::new(ScriptedProvider::new(vec![]));

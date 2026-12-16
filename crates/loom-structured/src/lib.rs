@@ -85,7 +85,7 @@ where
     let captured: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
     let tool = Arc::new(FinalAnswerTool::new(schema.clone(), captured.clone()));
     let mut params = agent.params().clone();
-    params.response_schema = Some(schema);
+    params.response_schema = Some(schema.clone());
     let derived = agent.with_params(params).with_additional_tool(tool);
 
     let mut attempt_context = context;
@@ -223,7 +223,14 @@ where
         };
 
         let validation = parsed.and_then(|value| {
-            serde_json::from_value::<T>(value).map_err(|error| error.to_string())
+            // Text fallbacks go through the same JSON Schema validation as
+            // the final_answer tool so schema-only constraints (length/range/
+            // pattern) cannot be bypassed by answering in prose.
+            loom_core::validate_tool_arguments(FINAL_ANSWER_TOOL, &schema, value)
+                .map_err(|error| error.message)
+                .and_then(|value| {
+                    serde_json::from_value::<T>(value).map_err(|error| error.to_string())
+                })
         });
         match validation {
             Ok(value) => return Ok(value),
