@@ -211,9 +211,6 @@ pub struct StdioTransport {
     /// Held so the child is killed on drop (`kill_on_drop`).
     _child: StdMutex<Child>,
     stdin: Arc<Mutex<ChildStdin>>,
-    /// Serializes requests while the background reader dispatches responses by
-    /// id to the active waiter.
-    request_lock: Mutex<()>,
     state: Arc<StdMutex<ReaderState>>,
     reader: StdMutex<Option<JoinHandle<()>>>,
     next_id: AtomicU64,
@@ -261,7 +258,6 @@ impl StdioTransport {
         Ok(Self {
             _child: StdMutex::new(child),
             stdin,
-            request_lock: Mutex::new(()),
             state,
             reader: StdMutex::new(Some(reader)),
             next_id: AtomicU64::new(1),
@@ -340,7 +336,6 @@ impl Transport for StdioTransport {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let token = progress_token(&params);
         let message = rpc_request(id, method, params);
-        let _serialized = self.request_lock.lock().await;
         let (responder, receiver) = oneshot::channel();
         {
             let mut state = lock_state(&self.state);
@@ -385,31 +380,5 @@ impl Transport for StdioTransport {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take()
-    }
-
-    async fn cancel_request(&self, method: &str, reason: &str) {
-        if method == "initialize" {
-            return;
-        }
-        let id = {
-            let mut state = lock_state(&self.state);
-            let id = state
-                .pending
-                .iter()
-                .find(|(_, pending)| pending.method == method && pending.sent)
-                .map(|(id, _)| *id);
-            if let Some(id) = id {
-                state.pending.remove(&id);
-            }
-            id
-        };
-        let Some(id) = id else {
-            return;
-        };
-        let message = rpc_notification(
-            "notifications/cancelled",
-            Some(json!({"requestId": id, "reason": reason})),
-        );
-        let _ = write_message(&self.stdin, &message).await;
     }
 }

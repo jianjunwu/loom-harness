@@ -608,8 +608,160 @@ while True:
             break notification;
         }
     };
-    assert_eq!(notification.params["reason"], "Request timed out");
+    assert_eq!(notification.params["reason"], "Request cancelled");
     assert!(notification.params["requestId"].is_u64());
+    drop(client);
+    drop(dir);
+}
+
+#[tokio::test]
+async fn stdio_dispatches_concurrent_requests_by_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("concurrent.py");
+    fs::write(
+        &script,
+        r#"
+import json
+import sys
+
+pending = []
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    mid = msg.get("id")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": "2025-06-18", "serverInfo": {"name": "c", "version": "1"}}})
+    elif method == "tools/call":
+        name = msg.get("params", {}).get("name")
+        pending.append((mid, name))
+        if len(pending) == 2:
+            for pid, pname in pending:
+                send({"jsonrpc": "2.0", "id": pid, "result": {"content": [{"type": "text", "text": pname}], "isError": False}})
+            pending.clear()
+"#,
+    )
+    .unwrap();
+    let config = StdioConfig::new("python3", vec![script.to_string_lossy().into_owned()]);
+    let client = McpClient::connect_stdio(config).await.unwrap();
+    let (first, second) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(
+            client.call_tool("first", json!({})),
+            client.call_tool("second", json!({})),
+        )
+    })
+    .await
+    .expect("concurrent requests must not serialize behind a lock");
+    assert_eq!(
+        first.unwrap().content,
+        vec![ContentBlock::text("first")]
+    );
+    assert_eq!(
+        second.unwrap().content,
+        vec![ContentBlock::text("second")]
+    );
+    drop(client);
+    drop(dir);
+}
+
+#[tokio::test]
+async fn stdio_timeout_cancels_only_the_timed_out_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("cancel_ids.py");
+    fs::write(
+        &script,
+        r#"
+import json
+import sys
+import threading
+import time
+
+lock = threading.Lock()
+state = {}
+cancelled = threading.Event()
+
+def send(obj):
+    with lock:
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
+
+def progress_loop():
+    while not cancelled.is_set():
+        time.sleep(0.02)
+        if "id" in state and "token" in state:
+            send({"jsonrpc": "2.0", "method": "notifications/progress", "params": {"progressToken": state["token"], "progress": 1}})
+
+threading.Thread(target=progress_loop, daemon=True).start()
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    mid = msg.get("id")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": "2025-06-18", "serverInfo": {"name": "c", "version": "1"}}})
+    elif method == "tools/call":
+        name = msg.get("params", {}).get("name")
+        if name == "progress":
+            state["id"] = mid
+            state["token"] = msg.get("params", {}).get("_meta", {}).get("progressToken")
+        else:
+            state["other_id"] = mid
+    elif method == "notifications/cancelled":
+        params = msg.get("params", {})
+        send({"jsonrpc": "2.0", "method": "notifications/cancelled_seen", "params": {"requestId": params.get("requestId"), "first_id": state.get("id"), "other_id": state.get("other_id")}})
+        if params.get("requestId") == state.get("other_id"):
+            cancelled.set()
+            send({"jsonrpc": "2.0", "id": state["id"], "result": {"content": [{"type": "text", "text": "first ok"}], "isError": False}})
+"#,
+    )
+    .unwrap();
+    let config = StdioConfig::new("python3", vec![script.to_string_lossy().into_owned()]);
+    let client = McpClient::connect_stdio(config).await.unwrap();
+    let client = client.with_request_timeout(Duration::from_millis(150));
+    let mut notifications = client.take_notifications().expect("notification stream");
+    let sink: ProgressSink = Arc::new(|_| {});
+    let (progress_result, other_result) =
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(
+                client.call_tool_with_progress("progress", json!({}), Some(sink)),
+                client.call_tool("other", json!({})),
+            )
+        })
+        .await
+        .expect("requests must complete within the test window");
+    assert_eq!(
+        progress_result.unwrap().content,
+        vec![ContentBlock::text("first ok")],
+        "the progressing request must not be cancelled"
+    );
+    let err = other_result.unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Timeout);
+    let notification = loop {
+        let notification = tokio::time::timeout(Duration::from_millis(500), notifications.recv())
+            .await
+            .expect("cancellation notification should reach the server")
+            .expect("notification channel open");
+        if notification.method == "notifications/cancelled_seen" {
+            break notification;
+        }
+    };
+    assert_eq!(
+        notification.params["requestId"],
+        notification.params["other_id"],
+        "cancel must target the timed-out request id: {:?}",
+        notification.params
+    );
+    assert_ne!(notification.params["requestId"], notification.params["first_id"]);
     drop(client);
     drop(dir);
 }

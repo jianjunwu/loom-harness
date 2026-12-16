@@ -246,10 +246,26 @@ pub struct HttpTransport {
     in_flight: Mutex<Vec<(u64, String)>>,
 }
 
-/// Removes an in-flight request id even when the request future is dropped.
+/// Removes an in-flight request id even when the request future is dropped,
+/// and sends `notifications/cancelled` for exactly that id unless the exchange
+/// completed normally.
+struct HttpCancelContext {
+    client: Client,
+    endpoint: String,
+    headers: Vec<(HeaderName, HeaderValue)>,
+    method: String,
+}
+
 struct InFlightGuard<'a> {
     in_flight: &'a Mutex<Vec<(u64, String)>>,
     id: u64,
+    cancel: Option<HttpCancelContext>,
+}
+
+impl InFlightGuard<'_> {
+    fn finish(&mut self) {
+        self.cancel = None;
+    }
 }
 
 impl Drop for InFlightGuard<'_> {
@@ -258,6 +274,25 @@ impl Drop for InFlightGuard<'_> {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .retain(|(id, _)| *id != self.id);
+        let Some(context) = self.cancel.take() else {
+            return;
+        };
+        if context.method == "initialize" {
+            return;
+        }
+        let payload = rpc_notification(
+            "notifications/cancelled",
+            Some(json!({"requestId": self.id, "reason": "Request cancelled"})),
+        );
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let mut request = context.client.post(&context.endpoint);
+                for (name, value) in context.headers {
+                    request = request.header(name, value);
+                }
+                let _ = request.json(&payload).send().await;
+            });
+        }
     }
 }
 
@@ -324,6 +359,19 @@ impl HttpTransport {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     }
 
+    fn cancel_context(
+        &self,
+        method: &str,
+        headers: Vec<(HeaderName, HeaderValue)>,
+    ) -> HttpCancelContext {
+        HttpCancelContext {
+            client: self.client.clone(),
+            endpoint: self.endpoint.clone(),
+            headers,
+            method: method.to_string(),
+        }
+    }
+
     fn build_headers(&self) -> Result<Vec<(HeaderName, HeaderValue)>, LoomError> {
         let protocol_version = self
             .protocol_version()
@@ -375,11 +423,15 @@ impl HttpTransport {
         Ok(headers)
     }
 
-    async fn send(&self, payload: &Value) -> Result<Response, LoomError> {
+    async fn send(
+        &self,
+        payload: &Value,
+        headers: &[(HeaderName, HeaderValue)],
+    ) -> Result<Response, LoomError> {
         let timeout = self.request_timeout();
         let mut request = self.client.post(&self.endpoint);
-        for (name, value) in self.build_headers()? {
-            request = request.header(name, value);
+        for (name, value) in headers {
+            request = request.header(name.clone(), value.clone());
         }
         let response = tokio::time::timeout(timeout, request.json(payload).send())
             .await
@@ -418,10 +470,11 @@ impl HttpTransport {
         method: &str,
         params: &Value,
         sink: Option<ProgressSink>,
+        headers: &[(HeaderName, HeaderValue)],
     ) -> Result<Value, LoomError> {
         let token = progress_token(params);
         let payload = rpc_request(id, method, params.clone());
-        let response = self.send(&payload).await?;
+        let response = self.send(&payload, headers).await?;
 
         let is_sse = response
             .headers()
@@ -461,14 +514,6 @@ impl HttpTransport {
             && self.session_id().is_some()
     }
 
-    async fn send_cancelled(&self, id: u64, reason: &str) {
-        let payload = rpc_notification(
-            "notifications/cancelled",
-            Some(json!({"requestId": id, "reason": reason})),
-        );
-        let _ = self.send(&payload).await;
-    }
-
     async fn reinitialize(&self) -> Result<(), LoomError> {
         let attempts = self.reconnect.max_attempts.max(1);
         let mut last_error = None;
@@ -500,10 +545,11 @@ impl HttpTransport {
         let result = async {
             let id = self.next_id.fetch_add(1, Ordering::SeqCst);
             let params = initialize_params();
-            self.send_rpc_request(id, "initialize", &params, None)
+            let headers = self.build_headers()?;
+            self.send_rpc_request(id, "initialize", &params, None, &headers)
                 .await?;
             let payload = rpc_notification("notifications/initialized", None);
-            self.send(&payload).await?;
+            self.send(&payload, &self.build_headers()?).await?;
             Ok(())
         }
         .await;
@@ -557,31 +603,35 @@ impl Transport for HttpTransport {
         loop {
             attempt += 1;
             let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+            let headers = self.build_headers()?;
+            let cancel_context = self.cancel_context(method, headers.clone());
             self.in_flight
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .push((id, method.to_string()));
-            let guard = InFlightGuard {
+            let mut guard = InFlightGuard {
                 in_flight: &self.in_flight,
                 id,
+                cancel: Some(cancel_context),
             };
             let outcome = self
-                .send_rpc_request(id, method, &params, sink.clone())
+                .send_rpc_request(id, method, &params, sink.clone(), &headers)
                 .await;
             match outcome {
                 Ok(value) => {
+                    guard.finish();
                     drop(guard);
                     return Ok(value);
                 }
                 Err(error) => {
-                    if error.kind == ErrorKind::Timeout
-                        && http_status_of(&error).is_none()
-                        && method != "initialize"
+                    // Transport timeouts with no HTTP response leave the
+                    // server working; dropping the guard notifies it with the
+                    // exact request id. Other completed exchanges disarm it.
+                    if error.kind != ErrorKind::Timeout
+                        || http_status_of(&error).is_some()
+                        || method == "initialize"
                     {
-                        // Keep the in-flight entry registered while the
-                        // cancellation notification is in flight so a
-                        // concurrent client-side timeout can send it too.
-                        self.send_cancelled(id, "Request timed out").await;
+                        guard.finish();
                     }
                     drop(guard);
                     if initialized && !reinitialized && self.is_session_not_found(&error) {
@@ -601,7 +651,7 @@ impl Transport for HttpTransport {
 
     async fn notify(&self, method: &str, params: Option<Value>) -> Result<(), LoomError> {
         let payload = rpc_notification(method, params);
-        self.send(&payload).await?;
+        self.send(&payload, &self.build_headers()?).await?;
         Ok(())
     }
 
@@ -610,27 +660,6 @@ impl Transport for HttpTransport {
             .request_timeout
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = timeout;
-    }
-
-    async fn cancel_request(&self, method: &str, reason: &str) {
-        if method == "initialize" {
-            return;
-        }
-        let id = {
-            let in_flight = self
-                .in_flight
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            in_flight
-                .iter()
-                .rev()
-                .find(|(_, pending_method)| pending_method == method)
-                .map(|(id, _)| *id)
-        };
-        let Some(id) = id else {
-            return;
-        };
-        self.send_cancelled(id, reason).await;
     }
 }
 

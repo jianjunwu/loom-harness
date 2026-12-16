@@ -131,10 +131,6 @@ pub trait Transport: Send + Sync {
     fn take_notifications(&self) -> Option<UnboundedReceiver<ServerNotification>> {
         None
     }
-
-    /// Tell the server to abandon the outstanding non-initialize request for
-    /// `method` after a timeout or cancellation (`notifications/cancelled`).
-    async fn cancel_request(&self, _method: &str, _reason: &str) {}
 }
 
 /// Recognize a server-initiated notification: no `id`, string `method`.

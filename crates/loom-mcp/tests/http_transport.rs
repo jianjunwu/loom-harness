@@ -796,12 +796,18 @@ async fn http_sends_cancelled_notification_when_request_times_out() {
     let err = client.call_tool("slow", json!({})).await.unwrap_err();
     assert_eq!(err.kind, ErrorKind::Timeout);
 
-    let entries = log.lock().unwrap().clone();
-    let cancelled = entries
-        .iter()
-        .find(|body| body["method"] == "notifications/cancelled")
-        .expect("cancellation notification must be sent");
-    assert_eq!(cancelled["params"]["reason"], "Request timed out");
+    let cancelled = loop {
+        let entries = log.lock().unwrap().clone();
+        if let Some(cancelled) = entries
+            .iter()
+            .find(|body| body["method"] == "notifications/cancelled")
+            .cloned()
+        {
+            break cancelled;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert_eq!(cancelled["params"]["reason"], "Request cancelled");
     assert!(
         cancelled["params"]["requestId"].is_u64() || cancelled["params"]["requestId"].is_string()
     );

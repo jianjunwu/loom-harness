@@ -78,13 +78,9 @@ async fn request_with_timeout(
                 sleep.as_mut().reset(tokio::time::Instant::now() + timeout);
             }
             _ = &mut sleep => {
-                if method != "initialize" {
-                    let _ = tokio::time::timeout(
-                        Duration::from_secs(1),
-                        transport.cancel_request(method, "Request timed out"),
-                    )
-                    .await;
-                }
+                // Dropping the request future cancels only this request in the
+                // transport: transports send notifications/cancelled for their
+                // own request id.
                 return Err(LoomError::new(
                     ErrorKind::Timeout,
                     format!(
