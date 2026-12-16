@@ -4,8 +4,8 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use futures::StreamExt;
 use loom_core::{
-    Agent, AgentEndReason, AgentEvent, CancellationToken, ContentBlock, LoomError, Message,
-    ModelEvent, ModelParams, ModelProvider, ModelRequest, Role, Tool, ToolDefinition,
+    Agent, AgentEndReason, AgentEvent, CancellationToken, ContentBlock, HookRegistry, LoomError,
+    Message, ModelEvent, ModelParams, ModelProvider, ModelRequest, Role, Tool, ToolDefinition,
 };
 use loom_providers::ModelCatalog;
 use loom_session::{
@@ -194,6 +194,10 @@ pub struct CodingSession {
     tools: Vec<Arc<dyn Tool>>,
     agent: Agent,
     pending_steering: Arc<Mutex<Vec<String>>>,
+    #[cfg(feature = "scripting")]
+    extensions: Option<Arc<loom_script::ExtensionHost>>,
+    #[cfg_attr(not(feature = "scripting"), allow(dead_code))]
+    extension_generation_reported: u64,
 }
 
 impl CodingSession {
@@ -236,9 +240,38 @@ impl CodingSession {
             Arc::new(FileSessionStore::new(sessions_dir(&workspace)));
         let session = store.create()?;
         let session_id = session.id;
-        let tools = tools::builtin_tools(workspace.clone());
+        #[cfg(feature = "scripting")]
+        let extensions = Some(Arc::new(loom_script::ExtensionHost::load(
+            workspace.clone(),
+            loom_script::default_config_dir(),
+        )));
+        let tools = {
+            #[cfg(feature = "scripting")]
+            {
+                let mut tools = tools::builtin_tools(workspace.clone());
+                if let Some(host) = &extensions {
+                    tools.extend(host.current().tools());
+                }
+                tools
+            }
+            #[cfg(not(feature = "scripting"))]
+            {
+                tools::builtin_tools(workspace.clone())
+            }
+        };
+        let hooks = {
+            #[allow(unused_mut)]
+            let mut hooks = HookRegistry::new();
+            #[cfg(feature = "scripting")]
+            if let Some(host) = &extensions {
+                for hook in host.current().hooks() {
+                    hooks.add(hook);
+                }
+            }
+            hooks
+        };
         append_initial_entries(store.as_ref(), &session_id, &workspace, &tools, &resolved)?;
-        let agent = build_agent(provider.clone(), &tools, &resolved);
+        let agent = build_agent(provider.clone(), &tools, &resolved, hooks);
         Ok(Self {
             workspace,
             config,
@@ -251,6 +284,9 @@ impl CodingSession {
             tools,
             agent,
             pending_steering: Arc::new(Mutex::new(Vec::new())),
+            #[cfg(feature = "scripting")]
+            extensions,
+            extension_generation_reported: 0,
         })
     }
 
@@ -298,8 +334,37 @@ impl CodingSession {
         let store: Arc<dyn SessionStore> =
             Arc::new(FileSessionStore::new(sessions_dir(&workspace)));
         store.load(session_id)?;
-        let tools = tools::builtin_tools(workspace.clone());
-        let agent = build_agent(provider.clone(), &tools, &resolved);
+        #[cfg(feature = "scripting")]
+        let extensions = Some(Arc::new(loom_script::ExtensionHost::load(
+            workspace.clone(),
+            loom_script::default_config_dir(),
+        )));
+        let tools = {
+            #[cfg(feature = "scripting")]
+            {
+                let mut tools = tools::builtin_tools(workspace.clone());
+                if let Some(host) = &extensions {
+                    tools.extend(host.current().tools());
+                }
+                tools
+            }
+            #[cfg(not(feature = "scripting"))]
+            {
+                tools::builtin_tools(workspace.clone())
+            }
+        };
+        let hooks = {
+            #[allow(unused_mut)]
+            let mut hooks = HookRegistry::new();
+            #[cfg(feature = "scripting")]
+            if let Some(host) = &extensions {
+                for hook in host.current().hooks() {
+                    hooks.add(hook);
+                }
+            }
+            hooks
+        };
+        let agent = build_agent(provider.clone(), &tools, &resolved, hooks);
         Ok(Self {
             workspace,
             config,
@@ -312,6 +377,9 @@ impl CodingSession {
             tools,
             agent,
             pending_steering: Arc::new(Mutex::new(Vec::new())),
+            #[cfg(feature = "scripting")]
+            extensions,
+            extension_generation_reported: 0,
         })
     }
 
@@ -337,6 +405,101 @@ impl CodingSession {
 
     pub fn agent(&self) -> Agent {
         self.agent.clone()
+    }
+
+    pub fn tools(&self) -> &[Arc<dyn Tool>] {
+        &self.tools
+    }
+
+    /// Drain extension diagnostics as formatted strings "source: message".
+    /// Reports current extension set load errors once per generation, plus
+    /// drained runtime errors.
+    pub fn take_extension_errors(&mut self) -> Vec<String> {
+        #[cfg(feature = "scripting")]
+        {
+            let Some(host) = self.extensions.clone() else {
+                return Vec::new();
+            };
+            let set = host.current();
+            let mut errors = Vec::new();
+            if set.generation() != self.extension_generation_reported {
+                for error in set.load_errors() {
+                    errors.push(error.to_string());
+                }
+                self.extension_generation_reported = set.generation();
+            }
+            for error in set.take_runtime_errors() {
+                errors.push(error.to_string());
+            }
+            errors
+        }
+        #[cfg(not(feature = "scripting"))]
+        {
+            Vec::new()
+        }
+    }
+
+    /// Reload extensions if any script file changed, rebuilding the tool list,
+    /// hooks, and agent when a new extension set is available.
+    pub fn reload_extensions(&mut self) -> bool {
+        #[cfg(feature = "scripting")]
+        {
+            let Some(host) = self.extensions.clone() else {
+                return false;
+            };
+            if !host.reload_if_changed() {
+                return false;
+            }
+            let set = host.current();
+            let mut tools = tools::builtin_tools(self.workspace.clone());
+            tools.extend(set.tools());
+            let mut hooks = HookRegistry::new();
+            for hook in set.hooks() {
+                hooks.add(hook);
+            }
+            let agent = build_agent(self.provider.clone(), &tools, &self.resolved, hooks);
+            self.tools = tools;
+            self.agent = agent;
+            true
+        }
+        #[cfg(not(feature = "scripting"))]
+        {
+            false
+        }
+    }
+
+    /// Reload extensions if changed, then run a registered Lua command.
+    /// `Ok(None)` if no extension defines `name`.
+    pub async fn run_extension_command(
+        &mut self,
+        name: &str,
+        args: &str,
+    ) -> Result<Option<String>, LoomError> {
+        #[cfg(feature = "scripting")]
+        {
+            self.reload_extensions();
+            if let Some(host) = self.extensions.clone() {
+                return host.current().run_command(name, args).await;
+            }
+            Ok(None)
+        }
+        #[cfg(not(feature = "scripting"))]
+        {
+            let _ = (name, args);
+            Ok(None)
+        }
+    }
+
+    fn extension_hooks(&self) -> HookRegistry {
+        #[allow(unused_mut)]
+        let mut hooks = HookRegistry::new();
+        #[cfg(feature = "scripting")]
+        if let Some(host) = &self.extensions {
+            for hook in host.current().hooks() {
+                hooks.add(hook);
+            }
+        }
+        hooks
     }
 
     pub fn steering_handle(&self) -> SteerHandle {
@@ -497,7 +660,12 @@ impl CodingSession {
                 provider: Some(new_resolved.provider.clone()),
             },
         )?;
-        let agent = build_agent(new_provider.clone(), &self.tools, &new_resolved);
+        let agent = build_agent(
+            new_provider.clone(),
+            &self.tools,
+            &new_resolved,
+            self.extension_hooks(),
+        );
         self.resolved = new_resolved;
         self.provider = new_provider;
         self.agent = agent;
@@ -515,7 +683,12 @@ impl CodingSession {
             &self.tools,
             &self.resolved,
         )?;
-        let agent = build_agent(self.provider.clone(), &self.tools, &self.resolved);
+        let agent = build_agent(
+            self.provider.clone(),
+            &self.tools,
+            &self.resolved,
+            self.extension_hooks(),
+        );
         self.session_id = new_id.clone();
         self.agent = agent;
         self.pending_steering = Arc::new(Mutex::new(Vec::new()));
@@ -533,9 +706,11 @@ fn build_agent(
     provider: Arc<dyn ModelProvider>,
     tools: &[Arc<dyn Tool>],
     resolved: &ResolvedModel,
+    hooks: HookRegistry,
 ) -> Agent {
     Agent::builder(provider, resolved.model.clone())
         .tools(tools.iter().cloned())
+        .hooks(hooks)
         .params(resolved.params.clone())
         .build()
 }

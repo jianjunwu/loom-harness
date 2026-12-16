@@ -7,10 +7,15 @@ edition.workspace = true
 name = "loom"
 path = "src/main.rs"
 
+[features]
+default = []
+scripting = ["dep:loom-script"]
+
 [dependencies]
 loom-core = { path = "../loom-core" }
 loom-providers = { path = "../loom-providers" }
 loom-session = { path = "../loom-session" }
+loom-script = { path = "../loom-script", optional = true }
 async-trait = "0.1"
 futures = "0.3"
 futures-timer = "3"
@@ -25,3 +30,8 @@ glob = "0.3"
 
 [dev-dependencies]
 tempfile = "3"
+
+[[test]]
+name = "scripting"
+path = "tests/scripting.rs"
+required-features = ["scripting"]

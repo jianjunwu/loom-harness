@@ -1,0 +1,522 @@
+use std::cell::RefCell;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
+
+use futures::stream;
+use loom_coding_agent::config::Config;
+use loom_coding_agent::repl::{CommandAction, handle_command, run_repl_with_lines};
+use loom_coding_agent::session::CodingSession;
+use loom_core::{
+    AgentEndReason, AgentEvent, CancellationToken, ContentBlock, Message, ModelEvent,
+    ModelProvider, Role, ScriptedProvider,
+};
+use serde_json::{Value, json};
+use tempfile::tempdir;
+
+fn test_config() -> Config {
+    Config {
+        model: Some("test-model".to_string()),
+        provider: Some("anthropic".to_string()),
+        ..Config::default()
+    }
+}
+
+fn assistant_text(text: &str) -> Vec<ModelEvent> {
+    vec![ModelEvent::Message(Message::assistant(vec![
+        ContentBlock::text(text),
+    ]))]
+}
+
+fn assistant_tool_call(id: &str, name: &str, arguments: Value) -> Vec<ModelEvent> {
+    vec![ModelEvent::Message(Message::assistant(vec![
+        ContentBlock::tool_call(id, name, arguments),
+    ]))]
+}
+
+fn make_workspace() -> (tempfile::TempDir, PathBuf) {
+    let dir = tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(workspace.join(".loom").join("extensions")).unwrap();
+    (dir, workspace)
+}
+
+fn write_script(workspace: &Path, name: &str, contents: &str) {
+    let dir = workspace.join(".loom").join("extensions");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(name), contents).unwrap();
+}
+
+async fn run(session: &mut CodingSession, input: &str) -> (AgentEndReason, Vec<AgentEvent>) {
+    let cancel = CancellationToken::new();
+    let mut events = Vec::new();
+    let reason = session
+        .run_turn(input, cancel, &mut |event| events.push(event.clone()))
+        .await
+        .unwrap();
+    (reason, events)
+}
+
+struct ToolResultEntry {
+    tool_name: String,
+    text: String,
+    is_error: bool,
+}
+
+fn tool_result_entries(messages: &[Message]) -> Vec<ToolResultEntry> {
+    let mut entries = Vec::new();
+    for message in messages {
+        if message.role != Role::Tool {
+            continue;
+        }
+        for block in &message.content {
+            if let ContentBlock::ToolResult {
+                tool_name,
+                content,
+                is_error,
+                ..
+            } = block
+            {
+                let text = content
+                    .iter()
+                    .filter_map(|inner| match inner {
+                        ContentBlock::Text { text } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                entries.push(ToolResultEntry {
+                    tool_name: tool_name.clone().unwrap_or_default(),
+                    text,
+                    is_error: *is_error,
+                });
+            }
+        }
+    }
+    entries
+}
+
+const ECHO_TOOL: &str = r#"
+loom.register_tool{
+  name = "ext_echo",
+  description = "Echo text with workspace",
+  schema = { type = "object", properties = { text = { type = "string" } } },
+  execute = function(args, ctx)
+    return "echo:" .. args.text .. ":" .. ctx.workspace
+  end,
+}
+"#;
+
+#[tokio::test]
+async fn lua_tool_is_registered_and_callable_by_model() {
+    let (_dir, workspace) = make_workspace();
+    write_script(&workspace, "echo.lua", ECHO_TOOL);
+
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        assistant_tool_call("call_1", "ext_echo", json!({"text": "hi"})),
+        assistant_text("done"),
+    ]));
+    let mut session =
+        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+
+    assert!(
+        session.tools().iter().any(|tool| tool.name() == "ext_echo"),
+        "expected ext_echo in session tools"
+    );
+
+    let (reason, events) = run(&mut session, "call echo").await;
+    assert_eq!(reason, AgentEndReason::Completed);
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AgentEvent::ToolExecutionStart { tool_name, .. } if tool_name == "ext_echo"
+    )));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AgentEvent::AgentEnd {
+            reason: AgentEndReason::Completed
+        }
+    )));
+
+    let projected = session.project().unwrap();
+    let results = tool_result_entries(&projected);
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].tool_name, "ext_echo");
+    assert!(!results[0].is_error);
+    assert!(
+        results[0].text.starts_with("echo:hi:"),
+        "unexpected tool result: {}",
+        results[0].text
+    );
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests[0].tools.iter().any(|tool| tool.name == "ext_echo"),
+        "expected ext_echo in model request tools"
+    );
+}
+
+#[tokio::test]
+async fn hook_can_deny_tool_call() {
+    let (_dir, workspace) = make_workspace();
+    write_script(
+        &workspace,
+        "deny.lua",
+        r#"
+loom.register_tool{
+  name = "ext_echo",
+  description = "Echo text",
+  schema = { type = "object", properties = { text = { type = "string" } } },
+  execute = function(args, ctx)
+    return "should not run"
+  end,
+}
+loom.on("before_tool_call", function(ev)
+  if ev.tool_name == "ext_echo" then
+    return { deny = "blocked" }
+  end
+end)
+"#,
+    );
+
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        assistant_tool_call("call_1", "ext_echo", json!({"text": "hi"})),
+        assistant_text("recovered"),
+    ]));
+    let mut session =
+        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+
+    let (reason, _events) = run(&mut session, "call echo").await;
+    assert_eq!(reason, AgentEndReason::Completed);
+
+    let results = tool_result_entries(&session.project().unwrap());
+    assert_eq!(results.len(), 1);
+    assert!(results[0].is_error);
+    assert!(
+        results[0].text.contains("tool call denied: blocked"),
+        "unexpected result: {}",
+        results[0].text
+    );
+    assert!(!results[0].text.contains("should not run"));
+}
+
+#[tokio::test]
+async fn hook_can_rewrite_tool_arguments() {
+    let (_dir, workspace) = make_workspace();
+    write_script(
+        &workspace,
+        "rewrite.lua",
+        r#"
+loom.register_tool{
+  name = "ext_echo",
+  description = "Echo text",
+  schema = { type = "object", properties = { text = { type = "string" } } },
+  execute = function(args, ctx)
+    return "got:" .. args.text
+  end,
+}
+loom.on("before_tool_call", function(ev)
+  if ev.tool_name == "ext_echo" then
+    return { arguments = { text = "rewritten" } }
+  end
+end)
+"#,
+    );
+
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        assistant_tool_call("call_1", "ext_echo", json!({"text": "original"})),
+        assistant_text("done"),
+    ]));
+    let mut session =
+        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+
+    let (reason, _events) = run(&mut session, "call echo").await;
+    assert_eq!(reason, AgentEndReason::Completed);
+
+    let results = tool_result_entries(&session.project().unwrap());
+    assert_eq!(results.len(), 1);
+    assert!(!results[0].is_error);
+    assert_eq!(results[0].text, "got:rewritten");
+}
+
+#[tokio::test]
+async fn hook_returning_nil_observes_without_interfering() {
+    let (_dir, workspace) = make_workspace();
+    write_script(
+        &workspace,
+        "observe.lua",
+        r#"
+loom.register_tool{
+  name = "ext_echo",
+  description = "Echo text",
+  schema = { type = "object", properties = { text = { type = "string" } } },
+  execute = function(args, ctx)
+    return "got:" .. args.text
+  end,
+}
+loom.on("before_tool_call", function(ev)
+  local _ = ev.tool_name
+  return nil
+end)
+"#,
+    );
+
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        assistant_tool_call("call_1", "ext_echo", json!({"text": "hi"})),
+        assistant_text("done"),
+    ]));
+    let mut session =
+        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+
+    let (reason, _events) = run(&mut session, "call echo").await;
+    assert_eq!(reason, AgentEndReason::Completed);
+    assert!(session.take_extension_errors().is_empty());
+
+    let results = tool_result_entries(&session.project().unwrap());
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].text, "got:hi");
+}
+
+fn versioned_script(version: &str) -> String {
+    format!(
+        r#"
+loom.register_tool{{
+  name = "ext_version",
+  description = "Report version",
+  schema = {{ type = "object", properties = {{}} }},
+  execute = function(args, ctx)
+    return "{version}"
+  end,
+}}
+"#
+    )
+}
+
+#[tokio::test]
+async fn hot_reload_swaps_script_behavior_without_restart() {
+    let (_dir, workspace) = make_workspace();
+    write_script(&workspace, "version.lua", &versioned_script("v1"));
+
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        assistant_tool_call("call_1", "ext_version", json!({})),
+        assistant_text("done1"),
+        assistant_tool_call("call_2", "ext_version", json!({})),
+        assistant_text("done2"),
+    ]));
+    let mut session =
+        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+
+    let (reason, _events) = run(&mut session, "first").await;
+    assert_eq!(reason, AgentEndReason::Completed);
+    let results = tool_result_entries(&session.project().unwrap());
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].text, "v1");
+
+    assert!(
+        !session.reload_extensions(),
+        "unchanged scripts should not reload"
+    );
+
+    write_script(&workspace, "version.lua", &versioned_script("v2"));
+    assert!(
+        session.reload_extensions(),
+        "changed script should trigger reload"
+    );
+    assert!(!session.reload_extensions(), "reload is idempotent");
+
+    let (reason, _events) = run(&mut session, "second").await;
+    assert_eq!(reason, AgentEndReason::Completed);
+    let results = tool_result_entries(&session.project().unwrap());
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0].text, "v1");
+    assert_eq!(results[1].text, "v2");
+}
+
+#[tokio::test]
+async fn lua_command_is_reachable_through_slash_commands() {
+    let (_dir, workspace) = make_workspace();
+    write_script(
+        &workspace,
+        "command.lua",
+        r#"
+loom.register_command{
+  name = "hello",
+  description = "Say hi",
+  execute = function(args, ctx)
+    return "hi " .. args
+  end,
+}
+"#,
+    );
+
+    let provider = Arc::new(ScriptedProvider::new(vec![]));
+    let mut session =
+        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+
+    let action = handle_command(&mut session, "/hello bob").await.unwrap();
+    match action {
+        CommandAction::Output(text) => {
+            assert!(text.contains("hi bob"), "unexpected output: {text}");
+        }
+        other => panic!("expected Output, got {other:?}"),
+    }
+
+    let unknown = handle_command(&mut session, "/nope").await.unwrap();
+    match unknown {
+        CommandAction::Output(text) => {
+            assert!(text.contains("unknown command"), "{text}");
+            assert!(text.contains("/nope"), "{text}");
+        }
+        other => panic!("expected Output, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn broken_script_is_contained_and_valid_scripts_still_load() {
+    let (_dir, workspace) = make_workspace();
+    write_script(
+        &workspace,
+        "broken.lua",
+        "loom.register_tool{ name = \"unterminated\"",
+    );
+    write_script(
+        &workspace,
+        "valid.lua",
+        r#"
+loom.register_tool{
+  name = "ext_ok",
+  description = "Always ok",
+  schema = { type = "object", properties = {} },
+  execute = function(args, ctx)
+    return "ok"
+  end,
+}
+"#,
+    );
+
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        assistant_tool_call("call_1", "ext_ok", json!({})),
+        assistant_text("done"),
+    ]));
+    let mut session =
+        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+
+    let errors = session.take_extension_errors();
+    assert!(
+        errors.iter().any(|line| line.contains("broken.lua")),
+        "expected load error mentioning broken.lua, got {errors:?}"
+    );
+    assert!(
+        errors.iter().all(|line| line.contains(": ")),
+        "expected `source: message` formatting, got {errors:?}"
+    );
+    assert!(
+        session.tools().iter().any(|tool| tool.name() == "ext_ok"),
+        "ext_ok should still be registered"
+    );
+
+    let (reason, _events) = run(&mut session, "call ok").await;
+    assert_eq!(reason, AgentEndReason::Completed);
+    let results = tool_result_entries(&session.project().unwrap());
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].text, "ok");
+}
+
+#[tokio::test]
+async fn hook_runtime_error_is_contained_and_loop_continues() {
+    let (_dir, workspace) = make_workspace();
+    write_script(
+        &workspace,
+        "boom.lua",
+        r#"
+loom.register_tool{
+  name = "ext_ok",
+  description = "Always ok",
+  schema = { type = "object", properties = {} },
+  execute = function(args, ctx)
+    return "ok"
+  end,
+}
+loom.on("before_tool_call", function(ev)
+  error("boom")
+end)
+"#,
+    );
+
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        assistant_tool_call("call_1", "ext_ok", json!({})),
+        assistant_text("final answer"),
+    ]));
+    let mut session =
+        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+
+    let (reason, _events) = run(&mut session, "call ok").await;
+    assert_eq!(reason, AgentEndReason::Completed);
+    let projected = session.project().unwrap();
+    assert_eq!(
+        projected.last().unwrap(),
+        &Message::assistant_text("final answer")
+    );
+
+    let errors = session.take_extension_errors();
+    assert!(
+        errors.iter().any(|line| line.contains("boom")),
+        "expected runtime hook error containing boom, got {errors:?}"
+    );
+}
+
+#[derive(Clone)]
+struct SharedBuf(Rc<RefCell<Vec<u8>>>);
+
+impl SharedBuf {
+    fn new() -> Self {
+        Self(Rc::new(RefCell::new(Vec::new())))
+    }
+
+    fn contents(&self) -> String {
+        String::from_utf8(self.0.borrow().clone()).unwrap()
+    }
+}
+
+impl Write for SharedBuf {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.borrow_mut().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn repl_smoke_runs_lua_command_and_exits_cleanly() {
+    let (_dir, workspace) = make_workspace();
+    write_script(
+        &workspace,
+        "command.lua",
+        r#"
+loom.register_command{
+  name = "hello",
+  description = "Say hi",
+  execute = function(args, ctx)
+    return "hi " .. args
+  end,
+}
+"#,
+    );
+
+    let provider: Arc<dyn ModelProvider> =
+        Arc::new(ScriptedProvider::new(vec![assistant_text("unused")]));
+    let session = CodingSession::new_with_provider(&workspace, test_config(), provider).unwrap();
+    let out = SharedBuf::new();
+    let lines = stream::iter(vec!["/hello bob".to_string(), "/quit".to_string()]);
+    run_repl_with_lines(session, lines, out.clone())
+        .await
+        .unwrap();
+
+    let output = out.contents();
+    assert!(output.contains("loom — session"), "{output}");
+    assert!(output.contains("hi bob"), "{output}");
+    assert!(output.contains("> "), "{output}");
+}

@@ -172,9 +172,15 @@ pub async fn handle_command(
             }
             None => CommandAction::Output("nothing to compact".to_string()),
         },
-        other => CommandAction::Output(format!(
-            "unknown command: /{other}; commands: /model /new /sessions /fork /compact /quit"
-        )),
+        other => {
+            if let Some(output) = session.run_extension_command(other, arg).await? {
+                CommandAction::Output(output)
+            } else {
+                CommandAction::Output(format!(
+                    "unknown command: /{other}; commands: /model /new /sessions /fork /compact /quit"
+                ))
+            }
+        }
     };
     Ok(action)
 }
@@ -245,6 +251,9 @@ pub async fn run_repl_with_lines<W: Write>(
             session.provider_name()
         ),
     );
+    for line in session.take_extension_errors() {
+        writeln_out(&out, &format!("extension error: {line}"));
+    }
 
     loop {
         write_out(&out, "> ");
@@ -252,6 +261,10 @@ pub async fn run_repl_with_lines<W: Write>(
             write_out(&out, "\n");
             break;
         };
+        session.reload_extensions();
+        for line in session.take_extension_errors() {
+            writeln_out(&out, &format!("extension error: {line}"));
+        }
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -302,6 +315,9 @@ pub async fn run_repl_with_lines<W: Write>(
         };
         if let Err(error) = turn_result {
             writeln_out(&out, &format!("error: {error}"));
+        }
+        for line in session.take_extension_errors() {
+            writeln_out(&out, &format!("extension error: {line}"));
         }
     }
     Ok(())
