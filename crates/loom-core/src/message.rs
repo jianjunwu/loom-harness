@@ -1,4 +1,8 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::Value;
+
+use crate::error::{ErrorKind, LoomError};
+use crate::output::ArtifactRef;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -9,15 +13,32 @@ pub enum Role {
     Tool,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaKind {
+    Image,
+    Audio,
+    Video,
+    File,
+}
+
+/// Where a media block's bytes live. `Artifact` references a stored blob so
+/// large attachments are not duplicated in the transcript.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+pub enum MediaSource {
+    Base64 { data: String },
+    Url { url: String },
+    Artifact(ArtifactRef),
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum ContentBlock {
     Text {
         text: String,
     },
     Thinking {
         thinking: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         signature: Option<String>,
     },
     ToolCall {
@@ -27,16 +48,15 @@ pub enum ContentBlock {
     },
     ToolResult {
         tool_call_id: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         tool_name: Option<String>,
         content: Vec<ContentBlock>,
-        #[serde(default)]
         is_error: bool,
     },
-    Image {
+    Media {
+        kind: MediaKind,
         media_type: String,
-        /// Base64-encoded image data.
-        data: String,
+        source: MediaSource,
+        name: Option<String>,
     },
     Hint {
         hint: String,
@@ -45,6 +65,113 @@ pub enum ContentBlock {
         kind: String,
         data: serde_json::Value,
     },
+}
+
+/// Wire mirror of [`ContentBlock`] used by the custom `Deserialize` to also
+/// accept the legacy `{"type":"image","media_type":..,"data":..}` shape.
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum RawContentBlock {
+    Text {
+        text: String,
+    },
+    Thinking {
+        thinking: String,
+        #[serde(default)]
+        signature: Option<String>,
+    },
+    ToolCall {
+        id: String,
+        name: String,
+        arguments: serde_json::Value,
+    },
+    ToolResult {
+        tool_call_id: String,
+        #[serde(default)]
+        tool_name: Option<String>,
+        content: Vec<ContentBlock>,
+        #[serde(default)]
+        is_error: bool,
+    },
+    Media {
+        kind: MediaKind,
+        media_type: String,
+        source: MediaSource,
+        #[serde(default)]
+        name: Option<String>,
+    },
+    Hint {
+        hint: String,
+    },
+    Custom {
+        kind: String,
+        data: serde_json::Value,
+    },
+}
+
+impl<'de> Deserialize<'de> for ContentBlock {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = Value::deserialize(deserializer)?;
+        if value.get("type").and_then(Value::as_str) == Some("image") {
+            #[derive(Deserialize)]
+            struct LegacyImage {
+                media_type: String,
+                #[serde(default)]
+                data: String,
+            }
+            let legacy: LegacyImage =
+                serde_json::from_value(value).map_err(serde::de::Error::custom)?;
+            return Ok(ContentBlock::image(legacy.media_type, legacy.data));
+        }
+        let raw: RawContentBlock =
+            serde_json::from_value(value).map_err(serde::de::Error::custom)?;
+        Ok(match raw {
+            RawContentBlock::Text { text } => ContentBlock::Text { text },
+            RawContentBlock::Thinking {
+                thinking,
+                signature,
+            } => ContentBlock::Thinking {
+                thinking,
+                signature,
+            },
+            RawContentBlock::ToolCall {
+                id,
+                name,
+                arguments,
+            } => ContentBlock::ToolCall {
+                id,
+                name,
+                arguments,
+            },
+            RawContentBlock::ToolResult {
+                tool_call_id,
+                tool_name,
+                content,
+                is_error,
+            } => ContentBlock::ToolResult {
+                tool_call_id,
+                tool_name,
+                content,
+                is_error,
+            },
+            RawContentBlock::Media {
+                kind,
+                media_type,
+                source,
+                name,
+            } => ContentBlock::Media {
+                kind,
+                media_type,
+                source,
+                name,
+            },
+            RawContentBlock::Hint { hint } => ContentBlock::Hint { hint },
+            RawContentBlock::Custom { kind, data } => ContentBlock::Custom { kind, data },
+        })
+    }
 }
 
 impl ContentBlock {
@@ -85,6 +212,24 @@ impl ContentBlock {
         }
     }
 
+    pub fn image(media_type: impl Into<String>, data: impl Into<String>) -> Self {
+        Self::Media {
+            kind: MediaKind::Image,
+            media_type: media_type.into(),
+            source: MediaSource::Base64 { data: data.into() },
+            name: None,
+        }
+    }
+
+    pub fn media(kind: MediaKind, media_type: impl Into<String>, source: MediaSource) -> Self {
+        Self::Media {
+            kind,
+            media_type: media_type.into(),
+            source,
+            name: None,
+        }
+    }
+
     pub fn hint(hint: impl Into<String>) -> Self {
         Self::Hint { hint: hint.into() }
     }
@@ -97,11 +242,68 @@ impl ContentBlock {
     }
 }
 
+/// A single user input turn: text and/or media blocks. Content blocks are
+/// collected by the app layer (text, pasted images, `@path` attachments) and
+/// flow through `Hook::transform_input`, steering, and the transcript as one
+/// user message.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct AgentInput {
+    pub content: Vec<ContentBlock>,
+}
+
+impl AgentInput {
+    pub fn new(content: Vec<ContentBlock>) -> Self {
+        Self { content }
+    }
+
+    pub fn text(text: impl Into<String>) -> Self {
+        Self {
+            content: vec![ContentBlock::text(text)],
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.content.is_empty()
+    }
+
+    pub fn to_user_message(&self) -> Message {
+        Message::new(Role::User, self.content.clone())
+    }
+}
+
+impl From<&str> for AgentInput {
+    fn from(text: &str) -> Self {
+        Self::text(text)
+    }
+}
+
+impl From<String> for AgentInput {
+    fn from(text: String) -> Self {
+        Self::text(text)
+    }
+}
+
+impl From<Vec<ContentBlock>> for AgentInput {
+    fn from(content: Vec<ContentBlock>) -> Self {
+        Self { content }
+    }
+}
+
+impl From<Message> for AgentInput {
+    fn from(message: Message) -> Self {
+        Self {
+            content: message.content,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolResult {
     pub content: Vec<ContentBlock>,
     #[serde(default)]
     pub is_error: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<LoomError>,
 }
 
 impl ToolResult {
@@ -109,14 +311,30 @@ impl ToolResult {
         Self {
             content: vec![ContentBlock::text(text)],
             is_error: false,
+            error: None,
         }
     }
 
     pub fn error(text: impl Into<String>) -> Self {
+        let text = text.into();
+        Self::with_error(LoomError::tool(text.clone()), text)
+    }
+
+    pub fn with_error(error: LoomError, text: impl Into<String>) -> Self {
         Self {
             content: vec![ContentBlock::text(text)],
             is_error: true,
+            error: Some(error),
         }
+    }
+
+    pub fn error_kind(kind: ErrorKind, text: impl Into<String>) -> Self {
+        let text = text.into();
+        Self::with_error(LoomError::new(kind, text.clone()), text)
+    }
+
+    pub fn error_kind_of(&self) -> Option<ErrorKind> {
+        self.error.as_ref().map(|error| error.kind)
     }
 }
 
@@ -195,4 +413,100 @@ impl Message {
     pub fn tool_results(results: Vec<ContentBlock>) -> Self {
         Self::new(Role::Tool, results)
     }
+}
+
+/// Serialize a [`ContentBlock`] by delegating to the derived enum so the
+/// `Media` variant uses the canonical `{"type":"media",..}` wire shape.
+impl Serialize for ContentBlock {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let repr: SerializedContentBlock = match self {
+            ContentBlock::Text { text } => SerializedContentBlock::Text { text: text.clone() },
+            ContentBlock::Thinking {
+                thinking,
+                signature,
+            } => SerializedContentBlock::Thinking {
+                thinking: thinking.clone(),
+                signature: signature.clone(),
+            },
+            ContentBlock::ToolCall {
+                id,
+                name,
+                arguments,
+            } => SerializedContentBlock::ToolCall {
+                id: id.clone(),
+                name: name.clone(),
+                arguments: arguments.clone(),
+            },
+            ContentBlock::ToolResult {
+                tool_call_id,
+                tool_name,
+                content,
+                is_error,
+            } => SerializedContentBlock::ToolResult {
+                tool_call_id: tool_call_id.clone(),
+                tool_name: tool_name.clone(),
+                content: content.clone(),
+                is_error: *is_error,
+            },
+            ContentBlock::Media {
+                kind,
+                media_type,
+                source,
+                name,
+            } => SerializedContentBlock::Media {
+                kind: *kind,
+                media_type: media_type.clone(),
+                source: source.clone(),
+                name: name.clone(),
+            },
+            ContentBlock::Hint { hint } => SerializedContentBlock::Hint { hint: hint.clone() },
+            ContentBlock::Custom { kind, data } => SerializedContentBlock::Custom {
+                kind: kind.clone(),
+                data: data.clone(),
+            },
+        };
+        repr.serialize(serializer)
+    }
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum SerializedContentBlock {
+    Text {
+        text: String,
+    },
+    Thinking {
+        thinking: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        signature: Option<String>,
+    },
+    ToolCall {
+        id: String,
+        name: String,
+        arguments: serde_json::Value,
+    },
+    ToolResult {
+        tool_call_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tool_name: Option<String>,
+        content: Vec<ContentBlock>,
+        is_error: bool,
+    },
+    Media {
+        kind: MediaKind,
+        media_type: String,
+        source: MediaSource,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
+    Hint {
+        hint: String,
+    },
+    Custom {
+        kind: String,
+        data: serde_json::Value,
+    },
 }

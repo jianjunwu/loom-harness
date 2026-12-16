@@ -3,6 +3,7 @@ pub mod cancellation;
 pub mod compaction;
 pub mod error;
 pub mod event;
+mod guard;
 pub mod hooks;
 pub mod interaction;
 pub mod memory;
@@ -12,34 +13,43 @@ pub mod output;
 pub mod permission;
 pub mod prompt;
 pub mod provider;
+pub mod retry;
 pub mod scheduler;
 pub mod subagent;
 pub mod testing;
 pub mod tool;
+mod tool_exec;
 pub mod toolkit;
 pub mod workspace;
 
 pub use agent::{Agent, AgentBuilder, AgentConfig, AgentRun, SteeringQueue};
 pub use cancellation::CancellationToken;
 pub use compaction::{
-    CompactionHandler, CompactionMiddleware, CompactionTrigger, estimate_request_tokens,
+    AUDIO_TOKEN_ESTIMATE, CHARS_PER_TOKEN_ESTIMATE, CompactionHandler, CompactionMiddleware,
+    CompactionTrigger, FILE_TOKEN_ESTIMATE, IMAGE_TOKEN_ESTIMATE, VIDEO_TOKEN_ESTIMATE,
+    estimate_request_tokens, media_token_estimate,
 };
-pub use error::LoomError;
-pub use event::{AgentEndReason, AgentEvent, MessageDelta, ModelEvent};
+pub use error::{ErrorInfo, ErrorKind, ErrorPhase, LoomError};
+pub use event::{
+    AgentEndReason, AgentEvent, CompactionOutcome, MessageDelta, ModelEvent, RetryOutcome,
+};
 pub use hooks::{Hook, HookDecision, HookEvent, HookRegistry, ToolCallContext};
 pub use interaction::{InteractionKind, InteractionResolution, PendingInteraction};
 pub use memory::{MemoryBackend, MemoryEvent, MemoryItem, MemoryQuery, render_memory_section};
-pub use message::{ContentBlock, Message, Role, StopReason, ToolResult, Usage};
+pub use message::{
+    AgentInput, ContentBlock, MediaKind, MediaSource, Message, Role, StopReason, ToolResult, Usage,
+};
 pub use middleware::{
     BoxFuture, CompactionNext, Middleware, MiddlewareRegistry, ModelCallNext, SystemPromptNext,
     ToolCallNext,
 };
-pub use output::{Artifact, ArtifactRef, ArtifactStore, OutputBudgetConfig, apply_output_budget};
+pub use output::{Artifact, ArtifactRef, BlobStore, OutputBudgetConfig, apply_output_budget};
 pub use permission::{
     PermissionBroker, PermissionDecision, PermissionMode, PermissionPolicy, PermissionRequest,
 };
 pub use prompt::{PromptDiff, PromptSection, SystemPrompt};
 pub use provider::{ModelParams, ModelProvider, ModelRequest, ModelStream, ThinkingConfig};
+pub use retry::{RetryConfig, RetryMiddleware, backoff_delay, parse_http_date, parse_retry_after};
 pub use scheduler::{ScheduledTrigger, Scheduler, TriggerEvent, TriggerKind};
 pub use subagent::{
     AgentMailbox, AgentMessage, ChildSessionHandle, ChildSessionLauncher, ChildSessionMode,
@@ -47,7 +57,8 @@ pub use subagent::{
 };
 pub use testing::ScriptedProvider;
 pub use tool::{
-    ExecutionMode, Tool, ToolContext, ToolDefinition, ToolSpec, parse_tool_args, schema_for,
+    ExecutionMode, Tool, ToolContext, ToolDefinition, ToolSpec, ToolUpdateSender, parse_tool_args,
+    schema_for,
 };
 pub use toolkit::{SearchOutcome, ToolGroup, ToolSearchTool, Toolkit};
 pub use workspace::{Workspace, WorkspaceInfo};

@@ -7,7 +7,7 @@ use serde_json::Value;
 use crate::cancellation::CancellationToken;
 use crate::error::LoomError;
 use crate::event::AgentEndReason;
-use crate::message::{Message, ToolResult};
+use crate::message::{AgentInput, Message, ToolResult};
 use crate::prompt::PromptSection;
 use crate::provider::ModelRequest;
 
@@ -71,7 +71,7 @@ pub enum HookEvent {
 
 #[async_trait]
 pub trait Hook: Send + Sync {
-    async fn transform_input(&self, _input: &mut String) -> Result<(), LoomError> {
+    async fn transform_input(&self, _input: &mut AgentInput) -> Result<(), LoomError> {
         Ok(())
     }
 
@@ -141,7 +141,7 @@ impl HookRegistry {
         self.hooks.len()
     }
 
-    pub async fn transform_input(&self, input: &mut String) -> Result<(), LoomError> {
+    pub async fn transform_input(&self, input: &mut AgentInput) -> Result<(), LoomError> {
         for hook in &self.hooks {
             hook.transform_input(input).await?;
         }

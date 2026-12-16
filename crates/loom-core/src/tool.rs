@@ -5,6 +5,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::cancellation::CancellationToken;
+use crate::error::ErrorKind;
 pub use crate::message::ToolResult;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -25,16 +26,44 @@ pub struct ToolSpec {
     pub execution_mode: ExecutionMode,
 }
 
+/// Handle a tool uses to stream progress updates while it runs. Updates are
+/// delivered as [`AgentEvent::ToolExecutionUpdate`](crate::event::AgentEvent)
+/// before the call's terminal `ToolExecutionEnd`.
+#[derive(Debug, Clone)]
+pub struct ToolUpdateSender {
+    tx: futures::channel::mpsc::UnboundedSender<serde_json::Value>,
+}
+
+impl ToolUpdateSender {
+    pub fn new(tx: futures::channel::mpsc::UnboundedSender<serde_json::Value>) -> Self {
+        Self { tx }
+    }
+
+    /// Returns false once the receiver is gone (run cancelled or call ended).
+    pub fn send(&self, update: serde_json::Value) -> bool {
+        self.tx.unbounded_send(update).is_ok()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ToolContext {
     pub call_id: String,
     pub tool_name: String,
     pub cancel: CancellationToken,
+    pub updates: Option<ToolUpdateSender>,
 }
 
 impl ToolContext {
     pub fn is_cancelled(&self) -> bool {
         self.cancel.is_cancelled()
+    }
+
+    /// Emit a progress update for this call; returns false when no update
+    /// channel is attached or the receiver has been dropped.
+    pub fn emit_update(&self, update: serde_json::Value) -> bool {
+        self.updates
+            .as_ref()
+            .is_some_and(|sender| sender.send(update))
     }
 }
 
@@ -97,10 +126,15 @@ pub trait Tool: Send + Sync {
     async fn execute(&self, args: serde_json::Value, ctx: ToolContext) -> ToolResult;
 }
 
+// The error side is the ready-made ToolResult a tool returns unchanged; boxing
+// it would only complicate every `?` site in tool implementations.
+#[allow(clippy::result_large_err)]
 pub fn parse_tool_args<T: serde::de::DeserializeOwned>(
     args: serde_json::Value,
 ) -> Result<T, ToolResult> {
-    serde_json::from_value(args).map_err(|e| ToolResult::error(format!("invalid arguments: {e}")))
+    serde_json::from_value(args).map_err(|e| {
+        ToolResult::error_kind(ErrorKind::InvalidRequest, format!("invalid arguments: {e}"))
+    })
 }
 
 pub fn schema_for<T: JsonSchema>() -> serde_json::Value {

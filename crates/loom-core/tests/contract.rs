@@ -4,9 +4,10 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures::executor::block_on;
 use loom_core::{
-    AgentEndReason, AgentEvent, CancellationToken, ContentBlock, ExecutionMode, LoomError, Message,
-    MessageDelta, ModelEvent, ModelParams, ModelProvider, ModelRequest, Role, ScriptedProvider,
-    StopReason, Tool, ToolContext, ToolDefinition, ToolResult, Usage, parse_tool_args, schema_for,
+    AgentEndReason, AgentEvent, CancellationToken, ContentBlock, ErrorKind, ExecutionMode,
+    LoomError, MediaKind, Message, MessageDelta, ModelEvent, ModelParams, ModelProvider,
+    ModelRequest, Role, ScriptedProvider, StopReason, Tool, ToolContext, ToolDefinition,
+    ToolResult, Usage, parse_tool_args, schema_for,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -35,10 +36,7 @@ fn message_serde_roundtrip_and_tags() {
                 vec![ContentBlock::text("contents")],
                 false,
             ),
-            ContentBlock::Image {
-                media_type: "image/png".into(),
-                data: "abc".into(),
-            },
+            ContentBlock::image("image/png", "abc"),
         ],
         stop_reason: Some(StopReason::ToolUse),
         usage: Some(Usage {
@@ -56,7 +54,11 @@ fn message_serde_roundtrip_and_tags() {
     assert_eq!(value["content"][1]["type"], "thinking");
     assert_eq!(value["content"][2]["type"], "tool_call");
     assert_eq!(value["content"][3]["type"], "tool_result");
-    assert_eq!(value["content"][4]["type"], "image");
+    assert_eq!(value["content"][4]["type"], "media");
+    assert_eq!(value["content"][4]["kind"], "image");
+    assert_eq!(value["content"][4]["media_type"], "image/png");
+    assert_eq!(value["content"][4]["source"]["type"], "base64");
+    assert_eq!(value["content"][4]["source"]["data"], "abc");
     assert_eq!(value["stop_reason"], "tool_use");
     assert_eq!(value["usage"]["input_tokens"], 10);
 
@@ -85,9 +87,17 @@ fn message_serde_roundtrip_and_tags() {
 fn model_event_serde_roundtrip_and_tags() {
     let message = Message::assistant_text("hi");
     let events = vec![
-        ModelEvent::TextDelta { delta: "hi".into() },
+        ModelEvent::TextDelta {
+            index: 0,
+            delta: "hi".into(),
+        },
         ModelEvent::ThinkingDelta {
+            index: 1,
             delta: "hmm".into(),
+        },
+        ModelEvent::SignatureDelta {
+            index: 1,
+            delta: "sig".into(),
         },
         ModelEvent::ToolCallStart {
             index: 0,
@@ -109,19 +119,28 @@ fn model_event_serde_roundtrip_and_tags() {
     let v = serde_json::to_value(&events[0]).unwrap();
     assert_eq!(v["type"], "text_delta");
     assert_eq!(v["delta"], "hi");
-    let v = serde_json::to_value(&events[5]).unwrap();
+    assert_eq!(v["index"], 0);
+    let v = serde_json::to_value(&events[2]).unwrap();
+    assert_eq!(v["type"], "signature_delta");
+    assert_eq!(v["index"], 1);
+    let v = serde_json::to_value(&events[6]).unwrap();
     assert_eq!(v["type"], "message");
     assert_eq!(v["role"], "assistant");
-    let v = serde_json::to_value(&events[6]).unwrap();
+    let v = serde_json::to_value(&events[7]).unwrap();
     assert_eq!(v["type"], "error");
-    assert_eq!(v["error"]["Provider"], "boom");
+    assert_eq!(v["error"]["kind"], "upstream");
+    assert_eq!(v["error"]["message"], "boom");
+    assert_eq!(v["error"]["retryable"], true);
 
     assert_eq!(
         events[0].to_delta(),
-        Some(MessageDelta::TextDelta { delta: "hi".into() })
+        Some(MessageDelta::TextDelta {
+            index: 0,
+            delta: "hi".into()
+        })
     );
-    assert_eq!(events[5].to_delta(), None);
     assert_eq!(events[6].to_delta(), None);
+    assert_eq!(events[7].to_delta(), None);
 }
 
 #[test]
@@ -139,7 +158,10 @@ fn agent_event_serde_roundtrip_and_tags() {
             message: message.clone(),
         },
         AgentEvent::MessageUpdate {
-            delta: MessageDelta::TextDelta { delta: "do".into() },
+            delta: MessageDelta::TextDelta {
+                index: 0,
+                delta: "do".into(),
+            },
         },
         AgentEvent::MessageEnd {
             message: message.clone(),
@@ -190,16 +212,25 @@ fn agent_event_serde_roundtrip_and_tags() {
     })
     .unwrap();
     assert_eq!(v["type"], "error");
-    assert_eq!(v["error"]["Tool"], "oops");
+    assert_eq!(v["error"]["kind"], "tool_error");
+    assert_eq!(v["error"]["message"], "oops");
     let v = serde_json::to_value(AgentEvent::Custom(json!({"x": 1}))).unwrap();
     assert_eq!(v, json!({"type": "custom", "x": 1}));
     let v = serde_json::to_value(AgentEvent::Custom(Value::Null)).unwrap();
     assert_eq!(v["type"], "custom");
 
     // LoomError constructors.
-    assert_eq!(LoomError::session("s"), LoomError::Session("s".into()));
-    assert_eq!(LoomError::config("c"), LoomError::Config("c".into()));
-    assert_eq!(LoomError::Cancel.to_string(), "cancelled");
+    let err = LoomError::session("s");
+    assert_eq!(err.kind, ErrorKind::Session);
+    assert_eq!(err.message, "s");
+    assert!(!err.retryable);
+    let err = LoomError::config("c");
+    assert_eq!(err.kind, ErrorKind::Config);
+    assert_eq!(err.message, "c");
+    let err = LoomError::cancel();
+    assert_eq!(err.kind, ErrorKind::Cancelled);
+    assert_eq!(err.to_string(), "cancelled");
+    assert!(!err.retryable);
 }
 
 #[test]
@@ -268,6 +299,7 @@ fn schema_for_and_parse_tool_args() {
 
     let err = parse_tool_args::<Args>(json!({"limit": 3})).unwrap_err();
     assert!(err.is_error);
+    assert_eq!(err.error_kind_of(), Some(ErrorKind::InvalidRequest));
     let text = match &err.content[0] {
         ContentBlock::Text { text } => text,
         other => panic!("expected text block, got {other:?}"),
@@ -350,6 +382,8 @@ fn scripted_provider_contract() {
     assert_eq!(events.len(), 1);
     assert!(matches!(
         &events[0],
-        ModelEvent::Error(LoomError::Provider(msg)) if msg == "no scripted response"
+        ModelEvent::Error(err)
+            if err.kind == ErrorKind::Upstream && err.message == "no scripted response"
     ));
+    let _ = MediaKind::Image;
 }

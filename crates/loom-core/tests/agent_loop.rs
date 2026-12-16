@@ -12,7 +12,7 @@ use loom_core::cancellation::CancellationToken;
 use loom_core::error::LoomError;
 use loom_core::event::{AgentEndReason, AgentEvent, MessageDelta, ModelEvent};
 use loom_core::hooks::{Hook, HookDecision, ToolCallContext};
-use loom_core::message::{ContentBlock, Message, Role, ToolResult};
+use loom_core::message::{AgentInput, ContentBlock, Message, Role, ToolResult};
 use loom_core::provider::{ModelProvider, ModelRequest, ModelStream};
 use loom_core::testing::ScriptedProvider;
 use loom_core::tool::{ExecutionMode, Tool, ToolContext};
@@ -35,6 +35,10 @@ fn tag(event: &AgentEvent) -> String {
             is_error,
             ..
         } => format!("tool_end:{tool_name}:{is_error}"),
+        AgentEvent::RetryStart { .. } => "retry_start".to_string(),
+        AgentEvent::RetryEnd { .. } => "retry_end".to_string(),
+        AgentEvent::CompactionStart { .. } => "compaction_start".to_string(),
+        AgentEvent::CompactionEnd { .. } => "compaction_end".to_string(),
         AgentEvent::TurnEnd { turn } => format!("turn_end:{turn}"),
         AgentEvent::AgentEnd { reason } => format!(
             "agent_end:{}",
@@ -118,6 +122,7 @@ fn multi_turn_loop_with_tool_call_preserves_system_context() {
     let provider = Arc::new(ScriptedProvider::new(vec![
         vec![
             ModelEvent::TextDelta {
+                index: 0,
                 delta: "checking".into(),
             },
             ModelEvent::BlockEnd { index: 0 },
@@ -217,6 +222,7 @@ fn multi_turn_loop_with_tool_call_preserves_system_context() {
         updates,
         vec![
             &MessageDelta::TextDelta {
+                index: 0,
                 delta: "checking".into()
             },
             &MessageDelta::BlockEnd { index: 0 },
@@ -525,6 +531,7 @@ impl ModelProvider for PendingProvider {
     fn stream(&self, _request: ModelRequest) -> ModelStream {
         futures::stream::once(async {
             ModelEvent::TextDelta {
+                index: 0,
                 delta: "partial".into(),
             }
         })
@@ -550,7 +557,7 @@ fn cancellation_during_model_stream_ends_cancelled() {
     ));
     match block_on(run.next()) {
         Some(AgentEvent::MessageUpdate {
-            delta: MessageDelta::TextDelta { delta },
+            delta: MessageDelta::TextDelta { delta, .. },
         }) => assert_eq!(delta, "partial"),
         other => panic!("expected text delta update, got {other:?}"),
     }
@@ -753,12 +760,14 @@ struct RecordingHook {
 
 #[async_trait]
 impl Hook for RecordingHook {
-    async fn transform_input(&self, input: &mut String) -> Result<(), LoomError> {
+    async fn transform_input(&self, input: &mut AgentInput) -> Result<(), LoomError> {
         self.log
             .lock()
             .unwrap()
-            .push(format!("transform_input:{input}"));
-        input.push_str("-ti");
+            .push(format!("transform_input:{}", input_text(input)));
+        if let Some(ContentBlock::Text { text }) = input.content.first_mut() {
+            text.push_str("-ti");
+        }
         Ok(())
     }
 
@@ -989,9 +998,21 @@ struct FailingInputHook;
 
 #[async_trait]
 impl Hook for FailingInputHook {
-    async fn transform_input(&self, _input: &mut String) -> Result<(), LoomError> {
+    async fn transform_input(&self, _input: &mut AgentInput) -> Result<(), LoomError> {
         Err(LoomError::config("bad input"))
     }
+}
+
+fn input_text(input: &AgentInput) -> String {
+    input
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("")
 }
 
 #[test]

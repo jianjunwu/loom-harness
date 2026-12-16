@@ -12,17 +12,30 @@ pub struct Artifact {
     pub content: Vec<ContentBlock>,
 }
 
-/// Pointer to a stored artifact, echoed back to the model in the truncation note.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Pointer to a stored blob, echoed back to the model in the truncation note
+/// and used as the handle for media attachments and `artifact/read`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArtifactRef {
     pub id: String,
     pub location: String,
     pub bytes: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
 }
 
+/// Generic binary storage for tool artifacts and media attachments. Core stays
+/// I/O-free; apps provide the backing store (e.g. a content-addressed blob
+/// directory).
 #[async_trait]
-pub trait ArtifactStore: Send + Sync {
-    async fn store(&self, artifact: Artifact) -> Result<ArtifactRef, LoomError>;
+pub trait BlobStore: Send + Sync {
+    async fn put(&self, bytes: Vec<u8>) -> Result<ArtifactRef, LoomError>;
+
+    async fn read(
+        &self,
+        artifact: &ArtifactRef,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<u8>, LoomError>;
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -37,14 +50,15 @@ impl OutputBudgetConfig {
 }
 
 /// Character cost of a block for budget purposes: Text/Hint count their chars,
-/// nested ToolResult recurses, Image is free, Custom counts kind + JSON data.
+/// nested ToolResult recurses, Media is free (a 5 MiB base64 image must not
+/// blow the text budget), Custom counts kind + JSON data.
 /// Thinking/ToolCall never appear in tool output and count 0.
 fn block_chars(block: &ContentBlock) -> usize {
     match block {
         ContentBlock::Text { text } => text.chars().count(),
         ContentBlock::Hint { hint } => hint.chars().count(),
         ContentBlock::ToolResult { content, .. } => content_chars(content),
-        ContentBlock::Image { .. } => 0,
+        ContentBlock::Media { .. } => 0,
         ContentBlock::Custom { kind, data } => {
             kind.chars().count() + data.to_string().chars().count()
         }
@@ -114,23 +128,26 @@ fn truncate_blocks(blocks: &[ContentBlock], budget: &mut usize) -> Vec<ContentBl
 
 /// Truncates `result` to at most `max_chars` chars of retained content and
 /// appends a note naming the artifact when one was stored. The full original
-/// content is handed to `store` before truncation metadata is appended.
+/// content is serialized as an [`Artifact`] and handed to `store` before
+/// truncation metadata is appended.
 pub async fn apply_output_budget(
     result: ToolResult,
     call_id: &str,
     tool_name: &str,
     max_chars: usize,
-    store: Option<&dyn ArtifactStore>,
+    store: Option<&dyn BlobStore>,
 ) -> ToolResult {
     let ToolResult {
         content: original_content,
         is_error,
+        error,
     } = result;
     let total = content_chars(&original_content);
     if total <= max_chars {
         return ToolResult {
             content: original_content,
             is_error,
+            error,
         };
     }
 
@@ -145,11 +162,16 @@ pub async fn apply_output_budget(
                 tool_name: tool_name.to_string(),
                 content: original_content,
             };
-            match store.store(artifact).await {
-                Ok(stored) => format!(
-                    "\n[output truncated: showing {shown} of {total} chars; full output stored as artifact {} at {} ({} bytes)]",
-                    stored.id, stored.location, stored.bytes
-                ),
+            match serde_json::to_vec(&artifact) {
+                Ok(bytes) => match store.put(bytes).await {
+                    Ok(stored) => format!(
+                        "\n[output truncated: showing {shown} of {total} chars; full output stored as artifact {} at {} ({} bytes)]",
+                        stored.id, stored.location, stored.bytes
+                    ),
+                    Err(e) => format!(
+                        "\n[output truncated: showing {shown} of {total} chars; artifact store error: {e}]"
+                    ),
+                },
                 Err(e) => format!(
                     "\n[output truncated: showing {shown} of {total} chars; artifact store error: {e}]"
                 ),
@@ -162,5 +184,6 @@ pub async fn apply_output_budget(
     ToolResult {
         content: truncated,
         is_error,
+        error,
     }
 }

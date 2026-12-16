@@ -5,18 +5,41 @@ use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 
 use crate::error::LoomError;
-use crate::event::ModelEvent;
-use crate::message::{ContentBlock, Message};
+use crate::event::{CompactionOutcome, ModelEvent};
+use crate::message::{ContentBlock, MediaKind, Message};
 use crate::middleware::{Middleware, ModelCallNext};
 use crate::provider::{ModelRequest, ModelStream};
 
+/// Flat token estimates for media blocks: providers bill images/audio/video as
+/// fixed per-item budgets regardless of encoded byte size, so a raw chars/4
+/// estimate would explode on a base64 payload.
+pub const IMAGE_TOKEN_ESTIMATE: usize = 1200;
+pub const AUDIO_TOKEN_ESTIMATE: usize = 2000;
+pub const VIDEO_TOKEN_ESTIMATE: usize = 4000;
+pub const FILE_TOKEN_ESTIMATE: usize = 1000;
+
+/// Characters per estimated token, shared by the text estimator and media
+/// token constants conversion.
+pub const CHARS_PER_TOKEN_ESTIMATE: usize = 4;
+
+pub fn media_token_estimate(kind: &MediaKind) -> usize {
+    match kind {
+        MediaKind::Image => IMAGE_TOKEN_ESTIMATE,
+        MediaKind::Audio => AUDIO_TOKEN_ESTIMATE,
+        MediaKind::Video => VIDEO_TOKEN_ESTIMATE,
+        MediaKind::File => FILE_TOKEN_ESTIMATE,
+    }
+}
+
 /// Why compaction was requested. Carried into the handler so apps can log or
-/// budget differently for proactive checks and overflow recovery.
+/// budget differently for proactive checks, overflow recovery, and explicit
+/// user-triggered compaction.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum CompactionTrigger {
     Threshold { estimated_tokens: usize },
     Overflow { attempt: usize },
+    Manual,
 }
 
 /// App-supplied compaction strategy. Returns replacement messages when
@@ -45,8 +68,11 @@ fn estimate_blocks_chars(blocks: &[ContentBlock]) -> usize {
                 name, arguments, ..
             } => name.chars().count() + arguments.to_string().chars().count(),
             ContentBlock::ToolResult { content, .. } => estimate_blocks_chars(content),
-            // Image payloads are base64 and wildly overstate token usage.
-            ContentBlock::Image { .. } => 0,
+            // Media payloads are base64 and wildly overstate token usage; use a
+            // flat per-kind token budget instead of counting encoded chars.
+            ContentBlock::Media { kind, .. } => {
+                media_token_estimate(kind).saturating_mul(CHARS_PER_TOKEN_ESTIMATE)
+            }
             ContentBlock::Hint { hint } => hint.chars().count(),
             ContentBlock::Custom { kind, data } => {
                 kind.chars().count() + data.to_string().chars().count()
@@ -94,29 +120,49 @@ impl CompactionMiddleware {
 
 #[async_trait]
 impl Middleware for CompactionMiddleware {
-    async fn model_call(&self, mut request: ModelRequest, next: ModelCallNext) -> ModelStream {
-        if self.check_before_call {
-            let estimated_tokens = estimate_request_tokens(&request);
-            // A failing proactive check must not block the call: the provider
-            // overflow path is the safety net.
-            if let Ok(Some(messages)) = self
-                .handler
-                .compact(CompactionTrigger::Threshold { estimated_tokens })
-                .await
-            {
-                request.messages = messages;
-            }
-        }
-
+    async fn model_call(&self, request: ModelRequest, next: ModelCallNext) -> ModelStream {
         let handler = self.handler.clone();
         let max_retries = self.max_overflow_retries;
-        let initial = next(request.clone()).await;
+        let check_before_call = self.check_before_call;
 
         Box::pin(
             async_stream::stream! {
                 let mut request = request;
+                if check_before_call {
+                    let trigger = CompactionTrigger::Threshold {
+                        estimated_tokens: estimate_request_tokens(&request),
+                    };
+                    yield ModelEvent::CompactionStart { trigger: trigger.clone() };
+                    // A failing proactive check must not block the call: the
+                    // provider overflow path is the safety net.
+                    match handler.compact(trigger.clone()).await {
+                        Ok(Some(messages)) => {
+                            request.messages = messages;
+                            yield ModelEvent::CompactionEnd {
+                                trigger,
+                                outcome: CompactionOutcome::Compacted,
+                                error: None,
+                            };
+                        }
+                        Ok(None) => {
+                            yield ModelEvent::CompactionEnd {
+                                trigger,
+                                outcome: CompactionOutcome::Skipped,
+                                error: None,
+                            };
+                        }
+                        Err(e) => {
+                            yield ModelEvent::CompactionEnd {
+                                trigger,
+                                outcome: CompactionOutcome::Failed,
+                                error: Some(e),
+                            };
+                        }
+                    }
+                }
+
                 let mut attempt: usize = 0;
-                let mut stream = initial;
+                let mut stream = next(request.clone()).await;
                 // Only the first event is inspected: once content has been
                 // emitted the caller has seen it, so a retry would duplicate it.
                 while let Some(first) = stream.next().await {
@@ -124,16 +170,34 @@ impl Middleware for CompactionMiddleware {
                         ModelEvent::Error(err)
                             if err.is_context_overflow() && attempt < max_retries =>
                         {
-                            match handler
-                                .compact(CompactionTrigger::Overflow { attempt: attempt + 1 })
-                                .await
-                            {
+                            let trigger = CompactionTrigger::Overflow { attempt: attempt + 1 };
+                            yield ModelEvent::CompactionStart { trigger: trigger.clone() };
+                            match handler.compact(trigger.clone()).await {
                                 Ok(Some(messages)) => {
+                                    yield ModelEvent::CompactionEnd {
+                                        trigger,
+                                        outcome: CompactionOutcome::Compacted,
+                                        error: None,
+                                    };
                                     request.messages = messages;
                                     attempt += 1;
                                     stream = next(request.clone()).await;
                                 }
-                                Ok(None) | Err(_) => {
+                                Ok(None) => {
+                                    yield ModelEvent::CompactionEnd {
+                                        trigger,
+                                        outcome: CompactionOutcome::Skipped,
+                                        error: None,
+                                    };
+                                    yield ModelEvent::Error(err);
+                                    break;
+                                }
+                                Err(e) => {
+                                    yield ModelEvent::CompactionEnd {
+                                        trigger,
+                                        outcome: CompactionOutcome::Failed,
+                                        error: Some(e),
+                                    };
                                     yield ModelEvent::Error(err);
                                     break;
                                 }

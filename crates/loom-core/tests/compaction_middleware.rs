@@ -70,7 +70,7 @@ impl CompactionHandler for TestHandler {
     async fn compact(&self, trigger: CompactionTrigger) -> Result<Option<Vec<Message>>, LoomError> {
         self.triggers.lock().unwrap().push(trigger.clone());
         let action = match trigger {
-            CompactionTrigger::Threshold { .. } => &self.threshold,
+            CompactionTrigger::Threshold { .. } | CompactionTrigger::Manual => &self.threshold,
             CompactionTrigger::Overflow { .. } => &self.overflow,
         };
         match action {
@@ -106,7 +106,7 @@ fn message_text(event: &AgentEvent) -> Option<String> {
 fn context_overflow_classification() {
     let explicit = LoomError::context_overflow("too big");
     assert!(explicit.is_context_overflow());
-    assert_eq!(explicit.to_string(), "context overflow: too big");
+    assert_eq!(explicit.to_string(), "too big");
 
     for message in [
         "error code context_length_exceeded",
@@ -139,7 +139,7 @@ fn context_overflow_classification() {
     assert!(!LoomError::tool("context window").is_context_overflow());
     assert!(!LoomError::session("prompt is too long").is_context_overflow());
     assert!(!LoomError::config("context window").is_context_overflow());
-    assert!(!LoomError::Cancel.is_context_overflow());
+    assert!(!LoomError::cancel().is_context_overflow());
 
     let round_trip: LoomError =
         serde_json::from_str(&serde_json::to_string(&explicit).unwrap()).unwrap();
@@ -188,17 +188,18 @@ fn estimate_request_tokens_is_monotonic_and_roughly_chars_over_four() {
         ),
         ContentBlock::hint("a hint"),
         ContentBlock::custom("kind", json!({"a": 1})),
-        ContentBlock::Image {
-            media_type: "image/png".into(),
-            data: "A".repeat(10_000),
-        },
+        ContentBlock::image("image/png", "A".repeat(10_000)),
     ])]);
     let rich_tokens = estimate_request_tokens(&rich);
     assert!(rich_tokens > estimate_request_tokens(&small));
-    // Images are ignored, so a huge base64 payload does not dominate.
+    // Media counts as a flat per-kind token budget, so a huge base64 payload
+    // contributes the image estimate rather than its encoded length.
     let mut without_image = rich.clone();
     without_image.messages[0].content.pop();
-    assert_eq!(rich_tokens, estimate_request_tokens(&without_image));
+    assert_eq!(
+        rich_tokens,
+        estimate_request_tokens(&without_image) + loom_core::IMAGE_TOKEN_ESTIMATE
+    );
 
     // ToolResult counts its nested content only.
     let result_request = sample_request(vec![Message::tool_results(vec![
@@ -288,6 +289,7 @@ fn overflow_after_text_delta_is_forwarded_without_retry() {
     let provider = Arc::new(ScriptedProvider::new(vec![
         vec![
             ModelEvent::TextDelta {
+                index: 0,
                 delta: "partial".into(),
             },
             ModelEvent::Error(LoomError::context_overflow("overflow")),

@@ -1,0 +1,382 @@
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use futures::StreamExt;
+use futures::executor::block_on;
+
+use loom_core::{
+    Agent, AgentEndReason, AgentEvent, CancellationToken, ErrorKind, LoomError, Message,
+    Middleware, ModelCallNext, ModelEvent, ModelRequest, RetryConfig, RetryMiddleware,
+    RetryOutcome, ScriptedProvider, backoff_delay, parse_http_date, parse_retry_after,
+};
+
+fn request() -> ModelRequest {
+    ModelRequest {
+        model: "m".into(),
+        system: None,
+        messages: vec![Message::user("hi")],
+        tools: vec![],
+        params: Default::default(),
+        cancel: CancellationToken::new(),
+    }
+}
+
+fn make_next(responses: Vec<Vec<ModelEvent>>) -> (ModelCallNext, Arc<AtomicUsize>) {
+    let queue = Arc::new(Mutex::new(VecDeque::from(responses)));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_clone = calls.clone();
+    let next: ModelCallNext = Arc::new(move |_req: ModelRequest| {
+        calls_clone.fetch_add(1, Ordering::SeqCst);
+        let events = queue.lock().unwrap().pop_front().unwrap_or_default();
+        Box::pin(async move { futures::stream::iter(events).boxed() })
+    });
+    (next, calls)
+}
+
+fn fast_config(max_retries: u32) -> RetryConfig {
+    RetryConfig::new(
+        max_retries,
+        Duration::from_millis(1),
+        Duration::from_millis(10),
+    )
+    .with_jitter(false)
+}
+
+fn run_middleware(
+    middleware: &RetryMiddleware,
+    request: ModelRequest,
+    next: ModelCallNext,
+) -> Vec<ModelEvent> {
+    block_on(async {
+        let stream = middleware.model_call(request, next).await;
+        stream.collect().await
+    })
+}
+
+#[test]
+fn retry_config_defaults_and_getter() {
+    let default = RetryConfig::default();
+    assert_eq!(
+        default,
+        RetryConfig::new(3, Duration::from_millis(500), Duration::from_secs(30))
+    );
+    assert!(default.jitter);
+    let middleware = RetryMiddleware::default();
+    assert_eq!(middleware.config(), &RetryConfig::default());
+}
+
+#[test]
+fn retryable_error_then_success_emits_retry_events() {
+    let middleware = RetryMiddleware::new(fast_config(2));
+    let transient = LoomError::provider("transient");
+    let (next, calls) = make_next(vec![
+        vec![ModelEvent::Error(transient.clone())],
+        vec![
+            ModelEvent::TextDelta {
+                index: 0,
+                delta: "ok".into(),
+            },
+            ModelEvent::Message(Message::assistant_text("ok")),
+        ],
+    ]);
+    let events = run_middleware(&middleware, request(), next);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(events.len(), 4);
+    assert_eq!(
+        events[0],
+        ModelEvent::RetryStart {
+            attempt: 1,
+            delay_ms: 1,
+            reason: transient,
+        }
+    );
+    assert_eq!(
+        events[1],
+        ModelEvent::RetryEnd {
+            attempt: 1,
+            outcome: RetryOutcome::Succeeded,
+        }
+    );
+    assert_eq!(
+        events[2],
+        ModelEvent::TextDelta {
+            index: 0,
+            delta: "ok".into(),
+        }
+    );
+    assert!(matches!(events[3], ModelEvent::Message(_)));
+}
+
+#[test]
+fn agent_maps_retry_events_and_recovers() {
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        vec![ModelEvent::Error(LoomError::provider("transient"))],
+        vec![ModelEvent::Message(Message::assistant_text("recovered"))],
+    ]));
+    let agent = Agent::builder(provider.clone(), "m")
+        .middleware(Arc::new(RetryMiddleware::new(fast_config(2))))
+        .build();
+    let cancel = CancellationToken::new();
+    let events: Vec<AgentEvent> = block_on(agent.run(vec![], "hi", cancel).collect());
+    assert_eq!(provider.requests().len(), 2);
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AgentEvent::RetryStart {
+            attempt: 1,
+            delay_ms: 1,
+            reason,
+        } if reason.kind == ErrorKind::Upstream
+    )));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AgentEvent::RetryEnd {
+            attempt: 1,
+            outcome: RetryOutcome::Succeeded
+        }
+    )));
+    assert_eq!(
+        events.last(),
+        Some(&AgentEvent::AgentEnd {
+            reason: AgentEndReason::Completed
+        })
+    );
+}
+
+#[test]
+fn non_retryable_error_is_forwarded_without_events() {
+    let middleware = RetryMiddleware::new(fast_config(3));
+    let err = LoomError::new(ErrorKind::Auth, "bad key");
+    let (next, calls) = make_next(vec![vec![ModelEvent::Error(err.clone())]]);
+    let events = run_middleware(&middleware, request(), next);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(events, vec![ModelEvent::Error(err)]);
+}
+
+#[test]
+fn no_retry_after_content_was_emitted() {
+    let middleware = RetryMiddleware::new(fast_config(3));
+    let (next, calls) = make_next(vec![vec![
+        ModelEvent::TextDelta {
+            index: 0,
+            delta: "partial".into(),
+        },
+        ModelEvent::Error(LoomError::provider("boom")),
+    ]]);
+    let events = run_middleware(&middleware, request(), next);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(events.len(), 2);
+    assert!(matches!(events[0], ModelEvent::TextDelta { .. }));
+    assert!(matches!(events[1], ModelEvent::Error(_)));
+}
+
+#[test]
+fn exhausted_retries_emit_retry_end_with_last_attempt() {
+    let middleware = RetryMiddleware::new(fast_config(2));
+    let (next, calls) = make_next(vec![
+        vec![ModelEvent::Error(LoomError::provider("e1"))],
+        vec![ModelEvent::Error(LoomError::provider("e2"))],
+        vec![ModelEvent::Error(LoomError::provider("e3"))],
+    ]);
+    let events = run_middleware(&middleware, request(), next);
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        events,
+        vec![
+            ModelEvent::RetryStart {
+                attempt: 1,
+                delay_ms: 1,
+                reason: LoomError::provider("e1"),
+            },
+            ModelEvent::RetryStart {
+                attempt: 2,
+                delay_ms: 2,
+                reason: LoomError::provider("e2"),
+            },
+            ModelEvent::RetryEnd {
+                attempt: 2,
+                outcome: RetryOutcome::Exhausted,
+            },
+            ModelEvent::Error(LoomError::provider("e3")),
+        ]
+    );
+}
+
+#[test]
+fn max_retries_zero_forwards_without_events() {
+    let middleware = RetryMiddleware::new(fast_config(0));
+    let (next, calls) = make_next(vec![vec![ModelEvent::Error(LoomError::provider("boom"))]]);
+    let events = run_middleware(&middleware, request(), next);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(events, vec![ModelEvent::Error(LoomError::provider("boom"))]);
+}
+
+#[test]
+fn retry_after_ms_overrides_backoff_and_is_clamped() {
+    let middleware = RetryMiddleware::new(RetryConfig::new(
+        1,
+        Duration::from_secs(1),
+        Duration::from_millis(100),
+    ));
+    let err = LoomError::provider("slow").with_retry_after_ms(5);
+    let (next, _calls) = make_next(vec![
+        vec![ModelEvent::Error(err.clone())],
+        vec![ModelEvent::Message(Message::assistant_text("ok"))],
+    ]);
+    let events = run_middleware(&middleware, request(), next);
+    assert_eq!(
+        events[0],
+        ModelEvent::RetryStart {
+            attempt: 1,
+            delay_ms: 5,
+            reason: err,
+        }
+    );
+
+    let middleware = RetryMiddleware::new(RetryConfig::new(
+        1,
+        Duration::from_secs(1),
+        Duration::from_millis(100),
+    ));
+    let err = LoomError::provider("slow").with_retry_after_ms(5_000);
+    let (next, _calls) = make_next(vec![
+        vec![ModelEvent::Error(err.clone())],
+        vec![ModelEvent::Message(Message::assistant_text("ok"))],
+    ]);
+    let events = run_middleware(&middleware, request(), next);
+    assert_eq!(
+        events[0],
+        ModelEvent::RetryStart {
+            attempt: 1,
+            delay_ms: 100,
+            reason: err,
+        }
+    );
+}
+
+#[test]
+fn cancel_during_backoff_ends_with_cancelled() {
+    let middleware = RetryMiddleware::new(
+        RetryConfig::new(3, Duration::from_secs(5), Duration::from_secs(5)).with_jitter(false),
+    );
+    let (next, calls) = make_next(vec![vec![ModelEvent::Error(LoomError::provider("boom"))]]);
+    let cancel = CancellationToken::new();
+    let mut req = request();
+    req.cancel = cancel.clone();
+    let mut stream = block_on(middleware.model_call(req, next));
+    let first = block_on(stream.next()).unwrap();
+    assert!(matches!(
+        first,
+        ModelEvent::RetryStart {
+            attempt: 1,
+            delay_ms: 5000,
+            ..
+        }
+    ));
+    cancel.cancel();
+    let rest: Vec<ModelEvent> = block_on(stream.collect());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(rest.len(), 2);
+    assert_eq!(
+        rest[0],
+        ModelEvent::RetryEnd {
+            attempt: 1,
+            outcome: RetryOutcome::Cancelled,
+        }
+    );
+    assert!(matches!(
+        &rest[1],
+        ModelEvent::Error(err) if err.kind == ErrorKind::Cancelled
+    ));
+}
+
+#[test]
+fn parse_retry_after_handles_delta_seconds_and_invalid_values() {
+    assert_eq!(parse_retry_after("3"), Some(Duration::from_secs(3)));
+    assert_eq!(
+        parse_retry_after(" 1.5 "),
+        Some(Duration::from_millis(1500))
+    );
+    assert_eq!(parse_retry_after("0"), Some(Duration::ZERO));
+    assert_eq!(parse_retry_after("-1"), None);
+    assert_eq!(parse_retry_after(""), None);
+    assert_eq!(parse_retry_after("   "), None);
+    assert_eq!(parse_retry_after("soon"), None);
+    assert_eq!(parse_retry_after("NaN"), None);
+    assert_eq!(parse_retry_after("inf"), None);
+}
+
+#[test]
+fn parse_http_date_supports_standard_formats() {
+    assert_eq!(
+        parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT"),
+        Some(784_111_777)
+    );
+    assert_eq!(
+        parse_http_date("Sunday, 06-Nov-94 08:49:37 GMT"),
+        Some(784_111_777)
+    );
+    assert_eq!(
+        parse_http_date("Sun Nov  6 08:49:37 1994"),
+        Some(784_111_777)
+    );
+    assert_eq!(parse_http_date("Sun, 06 Nov 1994 08:49:37 UTC"), None);
+    assert_eq!(parse_http_date("Sun, 06 Foo 1994 08:49:37 GMT"), None);
+    assert_eq!(parse_http_date("Sun, 06 Nov 1994 25:49:37 GMT"), None);
+    assert_eq!(parse_http_date("garbage"), None);
+
+    // Past HTTP-dates saturate to zero; far-future dates yield a large delay.
+    assert_eq!(
+        parse_retry_after("Sun, 06 Nov 1994 08:49:37 GMT"),
+        Some(Duration::ZERO)
+    );
+    let future = parse_retry_after("Fri, 01 Jan 2999 00:00:00 GMT").unwrap();
+    assert!(future > Duration::from_secs(86_400));
+}
+
+#[test]
+fn backoff_delay_exponential_clamping_and_retry_after() {
+    let config =
+        RetryConfig::new(3, Duration::from_millis(500), Duration::from_secs(30)).with_jitter(false);
+    assert_eq!(backoff_delay(&config, 1, None), Duration::from_millis(500));
+    assert_eq!(backoff_delay(&config, 2, None), Duration::from_secs(1));
+    assert_eq!(backoff_delay(&config, 3, None), Duration::from_secs(2));
+    assert_eq!(backoff_delay(&config, 4, None), Duration::from_secs(4));
+
+    let clamped =
+        RetryConfig::new(3, Duration::from_millis(500), Duration::from_secs(1)).with_jitter(false);
+    assert_eq!(backoff_delay(&clamped, 5, None), Duration::from_secs(1));
+
+    assert_eq!(
+        backoff_delay(&config, 1, Some(Duration::from_secs(5))),
+        Duration::from_secs(5)
+    );
+    assert_eq!(
+        backoff_delay(&config, 1, Some(Duration::from_secs(60))),
+        Duration::from_secs(30)
+    );
+}
+
+#[test]
+fn backoff_delay_jitter_range_and_retry_after_ignores_jitter() {
+    let config = RetryConfig::new(3, Duration::from_secs(1), Duration::from_secs(30));
+    assert!(config.jitter);
+    for _ in 0..50 {
+        let delay = backoff_delay(&config, 1, None);
+        assert!(
+            delay >= Duration::from_millis(750) && delay <= Duration::from_millis(1250),
+            "jittered delay out of range: {delay:?}"
+        );
+    }
+    // Server-provided retry_after is honored verbatim (still clamped to max).
+    assert_eq!(
+        backoff_delay(&config, 1, Some(Duration::from_millis(123))),
+        Duration::from_millis(123)
+    );
+    // Final delay never exceeds max_backoff.
+    let cap = RetryConfig::new(3, Duration::from_secs(2), Duration::from_secs(2));
+    for _ in 0..50 {
+        assert!(backoff_delay(&cap, 1, None) <= Duration::from_secs(2));
+    }
+}

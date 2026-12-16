@@ -1,46 +1,47 @@
 use std::collections::VecDeque;
+use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex};
 
-use futures::StreamExt;
 use futures::future::Either;
+use futures::{FutureExt, StreamExt};
 
 use crate::cancellation::CancellationToken;
-use crate::error::LoomError;
+use crate::error::{ErrorPhase, LoomError};
 use crate::event::{AgentEndReason, AgentEvent, ModelEvent};
-use crate::hooks::{Hook, HookDecision, HookEvent, HookRegistry, ToolCallContext};
-use crate::message::{ContentBlock, Message, ToolResult};
+use crate::guard::{guard_hook, guarded, panic_error};
+use crate::hooks::{Hook, HookDecision, HookEvent, HookRegistry};
+use crate::message::{AgentInput, ContentBlock, Message, ToolResult};
 use crate::middleware::{Middleware, MiddlewareRegistry};
-use crate::output::{ArtifactStore, OutputBudgetConfig, apply_output_budget};
-use crate::permission::{
-    PermissionBroker, PermissionDecision, PermissionMode, PermissionPolicy, PermissionRequest,
-};
+use crate::output::{BlobStore, OutputBudgetConfig};
+use crate::permission::{PermissionBroker, PermissionMode, PermissionPolicy};
 use crate::prompt::SystemPrompt;
 use crate::provider::{ModelParams, ModelProvider, ModelRequest, ModelStream};
-use crate::tool::{ExecutionMode, Tool, ToolContext, ToolDefinition};
+use crate::tool::{ExecutionMode, Tool, ToolDefinition, ToolUpdateSender};
+use crate::tool_exec::{ToolExec, ToolOutcome, run_tool_call};
 use crate::toolkit::Toolkit;
 
 /// Stream of events emitted by an [`Agent`] run.
 pub type AgentRun = futures::stream::BoxStream<'static, AgentEvent>;
 
-/// Configuration for an [`Agent`]. `Debug` is omitted because the artifact
-/// store is a trait object.
+/// Configuration for an [`Agent`]. `Debug` is omitted because the blob store
+/// is a trait object.
 #[derive(Clone, Default)]
 pub struct AgentConfig {
     pub model: String,
     pub params: ModelParams,
     pub max_turns: Option<usize>,
     pub system_prompt: SystemPrompt,
-    pub artifact_store: Option<Arc<dyn ArtifactStore>>,
+    pub blob_store: Option<Arc<dyn BlobStore>>,
     pub output_budget: Option<OutputBudgetConfig>,
     pub permission_mode: PermissionMode,
     pub permission_policy: Option<Arc<dyn PermissionPolicy>>,
     pub permission_broker: Option<Arc<dyn PermissionBroker>>,
 }
 
-/// Queue of user messages injected between turns (pi-style steering).
+/// Queue of user inputs injected between turns (pi-style steering).
 #[derive(Clone, Default)]
 pub struct SteeringQueue {
-    inner: Arc<Mutex<VecDeque<String>>>,
+    inner: Arc<Mutex<VecDeque<AgentInput>>>,
 }
 
 impl SteeringQueue {
@@ -48,12 +49,12 @@ impl SteeringQueue {
         Self::default()
     }
 
-    pub fn push(&self, input: impl Into<String>) {
+    pub fn push(&self, input: impl Into<AgentInput>) {
         let mut queue = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         queue.push_back(input.into());
     }
 
-    pub fn drain_all(&self) -> Vec<String> {
+    pub fn drain_all(&self) -> Vec<AgentInput> {
         let mut queue = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         queue.drain(..).collect()
     }
@@ -88,7 +89,7 @@ pub struct AgentBuilder {
     params: ModelParams,
     max_turns: Option<usize>,
     system_prompt: SystemPrompt,
-    artifact_store: Option<Arc<dyn ArtifactStore>>,
+    blob_store: Option<Arc<dyn BlobStore>>,
     output_budget: Option<OutputBudgetConfig>,
     permission_mode: PermissionMode,
     permission_policy: Option<Arc<dyn PermissionPolicy>>,
@@ -113,8 +114,8 @@ impl AgentBuilder {
         self
     }
 
-    pub fn artifact_store(mut self, store: Arc<dyn ArtifactStore>) -> Self {
-        self.artifact_store = Some(store);
+    pub fn blob_store(mut self, store: Arc<dyn BlobStore>) -> Self {
+        self.blob_store = Some(store);
         self
     }
 
@@ -185,7 +186,7 @@ impl AgentBuilder {
                 params: self.params,
                 max_turns: self.max_turns,
                 system_prompt: self.system_prompt,
-                artifact_store: self.artifact_store,
+                blob_store: self.blob_store,
                 output_budget: self.output_budget,
                 permission_mode: self.permission_mode,
                 permission_policy: self.permission_policy,
@@ -208,7 +209,7 @@ impl Agent {
             params: ModelParams::default(),
             max_turns: None,
             system_prompt: SystemPrompt::default(),
-            artifact_store: None,
+            blob_store: None,
             output_budget: None,
             permission_mode: PermissionMode::default(),
             permission_policy: None,
@@ -233,7 +234,7 @@ impl Agent {
         }
     }
 
-    pub fn steer(&self, input: impl Into<String>) {
+    pub fn steer(&self, input: impl Into<AgentInput>) {
         self.steering.push(input);
     }
 
@@ -241,11 +242,11 @@ impl Agent {
     pub fn run(
         &self,
         context: Vec<Message>,
-        input: impl Into<String>,
+        input: impl Into<AgentInput>,
         cancel: CancellationToken,
     ) -> AgentRun {
         let agent = self.clone();
-        let mut input: String = input.into();
+        let mut input: AgentInput = input.into();
         Box::pin(async_stream::stream! {
             let Agent {
                 provider,
@@ -258,25 +259,28 @@ impl Agent {
             } = agent;
 
             yield AgentEvent::AgentStart;
-            if let Err(e) = hooks.emit(&HookEvent::AgentStart).await {
+            if let Err(e) = guard_hook(hooks.emit(&HookEvent::AgentStart)).await {
                 yield AgentEvent::Error { error: e };
                 yield AgentEvent::AgentEnd { reason: AgentEndReason::Error };
                 return;
             }
 
-            if let Err(e) = hooks.transform_input(&mut input).await {
-                let _ = hooks
-                    .emit(&HookEvent::AgentEnd {
+            if let Err(e) = guard_hook(hooks.transform_input(&mut input)).await {
+                let _ = guard_hook(
+                    hooks.emit(&HookEvent::AgentEnd {
                         reason: AgentEndReason::Error,
-                    })
-                    .await;
+                    }),
+                )
+                .await;
                 yield AgentEvent::Error { error: e };
                 yield AgentEvent::AgentEnd { reason: AgentEndReason::Error };
                 return;
             }
 
             let mut messages = context;
-            messages.push(Message::user(input));
+            if !input.is_empty() {
+                messages.push(input.to_user_message());
+            }
 
             let mut turn: usize = 0;
 
@@ -291,7 +295,7 @@ impl Agent {
                 }
                 turn += 1;
 
-                if let Err(e) = hooks.transform_context(&mut messages).await {
+                if let Err(e) = guard_hook(hooks.transform_context(&mut messages)).await {
                     yield AgentEvent::Error { error: e };
                     break 'run AgentEndReason::Error;
                 }
@@ -299,19 +303,30 @@ impl Agent {
                 // System prompt is assembled fresh per turn: config sections,
                 // hook mutation, middleware wrapping, then rendered for the wire.
                 let mut prompt = config.system_prompt.clone();
-                if let Err(e) = hooks.on_system_prompt(&mut prompt.sections).await {
+                if let Err(e) = guard_hook(hooks.on_system_prompt(&mut prompt.sections)).await {
                     yield AgentEvent::Error { error: e };
                     break 'run AgentEndReason::Error;
                 }
-                let prompt = middlewares
-                    .run_system_prompt(prompt, |prompt| Box::pin(async move { prompt }))
-                    .await;
+                let prompt = match guarded(
+                    ErrorPhase::Middleware,
+                    "middleware",
+                    middlewares.run_system_prompt(prompt, |prompt| Box::pin(async move { prompt })),
+                )
+                .await
+                {
+                    Ok(prompt) => prompt,
+                    Err(error) => {
+                        yield AgentEvent::Error { error };
+                        break 'run AgentEndReason::Error;
+                    }
+                };
                 let rendered_system = prompt.render();
-                if let Err(e) = hooks
-                    .emit(&HookEvent::SystemPromptAssembled {
+                if let Err(e) = guard_hook(
+                    hooks.emit(&HookEvent::SystemPromptAssembled {
                         prompt: rendered_system.clone(),
-                    })
-                    .await
+                    }),
+                )
+                .await
                 {
                     yield AgentEvent::Error { error: e };
                     break 'run AgentEndReason::Error;
@@ -339,7 +354,7 @@ impl Agent {
                     cancel: cancel.clone(),
                 };
 
-                match hooks.before_model_call(&mut request).await {
+                match guard_hook(hooks.before_model_call(&mut request)).await {
                     Ok(HookDecision::Continue) => {}
                     Ok(HookDecision::Deny(reason)) => {
                         yield AgentEvent::Error {
@@ -361,18 +376,17 @@ impl Agent {
                 }
 
                 yield AgentEvent::TurnStart { turn };
-                if let Err(e) = hooks.emit(&HookEvent::TurnStart { turn }).await {
+                if let Err(e) = guard_hook(hooks.emit(&HookEvent::TurnStart { turn })).await {
                     yield AgentEvent::Error { error: e };
                     break 'run AgentEndReason::Error;
                 }
                 yield AgentEvent::MessageStart {
                     message: Message::assistant(Vec::new()),
                 };
-                if let Err(e) = hooks
-                    .emit(&HookEvent::ModelCallStart {
-                        model: request.model.clone(),
-                    })
-                    .await
+                if let Err(e) = guard_hook(hooks.emit(&HookEvent::ModelCallStart {
+                    model: request.model.clone(),
+                }))
+                .await
                 {
                     yield AgentEvent::Error { error: e };
                     break 'run AgentEndReason::Error;
@@ -381,19 +395,48 @@ impl Agent {
                 let provider_for_call = provider.clone();
                 let call_fut = middlewares.run_model_call(request, move |req| {
                     let provider = provider_for_call.clone();
-                    Box::pin(async move { provider.stream(req) })
+                    Box::pin(async move {
+                        // Provider panics are contained here (sync construction)
+                        // or in next_or_cancel (stream polling) and surface as a
+                        // terminal stream error with phase Stream.
+                        match guarded(
+                            ErrorPhase::Stream,
+                            "model provider",
+                            async move { provider.stream(req) },
+                        )
+                        .await
+                        {
+                            Ok(stream) => stream,
+                            Err(error) => {
+                                let stream: ModelStream = Box::pin(futures::stream::once(
+                                    async move { ModelEvent::Error(error) },
+                                ));
+                                stream
+                            }
+                        }
+                    })
                 });
-                futures::pin_mut!(call_fut);
+                let guarded_call = guarded(ErrorPhase::Middleware, "middleware", call_fut);
+                let mut guarded_call = Box::pin(guarded_call);
                 let cancel_fut = cancel.cancelled();
                 futures::pin_mut!(cancel_fut);
-                let mut model_stream = match futures::future::select(call_fut, cancel_fut).await {
-                    Either::Left((stream, _)) => stream,
-                    Either::Right((_, _)) => break 'run AgentEndReason::Cancelled,
-                };
+                let mut model_stream =
+                    match futures::future::select(guarded_call.as_mut(), cancel_fut).await {
+                        Either::Left((Ok(stream), _)) => stream,
+                        Either::Left((Err(error), _)) => {
+                            yield AgentEvent::Error { error };
+                            break 'run AgentEndReason::Error;
+                        }
+                        Either::Right((_, _)) => break 'run AgentEndReason::Cancelled,
+                    };
 
                 let assistant = 'stream: loop {
                     match next_or_cancel(&mut model_stream, &cancel).await {
                         NextEvent::Cancelled => break 'run AgentEndReason::Cancelled,
+                        NextEvent::Panicked(error) => {
+                            yield AgentEvent::Error { error };
+                            break 'run AgentEndReason::Error;
+                        }
                         NextEvent::Ended => {
                             yield AgentEvent::Error {
                                 error: LoomError::provider(
@@ -404,15 +447,15 @@ impl Agent {
                         }
                         NextEvent::Event(event) => match event {
                             ModelEvent::Message(mut msg) => {
-                                if let Err(e) = hooks.after_model_call(&mut msg).await {
+                                if let Err(e) = guard_hook(hooks.after_model_call(&mut msg)).await
+                                {
                                     yield AgentEvent::Error { error: e };
                                     break 'run AgentEndReason::Error;
                                 }
-                                if let Err(e) = hooks
-                                    .emit(&HookEvent::ModelCallEnd {
-                                        message: msg.clone(),
-                                    })
-                                    .await
+                                if let Err(e) = guard_hook(hooks.emit(&HookEvent::ModelCallEnd {
+                                    message: msg.clone(),
+                                }))
+                                .await
                                 {
                                     yield AgentEvent::Error { error: e };
                                     break 'run AgentEndReason::Error;
@@ -426,6 +469,34 @@ impl Agent {
                             ModelEvent::Error(error) => {
                                 yield AgentEvent::Error { error };
                                 break 'run AgentEndReason::Error;
+                            }
+                            ModelEvent::RetryStart {
+                                attempt,
+                                delay_ms,
+                                reason,
+                            } => {
+                                yield AgentEvent::RetryStart {
+                                    attempt,
+                                    delay_ms,
+                                    reason,
+                                };
+                            }
+                            ModelEvent::RetryEnd { attempt, outcome } => {
+                                yield AgentEvent::RetryEnd { attempt, outcome };
+                            }
+                            ModelEvent::CompactionStart { trigger } => {
+                                yield AgentEvent::CompactionStart { trigger };
+                            }
+                            ModelEvent::CompactionEnd {
+                                trigger,
+                                outcome,
+                                error,
+                            } => {
+                                yield AgentEvent::CompactionEnd {
+                                    trigger,
+                                    outcome,
+                                    error,
+                                };
                             }
                             other => {
                                 if let Some(delta) = other.to_delta() {
@@ -461,13 +532,6 @@ impl Agent {
                         Some(toolkit) => toolkit.active_tools(),
                         None => tools.clone(),
                     };
-                    let exec = ToolExec {
-                        tools: &active_tools,
-                        hooks: &hooks,
-                        middlewares: &middlewares,
-                        config: &config,
-                        cancel: &cancel,
-                    };
                     let sequential = tool_calls.iter().any(|(_, name, _)| {
                         active_tools
                             .iter()
@@ -475,6 +539,13 @@ impl Agent {
                             .map(|t| t.execution_mode() == ExecutionMode::Sequential)
                             .unwrap_or(false)
                     });
+                    let exec = ToolExec {
+                        tools: active_tools,
+                        hooks: hooks.clone(),
+                        middlewares: middlewares.clone(),
+                        config: config.clone(),
+                        cancel: cancel.clone(),
+                    };
 
                     if sequential {
                         let mut results: Vec<(String, String, ToolResult)> = Vec::new();
@@ -485,24 +556,59 @@ impl Agent {
                                 tool_name: name.clone(),
                                 arguments: arguments.clone(),
                             };
-                            if let Err(e) = hooks
-                                .emit(&HookEvent::ToolCallStart {
-                                    tool_call_id: id.clone(),
-                                    tool_name: name.clone(),
-                                    arguments: arguments.clone(),
-                                })
-                                .await
+                            if let Err(e) = guard_hook(hooks.emit(&HookEvent::ToolCallStart {
+                                tool_call_id: id.clone(),
+                                tool_name: name.clone(),
+                                arguments: arguments.clone(),
+                            }))
+                            .await
                             {
                                 yield AgentEvent::Error { error: e };
                                 break 'run AgentEndReason::Error;
                             }
-                            let outcome = run_tool_call(
-                                exec,
+                            let (tx, mut rx) =
+                                futures::channel::mpsc::unbounded::<serde_json::Value>();
+                            let mut call_fut = Box::pin(run_tool_call(
+                                exec.clone(),
                                 id.clone(),
                                 name.clone(),
                                 arguments.clone(),
-                            )
-                            .await;
+                                Some(ToolUpdateSender::new(tx)),
+                            ));
+                            let mut updates_open = true;
+                            let outcome = loop {
+                                if !updates_open {
+                                    break call_fut.as_mut().await;
+                                }
+                                let step = {
+                                    let next_update = rx.next();
+                                    futures::pin_mut!(next_update);
+                                    match futures::future::select(call_fut.as_mut(), next_update)
+                                        .await
+                                    {
+                                        Either::Left((outcome, _)) => Ok(outcome),
+                                        Either::Right((update, _)) => Err(update),
+                                    }
+                                };
+                                match step {
+                                    Ok(outcome) => break outcome,
+                                    Err(Some(update)) => {
+                                        yield AgentEvent::ToolExecutionUpdate {
+                                            tool_call_id: id.clone(),
+                                            tool_name: name.clone(),
+                                            update,
+                                        };
+                                    }
+                                    Err(None) => updates_open = false,
+                                }
+                            };
+                            while let Ok(update) = rx.try_recv() {
+                                yield AgentEvent::ToolExecutionUpdate {
+                                    tool_call_id: id.clone(),
+                                    tool_name: name.clone(),
+                                    update,
+                                };
+                            }
                             match outcome {
                                 ToolOutcome::Cancelled => {
                                     cancelled = true;
@@ -515,12 +621,12 @@ impl Agent {
                                         result: result.clone(),
                                         is_error: result.is_error,
                                     };
-                                    if let Err(e) = hooks
-                                        .emit(&HookEvent::ToolCallEnd {
+                                    if let Err(e) =
+                                        guard_hook(hooks.emit(&HookEvent::ToolCallEnd {
                                             tool_call_id: id.clone(),
                                             tool_name: name.clone(),
                                             is_error: result.is_error,
-                                        })
+                                        }))
                                         .await
                                     {
                                         yield AgentEvent::Error { error: e };
@@ -553,31 +659,120 @@ impl Agent {
                                 tool_name: name.clone(),
                                 arguments: arguments.clone(),
                             };
-                            if let Err(e) = hooks
-                                .emit(&HookEvent::ToolCallStart {
-                                    tool_call_id: id.clone(),
-                                    tool_name: name.clone(),
-                                    arguments: arguments.clone(),
-                                })
-                                .await
+                            if let Err(e) = guard_hook(hooks.emit(&HookEvent::ToolCallStart {
+                                tool_call_id: id.clone(),
+                                tool_name: name.clone(),
+                                arguments: arguments.clone(),
+                            }))
+                            .await
                             {
                                 yield AgentEvent::Error { error: e };
                                 break 'run AgentEndReason::Error;
                             }
                         }
 
-                        let futures: Vec<_> = tool_calls
-                            .iter()
-                            .map(|(id, name, arguments)| {
-                                run_tool_call(exec, id.clone(), name.clone(), arguments.clone())
-                            })
-                            .collect();
-                        let outcomes = futures::future::join_all(futures).await;
+                        let (update_tx, mut update_rx) = futures::channel::mpsc::unbounded::<(
+                            usize,
+                            serde_json::Value,
+                        )>();
+                        let mut pending = futures::stream::FuturesUnordered::new();
+                        for (index, (id, name, arguments)) in tool_calls.iter().enumerate() {
+                            let exec = exec.clone();
+                            let id = id.clone();
+                            let name = name.clone();
+                            let arguments = arguments.clone();
+                            let shared_tx = update_tx.clone();
+                            pending.push(async move {
+                                let (tx, mut rx) =
+                                    futures::channel::mpsc::unbounded::<serde_json::Value>();
+                                let mut call_fut = Box::pin(run_tool_call(
+                                    exec,
+                                    id,
+                                    name,
+                                    arguments,
+                                    Some(ToolUpdateSender::new(tx)),
+                                ));
+                                let mut updates_open = true;
+                                let outcome = loop {
+                                    if !updates_open {
+                                        break call_fut.as_mut().await;
+                                    }
+                                    let step = {
+                                        let next_update = rx.next();
+                                        futures::pin_mut!(next_update);
+                                        match futures::future::select(
+                                            call_fut.as_mut(),
+                                            next_update,
+                                        )
+                                        .await
+                                        {
+                                            Either::Left((outcome, _)) => Ok(outcome),
+                                            Either::Right((update, _)) => Err(update),
+                                        }
+                                    };
+                                    match step {
+                                        Ok(outcome) => break outcome,
+                                        Err(Some(update)) => {
+                                            let _ = shared_tx.unbounded_send((index, update));
+                                        }
+                                        Err(None) => updates_open = false,
+                                    }
+                                };
+                                while let Ok(update) = rx.try_recv() {
+                                    let _ = shared_tx.unbounded_send((index, update));
+                                }
+                                (index, outcome)
+                            });
+                        }
+                        drop(update_tx);
+
+                        let mut outcomes: Vec<Option<ToolOutcome>> =
+                            (0..tool_calls.len()).map(|_| None).collect();
+                        let mut remaining = tool_calls.len();
+                        let mut updates_open = true;
+                        while remaining > 0 {
+                            let step = if updates_open {
+                                match futures::future::select(pending.next(), update_rx.next())
+                                    .await
+                                {
+                                    Either::Left((outcome, _)) => {
+                                        ParallelStep::Outcome(outcome)
+                                    }
+                                    Either::Right((update, _)) => ParallelStep::Update(update),
+                                }
+                            } else {
+                                ParallelStep::Outcome(pending.next().await)
+                            };
+                            match step {
+                                ParallelStep::Outcome(Some((index, outcome))) => {
+                                    outcomes[index] = Some(outcome);
+                                    remaining -= 1;
+                                }
+                                ParallelStep::Outcome(None) => break,
+                                ParallelStep::Update(Some((index, update))) => {
+                                    let (id, name, _) = &tool_calls[index];
+                                    yield AgentEvent::ToolExecutionUpdate {
+                                        tool_call_id: id.clone(),
+                                        tool_name: name.clone(),
+                                        update,
+                                    };
+                                }
+                                ParallelStep::Update(None) => updates_open = false,
+                            }
+                        }
+                        while let Ok((index, update)) = update_rx.try_recv() {
+                            let (id, name, _) = &tool_calls[index];
+                            yield AgentEvent::ToolExecutionUpdate {
+                                tool_call_id: id.clone(),
+                                tool_name: name.clone(),
+                                update,
+                            };
+                        }
 
                         if cancel.is_cancelled()
                             || outcomes
                                 .iter()
-                                .any(|o| matches!(o, ToolOutcome::Cancelled))
+                                .any(|o| matches!(o, Some(ToolOutcome::Cancelled)))
                         {
                             break 'run AgentEndReason::Cancelled;
                         }
@@ -585,10 +780,8 @@ impl Agent {
                         let mut blocks = Vec::with_capacity(tool_calls.len());
                         for ((id, name, _), outcome) in tool_calls.iter().zip(outcomes) {
                             let result = match outcome {
-                                ToolOutcome::Done { result } => result,
-                                ToolOutcome::Cancelled => {
-                                    break 'run AgentEndReason::Cancelled;
-                                }
+                                Some(ToolOutcome::Done { result }) => result,
+                                _ => break 'run AgentEndReason::Cancelled,
                             };
                             yield AgentEvent::ToolExecutionEnd {
                                 tool_call_id: id.clone(),
@@ -596,13 +789,12 @@ impl Agent {
                                 result: result.clone(),
                                 is_error: result.is_error,
                             };
-                            if let Err(e) = hooks
-                                .emit(&HookEvent::ToolCallEnd {
-                                    tool_call_id: id.clone(),
-                                    tool_name: name.clone(),
-                                    is_error: result.is_error,
-                                })
-                                .await
+                            if let Err(e) = guard_hook(hooks.emit(&HookEvent::ToolCallEnd {
+                                tool_call_id: id.clone(),
+                                tool_name: name.clone(),
+                                is_error: result.is_error,
+                            }))
+                            .await
                             {
                                 yield AgentEvent::Error { error: e };
                                 break 'run AgentEndReason::Error;
@@ -620,10 +812,10 @@ impl Agent {
 
                 let steered = steering.drain_all();
                 for input in &steered {
-                    messages.push(Message::user(input.clone()));
+                    messages.push(input.to_user_message());
                 }
 
-                if let Err(e) = hooks.emit(&HookEvent::TurnEnd { turn }).await {
+                if let Err(e) = guard_hook(hooks.emit(&HookEvent::TurnEnd { turn })).await {
                     yield AgentEvent::Error { error: e };
                     break 'run AgentEndReason::Error;
                 }
@@ -636,11 +828,10 @@ impl Agent {
                 break 'run AgentEndReason::Completed;
             };
 
-            match hooks
-                .emit(&HookEvent::AgentEnd {
-                    reason: end_reason.clone(),
-                })
-                .await
+            match guard_hook(hooks.emit(&HookEvent::AgentEnd {
+                reason: end_reason.clone(),
+            }))
+            .await
             {
                 Ok(()) => yield AgentEvent::AgentEnd { reason: end_reason },
                 Err(e) => {
@@ -654,280 +845,31 @@ impl Agent {
     }
 }
 
+enum ParallelStep {
+    Outcome(Option<(usize, ToolOutcome)>),
+    Update(Option<(usize, serde_json::Value)>),
+}
+
 enum NextEvent {
     Event(ModelEvent),
     Ended,
     Cancelled,
+    Panicked(LoomError),
 }
 
 async fn next_or_cancel(stream: &mut ModelStream, cancel: &CancellationToken) -> NextEvent {
-    let next_fut = stream.next();
+    let next_fut = AssertUnwindSafe(stream.next()).catch_unwind();
     futures::pin_mut!(next_fut);
     let cancel_fut = cancel.cancelled();
     futures::pin_mut!(cancel_fut);
     match futures::future::select(next_fut, cancel_fut).await {
-        Either::Left((event, _)) => match event {
-            Some(event) => NextEvent::Event(event),
-            None => NextEvent::Ended,
+        Either::Left((result, _)) => match result {
+            Ok(Some(event)) => NextEvent::Event(event),
+            Ok(None) => NextEvent::Ended,
+            Err(payload) => {
+                NextEvent::Panicked(panic_error(ErrorPhase::Stream, "model provider", payload))
+            }
         },
         Either::Right((_, _)) => NextEvent::Cancelled,
     }
-}
-
-enum ToolOutcome {
-    Done { result: ToolResult },
-    Cancelled,
-}
-
-#[derive(Clone, Copy)]
-struct ToolExec<'a> {
-    tools: &'a [Arc<dyn Tool>],
-    hooks: &'a HookRegistry,
-    middlewares: &'a MiddlewareRegistry,
-    config: &'a AgentConfig,
-    cancel: &'a CancellationToken,
-}
-
-enum GateOutcome {
-    Execute(Arc<dyn Tool>),
-    Result(ToolResult),
-    Cancelled,
-}
-
-enum BrokerOutcome {
-    Allow,
-    Deny(String),
-    Ask(String),
-    Cancelled,
-}
-
-fn permission_request(
-    ctx: &ToolCallContext,
-    config: &AgentConfig,
-    is_read_only: bool,
-) -> PermissionRequest {
-    PermissionRequest::new(
-        ctx.call_id.clone(),
-        ctx.tool_name.clone(),
-        ctx.arguments.clone(),
-        config.permission_mode.clone(),
-        is_read_only,
-    )
-}
-
-async fn await_broker(
-    broker: &dyn PermissionBroker,
-    request: &PermissionRequest,
-    cancel: &CancellationToken,
-) -> BrokerOutcome {
-    let approval = broker.request_approval(request);
-    futures::pin_mut!(approval);
-    let cancel_fut = cancel.cancelled();
-    futures::pin_mut!(cancel_fut);
-    match futures::future::select(approval, cancel_fut).await {
-        Either::Left((decision, _)) => match decision {
-            PermissionDecision::Allow => BrokerOutcome::Allow,
-            PermissionDecision::Deny { reason } => BrokerOutcome::Deny(reason),
-            PermissionDecision::Ask { reason } => BrokerOutcome::Ask(reason),
-        },
-        Either::Right((_, _)) => BrokerOutcome::Cancelled,
-    }
-}
-
-async fn gate_tool_call(
-    exec: ToolExec<'_>,
-    ctx: &mut ToolCallContext,
-    tool_cancel: &CancellationToken,
-) -> GateOutcome {
-    let ToolExec {
-        tools,
-        hooks,
-        config,
-        ..
-    } = exec;
-    match hooks.before_tool_call(ctx).await {
-        Err(e) => {
-            return GateOutcome::Result(ToolResult::error(format!("tool hook error: {e}")));
-        }
-        Ok(HookDecision::Deny(reason)) => {
-            return GateOutcome::Result(ToolResult::error(format!("tool call denied: {reason}")));
-        }
-        Ok(HookDecision::Ask(reason)) => {
-            // The tool may not exist, but the broker still gets a request;
-            // the unknown-tool error wins only if approval is granted.
-            let is_read_only = tools
-                .iter()
-                .find(|t| t.name() == ctx.tool_name)
-                .is_some_and(|t| t.is_read_only());
-            let request = permission_request(ctx, config, is_read_only);
-            let Some(broker) = &config.permission_broker else {
-                return GateOutcome::Result(ToolResult::error(format!(
-                    "tool call denied: approval required: {reason}"
-                )));
-            };
-            match await_broker(broker.as_ref(), &request, tool_cancel).await {
-                BrokerOutcome::Allow => {}
-                BrokerOutcome::Deny(reason) => {
-                    return GateOutcome::Result(ToolResult::error(format!(
-                        "tool call denied: {reason}"
-                    )));
-                }
-                BrokerOutcome::Ask(reason) => {
-                    return GateOutcome::Result(ToolResult::error(format!(
-                        "tool call denied: approval required: {reason}"
-                    )));
-                }
-                BrokerOutcome::Cancelled => return GateOutcome::Cancelled,
-            }
-        }
-        Ok(HookDecision::Continue) => {}
-    }
-
-    let Some(tool) = tools.iter().find(|t| t.name() == ctx.tool_name) else {
-        return GateOutcome::Result(ToolResult::error(format!(
-            "unknown tool: {}",
-            ctx.tool_name
-        )));
-    };
-    let tool = tool.clone();
-    let request = permission_request(ctx, config, tool.is_read_only());
-    let decision = match &config.permission_policy {
-        Some(policy) => policy.evaluate(&request),
-        None => PermissionDecision::Allow,
-    };
-    match decision {
-        PermissionDecision::Allow => GateOutcome::Execute(tool),
-        PermissionDecision::Deny { reason } => {
-            GateOutcome::Result(ToolResult::error(format!("tool call denied: {reason}")))
-        }
-        PermissionDecision::Ask { reason } => match &config.permission_broker {
-            None => GateOutcome::Result(ToolResult::error(format!(
-                "tool call denied: approval required: {reason}"
-            ))),
-            Some(broker) => match await_broker(broker.as_ref(), &request, tool_cancel).await {
-                BrokerOutcome::Allow => GateOutcome::Execute(tool),
-                BrokerOutcome::Deny(reason) => {
-                    GateOutcome::Result(ToolResult::error(format!("tool call denied: {reason}")))
-                }
-                BrokerOutcome::Ask(reason) => GateOutcome::Result(ToolResult::error(format!(
-                    "tool call denied: approval required: {reason}"
-                ))),
-                BrokerOutcome::Cancelled => GateOutcome::Cancelled,
-            },
-        },
-    }
-}
-
-async fn run_tool_call(
-    exec: ToolExec<'_>,
-    call_id: String,
-    tool_name: String,
-    arguments: serde_json::Value,
-) -> ToolOutcome {
-    let ToolExec {
-        hooks,
-        middlewares,
-        config,
-        cancel,
-        ..
-    } = exec;
-    let tool_cancel = cancel.child_token();
-    let mut ctx = ToolCallContext {
-        call_id,
-        tool_name,
-        arguments,
-        cancel: tool_cancel.clone(),
-    };
-
-    let mut result;
-    let mut finished = false;
-
-    match gate_tool_call(exec, &mut ctx, &tool_cancel).await {
-        GateOutcome::Cancelled => {
-            tool_cancel.cancel();
-            return ToolOutcome::Cancelled;
-        }
-        GateOutcome::Result(gated) => {
-            result = gated;
-        }
-        GateOutcome::Execute(tool) => {
-            let timeout = tool.timeout();
-            let call = ToolCallContext {
-                call_id: ctx.call_id.clone(),
-                tool_name: ctx.tool_name.clone(),
-                arguments: ctx.arguments.clone(),
-                cancel: tool_cancel.clone(),
-            };
-            // Timeout and cancellation race the whole middleware onion,
-            // not just the inner tool call.
-            let exec = middlewares.run_tool_call(call, move |call| {
-                Box::pin(async move {
-                    let tool_ctx = ToolContext {
-                        call_id: call.call_id,
-                        tool_name: call.tool_name,
-                        cancel: call.cancel,
-                    };
-                    tool.execute(call.arguments, tool_ctx).await
-                })
-            });
-            futures::pin_mut!(exec);
-            let cancel_fut = cancel.cancelled();
-            futures::pin_mut!(cancel_fut);
-
-            match timeout {
-                Some(d) => {
-                    let delay = futures_timer::Delay::new(d);
-                    futures::pin_mut!(delay);
-                    match futures::future::select(futures::future::select(exec, delay), cancel_fut)
-                        .await
-                    {
-                        Either::Right(_) => {
-                            tool_cancel.cancel();
-                            return ToolOutcome::Cancelled;
-                        }
-                        Either::Left((Either::Left((res, _)), _)) => {
-                            result = res;
-                            finished = true;
-                        }
-                        Either::Left((Either::Right((_, _)), _)) => {
-                            tool_cancel.cancel();
-                            result = ToolResult::error(format!(
-                                "tool timed out after {}s",
-                                d.as_secs_f64()
-                            ));
-                        }
-                    }
-                }
-                None => match futures::future::select(exec, cancel_fut).await {
-                    Either::Right(_) => {
-                        tool_cancel.cancel();
-                        return ToolOutcome::Cancelled;
-                    }
-                    Either::Left((res, _)) => {
-                        result = res;
-                        finished = true;
-                    }
-                },
-            }
-        }
-    }
-
-    if let Some(budget) = &config.output_budget
-        && budget.max_output_chars > 0
-    {
-        result = apply_output_budget(
-            result,
-            &ctx.call_id,
-            &ctx.tool_name,
-            budget.max_output_chars,
-            config.artifact_store.as_deref(),
-        )
-        .await;
-    }
-
-    if finished && let Err(e) = hooks.after_tool_call(&ctx, &mut result).await {
-        result = ToolResult::error(format!("tool hook error: {e}"));
-    }
-
-    ToolOutcome::Done { result }
 }

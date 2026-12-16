@@ -9,41 +9,82 @@ use loom_core::agent::Agent;
 use loom_core::cancellation::CancellationToken;
 use loom_core::error::LoomError;
 use loom_core::event::{AgentEvent, ModelEvent};
-use loom_core::message::{ContentBlock, Message, ToolResult};
+use loom_core::message::{ContentBlock, MediaKind, MediaSource, Message, ToolResult};
 use loom_core::output::{
-    Artifact, ArtifactRef, ArtifactStore, OutputBudgetConfig, apply_output_budget,
+    Artifact, ArtifactRef, BlobStore, OutputBudgetConfig, apply_output_budget,
 };
 use loom_core::testing::ScriptedProvider;
 use loom_core::tool::{Tool, ToolContext};
 
 #[derive(Default)]
 struct MemoryStore {
-    artifacts: Mutex<Vec<Artifact>>,
+    blobs: Mutex<Vec<Vec<u8>>>,
     refs: Mutex<Vec<ArtifactRef>>,
 }
 
+impl MemoryStore {
+    fn artifact(&self, index: usize) -> Artifact {
+        serde_json::from_slice(&self.blobs.lock().unwrap()[index]).unwrap()
+    }
+
+    fn read_artifact(&self, reference: &ArtifactRef) -> Vec<u8> {
+        block_on(self.read(reference, 0, usize::MAX)).unwrap()
+    }
+}
+
 #[async_trait]
-impl ArtifactStore for MemoryStore {
-    async fn store(&self, artifact: Artifact) -> Result<ArtifactRef, LoomError> {
-        let bytes = serde_json::to_vec(&artifact.content).unwrap().len();
-        let mut artifacts = self.artifacts.lock().unwrap();
-        let id = format!("art-{}", artifacts.len() + 1);
-        artifacts.push(artifact);
+impl BlobStore for MemoryStore {
+    async fn put(&self, bytes: Vec<u8>) -> Result<ArtifactRef, LoomError> {
+        let mut blobs = self.blobs.lock().unwrap();
+        let id = format!("art-{}", blobs.len() + 1);
+        let len = bytes.len();
+        blobs.push(bytes);
         let reference = ArtifactRef {
             id: id.clone(),
             location: format!("memory://{id}"),
-            bytes,
+            bytes: len,
+            sha256: None,
         };
         self.refs.lock().unwrap().push(reference.clone());
         Ok(reference)
+    }
+
+    async fn read(
+        &self,
+        artifact: &ArtifactRef,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<u8>, LoomError> {
+        let index = artifact
+            .id
+            .strip_prefix("art-")
+            .and_then(|n| n.parse::<usize>().ok())
+            .and_then(|n| n.checked_sub(1))
+            .ok_or_else(|| LoomError::session("bad artifact id"))?;
+        let blobs = self.blobs.lock().unwrap();
+        let blob = blobs
+            .get(index)
+            .ok_or_else(|| LoomError::session("missing artifact"))?;
+        let start = offset.min(blob.len());
+        let end = blob.len().min(offset.saturating_add(limit));
+        Ok(blob[start..end].to_vec())
     }
 }
 
 struct FailingStore;
 
 #[async_trait]
-impl ArtifactStore for FailingStore {
-    async fn store(&self, _artifact: Artifact) -> Result<ArtifactRef, LoomError> {
+impl BlobStore for FailingStore {
+    async fn put(&self, _bytes: Vec<u8>) -> Result<ArtifactRef, LoomError> {
+        Err(LoomError::session("disk full"))
+    }
+
+    async fn read(
+        &self,
+        _artifact: &ArtifactRef,
+        _offset: usize,
+        _limit: usize,
+    ) -> Result<Vec<u8>, LoomError> {
         Err(LoomError::session("disk full"))
     }
 }
@@ -104,6 +145,7 @@ fn truncation_spans_blocks_head_first_and_drops_trailing_text() {
             ContentBlock::text("ignored"),
         ],
         is_error: false,
+        error: None,
     };
     let out = block_on(apply_output_budget(result, "c1", "echo", 5, None));
     assert_eq!(out.content.len(), 3);
@@ -127,10 +169,9 @@ fn over_budget_stores_original_content_and_reports_artifact() {
         Some(&store),
     ));
 
-    let artifacts = store.artifacts.lock().unwrap();
-    assert_eq!(artifacts.len(), 1);
+    assert_eq!(store.blobs.lock().unwrap().len(), 1);
     assert_eq!(
-        artifacts[0],
+        store.artifact(0),
         Artifact {
             tool_call_id: "call-1".to_string(),
             tool_name: "big".to_string(),
@@ -164,7 +205,7 @@ fn store_error_is_reported_in_note() {
     assert_eq!(
         out.content[1],
         ContentBlock::text(
-            "\n[output truncated: showing 4 of 10 chars; artifact store error: session error: disk full]"
+            "\n[output truncated: showing 4 of 10 chars; artifact store error: disk full]"
         )
     );
 }
@@ -187,6 +228,7 @@ fn nested_tool_result_truncates_recursively() {
             ContentBlock::text("trailing"),
         ],
         is_error: false,
+        error: None,
     };
     let out = block_on(apply_output_budget(result, "c1", "outer", 5, None));
     assert_eq!(out.content.len(), 3);
@@ -230,6 +272,7 @@ fn custom_blocks_are_kept_and_count_toward_budget() {
             ContentBlock::text("0123456789"),
         ],
         is_error: false,
+        error: None,
     };
     // "citation" = 8 chars + `{"a":1}` = 7 chars => 15 chars consumed.
     let out = block_on(apply_output_budget(result, "c1", "custom", 17, None));
@@ -278,7 +321,7 @@ fn agent_truncates_tool_output_and_records_artifact() {
     let agent = Agent::builder(provider.clone(), "test-model")
         .tool(Arc::new(BigTool))
         .output_budget(OutputBudgetConfig::new(20))
-        .artifact_store(store.clone())
+        .blob_store(store.clone())
         .build();
 
     let events = block_on(
@@ -313,15 +356,17 @@ fn agent_truncates_tool_output_and_records_artifact() {
     assert_eq!(top_texts(&tool_result.0).len(), 2);
     assert_eq!(tool_result.0[0], ContentBlock::text("x".repeat(20)));
 
-    let artifacts = store.artifacts.lock().unwrap();
+    let artifacts = store.blobs.lock().unwrap();
     assert_eq!(artifacts.len(), 1);
-    assert_eq!(artifacts[0].tool_call_id, "call-1");
-    assert_eq!(artifacts[0].tool_name, "big");
-    assert_eq!(
-        artifacts[0].content,
-        vec![ContentBlock::text("x".repeat(100))]
-    );
+    drop(artifacts);
+    let artifact = store.artifact(0);
+    assert_eq!(artifact.tool_call_id, "call-1");
+    assert_eq!(artifact.tool_name, "big");
+    assert_eq!(artifact.content, vec![ContentBlock::text("x".repeat(100))]);
     let reference = store.refs.lock().unwrap()[0].clone();
+    let full = store.read_artifact(&reference);
+    let partial = block_on(store.read(&reference, 5, 4)).unwrap();
+    assert_eq!(partial, full[5..9].to_vec());
     assert_eq!(
         tool_result.0[1],
         ContentBlock::text(format!(
@@ -329,4 +374,113 @@ fn agent_truncates_tool_output_and_records_artifact() {
             reference.bytes
         ))
     );
+}
+
+/// Store that attaches a content hash to every stored artifact.
+struct ShaStore {
+    inner: MemoryStore,
+}
+
+#[async_trait]
+impl BlobStore for ShaStore {
+    async fn put(&self, bytes: Vec<u8>) -> Result<ArtifactRef, LoomError> {
+        let mut reference = self.inner.put(bytes).await?;
+        reference.sha256 = Some("sha-abc123".into());
+        self.inner.refs.lock().unwrap().last_mut().unwrap().sha256 = reference.sha256.clone();
+        Ok(reference)
+    }
+
+    async fn read(
+        &self,
+        artifact: &ArtifactRef,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<u8>, LoomError> {
+        self.inner.read(artifact, offset, limit).await
+    }
+}
+
+#[test]
+fn blob_store_roundtrip_preserves_media_error_and_sha256() {
+    let store = ShaStore {
+        inner: MemoryStore::default(),
+    };
+    let media = ContentBlock::Media {
+        kind: MediaKind::Image,
+        media_type: "image/png".into(),
+        source: MediaSource::Base64 {
+            data: "A".repeat(5000),
+        },
+        name: None,
+    };
+    let original_error = LoomError::tool("tool failed");
+    let original = ToolResult {
+        content: vec![ContentBlock::text("0123456789"), media.clone()],
+        is_error: true,
+        error: Some(original_error.clone()),
+    };
+    let out = block_on(apply_output_budget(
+        original,
+        "call-1",
+        "big",
+        4,
+        Some(&store),
+    ));
+
+    // Media costs 0 chars, so it is retained untouched and not split.
+    assert_eq!(out.content[0], ContentBlock::text("0123"));
+    assert_eq!(out.content[1], media);
+    assert_eq!(out.content.len(), 3);
+    // Error and is_error survive truncation.
+    assert!(out.is_error);
+    assert_eq!(out.error, Some(original_error));
+    let note = match &out.content[2] {
+        ContentBlock::Text { text } => text.clone(),
+        other => panic!("expected note, got {other:?}"),
+    };
+    let reference = store.inner.refs.lock().unwrap()[0].clone();
+    assert_eq!(reference.sha256.as_deref(), Some("sha-abc123"));
+    assert!(note.contains("art-1"));
+    assert!(note.contains("memory://art-1"));
+    assert!(note.contains(&format!("({} bytes)", reference.bytes)));
+
+    // Full store roundtrip: read returns bytes that decode to the original
+    // Artifact, including the media block and only the retained text chars.
+    let full = block_on(store.read(&reference, 0, usize::MAX)).unwrap();
+    let artifact: Artifact = serde_json::from_slice(&full).unwrap();
+    assert_eq!(artifact.tool_call_id, "call-1");
+    assert_eq!(artifact.tool_name, "big");
+    assert_eq!(
+        artifact.content,
+        vec![ContentBlock::text("0123456789"), media]
+    );
+    let partial = block_on(store.read(&reference, 0, 8)).unwrap();
+    assert_eq!(partial, full[..8].to_vec());
+}
+
+#[test]
+fn media_only_result_is_free_under_budget() {
+    let store = MemoryStore::default();
+    let media = ContentBlock::Media {
+        kind: MediaKind::Audio,
+        media_type: "audio/mpeg".into(),
+        source: MediaSource::Base64 {
+            data: "B".repeat(100_000),
+        },
+        name: Some("clip.mp3".into()),
+    };
+    let original = ToolResult {
+        content: vec![media.clone()],
+        is_error: false,
+        error: None,
+    };
+    let out = block_on(apply_output_budget(
+        original.clone(),
+        "c1",
+        "listen",
+        10,
+        Some(&store),
+    ));
+    assert_eq!(out, original);
+    assert!(store.blobs.lock().unwrap().is_empty());
 }

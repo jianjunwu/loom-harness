@@ -27,6 +27,10 @@ fn tags(events: &[AgentEvent]) -> Vec<String> {
                 is_error,
                 ..
             } => format!("tool_end:{tool_name}:{is_error}"),
+            AgentEvent::RetryStart { .. } => "retry_start".to_string(),
+            AgentEvent::RetryEnd { .. } => "retry_end".to_string(),
+            AgentEvent::CompactionStart { .. } => "compaction_start".to_string(),
+            AgentEvent::CompactionEnd { .. } => "compaction_end".to_string(),
             AgentEvent::TurnEnd { turn } => format!("turn_end:{turn}"),
             AgentEvent::AgentEnd { reason } => format!(
                 "agent_end:{}",

@@ -2,16 +2,25 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 
+use crate::compaction::CompactionTrigger;
 use crate::error::LoomError;
 use crate::message::{Message, ToolResult};
 
+/// Wire delta for [`AgentEvent::MessageUpdate`]. `index` is the content block
+/// index so streaming consumers can route deltas to the right block.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum MessageDelta {
     TextDelta {
+        index: usize,
         delta: String,
     },
     ThinkingDelta {
+        index: usize,
+        delta: String,
+    },
+    SignatureDelta {
+        index: usize,
         delta: String,
     },
     ToolCallStart {
@@ -28,12 +37,34 @@ pub enum MessageDelta {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RetryOutcome {
+    Succeeded,
+    Exhausted,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompactionOutcome {
+    Compacted,
+    Skipped,
+    Failed,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum ModelEvent {
     TextDelta {
+        index: usize,
         delta: String,
     },
     ThinkingDelta {
+        index: usize,
+        delta: String,
+    },
+    SignatureDelta {
+        index: usize,
         delta: String,
     },
     ToolCallStart {
@@ -47,6 +78,23 @@ pub enum ModelEvent {
     },
     BlockEnd {
         index: usize,
+    },
+    RetryStart {
+        attempt: u32,
+        delay_ms: u64,
+        reason: LoomError,
+    },
+    RetryEnd {
+        attempt: u32,
+        outcome: RetryOutcome,
+    },
+    CompactionStart {
+        trigger: CompactionTrigger,
+    },
+    CompactionEnd {
+        trigger: CompactionTrigger,
+        outcome: CompactionOutcome,
+        error: Option<LoomError>,
     },
     Message(Message),
     Error(LoomError),
@@ -55,10 +103,16 @@ pub enum ModelEvent {
 impl ModelEvent {
     pub fn to_delta(&self) -> Option<MessageDelta> {
         match self {
-            ModelEvent::TextDelta { delta } => Some(MessageDelta::TextDelta {
+            ModelEvent::TextDelta { index, delta } => Some(MessageDelta::TextDelta {
+                index: *index,
                 delta: delta.clone(),
             }),
-            ModelEvent::ThinkingDelta { delta } => Some(MessageDelta::ThinkingDelta {
+            ModelEvent::ThinkingDelta { index, delta } => Some(MessageDelta::ThinkingDelta {
+                index: *index,
+                delta: delta.clone(),
+            }),
+            ModelEvent::SignatureDelta { index, delta } => Some(MessageDelta::SignatureDelta {
+                index: *index,
                 delta: delta.clone(),
             }),
             ModelEvent::ToolCallStart { index, id, name } => Some(MessageDelta::ToolCallStart {
@@ -73,7 +127,12 @@ impl ModelEvent {
                 })
             }
             ModelEvent::BlockEnd { index } => Some(MessageDelta::BlockEnd { index: *index }),
-            ModelEvent::Message(_) | ModelEvent::Error(_) => None,
+            ModelEvent::RetryStart { .. }
+            | ModelEvent::RetryEnd { .. }
+            | ModelEvent::CompactionStart { .. }
+            | ModelEvent::CompactionEnd { .. }
+            | ModelEvent::Message(_)
+            | ModelEvent::Error(_) => None,
         }
     }
 }
@@ -87,21 +146,50 @@ fn value_to_object<T: Serialize>(tag: &str, value: &T) -> Result<Map<String, Val
     Ok(map)
 }
 
+fn take_field<T: DeserializeOwned, E: serde::de::Error>(
+    map: &mut Map<String, Value>,
+    key: &str,
+) -> Result<T, E> {
+    let value = map
+        .remove(key)
+        .ok_or_else(|| E::custom(format!("missing field `{key}`")))?;
+    serde_json::from_value(value).map_err(E::custom)
+}
+
+fn take_optional_field<T: DeserializeOwned, E: serde::de::Error>(
+    map: &mut Map<String, Value>,
+    key: &str,
+) -> Result<Option<T>, E> {
+    match map.remove(key) {
+        Some(Value::Null) | None => Ok(None),
+        Some(value) => serde_json::from_value(value).map(Some).map_err(E::custom),
+    }
+}
+
 impl Serialize for ModelEvent {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
     {
         let map = match self {
-            ModelEvent::TextDelta { delta } => {
+            ModelEvent::TextDelta { index, delta } => {
                 let mut m = Map::new();
                 m.insert("type".into(), "text_delta".into());
+                m.insert("index".into(), (*index).into());
                 m.insert("delta".into(), delta.clone().into());
                 m
             }
-            ModelEvent::ThinkingDelta { delta } => {
+            ModelEvent::ThinkingDelta { index, delta } => {
                 let mut m = Map::new();
                 m.insert("type".into(), "thinking_delta".into());
+                m.insert("index".into(), (*index).into());
+                m.insert("delta".into(), delta.clone().into());
+                m
+            }
+            ModelEvent::SignatureDelta { index, delta } => {
+                let mut m = Map::new();
+                m.insert("type".into(), "signature_delta".into());
+                m.insert("index".into(), (*index).into());
                 m.insert("delta".into(), delta.clone().into());
                 m
             }
@@ -124,6 +212,63 @@ impl Serialize for ModelEvent {
                 let mut m = Map::new();
                 m.insert("type".into(), "block_end".into());
                 m.insert("index".into(), (*index).into());
+                m
+            }
+            ModelEvent::RetryStart {
+                attempt,
+                delay_ms,
+                reason,
+            } => {
+                let mut m = Map::new();
+                m.insert("type".into(), "retry_start".into());
+                m.insert("attempt".into(), (*attempt).into());
+                m.insert("delay_ms".into(), (*delay_ms).into());
+                m.insert(
+                    "reason".into(),
+                    serde_json::to_value(reason).map_err(serde::ser::Error::custom)?,
+                );
+                m
+            }
+            ModelEvent::RetryEnd { attempt, outcome } => {
+                let mut m = Map::new();
+                m.insert("type".into(), "retry_end".into());
+                m.insert("attempt".into(), (*attempt).into());
+                m.insert(
+                    "outcome".into(),
+                    serde_json::to_value(outcome).map_err(serde::ser::Error::custom)?,
+                );
+                m
+            }
+            ModelEvent::CompactionStart { trigger } => {
+                let mut m = Map::new();
+                m.insert("type".into(), "compaction_start".into());
+                m.insert(
+                    "trigger".into(),
+                    serde_json::to_value(trigger).map_err(serde::ser::Error::custom)?,
+                );
+                m
+            }
+            ModelEvent::CompactionEnd {
+                trigger,
+                outcome,
+                error,
+            } => {
+                let mut m = Map::new();
+                m.insert("type".into(), "compaction_end".into());
+                m.insert(
+                    "trigger".into(),
+                    serde_json::to_value(trigger).map_err(serde::ser::Error::custom)?,
+                );
+                m.insert(
+                    "outcome".into(),
+                    serde_json::to_value(outcome).map_err(serde::ser::Error::custom)?,
+                );
+                if let Some(error) = error {
+                    m.insert(
+                        "error".into(),
+                        serde_json::to_value(error).map_err(serde::ser::Error::custom)?,
+                    );
+                }
                 m
             }
             ModelEvent::Message(message) => {
@@ -156,20 +301,17 @@ impl<'de> Deserialize<'de> for ModelEvent {
             Some(Value::String(tag)) => tag,
             _ => return Err(serde::de::Error::missing_field("type")),
         };
-        fn take_field<T: DeserializeOwned, E: serde::de::Error>(
-            map: &mut Map<String, Value>,
-            key: &str,
-        ) -> Result<T, E> {
-            let value = map
-                .remove(key)
-                .ok_or_else(|| E::custom(format!("missing field `{key}`")))?;
-            serde_json::from_value(value).map_err(E::custom)
-        }
         match tag.as_str() {
             "text_delta" => Ok(ModelEvent::TextDelta {
+                index: take_field(&mut map, "index")?,
                 delta: take_field(&mut map, "delta")?,
             }),
             "thinking_delta" => Ok(ModelEvent::ThinkingDelta {
+                index: take_field(&mut map, "index")?,
+                delta: take_field(&mut map, "delta")?,
+            }),
+            "signature_delta" => Ok(ModelEvent::SignatureDelta {
+                index: take_field(&mut map, "index")?,
                 delta: take_field(&mut map, "delta")?,
             }),
             "tool_call_start" => Ok(ModelEvent::ToolCallStart {
@@ -183,6 +325,23 @@ impl<'de> Deserialize<'de> for ModelEvent {
             }),
             "block_end" => Ok(ModelEvent::BlockEnd {
                 index: take_field(&mut map, "index")?,
+            }),
+            "retry_start" => Ok(ModelEvent::RetryStart {
+                attempt: take_field(&mut map, "attempt")?,
+                delay_ms: take_field(&mut map, "delay_ms")?,
+                reason: take_field(&mut map, "reason")?,
+            }),
+            "retry_end" => Ok(ModelEvent::RetryEnd {
+                attempt: take_field(&mut map, "attempt")?,
+                outcome: take_field(&mut map, "outcome")?,
+            }),
+            "compaction_start" => Ok(ModelEvent::CompactionStart {
+                trigger: take_field(&mut map, "trigger")?,
+            }),
+            "compaction_end" => Ok(ModelEvent::CompactionEnd {
+                trigger: take_field(&mut map, "trigger")?,
+                outcome: take_field(&mut map, "outcome")?,
+                error: take_optional_field(&mut map, "error")?,
             }),
             "message" => {
                 let message: Message =
@@ -236,6 +395,23 @@ pub enum AgentEvent {
         tool_name: String,
         result: ToolResult,
         is_error: bool,
+    },
+    RetryStart {
+        attempt: u32,
+        delay_ms: u64,
+        reason: LoomError,
+    },
+    RetryEnd {
+        attempt: u32,
+        outcome: RetryOutcome,
+    },
+    CompactionStart {
+        trigger: CompactionTrigger,
+    },
+    CompactionEnd {
+        trigger: CompactionTrigger,
+        outcome: CompactionOutcome,
+        error: Option<LoomError>,
     },
     TurnEnd {
         turn: usize,
@@ -319,6 +495,55 @@ impl Serialize for AgentEvent {
                 );
                 map.insert("is_error".into(), (*is_error).into());
             }
+            AgentEvent::RetryStart {
+                attempt,
+                delay_ms,
+                reason,
+            } => {
+                map.insert("type".into(), "retry_start".into());
+                map.insert("attempt".into(), (*attempt).into());
+                map.insert("delay_ms".into(), (*delay_ms).into());
+                map.insert(
+                    "reason".into(),
+                    serde_json::to_value(reason).map_err(serde::ser::Error::custom)?,
+                );
+            }
+            AgentEvent::RetryEnd { attempt, outcome } => {
+                map.insert("type".into(), "retry_end".into());
+                map.insert("attempt".into(), (*attempt).into());
+                map.insert(
+                    "outcome".into(),
+                    serde_json::to_value(outcome).map_err(serde::ser::Error::custom)?,
+                );
+            }
+            AgentEvent::CompactionStart { trigger } => {
+                map.insert("type".into(), "compaction_start".into());
+                map.insert(
+                    "trigger".into(),
+                    serde_json::to_value(trigger).map_err(serde::ser::Error::custom)?,
+                );
+            }
+            AgentEvent::CompactionEnd {
+                trigger,
+                outcome,
+                error,
+            } => {
+                map.insert("type".into(), "compaction_end".into());
+                map.insert(
+                    "trigger".into(),
+                    serde_json::to_value(trigger).map_err(serde::ser::Error::custom)?,
+                );
+                map.insert(
+                    "outcome".into(),
+                    serde_json::to_value(outcome).map_err(serde::ser::Error::custom)?,
+                );
+                if let Some(error) = error {
+                    map.insert(
+                        "error".into(),
+                        serde_json::to_value(error).map_err(serde::ser::Error::custom)?,
+                    );
+                }
+            }
             AgentEvent::TurnEnd { turn } => {
                 map.insert("type".into(), "turn_end".into());
                 map.insert("turn".into(), (*turn).into());
@@ -370,15 +595,6 @@ impl<'de> Deserialize<'de> for AgentEvent {
             Some(Value::String(tag)) => tag,
             _ => return Err(serde::de::Error::missing_field("type")),
         };
-        fn take_field<T: DeserializeOwned, E: serde::de::Error>(
-            map: &mut Map<String, Value>,
-            key: &str,
-        ) -> Result<T, E> {
-            let value = map
-                .remove(key)
-                .ok_or_else(|| E::custom(format!("missing field `{key}`")))?;
-            serde_json::from_value(value).map_err(E::custom)
-        }
         match tag.as_str() {
             "agent_start" => Ok(AgentEvent::AgentStart),
             "turn_start" => Ok(AgentEvent::TurnStart {
@@ -409,6 +625,23 @@ impl<'de> Deserialize<'de> for AgentEvent {
                 result: take_field(&mut map, "result")?,
                 is_error: take_field(&mut map, "is_error")?,
             }),
+            "retry_start" => Ok(AgentEvent::RetryStart {
+                attempt: take_field(&mut map, "attempt")?,
+                delay_ms: take_field(&mut map, "delay_ms")?,
+                reason: take_field(&mut map, "reason")?,
+            }),
+            "retry_end" => Ok(AgentEvent::RetryEnd {
+                attempt: take_field(&mut map, "attempt")?,
+                outcome: take_field(&mut map, "outcome")?,
+            }),
+            "compaction_start" => Ok(AgentEvent::CompactionStart {
+                trigger: take_field(&mut map, "trigger")?,
+            }),
+            "compaction_end" => Ok(AgentEvent::CompactionEnd {
+                trigger: take_field(&mut map, "trigger")?,
+                outcome: take_field(&mut map, "outcome")?,
+                error: take_optional_field(&mut map, "error")?,
+            }),
             "turn_end" => Ok(AgentEvent::TurnEnd {
                 turn: take_field(&mut map, "turn")?,
             }),
@@ -418,7 +651,15 @@ impl<'de> Deserialize<'de> for AgentEvent {
             "error" => Ok(AgentEvent::Error {
                 error: take_field(&mut map, "error")?,
             }),
-            "custom" => Ok(AgentEvent::Custom(Value::Object(map))),
+            "custom" => {
+                if map.len() == 1 && map.contains_key("value") {
+                    Ok(AgentEvent::Custom(
+                        map.remove("value").unwrap_or(Value::Null),
+                    ))
+                } else {
+                    Ok(AgentEvent::Custom(Value::Object(map)))
+                }
+            }
             other => Err(serde::de::Error::custom(format!(
                 "unknown AgentEvent type: {other}"
             ))),
