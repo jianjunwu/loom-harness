@@ -83,12 +83,50 @@ and the browser authorization flow is deferred.
 - `adapt_tools(client, tools)` builds adapters; `select_tools(tools, allow)`
   filters by optional allowed names preserving server order.
 
+### Coding-agent wiring
+
+`crates/loom-coding-agent/src/mcp/` (`mod.rs`, `config.rs`, `manager.rs`,
+`connect.rs`, `commands.rs`) connects discovered servers to the coding session:
+
+- Configuration is JSON under `{"mcpServers": { "<name>": { ... } }}`; each entry
+  sets exactly one of `command` (stdio; optional `args`, `env`) or `url`
+  (streamable HTTP; optional `headers`), plus optional `disabled`. The user
+  file `<config dir>/mcp.json` always loads; the project file
+  `<workspace>/.loom/mcp.json` loads only when `trust_project` is enabled, with
+  project entries replacing user entries of the same name. Malformed files,
+  missing/duplicate transport fields, and non-object shapes are config errors.
+- `McpManager` starts enabled servers concurrently in the background when a
+  Tokio runtime is running with a 10-second connect timeout
+  (`MCP_CONNECT_TIMEOUT`), otherwise connections run lazily; `ensure_ready` is
+  awaited at the start of each turn and connects/refreshes pending servers.
+  Each connection attempt is panic-guarded; failures become per-server status
+  with the error, and a failed server does not prevent others from connecting.
+- Connected tool adapters are exposed as `mcp__<server>__<tool>` (the server
+  prefix avoids collisions); every server also contributes a deferred tool
+  group `mcp:<server>` (`default_active = false`) that `tool_search` activates.
+  Tool updates progress through the existing `McpToolAdapter` path.
+- Servers that list resources get a synthetic sequential tool
+  `mcp__<server>__read_resource { uri }` whose description previews up to 20
+  resources (URI 200 chars, name 100, description 160) under a 4000-character
+  cap; a server rejecting `resources/list` simply has no resource tool.
+- `FileOAuthTokenStore` implements `OAuthTokenStore` at
+  `<config dir>/mcp-auth.json` and is passed to every HTTP server config, so
+  tokens persist across processes; browser OAuth remains out of scope.
+- `/mcp` commands: `/mcp [list]` shows per-server connection state (disabled,
+  connecting, connected with tool/resource counts and optional last error,
+  failed with error); `/mcp add <name> <json>` adds or replaces a user server;
+  `/mcp remove <name>` removes a user entry (reporting when it exists only in
+  project config); `/mcp disable|enable <name>` toggles `disabled` in the user
+  file (copying a project entry as fallback when needed); `/mcp reload` reloads
+  both layers. User-file edits re-serialize `mcp.json` through a temp file and
+  rename, and session tool lists/groups are rebuilt when server state changes.
+
 ### Not included
 
 No legacy SSE transport, no connection-pool tuning, and no MCP marketplace.
-The coding agent does not bundle an MCP configuration surface yet; adapters
-plug into any app's tool list. The crate has its own HTTP/tokio dependencies so
-`loom-core` stays light.
+The `loom-mcp` crate itself stays app-agnostic; MCP configuration, lifecycle,
+and `/mcp` commands live in the coding agent. The crate has its own HTTP/tokio
+dependencies so `loom-core` stays light.
 
 ## Verification
 
@@ -99,6 +137,11 @@ plug into any app's tool list. The crate has its own HTTP/tokio dependencies so
 - `stdio_transport.rs` covers newline-delimited JSON-RPC over a child process.
 - `tool_adapter.rs` covers naming, schema mapping, result conversion, tool
   filtering, and sequential execution metadata. All tests are offline.
+- Coding agent: `crates/loom-coding-agent/tests/mcp_config.rs`,
+  `mcp_manager.rs`, and `mcp_session.rs` cover user/project config loading,
+  trust and override rules, `/mcp` editing commands, connection lifecycle,
+  deferred groups, resource tools, and session rebuild behavior. All tests are
+  offline.
 
 ## Alternatives considered
 
@@ -116,7 +159,13 @@ I/O-free core and lets apps opt in.
 
 **Choose a credential storage backend inside the crate.** Rejected: secret
 persistence is app-specific; the trait lets hosts plug keychains, files, or
-in-memory stores while the client only builds the header.
+in-memory stores while the client only builds the header. The coding agent's
+`FileOAuthTokenStore` is one such host choice.
+
+**Let the project `.loom/mcp.json` load without trust.** Rejected: MCP server
+entries can spawn local commands or contact arbitrary URLs; project servers
+therefore load only when the user-layer `trust_project` flag is enabled, while
+same-name project entries override user entries once trusted.
 
 ## Consequences
 
@@ -128,5 +177,9 @@ in-memory stores while the client only builds the header.
   later if needed.
 - The client does not manage server lifecycle beyond stdio child kill-on-drop
   or refresh OAuth tokens automatically; those remain host responsibilities.
-- Token persistence, browser OAuth, connection pooling, and any MCP config or
-  marketplace UX stay deferred.
+  The coding agent's `McpManager` owns background connection, notification-driven
+  refreshes, and `/mcp` reloads, while browser OAuth remains out of scope.
+- Coding-agent MCP servers stay deferred tool groups until `tool_search`
+  activates them, keeping large server tool lists out of the prompt by default.
+- Token persistence, browser OAuth, connection pooling, and any MCP marketplace
+  UX stay deferred.

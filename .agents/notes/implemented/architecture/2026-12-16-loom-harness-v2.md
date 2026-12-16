@@ -29,7 +29,7 @@ generation, not a crate version bump: the workspace version remains `0.1.0`.
 `loom-harness` ships the v2 architecture generation: a framework layer of
 contracts and libraries, with minimal reference consumers for vertical
 validation. Product-grade TUI, channels/IM gateways, cron services, and
-multi-tenant servers stay downstream or later milestones.
+multi-tenant servers stay downstream of this repository.
 
 Subsystem details live in:
 
@@ -42,6 +42,8 @@ Subsystem details live in:
 - [Multimodal media contract](2026-12-16-multimodal-media-contract.md)
 - [Error taxonomy and retry](2026-12-16-error-taxonomy-and-retry.md)
 - [JSON-RPC app-server protocol](2026-12-16-app-server-protocol.md)
+- [Harness completion: rules, user input, MCP wiring, controls, headless and delegation](2026-12-16-harness-completion.md)
+- [User-facing app-server protocol reference](../../../../docs/protocol.md)
 
 ### Scope and breaking changes
 
@@ -58,44 +60,60 @@ Subsystem details live in:
   stay trusted and unsandboxed, and WASM plugin runtimes stay ruled out.
 - The workspace crate version is unchanged at `0.1.0`; the v2 generation is a
   design baseline, not a semver bump.
+- RAG/knowledge-base retrieval is out of scope for the agent harness; document
+  ingestion, indexing, and retrieval belong to host applications.
 
 ### Crate map
 
 - `crates/loom-core` — contracts only, zero I/O: messages/content blocks
   (`Media`, `AgentInput`, `Hint`/`Custom`), prompt sections, hooks and
-  `HookEvent`, middleware onion, pending interactions, permission
-  decision/policy/broker types, tool groups, output budget and `BlobStore`
-  trait, structured `LoomError` (`ErrorKind`/`ErrorPhase`), `RetryMiddleware`
-  and panic guards (`guard.rs`, `tool_exec.rs`), compaction trigger/handler
-  middleware with lifecycle events, memory/workspace/scheduler/sub-agent
-  contracts.
-- `crates/loom-session` — JSONL tree store with schema version 2 and load-time
-  migration, System-free projection, compaction v2 algorithms, context media
-  budgeting, prompt snapshots, usage and interaction helpers, micro-compaction,
-  branch summaries.
-- `crates/loom-providers` — Anthropic/OpenAI HTTP adapters with single-attempt
-  structured error classification and SSE, capability-first static model
-  catalog with declared vs effective capabilities, pricing/cost estimation, and
-  media request validation/capability gating.
+  `HookEvent`, middleware onion, pending interactions and `UserInputBroker`,
+  permission decision/policy/broker types, thinking config, tool groups, output
+  budget and `BlobStore` trait, structured `LoomError`
+  (`ErrorKind`/`ErrorPhase`), `RetryMiddleware` and panic guards (`guard.rs`,
+  `tool_exec.rs`), compaction trigger/handler middleware with lifecycle events,
+  `Agent::run_structured` structured output (`structured.rs`), bounded
+  `SubagentRuntime` (`subagent_runtime.rs`, `semaphore.rs`), tracing debug
+  spans, and memory/workspace/scheduler/sub-agent contracts.
+- `crates/loom-session` — JSONL tree store with schema version 2, load-time
+  migration and `SessionStore::delete`, System-free projection, compaction v2
+  algorithms, context media budgeting, prompt snapshots, usage totals and
+  interaction helpers, micro-compaction, branch summaries including
+  `fork_with_summary`.
+- `crates/loom-providers` — Anthropic, OpenAI Chat Completions, and OpenAI
+  Responses (`openai_responses.rs`) HTTP adapters with single-attempt structured
+  error classification and SSE, capability-first static model catalog with
+  declared vs effective capabilities, pricing/cost estimation, prompt-cache
+  breakpoints, `response_schema` mapping, and media request
+  validation/capability gating.
 - `crates/loom-protocol` — wire-only JSON-RPC 2.0 app-server protocol: envelope,
-  LF codec, methods, error codes, params/results and streaming `SessionEvent`
-  types (depends on `loom-core` contracts only).
+  LF codec, methods (session, control, interaction, attachment, artifact, model
+  catalog), error codes, params/results, snapshot usage summary and streaming
+  `SessionEvent` types (depends on `loom-core` contracts only).
 - `crates/loom-app-server` — app-server host library: connection/session
-  dispatch, event translation/journal/snapshots, permission-broker bridge,
-  attachment staging and artifact reads.
+  dispatch, event translation/journal/snapshots, permission and user-input
+  broker bridge, control-method handlers (`handlers/control.rs`), durable
+  journal (`journal.rs`), attachment staging, and artifact reads.
 - `crates/loom-script` — Lua extension layer v2 behind `scripting`.
-- `crates/loom-policy` — permission rule engine, dangerous-command heuristic,
-  and guarded tool wrapper.
+- `crates/loom-policy` — permission rule engine with command/path globs and
+  escaping, dangerous-command heuristic, and guarded tool wrapper.
 - `crates/loom-resources` — `SKILL.md` and prompt-template discovery with
-  project trust, plus the `Skill` tool.
+  project trust, positional template rendering (`render_args`), plus the
+  `Skill` tool.
 - `crates/loom-mcp` — MCP client for stdio and streamable HTTP with tool
   adapters, request timeouts, classified errors, and progress forwarding.
-- `crates/loom-coding-agent` — dogfood CLI (REPL and `--app-server`) plus
-  library integration of the v2 surfaces (permissions, plan mode, approval
-  broker, blob store/artifacts, media middleware, resources, compaction
-  middleware, toolkit groups, extension host).
+- `crates/loom-coding-agent` — dogfood CLI (REPL, headless `--print`, and
+  `--app-server`) plus library integration of the v2 surfaces: permissions and
+  user-layer rules, plan mode, approval and user-input brokers, context
+  instruction files, prompt templates, MCP wiring, subagent delegation, blob
+  store/artifacts, media middleware, resources, compaction middleware and
+  microcompaction, toolkit groups, model/provider configuration with thinking
+  levels and cost reports, and the extension host.
 - `crates/loom-pa` — minimal personal-assistant reference implementations and
   offline `pa_demo` example.
+- `crates/loom-evals` — offline scenario runner built on `ScriptedProvider`
+  with built-in test tools, TOML scenario expectations, and the `loom-eval`
+  binary; `evals/` holds shipped scenarios.
 
 ### Core contracts
 
@@ -130,11 +148,16 @@ Subsystem details live in:
   tool-approval or user-input kinds) and `InteractionResolution`
   (`Approved`/`Denied`/`Answered`) are plain values persisted as session
   entries and reconstructed by projection; the core loop holds no resumable
-  agent state.
+  agent state. `UserInputBroker::request_user_input` is the async point for
+  free-form questions (for example the coding-agent `ask_user` tool) and fails
+  closed when no client can answer.
 - **Permissions**: sync `PermissionPolicy::evaluate` and async
   `PermissionBroker::request_approval` over `PermissionRequest` with
   `Allow`/`Ask`/`Deny` decisions and builtin modes `default`, `accept-edits`,
-  `bypass`, `dont-ask`.
+  `bypass`, `dont-ask`. `loom-policy` `PermissionRule` matchers support tool
+  name/`*`, `argument_contains`, `command` globs, and `path` globs; the
+  coding-agent `[[permissions.rules]]` come only from the user config layer
+  (see [Permission model](2026-12-16-permission-model.md)).
 - **Toolkit and output budget**: `ToolGroup`/`Toolkit` expose default-active
   groups and a `tool_search` meta-tool that activates groups on demand;
   `OutputBudgetConfig` and `apply_output_budget` truncate oversized tool
@@ -148,9 +171,24 @@ Subsystem details live in:
   model call and emits `CompactionStart`/`CompactionEnd` lifecycle events.
   `ErrorKind::ContextOverflow` plus the `is_context_overflow()` message
   heuristic classify overflow.
+- **Structured output**: `ModelParams.response_schema` is an optional JSON
+  schema; `Agent::run_structured<T>` adds a `final_answer` tool, parses a
+  plain-text fallback (raw/fenced JSON or first `{` to last `}`), and retries
+  only schema-validation failures up to three attempts. Provider support is
+  native where available and falls back to the tool/text path otherwise. See
+  [Harness completion](2026-12-16-harness-completion.md).
+- **Sub-agent delegation**: core ships `SubagentRuntime` with
+  `SubagentLimits { max_concurrent: 4, max_turns: 20 }`, a cancellation-aware
+  semaphore, `ChildAgentRunner`, `ChildSessionLauncher`, and
+  `SubagentOutcome`; the runtime is single-level and holds the concurrency
+  permit across the child run and lifecycle events.
 - **PA and sub-agent contracts**: narrow `Workspace`, `MemoryBackend`,
   `Scheduler`, and sub-agent session/mailbox/event types live in core; I/O
   implementations stay in app crates.
+- **Observability**: core and provider libraries emit `tracing` debug spans
+  (`agent.run`/`agent.turn`/`model.call`, `tool.call`, `provider.request`)
+  and debug events only; they do not install subscribers or exporters, leaving
+  that to host apps.
 
 ### Session v2 and migration
 
@@ -183,8 +221,13 @@ helpers, and `first_kept_entry_id`. The coding agent supplies
 compacted context has been attempted, force-compacts on overflow) and
 `ProviderSummarizer`. Tool context adds the enabled toolkit groups, output
 budget, content-addressed `FileBlobStore`, and `loom-resources` skill loading;
-micro-compaction preserves media blocks inside truncated tool results, and
-token estimation counts media via the core per-kind constants. See
+`[tools] active_groups` selects the initially active builtin groups and MCP
+servers contribute deferred `mcp:<server>` groups. The coding agent also applies
+`microcompact_messages` with defaults (`keep_turns = 2`,
+`max_tool_result_chars = 2000`) to the request projection only, preserving
+media blocks inside truncated tool results, and token estimation counts media
+via the core per-kind constants. Branch summaries support
+`fork_with_summary`. See
 [Compaction and tool context](2026-12-16-compaction-and-tool-context.md).
 
 ### Providers
@@ -193,16 +236,32 @@ token estimation counts media via the core per-kind constants. See
 with `ModelInfo` separating declared and effective capabilities (context
 window, max output, input/output modalities, tool call, reasoning, prompt
 caching, optional pricing), config overrides clamped to effective values, and
-cost estimation from usage. Media handling is a per-adapter matrix: validation
-checks media types (png/jpeg/gif/webp), base64/URL shape, and per-provider byte
-limits including nested tool results; capability gating rejects media whose
-modality a model does not declare; Anthropic supports images and PDF documents
-with an error-tool-result split, OpenAI supports images and hoists tool-result
-media to a user message, and audio/video return `UnsupportedMedia`. Adapters
-make one attempt per call and classify failures into structured `LoomError`s
-(retryability, `Retry-After` as integer/fractional seconds or HTTP-date, status,
-provider code, phase); retry policy lives in core `RetryMiddleware`, and
-overflow responses are reclassified to `ContextOverflow`.
+cost estimation from usage. `ModelCatalog::builtin` is augmented in the coding
+agent by configured `[providers.<name>]` models (`anthropic`, `openai`,
+`openai-compatible`, `openai-responses`) and `[models.<id>]` overrides; model
+params carry optional `response_schema` and `thinking`, where thinking levels
+`off`/`low`/`medium`/`high` map to disabled/1024/4096/8192 budget tokens and are
+clamped below `max_tokens`. Adapters are Anthropic Messages, OpenAI Chat
+Completions, and OpenAI Responses (`OpenAiResponsesProvider`, provider name
+`openai-responses`, base `https://api.openai.com/v1`); Anthropic accepts
+`with_prompt_cache(bool)` which adds at most two ephemeral cache breakpoints
+(system prompt and the last mapped content block of the last message), OpenAI
+kinds do not consume the prompt-cache flag, and prompt-caching resolution is
+provider `prompt_cache`, then top-level `prompt_cache`, then catalog
+capability. `response_schema` maps to OpenAI `response_format` (Chat) or
+`text.format` (Responses, strict mode off); Anthropic ignores it. Media
+handling is a per-adapter matrix: validation checks media types
+(png/jpeg/gif/webp), base64/URL shape, and per-provider byte limits including
+nested tool results; capability gating rejects media whose modality a model
+does not declare; Anthropic supports images and PDF documents with an
+error-tool-result split, OpenAI supports images and hoists tool-result media to
+a user message (Responses uses input-part arrays), and audio/video return
+`UnsupportedMedia`. Adapters make one attempt per call and classify failures
+into structured `LoomError`s (retryability, `Retry-After` as
+integer/fractional seconds or HTTP-date, status, provider code, phase); retry
+policy lives in core `RetryMiddleware`, and overflow responses are
+reclassified to `ContextOverflow`. See
+[Harness completion](2026-12-16-harness-completion.md).
 
 ### Resources and skills
 
@@ -212,8 +271,13 @@ with frontmatter `name`/`description`) and prompt templates
 `.loom/skills` and `.loom/prompts` only when the project is trusted. Project
 resources override user resources by name; load errors are collected rather
 than fatal. Only skill metadata is injected into the system prompt; the
-`Skill` tool loads the full body on demand. Prompt templates render
-`{{key}}` placeholders and leave unmatched placeholders intact.
+`Skill` tool loads the full body on demand. Prompt templates render `{{key}}`
+placeholders (leaving unmatched placeholders intact) and positional
+`$1`..`$9`/`${N}`/`${N:-default}` arguments through `render_args`. The coding
+agent adds context instruction files (`AGENTS.md` hierarchy plus `SYSTEM.md`
+and `APPEND_SYSTEM.md`, re-read per model call), runs templates as
+`/<name> [args]`, and provides `/init` to create or update `AGENTS.md`.
+See [Compaction and tool context](2026-12-16-compaction-and-tool-context.md).
 
 ### Lua extension v2
 
@@ -237,30 +301,48 @@ lists tools with guarded cursor pagination, and exposes `McpToolAdapter`,
 remote tools may mutate server state, expose a configurable request timeout
 (default 120 s) as the tool timeout, classify JSON-RPC/transport/HTTP errors,
 map image/audio results to media blocks, and forward `notifications/progress`
-as tool updates. See [MCP client](../feature/2026-12-16-mcp-client.md).
+as tool updates. The coding agent wires configured servers from
+`<config dir>/mcp.json` plus trusted `<workspace>/.loom/mcp.json`, exposes
+`mcp__<server>__<tool>` tools in deferred `mcp:<server>` groups with a
+`read_resource` tool, connects in the background with a 10-second timeout, and
+stores OAuth tokens in `<config dir>/mcp-auth.json`; `/mcp` lists and edits
+servers. See [MCP client](../feature/2026-12-16-mcp-client.md).
 
 ### Coding-agent integration
 
 `loom-coding-agent` wires the v2 surfaces into the `loom` CLI: built-in tools
-plus `enter_plan_mode`/`exit_plan_mode`, tool groups (`files`, `search`,
-`shell`, `planning`) with `tool_search`, `CodingPermissionPolicy` over
-`PolicyEngine` with plan-mode tightening, config `permission_mode` defaulting
-to `bypass` when omitted, `ChannelPermissionBroker` persisting pending/resolved
-interaction entries and the REPL approval prompt, `/mode` and `/plan`
-commands, `PlanPromptHook` refreshing the persisted `.loom/plans/<session>.md`
-plan section each model call, prompt snapshots recorded per turn,
-`CodingCompactionHandler` middleware, `FileBlobStore` under `.loom/blobs`,
-`MediaMiddleware` (artifact resolution + capability gate) outermost in the
-model-call chain before `RetryMiddleware` and `CompactionMiddleware`, `@path`
-attachments in the REPL, image-returning `Read` and streaming `Bash` tools,
-layered `[retry]`/`[tools]`/`[media]` settings, resources/skills loading with
-`trust_project`, and the extension host with `SessionEntrySink` and
-coding-agent capabilities. `loom --app-server` serves the JSON-RPC protocol
-over stdio in the same workspace. `trust_project` and `permission_mode` are
-taken only from the user config layer; the project `.loom/config.toml` layer
-cannot grant trust or weaken permission mode.
+(including `ask_user` and `delegate`) plus `enter_plan_mode`/`exit_plan_mode`,
+tool groups (`files`, `search`, `shell`, `planning`) with `tool_search`,
+`[tools] active_groups`, `CodingPermissionPolicy` over `PolicyEngine` with
+plan-mode tightening, user-layer `[[permissions.rules]]` with REPL
+always-allow persistence, config `permission_mode` defaulting to `bypass` when
+omitted, `ChannelPermissionBroker`/`ChannelUserInputBroker` persisting
+pending/resolved interaction entries and the REPL approval/user-input prompts,
+`/mode`, `/plan`, `/model`, `/sessions`, `/fork`, `/compact`, `/thinking`,
+`/cost`, `/mcp`, and `/init` commands, `PlanPromptHook` refreshing the
+persisted `.loom/plans/<session>.md` plan section each model call,
+`ContextPromptHook` re-reading instruction files each model call, prompt
+templates and `/init`, prompt snapshots recorded per turn,
+`CodingCompactionHandler` middleware plus request-only microcompaction,
+`FileBlobStore` under `.loom/blobs`, `MediaMiddleware` (artifact resolution +
+capability gate) outermost in the model-call chain before `RetryMiddleware` and
+`CompactionMiddleware`, `@path` attachments in the REPL, image-returning `Read`
+and streaming `Bash` tools, dynamic thinking levels, prompt caching, cost
+reports and snapshot usage summaries, layered `[retry]`/`[tools]`/`[media]`/
+`[subagent]` settings, custom `[providers.<name>]`/`[models.<id>]` config,
+resources/skills loading with `trust_project`, MCP wiring, subagent
+delegation with fresh child sessions and optional git worktrees, the extension
+host with `SessionEntrySink` and coding-agent capabilities, headless
+`--print`/`--output-format`, and `loom --app-server` serving the JSON-RPC
+protocol over stdio in the same workspace. `trust_project`, `permission_mode`,
+and `permissions` are taken only from the user config layer; the project
+`.loom/config.toml` layer cannot grant trust, weaken permission mode, or define
+permission rules. `LOOM_CONFIG_DIR` overrides the user resource directory
+(instruction files, skills, prompts, `mcp.json`, `mcp-auth.json`) while the
+user `config.toml` path stays `~/.config/loom/config.toml`.
 See [Permission model](2026-12-16-permission-model.md),
-[Compaction and tool context](2026-12-16-compaction-and-tool-context.md), and
+[Compaction and tool context](2026-12-16-compaction-and-tool-context.md),
+[MCP client](../feature/2026-12-16-mcp-client.md), and
 [JSON-RPC app-server protocol](2026-12-16-app-server-protocol.md).
 
 ### Personal-assistant reference
@@ -320,7 +402,12 @@ as in v1; heavy dependencies live in separate crates (`loom-mcp`,
 ## Verification
 
 - `cargo test --workspace` covers the non-scripting workspace tests, including
-  `loom-protocol` wire tests and `loom-app-server` in-memory pipe tests.
+  `loom-protocol` wire tests, `loom-app-server` in-memory pipe tests (including
+  control methods, durable journal replay, user input, and usage summaries),
+  `loom-evals` scenario-runner tests, and coding-agent integration suites
+  (`permission_rules`, `ask_user`, `context_files`, `headless`, `mcp_*`,
+  `subagent_delegate`, `thinking_cost`, `structured_output` in core, and
+  `custom_providers`).
 - `cargo test -p loom-coding-agent --features scripting` covers the
   feature-gated Lua integration tests, including the `--app-server` end-to-end
   tests.
@@ -328,22 +415,31 @@ as in v1; heavy dependencies live in separate crates (`loom-mcp`,
 - `python3 tools/check_file_size.py` passes the 1000-line Rust file ratchet.
 - `python3 tools/verify_agent_notes.py` verifies notes and archive seals.
 - `cargo run -p loom-pa --example pa_demo` runs the offline PA demo.
+- `cargo run -p loom-evals -- evals/` runs the shipped offline eval scenarios.
 - All tests are offline: `ScriptedProvider`, wiremock, and tempfile fixtures;
   no live API calls.
 
 ## Deferred
 
-- Sub-agent orchestration runtime and scheduling (v2.1); only contract types
-  and traits ship in v2.
+- Mid-run sub-agent mailbox messaging, team orchestration, and scheduling;
+  shipped delegation is single-level `SubagentRuntime` with fresh child
+  sessions and optional git worktrees.
 - Durable workflows and task graphs.
 - Plugin marketplace/installer and richer extension package management.
 - Channels/IM gateways, cron service, and multi-tenancy.
 - `loom-tui` and `loom-app` frontends.
 - Audio/video provider encoding, automatic image resize, blob store garbage
   collection, provider URL fetching, and mid-stream model recovery.
-- Multi-workspace app-server routing, durable event journals, and
-  server-initiated protocol requests.
+- Multi-workspace app-server routing and server-initiated protocol requests;
+  durable event journals ship as an opt-in bounded replay cache
+  (`ServerConfig::with_journal_dir`).
 - Virtual models, realtime modalities, and provider OAuth browser flow.
+- Provider adapters beyond Anthropic and OpenAI Chat/Responses (for example
+  Google and Bedrock).
+- Sandboxed tool or process isolation for untrusted commands; permission rules
+  and approval prompts remain policy and UX controls over host execution.
+- RAG/knowledge-base retrieval is out of scope for the agent harness; document
+  ingestion, indexing, and retrieval belong to host applications.
 
 ## Consequences
 
@@ -365,3 +461,7 @@ as in v1; heavy dependencies live in separate crates (`loom-mcp`,
   boundary semantics explicit for new code.
 - v1 sessions migrate automatically to v2 entries; archived v1 notes stay frozen
   as design history while active notes describe the v2 baseline.
+- Headless output, MCP wiring, subagent delegation, rules, prompt templates,
+  controls, and evals extend the coding agent and app-server crates without
+  moving I/O, protocol, or UI concerns into `loom-core`; libraries emit only
+  `tracing` spans and leave subscriber/export setup to host applications.

@@ -36,7 +36,10 @@ coding-agent-specific. This note is a subsystem record of the
   Fork}`, `ChildSessionSpec`, `ChildSessionHandle`, `ParentChildRecord`,
   `AgentMessage`, `SubAgentEvent` (`Started`/`Message`/`Completed`/`Failed`),
   `ChildSessionLauncher::spawn_child`, and `AgentMailbox::{send, receive}`.
-  Only types and traits ship; orchestration runtime is deferred.
+  Core also ships `SubagentRuntime` (`subagent_runtime.rs`) and
+  `ChildAgentRunner` for single-level bounded delegation (default limits 4
+  concurrent children and 20 turns per child); mid-run mailbox messaging and
+  team orchestration remain deferred.
 
 ### `loom-pa` reference implementations
 
@@ -106,9 +109,11 @@ reference implementations live in `loom-pa`.
 `Interval` and `OneShot` triggers cover the reference implementations and
 tests; cron parsing, persistence, and multi-tenancy are app-layer work.
 
-**Ship full sub-agent orchestration with the contract.** Deferred to v2.1:
-v2 fixes the child-session, mailbox, and event vocabulary so later
-orchestration can be added without changing contracts.
+**Ship full sub-agent orchestration with the contract.** Deferred: the
+contract plus single-level `SubagentRuntime` ship in core, while mid-run
+mailbox messaging, team orchestration, and scheduling remain deferred; the
+child-session, mailbox, and event vocabulary keeps that work from changing
+contracts.
 
 ## Consequences
 
@@ -119,4 +124,5 @@ orchestration can be added without changing contracts.
   non-persistent timers) so they stay testable and offline; they are reference
   implementations, not product services.
 - Channels/IM gateways, cron services, durable scheduling, multi-tenancy, and
-  the sub-agent orchestration runtime remain downstream or deferred.
+  mid-run sub-agent orchestration/mailboxes remain downstream or deferred
+  (single-level delegation runs through core `SubagentRuntime`).

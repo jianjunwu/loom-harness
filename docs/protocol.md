@@ -1,0 +1,613 @@
+# loom app-server protocol
+
+The app-server protocol lets a client drive a loom session over a single
+bidirectional stdio connection. It is a strict JSON-RPC 2.0 protocol with
+snake_case fields, defined by the wire-only `loom-protocol` crate and served by
+the `loom-app-server` host library. The reference host is
+`cargo run -p loom-coding-agent -- --app-server [--workspace DIR]`.
+
+In app-server mode stdout carries protocol frames only; diagnostics go to
+stderr. A malformed request is answered with a JSON-RPC error response, while
+anything that goes wrong *during a turn* (model failure, tool failure, retry,
+compaction, cancellation) is delivered as a `session/event` notification. The
+only errors returned from `session/prompt`, `session/cancel`, and
+`session/compact` are synchronous request-validation and state errors.
+
+Related notes: [JSON-RPC app-server protocol](../.agents/notes/implemented/architecture/2026-12-16-app-server-protocol.md),
+[Permission model](../.agents/notes/implemented/architecture/2026-12-16-permission-model.md),
+and [Error taxonomy and retry](../.agents/notes/implemented/architecture/2026-12-16-error-taxonomy-and-retry.md).
+
+## Transport and framing
+
+- One UTF-8 JSON value per line, terminated by a single LF (`\n`). A trailing
+  CR before the LF is tolerated and blank lines are skipped. Frames never
+  contain embedded newlines.
+- The default maximum frame size is 4 MiB (`DEFAULT_MAX_FRAME_BYTES`),
+  configurable via `ServerConfig::max_frame_bytes`. An oversize frame produces
+  a `-32600` invalid-request error and closes the connection; invalid UTF-8
+  produces a `-32700` parse error with a null id.
+- JSON-RPC batches are rejected with `-32600` ("batch requests are not
+  supported").
+- Request ids may be numbers, strings, or null. Notifications have no `id`.
+- `initialize` and any request received before `initialize` are processed
+  inline, in arrival order; post-handshake requests are handled concurrently.
+- Responses and notifications share one bounded outbound queue (default 1024,
+  `ServerConfig::outbound_capacity`). Under backpressure producers await queue
+  capacity, so no session event is dropped.
+
+## Envelope and errors
+
+Requests use the standard envelope:
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"session/create","params":{}}
+```
+
+Responses are `{"jsonrpc":"2.0","id":1,"result":{...}}` or
+`{"jsonrpc":"2.0","id":1,"error":{"code":-32002,"message":"...","data":{...}}}`.
+
+| Code | Name | Meaning |
+| --- | --- | --- |
+| `-32700` | parse error | Invalid JSON or invalid UTF-8 frame |
+| `-32600` | invalid request | Malformed envelope, batch, unsupported `protocol_version`, oversize frame |
+| `-32601` | method not found | Unknown method name |
+| `-32602` | invalid params | Params fail deserialization or validation (`parse_params`) |
+| `-32603` | internal error | Unexpected server or backend failure |
+| `-32001` | not initialized | Any non-`initialize` request before the handshake |
+| `-32002` | session not found | Unknown session id, or session not registered on this connection |
+| `-32003` | invalid state | Duplicate `initialize`, mutation during a running turn, prompt during compaction |
+| `-32004` | cancelled | Operation was cancelled |
+| `-32005` | timed out | Operation timed out |
+| `-32006` | unsupported media | Media type not supported |
+| `-32007` | attachment error | Invalid upload, chunk, digest, or missing blob for a prompt attachment |
+| `-32008` | storage error | Session store, journal, or blob-store failure |
+
+When an error originates from a `LoomError`, `error.data` carries the full
+structured error object `{kind, message, retryable, retry_after_ms?,
+http_status?, provider_code?, phase?, details?}` so clients can branch without
+parsing messages. Unsupported protocol versions also include
+`details.supported_protocol_versions`.
+
+## Handshake: `initialize`
+
+`initialize` must be the first request and may be sent only once. Duplicate
+calls fail with `-32003` invalid state; a mismatched `protocol_version` fails
+with `-32600` invalid request and `details.supported_protocol_versions`.
+
+Params:
+
+```json
+{
+  "client_info": {"name": "my-client", "version": "1.0"},
+  "protocol_version": 1,
+  "capabilities": {}
+}
+```
+
+`capabilities` is optional and opaque to the server. `PROTOCOL_VERSION` is `1`.
+
+Result:
+
+```json
+{
+  "server_info": {"name": "loom-app-server", "version": "0.1.0"},
+  "protocol_version": 1,
+  "capabilities": {
+    "attachments": true,
+    "streaming": {"text": true, "thinking": true, "tool_input": true, "tool_output": true},
+    "media": ["image", "audio", "video", "file"],
+    "steering": ["steer", "follow_up"],
+    "compaction_events": true,
+    "retry_events": true,
+    "methods": ["initialize", "model/list", "session/create", "..."],
+    "durable_journal": true
+  }
+}
+```
+
+- `server_info.name` defaults to `loom-app-server` and is configurable on
+  `ServerConfig`; `server_info.version` is the crate version.
+- `media` lists `MediaKind` values accepted by the host; `steering` lists the
+  accepted `streaming_behavior` values.
+- `methods` enumerates every request method in `loom_protocol::methods::ALL`
+  for feature detection.
+- `durable_journal` is true only when the host configured a journal directory
+  (`ServerConfig::with_journal_dir`). The reference CLI `--app-server` enables
+  it under `<workspace>/.loom/sessions/journal` together with the file session
+  store and model catalog, so it advertises `true`.
+
+## Sessions
+
+A session must be registered on the connection before prompting, cancelling, or
+compacting it: `session/create`, `session/load`, `session/subscribe`, or
+`session/resume` register it. `session/set_model`,
+`session/set_permission_mode`, `session/fork`, and `session/plan` load the
+session on demand through the backend factory. `session/prompt`,
+`session/cancel`, and `session/compact` do not and return `-32002` for an
+unregistered session.
+
+### `session/create`
+
+Params: `{}` or `{"model": "claude-sonnet-4-5"}` (`model` optional).
+
+Result: `{"session_id": "<id>"}`.
+
+### `session/load`
+
+Params: `{"session_id": "<id>"}`.
+
+Result: `{"snapshot": Snapshot}`.
+
+Loads and registers the session. Pending interactions left in storage by a
+prior process are resolved as denied with reason
+`"session resumed after interruption"` before the snapshot is served; no
+historical events are emitted for those resolutions.
+
+### `session/subscribe`
+
+Params: `{"session_id": "<id>", "after_seq": 0, "log_epoch": 123}`. Both cursor
+fields are optional.
+
+Result: `{"snapshot": Snapshot, "replayed": true|false}`.
+
+Loads and registers the session if needed, then returns a snapshot. When both
+`after_seq` and `log_epoch` are supplied and the cursor is still covered, the
+server sets `replayed: true` and sends the missed `session/event` notifications
+after the response, under the same lock so live events cannot interleave with
+the replay. Replay succeeds only when `log_epoch` matches the server's current
+epoch, `after_seq <= seq`, and the retained journal covers `after_seq + 1`
+contiguously through the current `seq`. Otherwise the server responds with
+`replayed: false` and the client must rebuild state from `snapshot`.
+
+### `session/resume`
+
+Params: `{"session_id": "<id>", "after_seq": 0, "log_epoch": 123}` (both cursor
+fields are required). Same result and replay behavior as `session/subscribe`.
+`session/resume` is the explicit reconnect call: pass the `log_epoch` and `seq`
+from a previous snapshot, or use a cursor from a journal file. If replay is not
+possible the server falls back to a fresh snapshot (`replayed: false`).
+
+### `session/prompt`
+
+Params:
+
+```json
+{
+  "session_id": "<id>",
+  "content": [
+    {"type": "text", "text": "summarize this file"},
+    {"type": "attachment", "ref": {"id": "...", "location": "...", "bytes": 123, "sha256": "..."},
+     "name": "diagram.png", "media_type": "image/png", "bytes": 123,
+     "sha256": "...", "kind": "image"}
+  ],
+  "streaming_behavior": "steer"
+}
+```
+
+- `content` must be non-empty. Text items become `ContentBlock::Text`;
+  `attachment` items carry a committed `AttachmentRef` flattened alongside the
+  `type` tag and must reference a readable blob (`-32007` otherwise). They are
+  delivered as `ContentBlock::Media` with `MediaSource::Artifact`.
+- `streaming_behavior` is `"steer"` or `"follow_up"`.
+- When the session is idle, a new turn starts immediately:
+  `{"turn_id": "<id>", "queued": false}`. A `turn_start` event follows.
+- While a turn is running, `"steer"` injects the input into the active turn:
+  `{"turn_id": "<active turn id>", "queued": true}`. If the running agent has
+  not exposed its steering handle yet, the input is buffered and drained once it
+  is.
+- While a turn is running, `"follow_up"` queues a new turn:
+  `{"turn_id": "<new turn id>", "queued": true}`. It runs after the active turn
+  ends.
+- Prompting while compaction is in progress fails with `-32003`.
+
+Runtime failures during the turn arrive as `session/event` notifications, not
+as a second response.
+
+### `session/cancel`
+
+Params: `{"session_id": "<id>"}`.
+
+Result: `{"status": "cancelling"}` or `{"status": "no_active_turn"}`.
+
+Cancellation propagates into the model stream, tools, and pending approvals.
+Cancelling also denies every pending interaction with reason `"cancelled"`.
+
+### `session/compact`
+
+Params: `{"session_id": "<id>"}`.
+
+Result: `{"status": "compacted"}` or `{"status": "skipped"}`.
+
+Rejects with `-32003` while a turn is running or a compaction is already in
+progress. Emits `compaction_start` and `compaction_end` with trigger `manual`
+synchronously. A failed compaction emits `compaction_end` with outcome `failed`
+and then returns an error response.
+
+### `session/list`
+
+Params: `{}`.
+
+Result:
+
+```json
+{
+  "sessions": [
+    {"session_id": "<id>", "name": "optional", "leaf": "<entry id>",
+     "entry_count": 12, "message_count": 8}
+  ]
+}
+```
+
+`name` reflects the latest `session`-namespaced custom entry written by
+`session/set_name`. Requires a session store (configured via
+`ServerConfig::with_store`, or inherited from any registered runtime).
+
+### `session/set_model`
+
+Params: `{"session_id": "<id>", "model": "<model id>"}`.
+
+Requires an idle session and a non-empty model id. Result:
+`{"session_id": "<id>", "model": "<model id>"}`. The backend validates the
+model (the coding-agent backend rejects unknown models).
+
+### `session/set_permission_mode`
+
+Params: `{"session_id": "<id>", "mode": "default"|"accept-edits"|"bypass"|"dont-ask"}`.
+
+Requires an idle session. Result:
+`{"session_id": "<id>", "mode": "<mode>"}`. Unknown modes fail with `-32602`.
+
+### `session/fork`
+
+Params: `{"session_id": "<id>", "from_entry_id": "<entry id>"}` (`from_entry_id`
+optional).
+
+Requires an idle session. Result:
+`{"session_id": "<id>", "leaf": "<optionally new leaf entry id>"}`. The coding
+agent backend forks within the session and writes a branch summary when the
+fork point abandons a tail.
+
+### `session/plan`
+
+Params: `{"session_id": "<id>", "active": true|false}` (`active` optional).
+
+Without `active`, queries the plan state. With `active`, enters or exits plan
+mode. Result: `{"session_id": "<id>", "active": true|false, "plan": "optional
+plan text"}`.
+
+### `session/set_name`
+
+Params: `{"session_id": "<id>", "name": "<name>"}`. Rejects an empty name.
+
+Result: `{"session_id": "<id>", "name": "<name>"}`. Appends a custom entry in
+the `session` namespace; `session/list` reports the latest one.
+
+### `session/delete`
+
+Params: `{"session_id": "<id>"}`.
+
+Result: `{"session_id": "<id>", "deleted": true}`. Deletes the session from the
+store, cancels any active turn, resolves pending interactions with
+`"cancelled"`, closes and removes any durable journal files for the session,
+and drops the registered runtime. A missing session returns `-32002`.
+
+### `model/list`
+
+Params: `{}` or `{"session_id": "<id>"}` (`session_id` optional).
+
+Result: `{"models": [{"id": "...", "provider": "...", "context_window": 200000, "max_output_tokens": 64000}]}`.
+
+With `session_id`, lists the models of that session's backend. Without it, uses
+the host's configured model source (`ServerConfig::with_models`), then the
+first registered runtime's backend, then an empty list.
+
+## Interactions (approvals and user input)
+
+Tool calls that need approval and `ask_user` prompts are not server-initiated
+JSON-RPC requests. They are persisted pending interactions:
+
+1. The broker appends a `PendingInteraction` entry to the session store and
+   then emits `session/event` with an `interaction_pending` event.
+2. The tool call blocks until the client sends `interaction/resolve` or the
+   interaction is cancelled.
+3. Resolution appends an `InteractionResolved` entry and emits
+   `interaction_resolved`.
+
+The pending interaction shape:
+
+```json
+{"type": "interaction_pending", "interaction": {
+  "id": "<interaction id>",
+  "kind": {"type": "tool_approval", "call_id": "...", "tool_name": "bash",
+           "arguments": {"command": "ls"}, "reason": "optional"}
+}}
+```
+
+or for user input:
+
+```json
+{"type": "interaction_pending", "interaction": {
+  "id": "<interaction id>",
+  "kind": {"type": "user_input", "prompt": "Which branch?"}
+}}
+```
+
+`UserInput` has no `call_id`/`tool_name`/`arguments` fields.
+
+### `interaction/resolve`
+
+Params:
+
+```json
+{"interaction_id": "<id>", "resolution": {"type": "approved"}}
+```
+
+`resolution` is one of:
+
+- `{"type": "approved"}` — allow a tool approval
+- `{"type": "denied", "reason": "optional reason"}` — deny a tool approval or user input
+- `{"type": "answered", "answer": "text"}` — answer a user-input prompt
+
+Result: `{"interaction_id": "<id>", "status": "resolved"|"already_resolved"|"unknown"}`.
+
+Resolution is idempotent: the first resolve transitions the pending
+interaction and emits `interaction_resolved`; repeated resolves return
+`already_resolved`; an id not known to any loaded session returns `unknown`.
+Resolution searches loaded session runtimes, so the session must be open on the
+connection. Resolution semantics are fail-closed:
+
+- For a tool approval, `answered` is treated as a denial.
+- For user input, `approved` is an error and `denied` becomes a tool error with
+  the reason text.
+- Persistence failure before emitting `interaction_pending` denies the approval
+  (or fails the user-input request) without emitting an event.
+- A dropped waiter denies the approval (or fails the user-input request).
+- Cancel and connection shutdown deny pending interactions with reason
+  `"cancelled"`; load/subscribe/resume deny stale pending interactions from a
+  prior process with reason `"session resumed after interruption"`.
+
+## Attachments and artifacts
+
+Attachments upload an arbitrary file in bounded base64 chunks, then commit it
+into the host's `BlobStore` so it can be referenced by `session/prompt` and
+later read with `artifact/read`.
+
+Limits: at most 20 MiB per attachment (`MAX_ATTACHMENT_BYTES`), at most 512 KiB
+decoded per chunk (`MAX_ATTACHMENT_CHUNK_BYTES`), and at most 64 chunks
+(`MAX_ATTACHMENT_CHUNKS`). `total_bytes` must not exceed
+`total_chunks * 512 KiB`; `sha256` must be 64 hex characters.
+
+### `attachment/begin`
+
+Params:
+
+```json
+{"upload_id": "<id>", "session_id": "<id>", "name": "diagram.png",
+ "mime": "image/png", "total_bytes": 2048, "total_chunks": 1,
+ "sha256": "<64 hex>"}
+```
+
+Result while staging:
+
+```json
+{"upload_id": "<id>", "state": "staging", "next_chunk_index": 0}
+```
+
+Result when the upload was already committed:
+
+```json
+{"upload_id": "<id>", "state": "committed",
+ "ref": {"ref": {"id": "...", "location": "...", "bytes": 2048, "sha256": "..."},
+         "name": "diagram.png", "media_type": "image/png",
+         "bytes": 2048, "sha256": "...", "kind": "image"}}
+```
+
+`begin` is idempotent for identical metadata (same session, name, mime,
+byte/chunk counts, and digest); calling it again returns the current state and
+the next missing chunk index (or the committed ref). Reusing an `upload_id`
+with different metadata returns `-32007`.
+
+### `attachment/chunk`
+
+Params: `{"upload_id": "<id>", "chunk_index": 0, "data_base64": "<base64>"}`.
+
+Result: `{"upload_id": "<id>", "next_chunk_index": 1}`.
+
+`next_chunk_index` is the first still-missing chunk, or `total_chunks` once all
+are present. Re-sending an index with identical bytes is idempotent; a
+different payload, an out-of-range index, invalid base64, an oversized chunk,
+an unknown upload, or an already-committed upload fails with `-32007`.
+
+### `attachment/commit`
+
+Params: `{"upload_id": "<id>"}`.
+
+Result: `{"ref": AttachmentRef}`. All chunks must be present, the assembled
+length must equal `total_bytes`, and the assembled sha256 must match the
+declared digest. The bytes are written to the blob store (storage failures map
+to `-32008`). Committing an already-committed upload returns the same ref.
+`kind` is inferred from `mime` (`image/`, `audio/`, `video/`, else `file`).
+
+### `attachment/abort`
+
+Params: `{"upload_id": "<id>"}`. Result: `{}`. Drops any staging state
+(silently succeeds for unknown ids).
+
+### `artifact/read`
+
+Params: `{"ref": {"id": "...", "location": "...", "bytes": 4096, "sha256": "..."}, "offset": 0, "limit": 65536}`.
+
+Result:
+
+```json
+{"data_base64": "<base64>", "total_bytes": 4096, "next_offset": 4096}
+```
+
+`limit` is clamped to `ServerConfig::max_artifact_read_bytes` (default 1 MiB).
+`next_offset` is present while more bytes remain. Read failures and missing
+blobs return `-32008`.
+
+## `session/event` notifications
+
+Every session event is one notification:
+
+```json
+{
+  "jsonrpc": "2.0",
+  "method": "session/event",
+  "params": {
+    "session_id": "<id>",
+    "seq": 42,
+    "event_id": "<uuid>",
+    "timestamp": 1760000000000,
+    "event": {"type": "message_delta", "message_id": "...", "delta": {"type": "text_delta", "index": 0, "delta": "Hi"}}
+  }
+}
+```
+
+- `seq` is monotonic per session within a `log_epoch`; `timestamp` is Unix
+  milliseconds; `event_id` is a unique id per notification.
+- Events are immutable once emitted.
+
+### Event variants
+
+| `type` | Fields | Meaning |
+| --- | --- | --- |
+| `agent_start` | — | The backend run began |
+| `agent_end` | `reason` | Run ended (`completed`, `cancelled`, `max_turns`, `error`) |
+| `turn_start` | `turn_id`, `index` | A turn started |
+| `turn_end` | `turn_id`, `index`, optional `usage`, `stop_reason`, `reason` | Turn terminal; `reason` appears only on a terminal `turn_end` synthesized for cancel/error |
+| `message_start` | `message_id`, `role`, `turn_id` | A message began (assistant messages, and synthesized user messages for prompts/follow-ups) |
+| `message_delta` | `message_id`, `delta` | Streaming delta for an assistant message |
+| `message_end` | `message_id`, `message` | Completed transcript message |
+| `tool_start` | `tool_call_id`, `tool_name`, `arguments` | Tool call began |
+| `tool_update` | `tool_call_id`, `tool_name`, `update` | Transient tool progress (`stdout_delta`, `stderr_delta`, `progress`), never persisted or replayed |
+| `tool_end` | `tool_call_id`, `tool_name`, `result`, `is_error`, optional `error`, `duration_ms`, `truncated` | Tool call finished |
+| `interaction_pending` | `interaction` | Persisted pending approval or user-input request |
+| `interaction_resolved` | `interaction_id`, `resolution` | Interaction resolved |
+| `retry_start` | `attempt`, `delay_ms`, `reason`, optional `status_code`, `provider_code` | Retry scheduled after a retryable leading model error |
+| `retry_end` | `attempt`, `outcome` | Retry attempt finished (`succeeded`, `exhausted`, `cancelled`) |
+| `compaction_start` | `trigger` | Compaction began; trigger is `{"type":"threshold","estimated_tokens":N}`, `{"type":"overflow","attempt":N}`, or `{"type":"manual"}` |
+| `compaction_end` | `trigger`, `outcome`, optional `error` | Compaction finished (`compacted`, `skipped`, `failed`) |
+| `error` | `error`, optional `turn_id` | Runtime error (structured `LoomError`) |
+
+`message_delta.delta` is block-indexed:
+
+| `delta.type` | Fields |
+| --- | --- |
+| `text_delta` | `index`, `delta` |
+| `thinking_delta` | `index`, `delta` |
+| `thinking_signature_delta` | `index`, `delta` |
+| `tool_call_start` | `index`, `id`, `name` |
+| `tool_call_args_delta` | `index`, `delta` |
+| `block_end` | `index` |
+
+`tool_end.result` is the full `ToolResult`. Oversized tool text blocks are
+previewed to a 32 KiB head+tail (`TOOL_PREVIEW_BYTES`) so a frame stays under
+the frame limit; the session transcript and artifact store keep the full text,
+and the optional `truncated` field `{total_bytes, ref}` points to the stored
+artifact. `tool_update` events are transient and never persisted or replayed.
+
+For a runtime failure the translator emits `error`, then a closing `turn_end`
+with `reason: "error"` if a turn is open, then `agent_end` with reason `error`.
+`agent_end` closes any open turn that the agent did not close itself.
+
+## Snapshots and usage
+
+`session/load`, `session/subscribe`, and `session/resume` return a `Snapshot`:
+
+```json
+{
+  "session_id": "<id>",
+  "log_epoch": 12345,
+  "seq": 42,
+  "status": "idle",
+  "active_turn": {"turn_id": "...", "index": 2},
+  "messages": [],
+  "pending_interactions": [],
+  "usage": {
+    "input_tokens": 1200,
+    "output_tokens": 300,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 100,
+    "cost_usd": 0.02
+  },
+  "model": "claude-sonnet-4-5"
+}
+```
+
+- `messages` is the projected model-visible transcript (compaction applied,
+  never containing `System` messages).
+- `active_turn` is present only while a turn is running.
+- `pending_interactions` lists persisted unresolved interactions, which must be
+  resolved with `interaction/resolve`.
+- `usage` is the backend's session usage summary when available:
+  aggregate input/output/cache-read/cache-creation tokens across the session's
+  current branch, plus `cost_usd` when the backend can price them (the coding
+  agent computes it from the model catalog). The summary is refreshed when the
+  runtime is created and after each turn.
+
+## Durable journal
+
+The in-memory event journal is always maintained and is bounded by
+`ServerConfig::max_journal_events` (default 4096) events. When the host also
+configures a journal directory (`ServerConfig::with_journal_dir(dir)`), the
+journal is persisted so replay survives process restarts:
+
+- `<dir>/<session_id>.jsonl` holds one `SessionEventParams` object per line.
+- `<dir>/<session_id>.epoch` holds the session's `log_epoch` (a non-zero u64).
+  A missing or zero epoch file generates a fresh epoch.
+
+On first use in a session the journal and epoch files are opened; the
+persisted epoch, the last `seq`, and the bounded event tail are restored. A
+malformed line is treated as a truncated tail: parsing stops at the first bad
+line and the valid prefix is rewritten atomically (`.jsonl.tmp` then rename).
+The file is append-and-flush while under the limit; once the persisted count
+reaches `max_journal_events`, each new event rewrites the file atomically with
+the retained tail. Journal write errors are ignored (the in-memory journal
+remains authoritative for the connection). `session/delete` closes the journal
+and removes the `.jsonl`, `.epoch`, and `.tmp` files.
+
+Replay via `session/subscribe`/`session/resume` uses `log_epoch` and `after_seq`
+as described above. When the epoch does not match (a new server process
+generated a new epoch, or the cursor was evicted from the bounded journal), the
+server returns a fresh snapshot with `replayed: false` and the client resumes
+from that snapshot. `durable_journal` in `initialize` capabilities reports
+whether the host persists the journal.
+
+## Host configuration and extension points
+
+These are host-library knobs on `ServerConfig`, not wire fields:
+
+- `blob_store` — `BlobStore` used by attachments and `artifact/read`.
+- `max_frame_bytes` — default 4 MiB.
+- `outbound_capacity` — bounded outbound queue size, default 1024.
+- `max_artifact_read_bytes` — per-read cap, default 1 MiB.
+- `max_journal_events` — in-memory and on-disk journal bound, default 4096.
+- `journal_dir` — enables the durable journal; also sets `durable_journal`.
+- `store` — `SessionStore` used for catalog operations (`session/list`,
+  `session/set_name`, `session/delete`) when no runtime owns the session.
+- `models` — fallback model source for `model/list` without a session.
+- `server_name` / `server_version` — reported in `initialize`.
+
+The host binds the coding agent through the `SessionBackend` trait and
+`BackendFactory`: `SessionBackend` exposes `session_id`, `model`, `store`,
+permission and user-input broker slots, a steering handle, `run_turn`,
+`compact`, and optional control hooks (`set_model`, `set_permission_mode`,
+`fork`, `plan`, `models`, `usage_summary`); the default implementations fail
+with an unsupported-operation error or return empty state. Wire types live in
+`loom-protocol`; the host runtime, journal, translator, broker bridge, and
+attachment staging live in `loom-app-server`.
+
+## Limits at a glance
+
+| Limit | Default |
+| --- | --- |
+| Frame size | 4 MiB |
+| Outbound queue | 1024 messages |
+| Journal events retained | 4096 |
+| Artifact read bytes per request | 1 MiB |
+| Attachment total size | 20 MiB |
+| Attachment chunk decoded size | 512 KiB |
+| Attachment chunks | 64 |
+| Tool preview on the wire | 32 KiB head+tail |

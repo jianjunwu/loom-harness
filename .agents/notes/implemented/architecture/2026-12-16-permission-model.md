@@ -26,6 +26,11 @@ of the [loom-harness v2 architecture](2026-12-16-loom-harness-v2.md).
 - `PermissionPolicy` is a synchronous `evaluate(&PermissionRequest)` point;
   `PermissionBroker` is an async `request_approval(&PermissionRequest)` point.
   A broker returning `Ask` is treated as fail-closed by the loop.
+- `UserInputBroker` is an async `request_user_input(prompt) -> Result<String,
+  LoomError>` point. `InteractionKind` carries both `tool_approval` and
+  `user_input { prompt }`, and `PendingInteraction::user_input` builds
+  user-input queue entries; brokers own pending persistence and must fail
+  closed when no client can answer.
 - `Tool` exposes `is_read_only()` (default false) and
   `is_concurrency_safe()` (default true) so policies can classify calls
   without inspecting arguments.
@@ -61,14 +66,23 @@ cancellation token; denied or timed-out calls never run `after_tool_call`.
 `crates/loom-policy` provides app-side policy tooling:
 
 - `PolicyEngine { mode, rules }`: rules are `PermissionRule { tool,
-  argument_contains: Option<String>, decision }`, where `tool` matches by name
-  or `"*"`, `argument_contains` is a substring match against serialized
-  JSON arguments, and the first matching rule wins. Without a matching rule,
-  fallback order is: `bypass` allows everything; a dangerous command match
-  asks for approval; read-only tools are allowed; other tools ask for approval
-  unless `dont-ask` turns the request into a denial, or `accept-edits` allows
-  `write`/`edit`/`apply_patch`. Rule fallback `Ask` also maps through the
-  mode (`bypass` allows, `dont-ask` denies).
+  argument_contains: Option<String>, command: Option<String>, path:
+  Option<String>, decision }` with builders `new`, `with_argument_contains`,
+  `with_command`, and `with_path`. `tool` matches by name or `"*"`;
+  `argument_contains` is a substring match against serialized JSON arguments;
+  every specified matcher must match. `command` is a glob over a string
+  `command` argument (`*` matches any sequence including `/`, `?` one
+  character); `path` is a glob over a string `path` argument after stripping a
+  leading `./` (`*` and `?` stay within one path segment, `**` crosses
+  segments, and `**/` may match zero segments). A request without the required
+  string argument never matches that matcher. The matching glob engine lives in
+  `crates/loom-policy/src/glob.rs`, with `escape_glob` escaping `\`, `*`, and
+  `?` for literal always-allow rules. The first matching rule wins. Without a
+  matching rule, fallback order is: `bypass` allows everything; a dangerous
+  command match asks for approval; read-only tools are allowed; other tools ask
+  for approval unless `dont-ask` turns the request into a denial, or
+  `accept-edits` allows `write`/`edit`/`apply_patch`. Rule fallback `Ask` also
+  maps through the mode (`bypass` allows, `dont-ask` denies).
 - `dangerous_command_reason(arguments)` is a deterministic, dependency-free
   string/token heuristic. It reads a `command` field or bare string, strips
   quotes/backticks/semicolons/parentheses/commas, and detects recursive `rm`
@@ -86,9 +100,17 @@ cancellation token; denied or timed-out calls never run `after_tool_call`.
 
 - `Config.permission_mode` is validated against `BUILTIN_MODES`; when omitted
   it resolves to `bypass` so pre-permission configs keep working, and an
-  unknown value is a startup config error. Both `permission_mode` and
-  `trust_project` are taken only from the user config layer: the project
-  `.loom/config.toml` layer cannot grant trust or change the mode.
+  unknown value is a startup config error. `permission_mode`, `trust_project`,
+  and `permissions` are taken only from the user config layer: the project
+  `.loom/config.toml` layer cannot grant trust, change the mode, or define
+  permission rules.
+- `[permissions]` carries ordered `[[permissions.rules]]` entries
+  (`PermissionRuleConfig { action, tool, command?, path?, argument_contains?,
+  reason? }`) from the user config layer. `config::permission_rules` converts
+  them to `PermissionRule`s: `action` is `allow`, `ask`, or `deny` (anything
+  else is a config error), `ask`/`deny` use `reason` or a default message, and
+  optional matchers are attached as-is. Rules are evaluated in listed order
+  before mode fallback.
 - The dangerous-command heuristic cannot be bypassed by an allow/read-only
   rule: it escalates a matching Allow to Ask (or Deny in `dont-ask`); an
   explicit Deny rule still wins, and `bypass` skips the heuristic. Built-in
@@ -118,12 +140,30 @@ cancellation token; denied or timed-out calls never run `after_tool_call`.
   `resolve_interaction`. Append failures, missing clients, disconnected
   clients, and an `Ask` answer all resolve as `Deny`; resolution-record failures
   also deny.
-- The REPL installs the channel broker for the session and runs a `select!`
+- `ChannelUserInputBroker` implements `UserInputBroker` with the same persisted
+  interaction pattern (`PendingInteraction::user_input`, `InteractionKind::
+  UserInput { prompt }`), forwarding a `UserInputRequest` and awaiting an answer;
+  absent/disconnected clients, failed persistence, or a `Denied` resolution
+  return a `LoomError` so the tool call fails closed. The `ask_user` tool
+  (`crates/loom-coding-agent/src/tools/ask_user.rs`, schema `{ question,
+  options? }`, sequential, read-only metadata, not concurrency safe) reads the
+  session's shared broker slot at execution time, composes the question with
+  `- option` bullets, returns the answer text, errors `"no interactive client
+  available to answer questions"` when no broker is installed, and wraps broker
+  failures as `"user input failed: …"`.
+- The REPL installs the channel permission broker and
+  `install_interactive_user_input` broker for the session and runs a `select!`
   loop during a turn: approval requests print `approve tool <name> <args>
-  [y/N]`, pending approvals queue in order, `y` answers allow and anything
-  else denies; end-of-input denies remaining pending approvals fail-closed;
-  Ctrl-C cancels the turn. `/mode [name]` shows or changes the permission mode
-  (rebuilding the agent); `/plan` prints the current plan path and contents.
+  [y/N/a]` (arguments previewed to 200 chars), pending approvals queue in
+  order; `y`/`yes` answers allow, `a`/`always` answers allow and appends an
+  always-allow rule to the user config file via `append_permission_rule`
+  (`[[permissions.rules]] action = "allow"`, with `command = escape_glob(...)`
+  for bash and `path = escape_glob(...)` when a path argument exists), and
+  anything else denies; user-input prompts print their prompt and take the next
+  line as the answer; end-of-input denies remaining pending interactions
+  fail-closed; Ctrl-C cancels the turn. `/mode [name]` shows or changes the
+  permission mode (rebuilding the agent); `/plan` prints the current plan path
+  and contents.
 - Permission mode/broker changes rebuild the agent with the new policy while
   keeping the same session, store, and plan state.
 
@@ -131,12 +171,15 @@ cancellation token; denied or timed-out calls never run `after_tool_call`.
 
 - Core: `crates/loom-core/tests/permission.rs` covers modes, gating order,
   hook `Ask`, broker fail-closed behavior, and cancellation races.
-- Policy: `crates/loom-policy/tests/engine.rs`, `danger.rs`, and `guard.rs`
-  cover rule matching, mode fallbacks, dangerous-command cases (including
+- Policy: `crates/loom-policy/tests/engine.rs`, `rules.rs`, `danger.rs`, and
+  `guard.rs` cover rule matching (including typed command/path globs and
+  escaping), mode fallbacks, dangerous-command cases (including
   quoting/wrapping), and guarded tool behavior.
 - Coding agent: `crates/loom-coding-agent/tests/permissions_plan.rs` covers
   plan-mode policy paths, plan tools, approval flow, `/mode`, `/plan`, and
-  interaction persistence. Tests are offline.
+  interaction persistence; `permission_rules.rs` covers user-layer rule
+  loading, config precedence, and rule matcher behavior; `ask_user.rs` covers
+  broker installation, answers, and fail-closed paths. Tests are offline.
 
 ## Alternatives considered
 
@@ -159,6 +202,11 @@ explicit rules and fail-closed broker handling providing the real gate.
 place to ask; a broker `Ask` is converted to a denial so every path stays
 fail-closed.
 
+**Let project config define permission rules.** Rejected: repository-controlled
+`.loom/config.toml` could otherwise allow commands or loosen approvals simply
+by checking in a file; permission rules, mode, and trust stay in the user
+layer, and the REPL's always-allow persistence writes there.
+
 ## Consequences
 
 - The core loop has one fail-closed permission point; hooks, policies, and
@@ -169,6 +217,9 @@ fail-closed.
 - Plan mode's write/edit check is lexical rather than symlink-resolving, so
   paths under `.loom/plans` stay workspace-bound even when the plan file or
   target does not exist yet.
-- Pending and resolved approvals are durable session entries, enabling
-  audit/replay and suspendable interactions, at the cost of two extra session
-  entries per approval prompt.
+- Pending and resolved approvals and user-input requests are durable session
+  entries, enabling audit/replay and suspendable interactions, at the cost of
+  two extra session entries per approval or user-input prompt.
+- Typed glob matchers let users express safe command/path exceptions without
+  broad tool-level allows, while literal always-allow rules escape
+  metacharacters so one approved command does not become a wildcard rule.

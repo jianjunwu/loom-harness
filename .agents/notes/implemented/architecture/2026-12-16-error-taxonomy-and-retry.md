@@ -87,14 +87,16 @@ tokio-free).
 - Emits `ModelEvent::RetryStart { attempt, delay_ms, reason }` and
   `ModelEvent::RetryEnd { attempt, outcome: succeeded | exhausted | cancelled }`,
   mapped to `AgentEvent::RetryStart` / `RetryEnd`.
-- Provider adapters have no internal retry loop: `loom-providers/src/errors.rs`
-  makes a single attempt (`send_once`) and classifies failures as `retryable`,
+- Provider adapters (Anthropic, OpenAI Chat Completions, and OpenAI Responses)
+  have no internal retry loop: `loom-providers/src/errors.rs` makes a single
+  attempt (`send_once`) and classifies failures as `retryable`,
   `retry_after_ms`, `http_status`, `provider_code` and `phase`. HTTP 401/403 →
   `auth`, 408 → `timeout`, 429 → `rate_limit` with `retry_after_ms`, 404 →
   `not_found`, other 4xx → `invalid_request`, 5xx → `upstream`; transport errors
   → `network`/`timeout`; stream parse errors → `upstream`/`internal` with phase
   `stream`; `provider_code` comes from `error.code` or `error.type`; overflow
-  responses are reclassified to `context_overflow`.
+  responses are reclassified to `context_overflow`. The Responses adapter uses
+  the same single-attempt classification and `openai-responses` provider name.
 - Coding-agent layered TOML gains `[retry]` (`max_retries`, `initial_backoff_ms`,
   `max_backoff_ms`, `jitter`) resolved to `RetryConfig`; the defaults match
   core.
@@ -137,6 +139,18 @@ compact-and-retry attempt in `CompactionMiddleware`; the coding agent uses the
 default `check_before_call` enabled. `session/compact` emits a manual
 start/end pair synchronously.
 
+### Structured output errors
+
+`Agent::run_structured<T>` (`loom-core/src/structured.rs`) retries schema
+validation failures up to `MAX_ATTEMPTS = 3` (the initial attempt plus two
+retries with a schema-error feedback user message). Provider, middleware, and
+hook errors surface as-is and are not retried by this loop; cancellation
+returns a cancelled error; ending by max turns returns `tool_error`; exhausted
+validation returns `invalid_request` with the attempt count and last validation
+error. When the model answers with text instead of calling `final_answer`, the
+text is parsed as raw JSON, a fenced code block, or the slice from the first
+`{` to the last `}`.
+
 ### Wire error codes
 
 - Standard JSON-RPC: `-32700 parse error`, `-32600 invalid request`,
@@ -145,7 +159,9 @@ start/end pair synchronously.
   `-32003 invalid_state`, `-32004 cancelled`, `-32005 timed_out`,
   `-32006 unsupported_media`, `-32007 attachment_error`, `-32008 storage_error`.
 - `error.data = ErrorInfo`. Runtime agent/model/tool failures travel as session
-  events (`error`, `tool_end`), not as JSON-RPC error responses.
+  events (`error`, `tool_end`), not as JSON-RPC error responses. App-server
+  durable journal write failures are deliberately ignored so a replay-cache
+  failure never breaks the live event stream or turns into a protocol error.
 
 ## Alternatives considered
 
@@ -207,9 +223,12 @@ results; only model calls with zero emitted content are retried automatically.
 - `crates/loom-core/tests/tool_streaming.rs` and `compaction_events.rs` cover
   `ToolExecutionUpdate` emission and compaction lifecycle events.
 - `crates/loom-providers/tests/error_classification.rs` covers single-attempt
-  HTTP/transport/stream classification; `crates/loom-coding-agent/tests/retry_pipeline.rs`,
-  `timeouts.rs`, and `config_settings.rs` cover `[retry]`, `[tools]`, `[media]`
-  wiring.
+  HTTP/transport/stream classification and `openai_responses.rs` covers the
+  Responses adapter's mapping and errors; `crates/loom-core/tests/structured_output.rs`
+  covers native/fallback structured output and validation retries.
+- `crates/loom-coding-agent/tests/retry_pipeline.rs`, `timeouts.rs`,
+  `custom_providers.rs`, and `config_settings.rs` cover `[retry]`, `[tools]`,
+  `[media]`, and custom provider kind wiring.
 - `crates/loom-mcp` tests cover request timeout and error classification;
   `crates/loom-coding-agent/tests/bash_streaming.rs` covers Bash deltas.
 

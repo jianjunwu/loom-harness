@@ -74,13 +74,20 @@ session data transform:
 - `compact_session_with_options` appends a `Compaction` entry with the
   summary, `replaces_up_to`, `tokens_before`, and inclusive
   `first_kept_entry_id`; empty summaries are rejected with a session error.
-- `microcompact_messages` deterministically truncates oversized tool results
-  in older turns in memory (protecting the last `keep_turns` turns and
-  preserving the newest results) without writing a session entry; truncation
-  shortens text but keeps nested `Media` blocks.
-- Branch helpers: `append_branch_summary`,
-  `branch_since` (messages after an ancestor under projection/compaction
-  rules), and `summarize_branch`.
+- `microcompact_messages(messages, &MicroCompactionConfig)` deterministically
+  truncates oversized tool results in older turns in memory without writing a
+  session entry; `MicroCompactionConfig { keep_turns, max_tool_result_chars }`
+  defaults to `keep_turns = 2` and `max_tool_result_chars = 2000`. Messages
+  from the last `keep_turns` user turns onward stay intact; older tool results
+  (including nested ones) over the limit are replaced by their first
+  `max_tool_result_chars` characters plus `\n[truncated]`, keeping nested
+  `Media` blocks. `keep_turns = 0` makes every message eligible, and when
+  there are fewer turns than `keep_turns` nothing changes.
+- Branch helpers: `append_branch_summary`, `branch_since` (messages after an
+  ancestor under projection/compaction rules), `summarize_branch`, and
+  `fork_with_summary` (summarizes the abandoned tail into a `BranchSummary`
+  entry at the fork point before moving the leaf; see
+  [Session v2 schema](2026-12-16-session-v2-schema.md)).
 
 ### Coding-agent compaction handler
 
@@ -98,7 +105,10 @@ core middleware:
   dedicated system prompt and renders the transcript (including thinking,
   tool calls, tool results, hints, custom blocks) as text.
 - `CodingSession::run_turn` also proactively calls `needs_compaction_with_usage`
-  before a turn and force-compacts when triggered.
+  before a turn and force-compacts when triggered. After compaction it builds
+  the request projection and applies `loom_session::microcompact_messages` with
+  default settings plus `limit_context_media` before recording the prompt
+  snapshot and sending the request; the session log keeps the original entries.
 - The agent builder always installs `CompactionMiddleware` with this handler.
 
 ### Output budget and blob store
@@ -143,8 +153,10 @@ when `output_budget_chars` is configured and positive.
   when nothing matched). The agent snapshots active tools once per tool batch,
   so new tools appear on the next model turn.
 - The coding agent defines builtin groups `files`, `search`, `shell`, and
-  `planning` (all default-active) and passes the toolkit to the agent; active
-  definitions feed the system prompt and provider tool list.
+  `planning` (default-active unless `[tools].active_groups` names a subset;
+  unknown group names are rejected as config errors) and passes the toolkit to
+  the agent; active definitions feed the system prompt and provider tool list.
+  MCP servers contribute deferred `mcp:<server>` groups that start inactive.
 
 ### Resources, skills, and prompt templates
 
@@ -166,10 +178,23 @@ when `output_budget_chars` is configured and positive.
   lines; `SkillTool` (tool name `skill`, schema `{ name }`) loads the full body
   by name and errors on unknown names.
 - `PromptTemplate::render` replaces `{{key}}` placeholders from a map and
-  leaves unmatched placeholders.
+  leaves unmatched placeholders; `PromptTemplate::render_args` replaces
+  positional placeholders from a whitespace-separated argument string (`$1`..
+  `$9`, `${N}`, and `${N:-default}`, empty when missing) and leaves other `$`
+  text untouched.
 - The coding agent loads resources with `config_dir` and `config.trust_project`;
   it appends `SkillTool` only when skills exist and exposes skill names to
-  extension capabilities.
+  extension capabilities. The REPL runs a template as `/<name> [args]` via
+  `render_args`, and `/init` sends a fixed prompt asking the model to create or
+  update the workspace `AGENTS.md`.
+- Context instruction files live in `crates/loom-coding-agent/src/context_files.rs`:
+  `AGENTS.md` files from the user config directory and workspace ancestors
+  (outermost first, deduplicated) render under `# <path>` headers into a
+  `context` section capped at 32 KiB with `\n[context truncated]`; the nearest
+  `SYSTEM.md` replaces the default `role`/`guidelines` sections and the nearest
+  `APPEND_SYSTEM.md` becomes `system_append`. Symlinks and non-regular files
+  are ignored. `ContextPromptHook::on_system_prompt` re-applies these sections
+  on every model call so edits apply to a running session.
 
 ## Verification
 
@@ -180,7 +205,10 @@ when `output_budget_chars` is configured and positive.
   `media.rs`, and `branch_summary.rs`.
 - Resources: `crates/loom-resources/tests/resources.rs` and `skill_tool.rs`.
 - Coding agent: session and integration tests exercise compaction wiring,
-  toolkit groups, artifacts, and skills. All fixtures are offline.
+  toolkit groups, artifacts, skills, context instruction files, prompt
+  templates, and `/init` (`context_files.rs`, `session_features.rs`,
+  `prompt_sections.rs`, and related integration tests). All fixtures are
+  offline.
 
 ## Alternatives considered
 
@@ -214,6 +242,9 @@ needed; project resources stay trust-gated.
   a freshly compacted transcript.
 - Large tool outputs survive as content-addressed blobs on disk when the app
   configures a budget and blob store, instead of being lost to truncation.
+  Request-time microcompaction is a separate, in-memory reduction: older tool
+  results are shortened in the request projection only, never in the session
+  log.
 - On-demand tool activation is visible one turn later by design; tools that
   mutate group state must be sequential, and mutating workspace tools still
   declare sequential execution explicitly.

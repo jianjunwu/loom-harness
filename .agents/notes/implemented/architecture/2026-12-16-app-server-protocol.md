@@ -30,12 +30,14 @@ framework baseline in
   Wire fields are **snake_case** throughout, matching core serde output so core
   types embed without duplicate DTOs.
 - **`loom-app-server`**: host library — connection/request dispatch, session
-  registry, translation of core events to protocol events, permission-broker
-  bridge, attachment/blob plumbing, `session/event` emission. It depends on
-  `loom-core`, `loom-protocol`, and `loom-session` only, never on
-  `loom-coding-agent`. Host integration is a `SessionBackend` trait (session
-  id, model, store, permission broker, steering handle, `run_turn`, `compact`)
-  plus `SteerSink` and a `BackendFactory`.
+  registry, translation of core events to protocol events, permission and
+  user-input broker bridge, attachment/blob plumbing, durable journal,
+  `session/event` emission. It depends on `loom-core`, `loom-protocol`, and
+  `loom-session` only, never on `loom-coding-agent`. Host integration is a
+  `SessionBackend` trait (session id, model, store, permission broker,
+  user-input broker, steering handle, `run_turn`, `compact`, plus default
+  control hooks `set_model`, `set_permission_mode`, `fork`, `plan`, `models`,
+  `usage_summary`) plus `SteerSink` and a `BackendFactory`.
 - **Reference binary**: `loom --app-server [--workspace <dir>]` in
   `loom-coding-agent` (which depends on `loom-app-server`) through
   `app_server_factory`, reusing the existing config, session, tools,
@@ -70,7 +72,9 @@ framework baseline in
 - `serve(reader, writer, ServerConfig, factory)` takes any async reader/writer.
   `ServerConfig::new(blob_store)` defaults the bounded outbound queue to 1024,
   the event journal to 4096 events, and the per-response artifact read cap to
-  1 MiB.
+  1 MiB. Builders `with_journal_dir`, `with_store`, and `with_models` configure
+  durable journal persistence, the store used by catalog operations without a
+  registered runtime, and the fallback `model/list` source.
 
 ### Handshake
 
@@ -81,10 +85,12 @@ post-initialize requests are dispatched concurrently. Params
 result `{ server_info: { name, version }, protocol_version: 1, capabilities:
 { attachments, streaming: { text, thinking, tool_input, tool_output }, media:
 [image, audio, video, file], steering: ["steer", "follow_up"],
-compaction_events, retry_events } }`. A mismatched version returns
-`-32600 invalid_request` with `details.supported_protocol_versions: [1]`; a
-duplicate `initialize` returns `-32003 invalid_state`; absent capability fields
-mean false.
+compaction_events, retry_events, methods, durable_journal } }`. `methods`
+lists every request method in `loom_protocol::methods::ALL` (22 methods);
+`durable_journal` is true only when `ServerConfig::journal_dir` is set. A
+mismatched version returns `-32600 invalid_request` with
+`details.supported_protocol_versions: [1]`; a duplicate `initialize` returns
+`-32003 invalid_state`; absent capability fields mean false.
 
 ### Session events
 
@@ -130,28 +136,81 @@ back to `progress`. Compaction trigger includes `manual`.
   `session/event` notification while holding the state lock across the awaited
   enqueue, so seq order, journal order, and outbound order stay identical and
   backpressure is applied without dropping events.
-- `log_epoch` is fixed per session runtime from a process-global counter; a new
-  runtime after reload or process restart gets a new epoch. `session/subscribe`
-  / `session/resume` with `{ after_seq, log_epoch }` replay missing events after
-  the response when the epoch matches and the journal still covers the cursor
-  contiguously; a gap, stale epoch, or cursor beyond `seq` yields a fresh
-  snapshot with the runtime's epoch and `replayed: false`.
-- The JSONL session log remains the single source of truth for transcripts; no
-  second durable event journal is written.
+- `log_epoch` is fixed per session runtime from a process-global counter in
+  memory-only hosts; a new runtime after reload or process restart gets a new
+  epoch. When `ServerConfig::journal_dir` is set, the journal persists to
+  `<dir>/<session_id>.jsonl` (one `SessionEventParams` per line) and the epoch
+  to `<dir>/<session_id>.epoch`; a missing or zero epoch file generates a fresh
+  non-zero epoch. A malformed journal line is treated as a truncated tail and
+  the valid prefix is rewritten atomically. Appends flush while under
+  `max_journal_events`; once the persisted count reaches the bound, each new
+  event rewrites the file atomically with the retained tail. Journal write
+  errors are ignored. Opening a journal restores the persisted epoch, `seq`, and
+  bounded tail.
+- `session/subscribe` / `session/resume` with `{ after_seq, log_epoch }` replay
+  missing events after the response when the epoch matches and the journal still
+  covers `after_seq + 1` contiguously through the current `seq`; a gap, stale
+  epoch, or cursor beyond `seq` yields a fresh snapshot with the runtime's epoch
+  and `replayed: false`. `session/resume` requires both cursor fields;
+  `session/subscribe` accepts them as optional.
+- The JSONL session log remains the single source of truth for transcripts. The
+  durable event journal is an opt-in, bounded replay cache derived from emitted
+  events; when replay is impossible the snapshot from the session log is the
+  fallback.
 - Snapshot: `{ session_id, log_epoch, seq, status: idle | running,
-  active_turn?, messages, pending_interactions, model? }`, where `messages` is
-  the projected model-visible transcript (system-free, post-compaction).
+  active_turn?, messages, pending_interactions, usage?, model? }`, where
+  `messages` is the projected model-visible transcript (system-free,
+  post-compaction) and `usage` is the optional `SessionUsageSummary`
+  (input/output/cache-read/cache-creation tokens plus optional `cost_usd`)
+  refreshed from the backend at runtime creation and after each turn.
 
 ### Methods
 
-`initialize`, `session/create { model? }`, `session/load`, `session/subscribe`,
-`session/resume`, `session/prompt { session_id, content: [{ type: "text", text } | { type: "attachment", ... }], streaming_behavior: "steer" | "follow_up" }`,
-`session/cancel`, `session/compact`, `interaction/resolve`, `attachment/begin`,
-`attachment/chunk`, `attachment/commit`, `attachment/abort`, `artifact/read`,
-plus `session/event` notifications. A prompt attachment item flattens
-`AttachmentRef` alongside its `type` tag; the server verifies the referenced
-blob exists before building `MediaSource::Artifact` input. Model/mode/plan/
-fork/slash-command control methods are deferred.
+`initialize`, `model/list`, `session/create { model? }`, `session/load`,
+`session/subscribe`, `session/resume`, `session/prompt { session_id, content:
+[{ type: "text", text } | { type: "attachment", ... }], streaming_behavior:
+"steer" | "follow_up" }`, `session/cancel`, `session/compact`, `session/list`,
+`session/set_model`, `session/set_permission_mode`, `session/fork`,
+`session/plan`, `session/set_name`, `session/delete`, `interaction/resolve`,
+`attachment/begin`, `attachment/chunk`, `attachment/commit`,
+`attachment/abort`, `artifact/read`, plus `session/event` notifications. A
+prompt attachment item flattens `AttachmentRef` alongside its `type` tag; the
+server verifies the referenced blob exists before building
+`MediaSource::Artifact` input.
+
+### Control methods
+
+`loom-protocol` defines the control methods and `handlers/control.rs`
+implements them through the default `SessionBackend` hooks:
+
+- `model/list { session_id? }` returns `{ models: [{ id, provider,
+  context_window, max_output_tokens }] }` from the selected session backend,
+  the host's `models` source, the first registered runtime's backend, or an
+  empty list.
+- `session/list {}` returns stored session summaries with the latest
+  `session`-namespaced custom entry name, leaf, entry/message counts; it
+  requires a configured store or a registered runtime's store.
+- `session/set_model { session_id, model }` and `session/set_permission_mode
+  { session_id, mode }` load the session on demand, require an idle session,
+  validate non-empty model / builtin mode (`default`, `accept-edits`, `bypass`,
+  `dont-ask`), and update the runtime model.
+- `session/fork { session_id, from_entry_id? }` requires an idle session and
+  returns the resulting `leaf`.
+- `session/plan { session_id, active? }` queries or toggles plan mode and
+  returns `{ session_id, active, plan? }`.
+- `session/set_name { session_id, name }` rejects an empty name, verifies the
+  session exists, appends a custom entry with namespace `session` and
+  `data: {"name": ...}`, and returns the name.
+- `session/delete { session_id }` verifies the session, removes the runtime,
+  cancels an active turn, resolves pending interactions with `"cancelled"`,
+  closes the journal, deletes the stored session, and removes durable journal
+  files when configured; a missing session returns `-32002`.
+
+`session/prompt`, `session/cancel`, and `session/compact` operate only on a
+session already registered on the connection by create/load/subscribe/resume;
+an unregistered session returns `session_not_found`. `session/set_model`,
+`session/set_permission_mode`, `session/fork`, and `session/plan` load the
+session on demand.
 
 ### Concurrency, prompt, cancel and compaction semantics
 
@@ -187,7 +246,7 @@ fork/slash-command control methods are deferred.
   `compaction_start`/`compaction_end` pair synchronously and returns
   `{ status: "compacted" | "skipped" }`.
 
-### Approvals
+### Approvals and user input
 
 - Pending interactions are a persisted, projected queue; clients call
   `interaction/resolve { interaction_id, resolution }` reusing core
@@ -195,19 +254,25 @@ fork/slash-command control methods are deferred.
   `{ interaction_id, status: "resolved" | "already_resolved" | "unknown" }` is
   idempotent and never a JSON-RPC error. Resolution searches the connection's
   loaded session runtimes, resolves through `loom_session::resolve_interaction`
-  (persisted once), maps `Approved` → allow, `Denied` → deny, and `Answered` →
-  deny.
-- `ProtocolPermissionBroker` registers a oneshot waiter and persists the
-  `PendingInteraction` entry before emitting `interaction_pending`; a
-  persistence failure denies the call (fail closed). No automatic timeout for
-  tool approvals. Snapshot includes `pending_interactions`; changes emit
-  `interaction_pending` and `interaction_resolved`.
-- On cancel or a turn ending, pending interactions are persisted as
-  `Denied { reason: "cancelled" }` and resolved events emitted. On
-  `session/load` / `session/resume` of a session not yet in memory, stale
-  pending interactions inherited from a previous process are resolved as
-  `Denied { reason: "session resumed after interruption" }` before the snapshot
-  is returned; no historical events are emitted for those resolutions.
+  (persisted once), and maps by kind: for tool approval `Approved` → allow,
+  `Denied` → deny, `Answered` → deny ("unexpected answer for tool approval");
+  for user input `Answered` → answer, `Denied` → tool error, `Approved` → tool
+  error.
+- `ProtocolPermissionBroker` implements both `PermissionBroker` and
+  `UserInputBroker`. It registers a oneshot waiter and persists the
+  `PendingInteraction` entry (`tool_approval` or `user_input`) before emitting
+  `interaction_pending`; a persistence failure denies the approval or fails the
+  user-input request (fail closed), and a dropped waiter also fails closed. No
+  automatic timeout for tool approvals or user input. Snapshot includes
+  `pending_interactions`; changes emit `interaction_pending` and
+  `interaction_resolved`.
+- On cancel, a turn ending, or connection shutdown, pending interactions are
+  persisted as `Denied { reason: "cancelled" }` and resolved events emitted. On
+  loading a session not yet in memory (`session/load`, `session/subscribe`,
+  `session/resume`, or on-demand control methods), stale pending interactions
+  inherited from a previous process are resolved as `Denied { reason: "session
+  resumed after interruption" }` before the snapshot is returned; no historical
+  events are emitted for those resolutions.
 
 ### Attachments and artifacts
 
@@ -245,10 +310,13 @@ queue from session state and resolving via a client request is reconnect-safe
 and matches loom's persisted `PendingInteraction` / `InteractionResolved`
 entries.
 
-**Durable separate event journal.** A second append-only stream beside the
-JSONL session log creates two sources of truth for what happened. An
-in-memory journal plus `log_epoch` and snapshot fallback is sufficient for the
-one-process stdio model; the session log stays the transcript truth.
+**Durable separate event journal as the source of truth.** Making a second
+append-only stream beside the JSONL session log authoritative would create two
+sources of truth for what happened. The shipped durable journal is opt-in
+(`ServerConfig::with_journal_dir`), bounded by `max_journal_events`, and
+remains a derived replay cache with snapshot fallback; the JSONL session log
+stays the transcript truth. In-memory hosts keep the original process-scoped
+journal behavior.
 
 **camelCase wire with duplicate DTOs.** ZCode-style camelCase requires a second
 set of message/content/error types and a lossy translation layer. snake_case
@@ -272,15 +340,16 @@ a single workspace is simpler; multi-workspace routing stays deferred.
   process; multi-client transport is out of scope.
 - No mid-stream recovery: a provider failure after partial output ends the turn
   with an error event.
-- Snapshot replay is process-scoped; after a process restart only a snapshot is
-  available, not the exact historical delta stream.
+- Snapshot replay is process-scoped by default; opt-in durable journal hosts
+  replay the retained bounded tail across restarts when the persisted epoch
+  matches and the cursor is contiguous, and otherwise fall back to a snapshot.
 - Session-mutating requests are serialized per session, so a very slow
   permission wait blocks that session's mutations until resolved or cancelled.
 - Coalescing tool updates delays fine-grained stdout visibility by up to the
   coalescing window.
 - New crates added files subject to the 1000-line Rust ratchet; the protocol
   and host modules were split up front (`handlers/`, `runtime.rs`, `turn.rs`,
-  `translate.rs`, `broker.rs`, `attachments.rs`).
+  `translate.rs`, `broker.rs`, `attachments.rs`, `journal.rs`).
 
 ## Verification
 
@@ -289,28 +358,33 @@ a single workspace is simpler; multi-workspace routing stays deferred.
   codec enforces frame limits and malformed-input behavior (invalid UTF-8, batch
   arrays, blank lines, `RequestId::Null`).
 - `crates/loom-app-server/tests/`: `handshake.rs` (ordering, version, duplicate
-  rules), `session_flow.rs` (create/prompt/streamed thinking/text/tool events,
-  compact, cancel), `subscribe_resume.rs` (replay from `after_seq`, snapshot
-  fallback on stale epoch/gap, stale pending cleanup), `steering.rs` (steer and
-  follow-up queuing), `approvals.rs` (persisted pending, idempotent resolution,
-  cancel denial), `attachments.rs` (upload limits, sha256, commit, abort,
-  `artifact/read`), and `streaming.rs` (bounded outbound backpressure without
-  drops).
-- `crates/loom-coding-agent/tests/app_server_e2e.rs`, `app_server_flows.rs`, and
-  `app_server_errors.rs` drive the real `loom --app-server` binary/backend over
-  in-memory duplex pipes with `ScriptedProvider` against a tempfile workspace,
-  covering protocol flows, error mapping, and the REPL session-store sharing;
-  `repl.rs` covers CLI argument parsing (`--app-server`, `--workspace`,
-  `--resume` rejection).
+  rules, capabilities), `session_flow.rs` (create/prompt/streamed
+  thinking/text/tool events, compact, cancel), `subscribe_resume.rs` (replay
+  from `after_seq`, snapshot fallback on stale epoch/gap, durable journal and
+  epoch replay, stale pending cleanup), `steering.rs` (steer and follow-up
+  queuing), `approvals.rs` (persisted pending, idempotent resolution, cancel
+  denial), `user_input.rs` (persisted user-input interactions, fail-closed
+  paths), `attachments.rs` (upload limits, sha256, commit, abort,
+  `artifact/read`), `control.rs` (`model/list`, `session/list`, `set_model`,
+  `set_permission_mode`, `fork`, `plan`, `set_name`, `delete`), `usage_summary.rs`
+  (snapshot usage totals), and `streaming.rs` (bounded outbound backpressure
+  without drops).
+- `crates/loom-coding-agent/tests/app_server_e2e.rs`, `app_server_flows.rs`,
+  `app_server_errors.rs`, and `app_server_usage.rs` drive the real `loom
+  --app-server` binary/backend over in-memory duplex pipes with
+  `ScriptedProvider` against a tempfile workspace, covering protocol flows,
+  control methods, error mapping, usage summaries, and the REPL session-store
+  sharing; `repl.rs` covers CLI argument parsing (`--app-server`,
+  `--workspace`, `--resume` rejection, headless conflicts).
 - `loom-core` stays free of I/O and protocol types; `loom-app-server` does not
-  depend on `loom-coding-agent`.
+  depend on `loom-coding-agent`. `docs/protocol.md` documents the user-facing
+  protocol surface.
 
 ## Deferred
 
 - Multi-workspace routing and multi-client transports.
-- Server-initiated requests (approvals are client-resolved pending state).
-- A durable event journal and exact historical delta replay across process
-  restarts.
+- Server-initiated requests (approvals and user input are client-resolved
+  pending state).
+- Unbounded exact historical delta replay beyond the bounded durable journal
+  tail; replay across restarts requires `ServerConfig::with_journal_dir`.
 - Mid-stream recovery after partial model output.
-- Model/mode/plan/fork/slash-command control methods.
-- User-facing protocol documentation under `docs/`.

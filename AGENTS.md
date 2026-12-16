@@ -9,7 +9,7 @@ consumers are `loom-coding-agent` and `loom-pa`.
 The current design baseline is the v2 architecture generation (the workspace
 crate version remains `0.1.0`; v2 is not a semver bump).
 
-Read first: [loom-harness v2 architecture](.agents/notes/implemented/architecture/2026-12-16-loom-harness-v2.md), then subsystem notes [Session v2 schema](.agents/notes/implemented/architecture/2026-12-16-session-v2-schema.md), [Compaction and tool context](.agents/notes/implemented/architecture/2026-12-16-compaction-and-tool-context.md), [Permission model](.agents/notes/implemented/architecture/2026-12-16-permission-model.md), [Lua extension v2](.agents/notes/implemented/architecture/2026-12-16-lua-extension-v2.md), [PA contracts and reference](.agents/notes/implemented/architecture/2026-12-16-pa-contracts-and-reference.md), [MCP client](.agents/notes/implemented/feature/2026-12-16-mcp-client.md), [Multimodal media contract](.agents/notes/implemented/architecture/2026-12-16-multimodal-media-contract.md), [Error taxonomy and retry](.agents/notes/implemented/architecture/2026-12-16-error-taxonomy-and-retry.md), and [JSON-RPC app-server protocol](.agents/notes/implemented/architecture/2026-12-16-app-server-protocol.md). The archived [loom-harness core architecture](.agents/notes/archived/architecture/2026-12-16-loom-harness-architecture.md) records v1 history.
+Read first: [loom-harness v2 architecture](.agents/notes/implemented/architecture/2026-12-16-loom-harness-v2.md), then subsystem notes [Session v2 schema](.agents/notes/implemented/architecture/2026-12-16-session-v2-schema.md), [Compaction and tool context](.agents/notes/implemented/architecture/2026-12-16-compaction-and-tool-context.md), [Permission model](.agents/notes/implemented/architecture/2026-12-16-permission-model.md), [Lua extension v2](.agents/notes/implemented/architecture/2026-12-16-lua-extension-v2.md), [PA contracts and reference](.agents/notes/implemented/architecture/2026-12-16-pa-contracts-and-reference.md), [MCP client](.agents/notes/implemented/feature/2026-12-16-mcp-client.md), [Multimodal media contract](.agents/notes/implemented/architecture/2026-12-16-multimodal-media-contract.md), [Error taxonomy and retry](.agents/notes/implemented/architecture/2026-12-16-error-taxonomy-and-retry.md), [JSON-RPC app-server protocol](.agents/notes/implemented/architecture/2026-12-16-app-server-protocol.md), and [harness completion](.agents/notes/implemented/architecture/2026-12-16-harness-completion.md) (permission rules, user input, context files, MCP wiring, model configuration, structured output, subagent delegation, headless mode, evals, tracing). The user-facing protocol reference is [docs/protocol.md](docs/protocol.md). The archived [loom-harness core architecture](.agents/notes/archived/architecture/2026-12-16-loom-harness-architecture.md) records v1 history.
 
 ## Repository layout
 
@@ -17,18 +17,22 @@ Read first: [loom-harness v2 architecture](.agents/notes/implemented/architectur
 crates/                Cargo workspace members (crates/*, edition 2024, resolver 3; version 0.1.0)
   loom-core/           Core contracts library; no I/O, light deps only
     src/
-      agent.rs         pi-style loop, steering queue, AgentConfig/AgentBuilder, tool/permission gating
+      agent.rs         pi-style loop, steering queue, AgentConfig/AgentBuilder, run_structured, tool/permission gating, debug spans
       guard.rs         Panic isolation helpers (catch_unwind wrappers, panic -> Internal LoomError)
-      tool_exec.rs     Tool execution: permission gate, timeout/cancel, update stream, panic/output budget
+      tool_exec.rs     Tool execution: permission gate, timeout/cancel, update stream, panic/output budget, debug span
       retry.rs         RetryConfig, RetryMiddleware, backoff/Retry-After parsing (single retry owner)
       event.rs         AgentEvent, ModelEvent + indexed MessageDelta, RetryStart/End, CompactionStart/End
       message.rs       Role, ContentBlock (Text/Thinking/ToolCall/ToolResult/Media/Hint/Custom), MediaKind, MediaSource, AgentInput, Message, Usage, StopReason, ToolResult (with error)
       prompt.rs        PromptSection, SystemPrompt, PromptDiff
-      provider.rs      ModelProvider trait, ModelRequest (request-time system), ModelParams
+      provider.rs      ModelProvider trait, ModelRequest (request-time system), ModelParams, ThinkingConfig
       hooks.rs         Hook trait (transform_input on AgentInput), HookEvent, HookDecision, HookRegistry
       middleware.rs    Middleware trait + MiddlewareRegistry (model_call/tool_call/compaction/system_prompt)
       permission.rs    PermissionMode, PermissionRequest/Decision/Policy/Broker
-      interaction.rs   PendingInteraction, InteractionResolution
+      interaction.rs   PendingInteraction, InteractionKind, InteractionResolution, UserInputBroker
+      structured.rs    Agent::run_structured schema validation loop (final_answer tool + text fallback, 3 attempts)
+      subagent_runtime.rs  SubagentRuntime bounded delegation, ChildAgentRunner, child run result/progress
+      subagent.rs      Sub-agent contract types (child sessions, mailbox, events)
+      semaphore.rs     Private cancel-aware async semaphore (executor-agnostic)
       tool.rs          Object-safe Tool trait, ToolSpec, ToolContext (+ updates/ToolUpdateSender), ToolDefinition, schema_for
       toolkit.rs       ToolGroup, Toolkit, ToolSearchTool
       output.rs        OutputBudgetConfig, Artifact/ArtifactRef/BlobStore, apply_output_budget
@@ -36,7 +40,6 @@ crates/                Cargo workspace members (crates/*, edition 2024, resolver
       memory.rs        MemoryBackend/MemoryItem/MemoryQuery/MemoryEvent, render_memory_section
       scheduler.rs     Scheduler, TriggerKind, ScheduledTrigger, TriggerEvent
       workspace.rs     Workspace trait, WorkspaceInfo
-      subagent.rs      Sub-agent contract types (child sessions, mailbox, events)
       cancellation.rs  CancellationToken (parent/child tree, wakers)
       error.rs         Structured LoomError + ErrorKind + ErrorPhase, is_context_overflow
       testing.rs       ScriptedProvider mock for offline tests
@@ -45,17 +48,23 @@ crates/                Cargo workspace members (crates/*, edition 2024, resolver
       contract.rs      Serde round-trips and trait contracts
       v2_contract.rs, middleware.rs, compaction_middleware.rs, compaction_events.rs, output_budget.rs,
       toolkit.rs, permission.rs, pa_contracts.rs, error_taxonomy.rs, event_protocol.rs,
-      media_input.rs, panic_isolation.rs, retry_middleware.rs, tool_streaming.rs
-  loom-protocol/       Wire-only JSON-RPC 2.0 app-server protocol (envelope, LF codec, methods, error codes, params/results, SessionEvent)
-  loom-app-server/     App-server host library (dispatch, runtime/journal/snapshots, event translation, broker bridge, attachments)
-  loom-providers/      Anthropic/OpenAI HTTP adapters (single-attempt classified errors, SSE), media matrix/capability gating, capability catalog, cost
-  loom-session/        JSONL schema v2 store + migration, projection, compaction v2, context media budget, prompt snapshots, interactions, usage, microcompact, branch summaries
+      media_input.rs, panic_isolation.rs, retry_middleware.rs, tool_streaming.rs,
+      structured_output.rs, subagent_runtime.rs
+  loom-protocol/       Wire-only JSON-RPC 2.0 app-server protocol (envelope, LF codec, 22 methods incl. model/session control, error codes, params/results, SessionEvent)
+  loom-app-server/     App-server host library (dispatch, runtime snapshots, durable journal, event translation, broker bridge, attachments, handlers/control.rs)
+  loom-providers/      Anthropic/OpenAI Chat/OpenAI Responses HTTP adapters (single-attempt classified errors, SSE, debug spans), media matrix/capability gating, capability catalog, pricing
+  loom-session/        JSONL schema v2 store (create/load/list/append/fork/delete) + migration, projection, compaction v2, context media budget, prompt snapshots, interactions, usage/totals, microcompact, branch summaries
   loom-script/         Lua extension layer v2, behind the `scripting` feature
-  loom-coding-agent/   Dogfood CLI (REPL + `--app-server`) and built-in tools (incl. plan mode), permissions/approval, FileBlobStore, media middleware, resources/skills, compaction middleware
-  loom-policy/         Permission rule engine, dangerous-command heuristic, GuardedTool
-  loom-resources/      SKILL.md / prompt template discovery with project trust, SkillTool
+  loom-coding-agent/   Dogfood CLI (REPL, headless --print, --app-server) and built-in tools (read/write/edit/bash/glob/grep, plan mode, ask_user, delegate)
+    src/               config, session/session_build, repl, headless, prompt, context_files, approval, permission, subagent, cost, app_server,
+                       mcp/ (config, manager, connect, commands), extensions, artifacts (FileBlobStore), media, compaction, render, tools/
+  loom-policy/         Permission rule engine (command/path globs, escape_glob), dangerous-command heuristic, GuardedTool
+  loom-resources/      SKILL.md / prompt template discovery with project trust, template render/render_args, SkillTool
   loom-mcp/            MCP client (stdio + streamable HTTP, OAuth token-store trait, request timeouts, progress, tool adapters)
   loom-pa/             Personal-assistant reference implementations + pa_demo example
+  loom-evals/          Offline eval scenario runner (`loom-eval` binary) with scripted responses, echo/fail test tools, TOML expectations
+evals/                 Shipped eval scenarios (*.toml)
+docs/protocol.md       User-facing app-server protocol reference
 .agents/notes/         Durable design records (see Agent Notes below)
 docs/agents/           Skill-facing workflow docs (issue tracker, triage, domain)
 tools/                 new_agent_note.py, verify_agent_notes.py,
@@ -85,6 +94,8 @@ cargo test --test contract         # type/serde contracts
 cargo test -p loom-coding-agent --features scripting
 cargo run -p loom-pa --example pa_demo
 cargo run -p loom-coding-agent -- --app-server [--workspace DIR]
+cargo run -p loom-coding-agent -- -p "prompt" [--output-format text|json]
+cargo run -p loom-evals -- evals/
 
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
@@ -198,6 +209,13 @@ removed once the file fits. Split a module rather than extending its baseline.
   heuristics). Triggers are `Threshold`, `Overflow`, and `Manual`; the
   middleware emits `CompactionStart`/`CompactionEnd` with outcomes
   `Compacted`/`Skipped`/`Failed`.
+- Coding-agent `CodingSession::run_turn` applies request-time microcompaction
+  (`loom_session::MicroCompactionConfig` defaults keep 2 turns and truncate
+  tool-result text over 2000 chars with `\n[truncated]`), the media budget,
+  and prompt snapshot recording before the model call; microcompaction is
+  request-only and never persisted. `fork_with_summary` computes a branch
+  summary over the abandoned tail before moving the leaf and appending a
+  `BranchSummary` entry.
 - Media accounting uses core per-kind token estimates (Image 1200, Audio 2000,
   Video 4000, File 1000); the coding agent caps model-visible context at
   `[media] max_context_images` (default 5) via `loom_session::limit_context_media`,
@@ -210,12 +228,66 @@ removed once the file fits. Split a module rather than extending its baseline.
   `EntrySink` with a reload-generation stale-write guard.
 - Skills are metadata-first (`SKILL.md` frontmatter, body loaded by the `Skill`
   tool); project resources under `.loom/` load only when `trust_project` is
-  enabled (trust is monotonic across config layers).
+  enabled (trust is monotonic across config layers). Prompt templates support
+  whitespace-split positional `$1`/`${N}`/`${N:-default}` args and run as
+  `/<name> [args]`; `/init` asks the model to create or update workspace
+  `AGENTS.md`.
+- Context instruction files are assembled into request-time prompt sections
+  by coding-agent `context_files.rs`: `AGENTS.md` from the user resource dir
+  then workspace ancestors outermost to innermost (combined 32 KiB cap,
+  `[context truncated]` marker), nearest `SYSTEM.md` overrides the default
+  role/guidelines sections, nearest `APPEND_SYSTEM.md` appends
+  `system_append`; `ContextPromptHook` re-reads them every model call and
+  symlinks/non-regular files are ignored.
+- Tool groups are configured by `[tools] active_groups` (builtin `files`,
+  `search`, `shell`, `planning`; omitted means default-active groups; unknown
+  names are a config error). `tool_search` activates matching groups for the
+  current session only, shared across derived toolkits (`with_tool`).
 - MCP lives in `loom-mcp`, not core; adapters default to sequential execution,
   expose a configurable request timeout (default 120 s) as `Tool::timeout()`,
   classify JSON-RPC/transport/HTTP errors, forward `notifications/progress` as
   tool updates, and OAuth token persistence is an app-provided
   `OAuthTokenStore`.
+- Coding-agent MCP wiring (`src/mcp/`): user `<config_dir>/mcp.json` is always
+  loaded and project `<workspace>/.loom/mcp.json` only when `trust_project`
+  (project entries override user by name); entries set exactly one of `command`
+  (stdio) or `url` (streamable HTTP) plus optional `disabled`. Tools are named
+  `mcp__<server>__<tool>`, each server gets a deferred `mcp:<server>` group
+  activated by `tool_search`, and resource-exposing servers add
+  `mcp__<server>__read_resource`. The manager connects with a 10 s timeout in
+  the background or lazily via `ensure_ready()`; `/mcp
+  [list|add|remove|disable|enable|reload]` edits the user `mcp.json`
+  atomically, and HTTP OAuth tokens persist in `<config_dir>/mcp-auth.json`.
+- Permission rules live in the user config layer only as ordered
+  `[[permissions.rules]]` entries (`action`, `tool`, optional `command`/`path`
+  globs, `argument_contains`, `reason`); the first matching rule wins, then the
+  mode fallback and dangerous-command escalation. REPL `a`/`always` answers
+  create an allow rule whose `command`/`path` is literalized with `escape_glob`,
+  auto-allow matching calls in the same turn, and persist to the user config
+  after the turn.
+- User input is a fail-closed broker seam: core defines `UserInputBroker` and
+  `PendingInteraction::user_input`; the `ask_user` tool errors without a
+  broker; `ChannelUserInputBroker` persists the pending/resolved interaction
+  like approvals, and app-server's `ProtocolPermissionBroker` serves both
+  permission and user-input requests over `interaction_pending` /
+  `interaction/resolve`.
+- Model configuration is layered: `[providers.<name>]` defines custom backends
+  with `kind` `anthropic`, `openai`, `openai-compatible`, or
+  `openai-responses`, optional `base_url`, `api_key_env`, `prompt_cache`, and
+  model capability/pricing entries that join the catalog; `[models.<id>]`
+  overrides built-ins. `thinking` levels map `off`/`low` (1024)/`medium`
+  (4096)/`high` (8192) and clamp the budget below `max_tokens`; prompt caching
+  for Anthropic follows explicit `prompt_cache` (provider then top-level
+  config) and otherwise the model's catalog `prompt_caching` capability; OpenAI
+  kinds do not consume the flag. `/cost` and app-server snapshot `usage` price
+  `loom_session::usage_totals` via catalog pricing.
+- Structured output is opt-in through `ModelParams.response_schema` and
+  `Agent::run_structured<T>`: the schema is sent natively where supported
+  (OpenAI Chat `response_format`, OpenAI Responses `text.format`) and ignored
+  by Anthropic, while a derived agent always adds the schema-carrying
+  `final_answer` tool as fallback; validation retries up to 3 attempts total
+  with schema feedback, accepting a `final_answer` call or parseable assistant
+  text (raw JSON, fenced ```json, or first `{` to last `}`).
 - App-server protocol invariants: strict JSON-RPC 2.0 with snake_case fields
   over LF-only line framing (4 MiB default frame limit, no batches); domain
   error codes `-32001..-32008` with `error.data = LoomError`; runtime failures
@@ -225,6 +297,40 @@ removed once the file fits. Split a module rather than extending its baseline.
   `loom-protocol` depends only on `loom-core` contracts (+ serde/thiserror and
   optional tokio `io`); `loom-app-server` depends on core/protocol/session, not
   on the coding agent.
+- App-server control methods (`model/list`, `session/list`, `session/set_model`,
+  `session/set_permission_mode`, `session/fork`, `session/plan`,
+  `session/set_name`, `session/delete`) go through default `SessionBackend`
+  hooks and require an idle session for mutations; `initialize` capabilities
+  advertise `methods` (all 22 methods) and `durable_journal`, and snapshots
+  carry `usage: Option<SessionUsageSummary>` refreshed from the backend.
+- App-server durable journal is opt-in via `ServerConfig::with_journal_dir`
+  (`<dir>/<session_id>.jsonl` + `<session_id>.epoch`, bounded by
+  `max_journal_events` with atomic rewrite, malformed tail truncated and
+  rewritten); `session/subscribe`/`session/resume` replay only when
+  `log_epoch` matches and the journal covers `after_seq+1` contiguously,
+  otherwise return a fresh snapshot with `replayed: false`. The reference CLI
+  `--app-server` enables the journal under `.loom/sessions/journal` together
+  with the file session store and model catalog.
+- Headless `--print`/`-p` runs one turn with fail-closed approvals, defaults to
+  `--output-format text`, emits one `SessionEventParams` JSON line per event in
+  `json` mode, resumes an existing session via `--session`, and exits 0 only on
+  `completed` (1 for runtime/config/other end reasons, 2 for CLI usage
+  errors); it cannot be combined with `--app-server` or `--resume`.
+- Subagent delegation is single-level: core `SubagentRuntime` bounds
+  concurrency (`SubagentLimits` default 4 concurrent, 20 max turns, cancel-aware
+  semaphore) around `ChildSessionLauncher` + `ChildAgentRunner`; the
+  coding-agent `delegate` tool creates a fresh persisted child session
+  (`subagent`-namespaced custom entry) with only read/write/edit/bash/glob/grep,
+  no middleware or toolkit groups, and bypass mode plus the parent's user
+  permission rules. Optional `worktree: true` runs the child in a detached git
+  worktree at `.loom/worktrees/<child_session_id>` and appends a 4 KiB-capped
+  `git diff --stat` summary; child sessions cannot delegate further.
+- Libraries only emit `tracing` debug spans (`agent.run`, `agent.turn`,
+  `model.call`, `tool.call`, `provider.request`); hosts install any
+  subscriber or exporter. `loom-evals` scenarios under `evals/` run offline
+  through `ScriptedProvider` and built-in `echo`/`fail` tools with TOML
+  expectations (`final_text_equals`, `final_text_contains`, `tool_calls`,
+  `tool_error_count`, `request_count`, `end_reason`).
 - App-server approvals are persisted pending interactions, not reverse-RPC:
   the broker persists `PendingInteraction` before emitting
   `interaction_pending` (persistence failure denies); `interaction/resolve` is
@@ -254,11 +360,18 @@ removed once the file fits. Split a module rather than extending its baseline.
   `ScriptedProvider`; provider/MCP crates add fixture/wiremock tests, never live
   API calls in CI.
 - Config is layered TOML: project `.loom/config.toml` over
-  `~/.config/loom/config.toml`; secrets come from env vars
-  (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`). Coding-agent config adds `[retry]`
-  (`max_retries`, `initial_backoff_ms`, `max_backoff_ms`, `jitter`), `[tools]`
-  (`default_timeout_ms` + per-tool `timeouts`), and `[media]`
-  (`max_context_images`, `read_max_image_bytes`).
+  `~/.config/loom/config.toml` (`LOOM_CONFIG_DIR` changes the resource
+  directory only, not the config path); secrets come from env vars
+  (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or `[providers.<name>].api_key_env`);
+  env overrides `LOOM_MODEL`, `LOOM_PROVIDER`, `LOOM_BASE_URL`. Coding-agent
+  config includes `model`/`provider`/`base_url`, `[params]`, `thinking`,
+  `prompt_cache`, `[models.<id>]`, `[providers.<name>]`, `[permissions]`
+  (user layer only), `[retry]`, `[tools]` (`default_timeout_ms`, per-tool
+  `timeouts`, `active_groups`), `[media]`, `[subagent]`, `[compaction]`,
+  `permission_mode` (user layer only), `trust_project` (user layer only),
+  `max_turns`, `output_budget_chars`. MCP servers use `mcp.json` (user
+  `<config_dir>/mcp.json` plus trusted project `.loom/mcp.json`); instruction
+  files are `AGENTS.md`, `SYSTEM.md`, `APPEND_SYSTEM.md`.
 - Commits do not list Claude as collaborator or co-author.
 
 ## Testing policy
@@ -271,12 +384,24 @@ removed once the file fits. Split a module rather than extending its baseline.
   (`middleware.rs`, `compaction_middleware.rs`, `compaction_events.rs`,
   `output_budget.rs`, `toolkit.rs`, `permission.rs`, `pa_contracts.rs`,
   `error_taxonomy.rs`, `event_protocol.rs`, `media_input.rs`,
-  `panic_isolation.rs`, `retry_middleware.rs`, `tool_streaming.rs`).
+  `panic_isolation.rs`, `retry_middleware.rs`, `tool_streaming.rs`,
+  `structured_output.rs`, `subagent_runtime.rs`).
 - Protocol tests: `crates/loom-protocol/tests/wire.rs` (serde round-trips and
   LF codec); `crates/loom-app-server/tests/*` drive `ScriptedProvider`-backed
   sessions over in-memory duplex pipes (handshake, session flow, subscribe/
-  resume, steering, approvals, attachments, streaming backpressure);
-  coding-agent `app_server_*.rs` cover the real `--app-server` entry point.
+  resume, steering, approvals, user input, attachments, streaming backpressure,
+  control methods, usage summary); coding-agent `app_server_*.rs` cover the
+  real `--app-server` entry point.
+- Coding-agent tests cover headless CLI/output (`headless.rs`,
+  `headless_cli.rs`), permission rules and ask_user (`permission_rules.rs`,
+  `ask_user.rs`), context files (`context_files.rs`), MCP wiring
+  (`mcp_config.rs`, `mcp_manager.rs`, `mcp_session.rs`), subagent delegation
+  (`subagent_delegate.rs`), provider kinds/thinking/cost
+  (`custom_providers.rs`, `thinking_cost.rs`, `config_settings.rs`), and the
+  REPL/e2e flows.
+- Evals: `crates/loom-evals` tests cover scenario parsing and runner
+  expectations; `evals/*.toml` are offline scenarios run with
+  `cargo run -p loom-evals -- evals/`.
 - Feature-gated Lua tests run with
   `cargo test -p loom-coding-agent --features scripting`.
 - Prefer the focused test over the full suite while iterating.
@@ -343,6 +468,69 @@ removed once the file fits. Split a module rather than extending its baseline.
 - The 1000-line ratchet counts non-comment lines across `src/` and `tests/`;
   growing a baselined file or shrinking one without lowering the baseline both
   fail the gate.
+- Permission rules come only from the user config layer; project
+  `.loom/config.toml` cannot define `permissions`, `permission_mode`, or
+  `trust_project` (merge preserves the user layer). Always-allow rules from the
+  REPL escape glob metacharacters in `command` (bash) and `path` arguments and
+  are written to the user config after the turn; they auto-allow matching calls
+  in the same turn. First matching rule wins, so an earlier deny rule beats a
+  later allow.
+- User input is fail-closed: `ask_user` without a broker returns a tool error;
+  persistence failure, disconnect, dropped waiter, or a non-answer resolution
+  becomes an error, and a stale pending interaction from a prior process is
+  denied on load/subscribe/resume with reason
+  `"session resumed after interruption"`. `interaction/resolve` searches loaded
+  runtimes only.
+- Child agents inherit the parent's user permission rules under `bypass` mode,
+  use only read/write/edit/bash/glob/grep with no compaction/media/retry
+  middleware or toolkit groups, cannot delegate further, and share the
+  workspace unless `worktree: true` creates `.loom/worktrees/<child_session_id>`
+  (kept on disk after the run). The worktree diff stages with `git add -A` and
+  reports `git diff --stat HEAD` truncated past 4000 chars; child cancel,
+  max-turns, and errors surface as tool errors.
+- Durable journal is opt-in on `ServerConfig` (`with_journal_dir`; the reference
+  CLI enables it under `.loom/sessions/journal`): `<session>.jsonl`
+  plus `<session>.epoch`; malformed journal lines are treated as a truncated
+  tail and rewritten atomically; once persisted events reach
+  `max_journal_events` each record rewrites the bounded tail atomically; journal
+  write errors are ignored. Replay requires matching `log_epoch` and a
+  contiguous journal, otherwise the server returns `replayed: false` with a
+  fresh snapshot.
+- `session/prompt`, `session/cancel`, and `session/compact` require the session
+  to be registered on the connection first (create/load/subscribe/resume);
+  set_model/set_permission_mode/fork/plan load on demand, and mutations require
+  an idle session. Snapshot `usage` is lifetime branch totals, not the
+  context-window usage used for compaction.
+- Headless `--print` approvals fail closed (no interactive broker);
+  `--output-format` and `--session` require `--print`; `--print` cannot be
+  combined with `--app-server` or `--resume`; `--model` and
+  `--permission-mode` cannot be combined with `--app-server`, and `--session`
+  and `--output-format` require `--print`. Exit 0 only on `completed`, 1 on
+  runtime/config or other end reasons, 2 on usage errors.
+- Structured output retries schema validation at most 3 attempts total and
+  only retries validation failures; Anthropic ignores `response_schema` and
+  relies on the `final_answer` tool (or parseable assistant text fallback).
+  The tool fallback and text fallback accept raw JSON, fenced ```json blocks,
+  or the span from the first `{` to the last `}`.
+- Microcompaction is request-only and never persisted: it protects the last
+  `keep_turns` user-initiated turns and truncates oversized nested tool-result
+  text to `max_tool_result_chars` plus `\n[truncated]`, preserving media
+  blocks. Session entries keep the original content.
+- MCP project config loads only with `trust_project`; entries must set exactly
+  one of `command` or `url` (unknown/disabled servers report status in `/mcp`).
+  `/mcp remove` edits only the user file (a project entry may still apply);
+  `/mcp disable|enable` writes the user file and copies the effective fallback
+  entry when absent. Tools are named `mcp__<server>__<tool>` and server groups
+  `mcp:<server>` are deferred until `tool_search` activates them.
+- Context instruction files ignore symlinks and non-regular files; the combined
+  `AGENTS.md` body is capped at 32 KiB on a char boundary with a
+  `[context truncated]` marker, and a present `SYSTEM.md` removes the default
+  `role` and `guidelines` sections. Files are re-read on every model call.
+- `[providers.<name>].kind` must be `anthropic`, `openai`,
+  `openai-compatible` (requires `base_url`), or `openai-responses`; unknown
+  kinds fail config loading. `openai-compatible` uses the OpenAI Chat adapter.
+  OpenAI Chat maps `response_schema` to `response_format`; OpenAI Responses maps
+  it to `text.format`; neither OpenAI kind consumes `prompt_cache`.
 - `CLAUDE.md` is a symlink to this file and `.claude` points at `.agents`; edit
   through the real paths.
 

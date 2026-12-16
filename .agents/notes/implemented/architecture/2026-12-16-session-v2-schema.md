@@ -18,7 +18,8 @@ subsystem record of the
 JSONL remains the canonical append-only event log. Schema version 2 is defined
 in `crates/loom-session/src/entry.rs`, projection and ordering in
 `session.rs`, prompt snapshots in `prompt.rs`, interactions in
-`interaction.rs`, usage in `usage.rs`, and branch helpers in `branch.rs`.
+`interaction.rs`, usage in `usage.rs`, branch helpers in `branch.rs`, and
+store/delete operations in `store.rs`.
 
 ### Schema version and migration
 
@@ -50,7 +51,9 @@ in `crates/loom-session/src/entry.rs`, projection and ordering in
   `first_kept_entry_id` is the v2 inclusive boundary (keep the boundary entry
   and everything after it).
 - `Custom { data, namespace: Option<String> }` for namespaced extension or app
-  entries.
+  entries. The coding agent and app-server use the `session` namespace for a
+  display name (`data: {"name": ...}`) and the coding agent uses the `subagent`
+  namespace for child-session metadata.
 - `BranchSummary { summary, from_leaf: Option<EntryId> }`.
 - `Usage { usage, model: Option<String> }`.
 - `PromptSnapshot { prompt, sections, tools, changed_sections: Option<Vec<String>>,
@@ -102,14 +105,42 @@ in `crates/loom-session/src/entry.rs`, projection and ordering in
   it to `None`, so callers pairing it with `needs_compaction_with_usage` do not
   re-trigger compaction from stale pre-compaction usage;
   `record_usage(store, session_id, &usage, model)` appends one.
+- `usage_totals(session)` aggregates every `Usage` entry on the current path
+  into `ModelUsageTotals { model, input_tokens, output_tokens,
+  cache_read_input_tokens, cache_creation_input_tokens }` ordered by model id
+  (unattributed `None` first). Unlike `latest_usage`, compaction does not reset
+  these lifetime per-branch totals; they feed `/cost` and the app-server
+  snapshot `usage` summary.
+- `SessionStore::delete(id)` removes a stored session and its history; the
+  default trait implementation returns a session-kind error ("session deletion
+  is not supported") so existing mocks keep compiling. `FileSessionStore`
+  validates the session id, removes `<id>.jsonl`, and returns `session not
+  found` when the file is missing.
+
+### Branch summaries and forking
+
+- `BranchSummary { summary, from_leaf }` projects as a user message
+  `[branch summary]\n{summary}` and is ignored by compaction boundary scans.
+- `append_branch_summary(store, id, summary, from_leaf)` validates `from_leaf`
+  when present; `branch_since(session, ancestor_id)` projects messages strictly
+  after an ancestor under the same compaction rules; `summarize_branch` rejects
+  an empty tail or empty summary.
+- `fork_with_summary(store, id, from_entry_id, summarizer)` summarizes the
+  abandoned tail before moving the leaf. When the fork point is the leaf or the
+  tail has no projected messages it behaves like `SessionStore::fork` with no
+  summary; otherwise it moves the leaf, appends the summary at the fork point
+  with `from_leaf = old_leaf`, and returns `ForkOutcome { summary_entry, leaf }`
+  where `leaf` is the summary entry. Unknown entries and empty summaries error
+  without moving the leaf.
 
 ## Verification
 
 - `crates/loom-session/tests/entry_serde.rs` and `v2_entries.rs` cover version
   serialization, new entry kinds, and migration.
-- `projection_v2.rs`, `prompt_snapshot.rs`, `interactions.rs`, `usage.rs`, and
-  `branch_summary.rs` cover projection, snapshot dedup/diff, interaction
-  lifecycle, usage, and branch helpers.
+- `projection_v2.rs`, `prompt_snapshot.rs`, `interactions.rs`, `usage.rs`,
+  `session_store.rs`, and `branch_summary.rs` cover projection, snapshot
+  dedup/diff, interaction lifecycle, usage totals, store deletion, and branch
+  helpers including `fork_with_summary`.
 - The session tests run offline under `cargo test --workspace`.
 
 ## Alternatives considered
