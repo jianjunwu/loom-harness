@@ -1,0 +1,46 @@
+//! App-server frontend entry: wires stdio, the durable journal, the file
+//! session store, model listing, and the coding-agent backend factory.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use loom_app_server::ServerConfig;
+use loom_core::LoomError;
+use loom_session::{FileSessionStore, SessionStore};
+
+use crate::app_server::app_server_factory;
+use crate::artifacts::FileBlobStore;
+use crate::config::{self, Config};
+use crate::session::sessions_dir;
+
+/// Serve the JSON-RPC app-server protocol over stdin/stdout until EOF.
+pub async fn run_app_server(workspace: PathBuf, config: Config) -> Result<(), LoomError> {
+    // stdout carries only protocol frames in app-server mode.
+    let catalog = config::build_catalog(&config);
+    let models: loom_app_server::server::ModelListSource = Arc::new(move || {
+        catalog
+            .iter()
+            .map(|info| loom_protocol::results::ModelSummary {
+                id: info.id.clone(),
+                provider: info.provider.clone(),
+                context_window: info.effective.context_window,
+                max_output_tokens: info.effective.max_output_tokens,
+            })
+            .collect()
+    });
+    let sessions_dir = sessions_dir(&workspace);
+    let journal_dir = sessions_dir.join("journal");
+    let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(sessions_dir));
+    let server_config = ServerConfig::new(Arc::new(FileBlobStore::for_workspace(&workspace)))
+        .with_journal_dir(journal_dir)
+        .with_store(store)
+        .with_models(models);
+    let factory = app_server_factory(workspace, config, None);
+    loom_app_server::serve(
+        tokio::io::stdin(),
+        tokio::io::stdout(),
+        server_config,
+        factory,
+    )
+    .await
+}

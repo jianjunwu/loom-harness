@@ -1,0 +1,186 @@
+//! CLI argument dispatch for the `loom` binary. Returns the process exit code
+//! instead of exiting so `main` stays a thin entry point.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use loom_core::{
+    AgentEndReason, ErrorKind, LoomError, ModelEvent, ModelProvider, ModelRequest, ModelStream,
+};
+
+use crate::config::{self, Config};
+use crate::frontend::app_server::run_app_server;
+use crate::frontend::ext_cli;
+use crate::frontend::headless;
+use crate::frontend::repl::{self, CliArgs};
+use crate::session::CodingSession;
+
+/// Provider used when a headless prompt is a slash command that never calls
+/// the model; it avoids requiring provider credentials or network setup.
+struct CommandOnlyProvider;
+
+impl ModelProvider for CommandOnlyProvider {
+    fn name(&self) -> &str {
+        "command-only"
+    }
+
+    fn stream(&self, _request: ModelRequest) -> ModelStream {
+        Box::pin(futures::stream::iter(vec![ModelEvent::Error(
+            LoomError::new(
+                ErrorKind::InvalidRequest,
+                "model calls are unavailable while running a slash command",
+            ),
+        )]))
+    }
+}
+
+/// Resolves the configured model and builds a provider, mirroring the
+/// app-server's resolution rules: an explicit model must exist in the catalog
+/// and ignores `LOOM_MODEL`; otherwise environment overrides apply.
+fn resolve_headless_provider(
+    config: &mut Config,
+    requested_model: Option<&str>,
+) -> Result<Arc<dyn ModelProvider>, LoomError> {
+    let catalog = config::build_catalog(config);
+    if let Some(model) = requested_model {
+        if catalog.get(model).is_none() {
+            return Err(LoomError::new(
+                ErrorKind::InvalidRequest,
+                format!("unknown model: {model}"),
+            ));
+        }
+        config.model = Some(model.to_string());
+        let resolved = config::resolve_model_with_env(config, &catalog, &|_| None)?;
+        return config::build_provider_with_config(config, &resolved);
+    }
+    let resolved =
+        config::resolve_model_with_env(config, &catalog, &|key| std::env::var(key).ok())?;
+    config.model = Some(resolved.model.clone());
+    config::build_provider_with_config(config, &resolved)
+}
+
+fn fail(error: impl std::fmt::Display) -> i32 {
+    eprintln!("error: {error}");
+    1
+}
+
+/// Run the CLI with arguments after the program name and return the exit code.
+pub async fn run(args: Vec<String>) -> i32 {
+    if args.first().map(String::as_str) == Some("ext") {
+        if let Err(error) = ext_cli::run_ext(&args[1..]).await {
+            match error {
+                ext_cli::ExtCliError::Usage(message) => {
+                    eprintln!("error: {message}\n\n{}", ext_cli::usage());
+                    return 2;
+                }
+                ext_cli::ExtCliError::Failed(message) => {
+                    eprintln!("error: {message}");
+                    return 1;
+                }
+            }
+        }
+        return 0;
+    }
+    let parsed: CliArgs = match repl::parse_cli_args(&args) {
+        Ok(parsed) => parsed,
+        Err(message) => {
+            eprintln!("error: {message}\n\n{}", repl::usage());
+            return 2;
+        }
+    };
+
+    if parsed.help {
+        println!("{}", repl::usage());
+        return 0;
+    }
+    if parsed.version {
+        println!("loom {}", env!("CARGO_PKG_VERSION"));
+        return 0;
+    }
+
+    let workspace = match parsed.workspace.clone() {
+        Some(workspace) => workspace,
+        None => match std::env::current_dir() {
+            Ok(workspace) => workspace,
+            Err(error) => {
+                eprintln!("error: failed to determine current directory: {error}");
+                return 1;
+            }
+        },
+    };
+
+    if let Some(prompt) = parsed.print.clone() {
+        return run_print(workspace, parsed, prompt).await;
+    }
+
+    if parsed.app_server {
+        let config = match Config::load(&workspace) {
+            Ok(config) => config,
+            Err(error) => return fail(error),
+        };
+        return match run_app_server(workspace, config).await {
+            Ok(()) => 0,
+            Err(error) => fail(error),
+        };
+    }
+
+    let session = match &parsed.resume {
+        Some(id) => CodingSession::resume(&workspace, id),
+        None => CodingSession::new(&workspace),
+    };
+    let session = match session {
+        Ok(session) => session,
+        Err(error) => return fail(error),
+    };
+
+    match repl::run_repl(session).await {
+        Ok(()) => 0,
+        Err(error) => fail(error),
+    }
+}
+
+async fn run_print(workspace: PathBuf, parsed: CliArgs, prompt: String) -> i32 {
+    let mut config = match Config::load(&workspace) {
+        Ok(config) => config,
+        Err(error) => return fail(error),
+    };
+    if let Some(model) = &parsed.model {
+        config.model = Some(model.clone());
+    }
+    if let Some(mode) = &parsed.permission_mode {
+        config.permission_mode = Some(mode.clone());
+    }
+    let command_only = prompt.trim_start().starts_with('/');
+    let provider: Arc<dyn ModelProvider> = if command_only {
+        Arc::new(CommandOnlyProvider)
+    } else {
+        match resolve_headless_provider(&mut config, parsed.model.as_deref()) {
+            Ok(provider) => provider,
+            Err(error) => return fail(error),
+        }
+    };
+    let session = match parsed.session.as_deref() {
+        Some(id) => CodingSession::resume_with_provider(&workspace, config, id, provider),
+        None => CodingSession::new_with_provider(&workspace, config, provider),
+    };
+    let mut session = match session {
+        Ok(session) => session,
+        Err(error) => return fail(error),
+    };
+    let outcome = match headless::run_headless(
+        &mut session,
+        &prompt,
+        parsed.output_format,
+        &mut std::io::stdout(),
+    )
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(error) => return fail(error),
+    };
+    if outcome.end_reason == AgentEndReason::Completed {
+        0
+    } else {
+        1
+    }
+}

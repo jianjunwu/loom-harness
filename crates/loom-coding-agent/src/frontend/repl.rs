@@ -11,9 +11,9 @@ use loom_session::EntryKind;
 
 use crate::approval::{ApprovalRequest, UserInputRequest};
 use crate::attachments::build_input;
-use crate::ext_commands::{self, OpOutcome};
-use crate::headless::OutputFormat;
-use crate::render::Renderer;
+use crate::frontend::ext_commands::{self, OpOutcome};
+use crate::frontend::headless::OutputFormat;
+use crate::frontend::render::Renderer;
 use crate::session::CodingSession;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -563,7 +563,7 @@ pub async fn handle_command(
             CommandAction::Output(format_cost_report(&report))
         }
         "init" => CommandAction::Input(INIT_PROMPT.to_string()),
-        "mcp" => CommandAction::Output(session.mcp_command(arg).await?),
+        "mcp" => CommandAction::Output(session.run_command("mcp", arg).await?),
         "ext" => CommandAction::Output(run_ext_direct(session, arg).await?),
         other => {
             if let Some(output) = session.run_extension_command(other, arg).await? {

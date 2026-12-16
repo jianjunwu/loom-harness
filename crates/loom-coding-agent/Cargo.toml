@@ -47,6 +47,11 @@ loom-protocol = { path = "../loom-protocol", features = ["io"] }
 tempfile = "3"
 
 [[test]]
+name = "builtins_scripting"
+path = "tests/builtins_scripting.rs"
+required-features = ["scripting"]
+
+[[test]]
 name = "scripting"
 path = "tests/scripting.rs"
 required-features = ["scripting"]

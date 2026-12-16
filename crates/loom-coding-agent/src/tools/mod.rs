@@ -31,17 +31,17 @@ pub use timeout::TimeoutTool;
 pub use tool_search::{ToolSearchTool, toolkit_with_tool_search};
 pub use write::WriteTool;
 
-/// All built-in tools bound to a workspace root, in order: read, write, edit,
-/// bash, glob, grep, enter_plan_mode, exit_plan_mode.
-pub fn builtin_tools(root: impl Into<PathBuf>, plan: PlanModeState) -> Vec<Arc<dyn Tool>> {
-    builtin_tools_with_image_limit(root, plan, crate::config::DEFAULT_READ_MAX_IMAGE_BYTES)
+/// Base agent tools bound to a workspace root, in order: read, write, edit,
+/// bash, glob, grep. Non-minimal capabilities such as plan mode are
+/// contributed by built-in extensions.
+pub fn base_builtin_tools(root: impl Into<PathBuf>) -> Vec<Arc<dyn Tool>> {
+    base_builtin_tools_with_image_limit(root, crate::config::DEFAULT_READ_MAX_IMAGE_BYTES)
 }
 
-/// Like [`builtin_tools`], configuring the image byte limit accepted by the
-/// read tool.
-pub fn builtin_tools_with_image_limit(
+/// Like [`base_builtin_tools`], configuring the image byte limit accepted by
+/// the read tool.
+pub fn base_builtin_tools_with_image_limit(
     root: impl Into<PathBuf>,
-    plan: PlanModeState,
     read_max_image_bytes: usize,
 ) -> Vec<Arc<dyn Tool>> {
     let root = root.into();
@@ -55,9 +55,28 @@ pub fn builtin_tools_with_image_limit(
         Arc::new(BashTool::new(root.clone())),
         Arc::new(GlobTool::new(root.clone())),
         Arc::new(GrepTool::new(root)),
-        Arc::new(EnterPlanModeTool::new(plan.clone())),
-        Arc::new(ExitPlanModeTool::new(plan)),
     ]
+}
+
+/// All default tools bound to a workspace root, in order: read, write, edit,
+/// bash, glob, grep, enter_plan_mode, exit_plan_mode. Kept as a convenience
+/// over the base tools plus plan mode; sessions assemble plan mode through the
+/// built-in extension layer instead.
+pub fn builtin_tools(root: impl Into<PathBuf>, plan: PlanModeState) -> Vec<Arc<dyn Tool>> {
+    builtin_tools_with_image_limit(root, plan, crate::config::DEFAULT_READ_MAX_IMAGE_BYTES)
+}
+
+/// Like [`builtin_tools`], configuring the image byte limit accepted by the
+/// read tool.
+pub fn builtin_tools_with_image_limit(
+    root: impl Into<PathBuf>,
+    plan: PlanModeState,
+    read_max_image_bytes: usize,
+) -> Vec<Arc<dyn Tool>> {
+    let mut tools = base_builtin_tools_with_image_limit(root, read_max_image_bytes);
+    tools.push(Arc::new(EnterPlanModeTool::new(plan.clone())));
+    tools.push(Arc::new(ExitPlanModeTool::new(plan)));
+    tools
 }
 
 /// Resolve a user-supplied path: relative paths join `root`, absolute paths

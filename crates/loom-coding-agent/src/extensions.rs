@@ -13,11 +13,9 @@ use loom_resources::{PromptTemplate, ResourceSource, Skill};
 use loom_session::EntryKind;
 use loom_session::SessionStore;
 
+use crate::builtins::{BUILTIN_SOURCE, BuiltinSet};
 use crate::config::{self, Config, ResolvedModel};
-use crate::context_files::ContextPromptHook;
 use crate::packages;
-use crate::permission::PlanModeState;
-use crate::prompt::PlanPromptHook;
 
 #[cfg(feature = "scripting")]
 pub(crate) type Extensions = Option<Arc<loom_script::ExtensionHost>>;
@@ -251,24 +249,45 @@ pub(crate) fn reload_session_extensions(
     Some(refreshed)
 }
 
-/// Build protocol command listings from extension commands and session
-/// resources. Extension commands take precedence over skills and templates of
-/// the same name, matching REPL slash-command resolution.
+/// Build protocol command listings from built-in and extension commands and
+/// session resources. External extension commands override same-named built-in
+/// commands, and extension commands take precedence over skills and templates
+/// of the same name, matching REPL slash-command resolution.
 pub(crate) fn extension_command_infos(
+    builtins: &BuiltinSet,
     extensions: &Extensions,
     resources: &ResourceSet,
 ) -> Vec<CommandInfo> {
-    let mut commands = Vec::new();
+    let mut commands: Vec<CommandInfo> = builtins
+        .snapshot()
+        .commands()
+        .into_iter()
+        .map(|command| CommandInfo {
+            name: command.name,
+            description: command.description,
+            kind: CommandKind::Extension,
+            source: Some(BUILTIN_SOURCE.to_string()),
+            argument_hint: None,
+        })
+        .collect();
     #[cfg(feature = "scripting")]
     if let Some(host) = extensions.as_ref() {
         for command in host.current().commands() {
-            commands.push(CommandInfo {
+            let info = CommandInfo {
                 name: command.name,
                 description: command.description,
                 kind: CommandKind::Extension,
                 source: None,
                 argument_hint: None,
-            });
+            };
+            if let Some(slot) = commands
+                .iter_mut()
+                .find(|existing| existing.name == info.name)
+            {
+                *slot = info;
+            } else {
+                commands.push(info);
+            }
         }
     }
     #[cfg(not(feature = "scripting"))]
@@ -296,15 +315,19 @@ pub(crate) fn extension_command_infos(
     commands
 }
 
-/// Map loaded extension metadata and the host generation to protocol types.
-pub(crate) fn extension_infos(extensions: &Extensions) -> (u64, Vec<ExtensionInfo>) {
+/// Map loaded built-in and external extension metadata and the host generation
+/// to protocol types. Built-in metadata always precedes external metadata.
+pub(crate) fn extension_infos(
+    builtins: &BuiltinSet,
+    extensions: &Extensions,
+) -> (u64, Vec<ExtensionInfo>) {
+    #[cfg_attr(not(feature = "scripting"), allow(unused_mut))]
+    let mut infos = builtins.infos().to_vec();
     #[cfg(feature = "scripting")]
     if let Some(host) = extensions.as_ref() {
         let set = host.current();
-        let infos = set
-            .extensions()
-            .into_iter()
-            .map(|info| ExtensionInfo {
+        infos.extend(set.extensions().into_iter().map(|info| {
+            ExtensionInfo {
                 name: info.name,
                 version: info.version,
                 source: Some(info.source),
@@ -315,16 +338,19 @@ pub(crate) fn extension_infos(extensions: &Extensions) -> (u64, Vec<ExtensionInf
                     .into_iter()
                     .map(|error| error.to_string())
                     .collect(),
-            })
-            .collect();
+            }
+        }));
         return (set.generation(), infos);
     }
     #[cfg(not(feature = "scripting"))]
     let _ = extensions;
-    (0, Vec::new())
+    (builtins.generation(), infos)
 }
 
-pub(crate) fn select_provider(
+/// Provider selection before built-ins exist (session construction) or when
+/// the Lua host changed ahead of the next built-in rebuild: an external
+/// provider with the configured name wins over config-defined providers.
+pub(crate) fn select_provider_lua(
     #[cfg_attr(not(feature = "scripting"), allow(unused_variables))] extensions: &Extensions,
     config: &Config,
     resolved: &ResolvedModel,
@@ -344,35 +370,69 @@ pub(crate) fn select_provider(
     config::build_provider_with_config(config, resolved)
 }
 
-pub(crate) fn extension_tools(extensions: &Extensions) -> Vec<Arc<dyn Tool>> {
+pub(crate) fn select_provider(
+    builtins: &BuiltinSet,
+    extensions: &Extensions,
+    config: &Config,
+    resolved: &ResolvedModel,
+) -> Result<Arc<dyn ModelProvider>, LoomError> {
     #[cfg(feature = "scripting")]
+    if let Some(host) = extensions.as_ref()
+        && let Some((_, provider)) = host
+            .current()
+            .providers()
+            .into_iter()
+            .find(|(name, _)| name == &resolved.provider)
     {
-        extensions
-            .as_ref()
-            .map(|host| host.current().tools())
-            .unwrap_or_default()
+        return Ok(provider);
     }
     #[cfg(not(feature = "scripting"))]
+    let _ = extensions;
+    if let Some((_, provider)) = builtins
+        .snapshot()
+        .providers()
+        .into_iter()
+        .find(|(name, _)| name == &resolved.provider)
     {
-        let _ = extensions;
-        Vec::new()
+        return Ok(provider);
     }
+    config::build_provider_with_config(config, resolved)
 }
 
-pub(crate) fn extension_hooks(
+/// Built-in extension tools with external extension tools merged on top.
+/// A later external registration with the same name replaces the built-in tool
+/// in place; new external tools append after built-ins.
+pub(crate) fn extension_tools(
+    builtins: &BuiltinSet,
     extensions: &Extensions,
-    plan: &PlanModeState,
-    workspace: &Path,
-) -> HookRegistry {
+) -> Vec<Arc<dyn Tool>> {
+    #[cfg_attr(not(feature = "scripting"), allow(unused_mut))]
+    let mut tools = builtins.tools();
+    #[cfg(feature = "scripting")]
+    if let Some(host) = extensions.as_ref() {
+        for tool in host.current().tools() {
+            if let Some(slot) = tools
+                .iter_mut()
+                .find(|existing| existing.name() == tool.name())
+            {
+                *slot = tool;
+            } else {
+                tools.push(tool);
+            }
+        }
+    }
+    #[cfg(not(feature = "scripting"))]
+    let _ = extensions;
+    tools
+}
+
+/// Built-in hooks first (context files, plan prompt), then external extension
+/// hooks so scripts observe the fully assembled prompt sections.
+pub(crate) fn extension_hooks(builtins: &BuiltinSet, extensions: &Extensions) -> HookRegistry {
     let mut hooks = HookRegistry::new();
-    // Context files are re-read first so the plan hook places the plan section
-    // relative to the refreshed context section; extension hooks run last so
-    // scripts observe the fully assembled sections in `on_system_prompt`.
-    hooks.add(Arc::new(ContextPromptHook::new(
-        workspace,
-        crate::session::config_dir(workspace),
-    )));
-    hooks.add(Arc::new(PlanPromptHook::new(plan.clone())));
+    for hook in builtins.hooks() {
+        hooks.add(hook);
+    }
     #[cfg(feature = "scripting")]
     if let Some(host) = extensions.as_ref() {
         for hook in host.current().hooks() {
@@ -380,14 +440,12 @@ pub(crate) fn extension_hooks(
         }
     }
     #[cfg(not(feature = "scripting"))]
-    {
-        let _ = extensions;
-    }
+    let _ = extensions;
     hooks
 }
 
-/// Registered extension middlewares in registration order, appended innermost
-/// after the built-in middleware chain.
+/// Registered external extension middlewares in registration order, appended
+/// innermost after the built-in middleware chain.
 pub(crate) fn extension_middlewares(extensions: &Extensions) -> Vec<Arc<dyn Middleware>> {
     #[cfg(feature = "scripting")]
     if let Some(host) = extensions.as_ref() {

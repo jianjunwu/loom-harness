@@ -31,22 +31,7 @@ pub(crate) struct PackageLayer {
 
 /// Host capabilities shared by package validation and extension loading.
 pub(crate) fn host_capabilities(resources: &ResourceSet) -> HostCapabilities {
-    let mut tools = vec![
-        "read".to_string(),
-        "write".to_string(),
-        "edit".to_string(),
-        "bash".to_string(),
-        "glob".to_string(),
-        "grep".to_string(),
-        "enter_plan_mode".to_string(),
-        "exit_plan_mode".to_string(),
-        "ask_user".to_string(),
-        "delegate".to_string(),
-        "tool_search".to_string(),
-    ];
-    if !resources.skills.is_empty() {
-        tools.push("skill".to_string());
-    }
+    let tools = crate::builtins::capability_tool_names(resources);
     let modes = PermissionMode::BUILTIN_MODES
         .iter()
         .map(|mode| mode.to_string())

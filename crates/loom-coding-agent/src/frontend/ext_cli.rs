@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use loom_packages::{Consent, PackageManager};
 
 use crate::config::Config;
-use crate::ext_commands::{self, ExtRequest, OpOutcome};
+use crate::frontend::ext_commands::{self, ExtRequest, OpOutcome};
 use crate::packages;
 
 pub enum ExtCliError {

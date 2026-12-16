@@ -1,0 +1,258 @@
+//! Session lifecycle: extension reload, command dispatch, built-in rebuilds,
+//! model switching, and new sessions.
+
+use std::sync::{Arc, Mutex, atomic::Ordering};
+
+use loom_core::{ErrorKind, LoomError, ModelProvider, SystemPrompt};
+use loom_resources::load_resources;
+use loom_session::EntryKind;
+
+use crate::config::{self, Config, ResolvedModel};
+use crate::extensions::{
+    extension_command_infos, extension_hooks, extension_infos, extension_middlewares,
+    extension_tools, reload_session_extensions, select_provider, select_provider_lua,
+};
+use crate::permission::PlanModeState;
+use crate::session_build::{
+    AgentBuild, append_initial_entries, assemble_tools, rebuild_agent, tool_names_from_definitions,
+};
+use crate::subagent::SubagentContext;
+
+use super::{CodingSession, config_dir, construct_builtins};
+
+impl CodingSession {
+    /// Reload extensions when watched files or installed packages changed,
+    /// rebuilding resources, the tool list, hooks, and agent.
+    pub fn reload_extensions(&mut self) -> bool {
+        let base_resources = load_resources(
+            &self.workspace,
+            &config_dir(&self.workspace),
+            self.config.trust_project,
+        );
+        let Some(resources) = reload_session_extensions(
+            &self.workspace,
+            &self.config,
+            self.store.clone(),
+            self.session_id_shared.clone(),
+            &base_resources,
+            &self.resources,
+            &mut self.extensions,
+            &mut self.package_dirs,
+        ) else {
+            return false;
+        };
+        self.resources = resources;
+        // An extension-provided provider may have changed with the reload;
+        // only explicit overrides pin the provider across reloads.
+        if self.provider_override.is_none()
+            && let Ok(provider) =
+                select_provider_lua(&self.extensions, &self.config, &self.resolved)
+        {
+            self.provider = provider;
+        }
+        let _ = self.rebuild_current();
+        true
+    }
+
+    /// Reload extensions if changed, then run a registered command through the
+    /// merged registry: external Lua/package commands win over built-in ones.
+    /// `Ok(None)` if no extension defines `name`.
+    pub async fn run_extension_command(
+        &mut self,
+        name: &str,
+        args: &str,
+    ) -> Result<Option<String>, LoomError> {
+        self.reload_extensions();
+        #[cfg(feature = "scripting")]
+        let lua_output = match self.extensions.clone() {
+            Some(host) => host.current().run_command(name, args).await?,
+            None => None,
+        };
+        #[cfg(not(feature = "scripting"))]
+        let lua_output: Option<String> = {
+            let _ = (name, args);
+            None
+        };
+        let output = if lua_output.is_some() {
+            lua_output
+        } else {
+            let snapshot = self.builtins.snapshot().clone();
+            snapshot.run_command(name, args).await?
+        };
+        if output.is_some() && self.mcp_dirty.swap(false, Ordering::SeqCst) {
+            let _ = self.rebuild_current();
+        }
+        Ok(output)
+    }
+
+    /// Protocol command listing for extension commands, skills, and templates.
+    pub fn command_infos(&self) -> Vec<loom_protocol::results::CommandInfo> {
+        extension_command_infos(&self.builtins, &self.extensions, &self.resources)
+    }
+
+    /// Loaded extension metadata and generation for `extension/list`.
+    pub fn extension_infos(&self) -> (u64, Vec<loom_protocol::results::ExtensionInfo>) {
+        extension_infos(&self.builtins, &self.extensions)
+    }
+
+    /// Run an extension command or render a prompt template, mapping unknown
+    /// names to `ErrorKind::NotFound`.
+    pub async fn run_command(&mut self, name: &str, args: &str) -> Result<String, LoomError> {
+        // Refresh extensions and bundled package resources before resolving any
+        // command so script edits and installed package changes take effect.
+        self.reload_extensions();
+        if let Some(output) = self.run_extension_command(name, args).await? {
+            return Ok(output);
+        }
+        if let Some(skill) = self.resources.skill(name) {
+            return Ok(skill.body.clone());
+        }
+        if let Some(template) = self.resources.template(name) {
+            return Ok(template.render_args(args));
+        }
+        Err(LoomError::new(
+            ErrorKind::NotFound,
+            format!("unknown command: {name}"),
+        ))
+    }
+
+    fn subagent_context(&self) -> SubagentContext {
+        SubagentContext {
+            workspace: self.workspace.clone(),
+            store: self.store.clone(),
+            provider: self.provider.clone(),
+            model: self.resolved.model.clone(),
+            params: self.resolved.params.clone(),
+            config: self.config.clone(),
+            session_id: self.session_id.clone(),
+            permission_rules: self.permission_rules.clone(),
+        }
+    }
+
+    fn refresh_subagent_context(&self) {
+        self.subagent.update_context(self.subagent_context());
+    }
+
+    /// Reconstruct built-ins for the given session identity and plan mode,
+    /// then rebuild merged tools, hooks, middlewares, toolkit, and agent.
+    fn rebuild_state(&mut self, session_id: &str, plan: &PlanModeState) -> SystemPrompt {
+        let builtins = construct_builtins(
+            &self.workspace,
+            &self.config,
+            &self.resources,
+            &self.user_input_slot,
+            &self.subagent,
+            &self.mcp,
+            &self.mcp_dirty,
+            &self.provider,
+            &self.resolved,
+            &self.store,
+            session_id,
+            plan,
+        );
+        let tools = assemble_tools(
+            &self.workspace,
+            extension_tools(&builtins, &self.extensions),
+            &self.config,
+        );
+        let hooks = extension_hooks(&builtins, &self.extensions);
+        let builtin_middlewares = builtins.middlewares();
+        let extension_middlewares = extension_middlewares(&self.extensions);
+        let (agent, toolkit, system_prompt) = rebuild_agent(AgentBuild {
+            workspace: &self.workspace,
+            provider: &self.provider,
+            resolved: &self.resolved,
+            tools: &tools,
+            extra_groups: builtins.extra_groups(),
+            resources: &self.resources,
+            hooks,
+            builtin_middlewares: &builtin_middlewares,
+            extension_middlewares: &extension_middlewares,
+            config: &self.config,
+            permission_mode: &self.permission_mode,
+            permission_rules: &self.permission_rules,
+            permission_broker: self.permission_broker.as_ref(),
+            plan,
+        });
+        self.builtins = builtins;
+        self.tools = tools;
+        self.toolkit = toolkit;
+        self.agent = agent;
+        self.refresh_subagent_context();
+        system_prompt
+    }
+
+    pub(super) fn rebuild_current(&mut self) -> SystemPrompt {
+        let session_id = self.session_id.clone();
+        let plan = self.plan.clone();
+        self.rebuild_state(&session_id, &plan)
+    }
+
+    pub(super) fn rebuild_current_agent(&mut self) {
+        let _ = self.rebuild_current();
+    }
+
+    fn select_provider_for(
+        &self,
+        resolved: &ResolvedModel,
+    ) -> Result<Arc<dyn ModelProvider>, LoomError> {
+        select_provider(&self.builtins, &self.extensions, &self.config, resolved)
+    }
+
+    pub fn switch_model(&mut self, model: &str) -> Result<(), LoomError> {
+        let temp_config = Config {
+            model: Some(model.to_string()),
+            ..self.config.clone()
+        };
+        self.catalog = config::build_catalog(&self.config);
+        // An explicit `/model <id>` switch must not be shadowed by LOOM_MODEL.
+        let mut new_resolved =
+            config::resolve_model_with_env(&temp_config, &self.catalog, &|key| {
+                if key == "LOOM_MODEL" {
+                    None
+                } else {
+                    std::env::var(key).ok()
+                }
+            })?;
+        new_resolved.params.thinking = config::resolved_thinking(&self.config)?;
+        let new_provider = match &self.provider_override {
+            Some(provider) => provider.clone(),
+            None => self.select_provider_for(&new_resolved)?,
+        };
+        self.store.append(
+            &self.session_id,
+            EntryKind::ModelChange {
+                model: new_resolved.model.clone(),
+                provider: Some(new_resolved.provider.clone()),
+            },
+        )?;
+        self.resolved = new_resolved;
+        self.provider = new_provider;
+        self.rebuild_current_agent();
+        self.pending_steering = Arc::new(Mutex::new(Vec::new()));
+        Ok(())
+    }
+
+    pub fn new_session(&mut self) -> Result<String, LoomError> {
+        let session = self.store.create()?;
+        let new_id = session.id;
+        *self
+            .session_id_shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = new_id.clone();
+        let plan = PlanModeState::new(&self.workspace, &new_id);
+        let system_prompt = self.rebuild_state(&new_id, &plan);
+        append_initial_entries(
+            self.store.as_ref(),
+            &new_id,
+            &self.resolved,
+            &system_prompt,
+            &tool_names_from_definitions(&self.toolkit.active_definitions()),
+        )?;
+        self.session_id = new_id.clone();
+        self.plan = plan;
+        self.refresh_subagent_context();
+        self.pending_steering = Arc::new(Mutex::new(Vec::new()));
+        Ok(new_id)
+    }
+}

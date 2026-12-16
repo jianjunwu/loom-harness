@@ -2,23 +2,20 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use loom_artifacts::{BlobStore, OutputBudgetConfig, OutputBudgetMiddleware};
-use loom_compaction::{CompactionHandler, CompactionMiddleware};
 use loom_core::{
     Agent, AgentInput, HookRegistry, LoomError, Middleware, ModelProvider, PermissionBroker,
     PermissionMode, RetryMiddleware, SystemPrompt, Tool, ToolDefinition, ToolGroup, Toolkit,
     UserInputBroker,
 };
 use loom_policy::{PermissionRule, PolicyEngine};
-use loom_resources::{ResourceSet, SkillTool};
-use loom_session::{EntryKind, SessionStore, Summarizer, record_prompt_snapshot};
+use loom_resources::ResourceSet;
+use loom_session::{EntryKind, SessionStore, record_prompt_snapshot};
 
 use crate::artifacts::FileBlobStore;
-use crate::compaction::{CodingCompactionHandler, ProviderSummarizer};
 use crate::config::{self, Config, ResolvedModel};
 use crate::media::MediaMiddleware;
 use crate::permission::{CodingPermissionPolicy, PlanModeState};
 use crate::prompt::system_prompt_for;
-use crate::subagent::SubagentHost;
 use crate::tools;
 
 pub const SESSIONS_SUBDIR: &str = ".loom/sessions";
@@ -113,31 +110,28 @@ pub(crate) fn resolve_session_settings(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn assemble_tools(
     workspace: &Path,
-    resources: &Arc<ResourceSet>,
-    mut extension_tools: Vec<Arc<dyn Tool>>,
-    plan: PlanModeState,
+    extension_tools: Vec<Arc<dyn Tool>>,
     config: &Config,
-    user_input: UserInputSlot,
-    subagent: SubagentHost,
-    mcp_tools: &[Arc<dyn Tool>],
 ) -> Vec<Arc<dyn Tool>> {
-    let mut tools = tools::builtin_tools_with_image_limit(
+    let mut tools = tools::base_builtin_tools_with_image_limit(
         workspace.to_path_buf(),
-        plan,
         config.media.resolved_read_max_image_bytes(),
     );
-    tools.push(Arc::new(tools::AskUserTool::new(user_input)));
-    tools.push(Arc::new(tools::DelegateTool::new(subagent)));
-    tools.append(&mut extension_tools);
-    if !resources.skills.is_empty() {
-        tools.push(Arc::new(SkillTool::new(resources.clone())));
+    // Built-in extension and external tools arrive in merged order; overlay
+    // them onto the base list so a later same-named registration replaces a
+    // base tool in place and new tools append deterministically.
+    for tool in extension_tools {
+        if let Some(slot) = tools
+            .iter_mut()
+            .find(|existing| existing.name() == tool.name())
+        {
+            *slot = tool;
+        } else {
+            tools.push(tool);
+        }
     }
-    // MCP tools are grouped by server in the toolkit, so they stay deferred
-    // until `tool_search` activates their group.
-    tools.extend(mcp_tools.iter().cloned());
     if config.tools.default_timeout_ms.is_some() || !config.tools.timeouts.is_empty() {
         tools = tools
             .into_iter()
@@ -161,16 +155,18 @@ pub(crate) struct AgentBuild<'a> {
     pub(crate) workspace: &'a Path,
     pub(crate) provider: &'a Arc<dyn ModelProvider>,
     pub(crate) resolved: &'a ResolvedModel,
-    pub(crate) store: &'a Arc<dyn SessionStore>,
-    pub(crate) session_id: &'a str,
     pub(crate) tools: &'a [Arc<dyn Tool>],
     /// Extra deferred tool groups (for example one `mcp:<server>` group per
     /// connected MCP server) appended after the builtin groups.
     pub(crate) extra_groups: &'a [ToolGroup],
     pub(crate) resources: &'a Arc<ResourceSet>,
     pub(crate) hooks: HookRegistry,
-    /// Extension middlewares in registration order, appended innermost after
-    /// the built-in media/retry/compaction/budget chain.
+    /// Built-in middlewares registered by the built-in extension layer
+    /// (currently compaction), applied after media/retry and before the
+    /// output-budget middleware.
+    pub(crate) builtin_middlewares: &'a [Arc<dyn Middleware>],
+    /// External extension middlewares in registration order, appended
+    /// innermost after the built-in media/retry/compaction/budget chain.
     pub(crate) extension_middlewares: &'a [Arc<dyn Middleware>],
     pub(crate) config: &'a Config,
     pub(crate) permission_mode: &'a PermissionMode,
@@ -191,20 +187,7 @@ pub(crate) fn rebuild_agent(build: AgentBuild<'_>) -> (Agent, Toolkit, SystemPro
 }
 
 fn build_agent(build: &AgentBuild<'_>, toolkit: Toolkit, system_prompt: SystemPrompt) -> Agent {
-    let compaction_config = config::compaction_config(build.resolved, build.config);
-    let summarizer: Arc<dyn Summarizer> = Arc::new(ProviderSummarizer::new(
-        build.provider.clone(),
-        build.resolved.model.clone(),
-        build.resolved.params.clone(),
-    ));
     let blob_store: Arc<dyn BlobStore> = Arc::new(FileBlobStore::for_workspace(build.workspace));
-    let handler: Arc<dyn CompactionHandler> = Arc::new(CodingCompactionHandler::new(
-        build.store.clone(),
-        build.session_id.to_string(),
-        compaction_config,
-        summarizer,
-        blob_store.clone(),
-    ));
     let policy = Arc::new(CodingPermissionPolicy::new(
         PolicyEngine::with_rules(
             build.permission_mode.clone(),
@@ -221,7 +204,6 @@ fn build_agent(build: &AgentBuild<'_>, toolkit: Toolkit, system_prompt: SystemPr
         build.resolved.info.effective_capabilities().clone(),
     );
     let retry = RetryMiddleware::new(build.config.retry.resolved());
-    let compaction = CompactionMiddleware::new(handler);
     let mut builder = Agent::builder(build.provider.clone(), build.resolved.model.clone())
         .toolkit(toolkit)
         .hooks(build.hooks.clone())
@@ -230,8 +212,10 @@ fn build_agent(build: &AgentBuild<'_>, toolkit: Toolkit, system_prompt: SystemPr
         .permission_mode(build.permission_mode.clone())
         .permission_policy(policy)
         .middleware(Arc::new(media))
-        .middleware(Arc::new(retry))
-        .middleware(Arc::new(compaction));
+        .middleware(Arc::new(retry));
+    for middleware in build.builtin_middlewares {
+        builder = builder.middleware(Arc::clone(middleware));
+    }
     if let Some(broker) = build.permission_broker {
         builder = builder.permission_broker(Arc::clone(broker));
     }

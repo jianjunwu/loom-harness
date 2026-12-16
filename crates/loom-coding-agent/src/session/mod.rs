@@ -1,0 +1,672 @@
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
+
+use loom_artifacts::BlobStore;
+use loom_core::{
+    Agent, AgentInput, LoomError, Message, ModelProvider, PermissionBroker, PermissionMode,
+    ThinkingConfig, Tool, ToolDefinition, Toolkit, UserInputBroker,
+};
+use loom_policy::PermissionRule;
+use loom_providers::ModelCatalog;
+use loom_resources::{ResourceSet, load_resources};
+use loom_session::{FileSessionStore, Session, SessionStore, SessionSummary};
+
+use crate::approval::{
+    ApprovalRequest, ChannelPermissionBroker, ChannelUserInputBroker, UserInputRequest,
+};
+use tokio::sync::Mutex as AsyncMutex;
+
+use crate::artifacts::FileBlobStore;
+use crate::builtins::{BuiltinInputs, BuiltinSet, McpBuiltin, build_builtins};
+use crate::config::{self, Config, ResolvedModel};
+use crate::cost::{CostReport, cost_report_for};
+use crate::extensions::{
+    Extensions, extension_hooks, extension_middlewares, extension_tools, load_session_extensions,
+    select_provider_lua,
+};
+use crate::mcp::{McpManager, McpServerStatus};
+use crate::permission::PlanModeState;
+use crate::session_build::{
+    AgentBuild, UserInputSlot, append_initial_entries, assemble_tools, rebuild_agent,
+    resolve_session_settings, tool_names_from_definitions,
+};
+use crate::subagent::{SubagentContext, SubagentHost};
+
+pub use crate::compaction::{ProviderSummarizer, render_transcript};
+pub use crate::prompt::{build_system_prompt, build_system_prompt_sections};
+
+pub use crate::session_build::{SESSIONS_SUBDIR, SteerHandle, config_dir, sessions_dir};
+
+mod lifecycle;
+mod turn;
+
+pub struct CodingSession {
+    workspace: PathBuf,
+    config: Config,
+    catalog: ModelCatalog,
+    store: Arc<dyn SessionStore>,
+    session_id: String,
+    session_id_shared: Arc<Mutex<String>>,
+    resolved: ResolvedModel,
+    provider: Arc<dyn ModelProvider>,
+    provider_override: Option<Arc<dyn ModelProvider>>,
+    tools: Vec<Arc<dyn Tool>>,
+    resources: Arc<ResourceSet>,
+    toolkit: Toolkit,
+    agent: Agent,
+    pending_steering: Arc<Mutex<Vec<AgentInput>>>,
+    permission_mode: PermissionMode,
+    permission_rules: Vec<PermissionRule>,
+    permission_broker: Option<Arc<dyn PermissionBroker>>,
+    user_config_path: PathBuf,
+    user_input_slot: UserInputSlot,
+    subagent: SubagentHost,
+    plan: PlanModeState,
+    builtins: BuiltinSet,
+    mcp: Arc<AsyncMutex<McpManager>>,
+    mcp_dirty: Arc<AtomicBool>,
+    #[cfg_attr(not(feature = "scripting"), allow(dead_code))]
+    extensions: Extensions,
+    #[cfg_attr(not(feature = "scripting"), allow(dead_code))]
+    extension_generation_reported: u64,
+    package_dirs: Vec<PathBuf>,
+    reported_resource_errors: Vec<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn construct_builtins(
+    workspace: &Path,
+    config: &Config,
+    resources: &Arc<ResourceSet>,
+    user_input_slot: &UserInputSlot,
+    subagent: &SubagentHost,
+    mcp: &Arc<AsyncMutex<McpManager>>,
+    mcp_dirty: &Arc<AtomicBool>,
+    provider: &Arc<dyn ModelProvider>,
+    resolved: &ResolvedModel,
+    store: &Arc<dyn SessionStore>,
+    session_id: &str,
+    plan: &PlanModeState,
+) -> BuiltinSet {
+    let (tools, groups) = {
+        let manager = futures::executor::block_on(mcp.lock());
+        (manager.tools().to_vec(), manager.groups().to_vec())
+    };
+    build_builtins(BuiltinInputs {
+        workspace: workspace.to_path_buf(),
+        config_dir: config_dir(workspace),
+        plan: plan.clone(),
+        session_id: session_id.to_string(),
+        resources: resources.clone(),
+        user_input: user_input_slot.clone(),
+        subagent: subagent.clone(),
+        mcp: McpBuiltin {
+            manager: mcp.clone(),
+            dirty: mcp_dirty.clone(),
+            tools,
+            groups,
+        },
+        provider: provider.clone(),
+        resolved: resolved.clone(),
+        store: store.clone(),
+        config: config.clone(),
+    })
+}
+
+impl CodingSession {
+    pub fn new(workspace: impl Into<PathBuf>) -> Result<Self, LoomError> {
+        let workspace = workspace.into();
+        let config = Config::load(&workspace)?;
+        let catalog = config::build_catalog(&config);
+        let resolved = config::resolve_model(&config, &catalog)?;
+        Self::create_with(workspace, config, catalog, resolved, None, None)
+    }
+
+    pub fn new_with_provider(
+        workspace: impl Into<PathBuf>,
+        config: Config,
+        provider: Arc<dyn ModelProvider>,
+    ) -> Result<Self, LoomError> {
+        let workspace = workspace.into();
+        let catalog = config::build_catalog(&config);
+        let resolved = config::resolve_model_with_env(&config, &catalog, &|_| None)?;
+        Self::create_with(
+            workspace,
+            config,
+            catalog,
+            resolved,
+            Some(provider.clone()),
+            Some(provider),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_with(
+        workspace: PathBuf,
+        config: Config,
+        catalog: ModelCatalog,
+        mut resolved: ResolvedModel,
+        explicit_provider: Option<Arc<dyn ModelProvider>>,
+        provider_override: Option<Arc<dyn ModelProvider>>,
+    ) -> Result<Self, LoomError> {
+        resolved.params.thinking = config::resolved_thinking(&config)?;
+        let permission_mode = config::resolved_permission_mode(&config)?;
+        let (permission_rules, user_config_path, user_input_slot) =
+            resolve_session_settings(&config, &workspace)?;
+        let store: Arc<dyn SessionStore> =
+            Arc::new(FileSessionStore::new(sessions_dir(&workspace)));
+        let session = store.create()?;
+        let session_id = session.id;
+        let session_id_shared = Arc::new(Mutex::new(session_id.clone()));
+        let user_config_dir = config_dir(&workspace);
+        let base_resources = Arc::new(load_resources(
+            &workspace,
+            &user_config_dir,
+            config.trust_project,
+        ));
+        let mcp = Arc::new(AsyncMutex::new(McpManager::new(
+            &workspace,
+            &user_config_dir,
+            config.trust_project,
+        )?));
+        let mcp_dirty = Arc::new(AtomicBool::new(false));
+        let plan = PlanModeState::new(&workspace, &session_id);
+        let loaded = load_session_extensions(
+            &workspace,
+            &config,
+            store.clone(),
+            session_id_shared.clone(),
+            &base_resources,
+        );
+        let extensions = loaded.extensions;
+        let resources = loaded.resources;
+        let package_dirs = loaded.package_dirs;
+        let provider = match explicit_provider {
+            Some(provider) => provider,
+            None => select_provider_lua(&extensions, &config, &resolved)?,
+        };
+        let subagent = SubagentHost::new(SubagentContext {
+            workspace: workspace.clone(),
+            store: store.clone(),
+            provider: provider.clone(),
+            model: resolved.model.clone(),
+            params: resolved.params.clone(),
+            config: config.clone(),
+            session_id: session_id.clone(),
+            permission_rules: permission_rules.clone(),
+        });
+        let builtins = construct_builtins(
+            &workspace,
+            &config,
+            &resources,
+            &user_input_slot,
+            &subagent,
+            &mcp,
+            &mcp_dirty,
+            &provider,
+            &resolved,
+            &store,
+            &session_id,
+            &plan,
+        );
+        let tools = assemble_tools(&workspace, extension_tools(&builtins, &extensions), &config);
+        let hooks = extension_hooks(&builtins, &extensions);
+        let builtin_middlewares = builtins.middlewares();
+        let extension_middlewares = extension_middlewares(&extensions);
+        let (agent, toolkit, system_prompt) = rebuild_agent(AgentBuild {
+            workspace: &workspace,
+            provider: &provider,
+            resolved: &resolved,
+            tools: &tools,
+            extra_groups: builtins.extra_groups(),
+            resources: &resources,
+            hooks,
+            builtin_middlewares: &builtin_middlewares,
+            extension_middlewares: &extension_middlewares,
+            config: &config,
+            permission_mode: &permission_mode,
+            permission_rules: &permission_rules,
+            permission_broker: None,
+            plan: &plan,
+        });
+        append_initial_entries(
+            store.as_ref(),
+            &session_id,
+            &resolved,
+            &system_prompt,
+            &tool_names_from_definitions(&toolkit.active_definitions()),
+        )?;
+        Ok(Self {
+            workspace,
+            config,
+            catalog,
+            store,
+            session_id,
+            session_id_shared,
+            resolved,
+            provider,
+            provider_override,
+            tools,
+            resources,
+            toolkit,
+            agent,
+            pending_steering: Arc::new(Mutex::new(Vec::new())),
+            permission_mode,
+            permission_rules,
+            permission_broker: None,
+            user_config_path,
+            user_input_slot,
+            subagent,
+            plan,
+            builtins,
+            mcp,
+            mcp_dirty,
+            extensions,
+            extension_generation_reported: 0,
+            package_dirs,
+            reported_resource_errors: Vec::new(),
+        })
+    }
+
+    pub fn resume(workspace: impl Into<PathBuf>, session_id: &str) -> Result<Self, LoomError> {
+        let workspace = workspace.into();
+        let config = Config::load(&workspace)?;
+        let catalog = config::build_catalog(&config);
+        let resolved = config::resolve_model(&config, &catalog)?;
+        Self::resume_with(workspace, config, catalog, session_id, resolved, None, None)
+    }
+
+    pub fn resume_with_provider(
+        workspace: impl Into<PathBuf>,
+        config: Config,
+        session_id: &str,
+        provider: Arc<dyn ModelProvider>,
+    ) -> Result<Self, LoomError> {
+        let workspace = workspace.into();
+        let catalog = config::build_catalog(&config);
+        let resolved = config::resolve_model_with_env(&config, &catalog, &|_| None)?;
+        Self::resume_with(
+            workspace,
+            config,
+            catalog,
+            session_id,
+            resolved,
+            Some(provider.clone()),
+            Some(provider),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resume_with(
+        workspace: PathBuf,
+        config: Config,
+        catalog: ModelCatalog,
+        session_id: &str,
+        mut resolved: ResolvedModel,
+        explicit_provider: Option<Arc<dyn ModelProvider>>,
+        provider_override: Option<Arc<dyn ModelProvider>>,
+    ) -> Result<Self, LoomError> {
+        resolved.params.thinking = config::resolved_thinking(&config)?;
+        let permission_mode = config::resolved_permission_mode(&config)?;
+        let (permission_rules, user_config_path, user_input_slot) =
+            resolve_session_settings(&config, &workspace)?;
+        let store: Arc<dyn SessionStore> =
+            Arc::new(FileSessionStore::new(sessions_dir(&workspace)));
+        store.load(session_id)?;
+        let session_id_shared = Arc::new(Mutex::new(session_id.to_string()));
+        let user_config_dir = config_dir(&workspace);
+        let base_resources = Arc::new(load_resources(
+            &workspace,
+            &user_config_dir,
+            config.trust_project,
+        ));
+        let mcp = Arc::new(AsyncMutex::new(McpManager::new(
+            &workspace,
+            &user_config_dir,
+            config.trust_project,
+        )?));
+        let mcp_dirty = Arc::new(AtomicBool::new(false));
+        // Resuming starts outside plan mode; an existing plan file still shows up
+        // in the system prompt via `PlanModeState::plan_contents`.
+        let plan = PlanModeState::new(&workspace, session_id);
+        let loaded = load_session_extensions(
+            &workspace,
+            &config,
+            store.clone(),
+            session_id_shared.clone(),
+            &base_resources,
+        );
+        let extensions = loaded.extensions;
+        let resources = loaded.resources;
+        let package_dirs = loaded.package_dirs;
+        let provider = match explicit_provider {
+            Some(provider) => provider,
+            None => select_provider_lua(&extensions, &config, &resolved)?,
+        };
+        let subagent = SubagentHost::new(SubagentContext {
+            workspace: workspace.clone(),
+            store: store.clone(),
+            provider: provider.clone(),
+            model: resolved.model.clone(),
+            params: resolved.params.clone(),
+            config: config.clone(),
+            session_id: session_id.to_string(),
+            permission_rules: permission_rules.clone(),
+        });
+        let builtins = construct_builtins(
+            &workspace,
+            &config,
+            &resources,
+            &user_input_slot,
+            &subagent,
+            &mcp,
+            &mcp_dirty,
+            &provider,
+            &resolved,
+            &store,
+            session_id,
+            &plan,
+        );
+        let tools = assemble_tools(&workspace, extension_tools(&builtins, &extensions), &config);
+        let hooks = extension_hooks(&builtins, &extensions);
+        let builtin_middlewares = builtins.middlewares();
+        let extension_middlewares = extension_middlewares(&extensions);
+        let (agent, toolkit, _system_prompt) = rebuild_agent(AgentBuild {
+            workspace: &workspace,
+            provider: &provider,
+            resolved: &resolved,
+            tools: &tools,
+            extra_groups: builtins.extra_groups(),
+            resources: &resources,
+            hooks,
+            builtin_middlewares: &builtin_middlewares,
+            extension_middlewares: &extension_middlewares,
+            config: &config,
+            permission_mode: &permission_mode,
+            permission_rules: &permission_rules,
+            permission_broker: None,
+            plan: &plan,
+        });
+        Ok(Self {
+            workspace,
+            config,
+            catalog,
+            store,
+            session_id: session_id.to_string(),
+            session_id_shared,
+            resolved,
+            provider,
+            provider_override,
+            tools,
+            resources,
+            toolkit,
+            agent,
+            pending_steering: Arc::new(Mutex::new(Vec::new())),
+            permission_mode,
+            permission_rules,
+            permission_broker: None,
+            user_config_path,
+            user_input_slot,
+            subagent,
+            plan,
+            builtins,
+            mcp,
+            mcp_dirty,
+            extensions,
+            extension_generation_reported: 0,
+            package_dirs,
+            reported_resource_errors: Vec::new(),
+        })
+    }
+
+    pub fn workspace(&self) -> &Path {
+        &self.workspace
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    pub(crate) fn package_manager(&self) -> Result<loom_packages::PackageManager, LoomError> {
+        crate::packages::build_package_manager_for_workspace(&self.workspace, &self.config)
+    }
+
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    /// Shared session store backing this session (used by hosts such as the
+    /// app-server to persist interactions and read transcripts).
+    pub fn store(&self) -> Arc<dyn SessionStore> {
+        self.store.clone()
+    }
+
+    /// Content-addressed blob store rooted at the workspace `.loom/blobs`.
+    pub fn blob_store(&self) -> Arc<dyn BlobStore> {
+        Arc::new(FileBlobStore::for_workspace(&self.workspace))
+    }
+
+    pub fn model(&self) -> &str {
+        &self.resolved.model
+    }
+
+    pub fn provider_name(&self) -> &str {
+        &self.resolved.provider
+    }
+
+    pub fn info(&self) -> &loom_providers::ModelInfo {
+        &self.resolved.info
+    }
+
+    /// Configured thinking level name, if one was set through config or
+    /// [`Self::set_thinking_level`].
+    pub fn thinking_level(&self) -> Option<&str> {
+        self.config.thinking.as_deref()
+    }
+
+    /// Effective thinking configuration sent on model requests.
+    pub fn thinking_config(&self) -> Option<&ThinkingConfig> {
+        self.resolved.params.thinking.as_ref()
+    }
+
+    /// Switch the session's thinking level, validating the level name and
+    /// rebuilding the agent with the resolved (clamped) thinking budget.
+    pub fn set_thinking_level(&mut self, level: &str) -> Result<(), LoomError> {
+        let trimmed = level.trim();
+        ThinkingConfig::from_level(trimmed)?;
+        self.config.thinking = Some(trimmed.to_string());
+        self.resolved.params.thinking = config::resolved_thinking(&self.config)?;
+        self.rebuild_current_agent();
+        Ok(())
+    }
+
+    /// Per-model token totals and estimated cost for the current session path.
+    pub fn cost_report(&self) -> Result<CostReport, LoomError> {
+        let session = self.load_session()?;
+        cost_report_for(&self.catalog, &session)
+    }
+
+    pub fn permission_mode(&self) -> &PermissionMode {
+        &self.permission_mode
+    }
+
+    pub fn set_permission_mode(&mut self, mode: PermissionMode) -> Result<(), LoomError> {
+        self.permission_mode = mode;
+        self.rebuild_current_agent();
+        Ok(())
+    }
+
+    pub fn set_permission_broker(&mut self, broker: Option<Arc<dyn PermissionBroker>>) {
+        self.permission_broker = broker;
+        self.rebuild_current_agent();
+    }
+
+    pub fn permission_rules(&self) -> &[PermissionRule] {
+        &self.permission_rules
+    }
+
+    pub fn set_user_config_path(&mut self, path: PathBuf) {
+        self.user_config_path = path;
+    }
+
+    /// Point MCP config loading at an explicit user config directory and
+    /// reload the manager (used by embedded hosts and tests to avoid env vars).
+    pub fn set_user_config_dir(&mut self, dir: PathBuf) -> Result<(), LoomError> {
+        {
+            let mut manager = futures::executor::block_on(self.mcp.lock());
+            manager.set_user_config_dir(dir)?;
+        }
+        let _ = self.rebuild_current();
+        Ok(())
+    }
+
+    pub fn mcp_statuses(&self) -> Vec<McpServerStatus> {
+        let manager = futures::executor::block_on(self.mcp.lock());
+        manager.statuses()
+    }
+
+    /// Handle `/mcp` commands through the merged command registry and rebuild
+    /// the agent when the tool set changed. A same-named external command
+    /// overrides the built-in one.
+    pub async fn mcp_command(&mut self, arg: &str) -> Result<String, LoomError> {
+        self.run_command("mcp", arg).await
+    }
+
+    /// Append one permission rule to the user config and rebuild the policy.
+    /// Duplicate rules are a no-op; the in-memory rule list is updated only
+    /// after the file write succeeds.
+    pub fn add_permission_rule(&mut self, rule: PermissionRule) -> Result<(), LoomError> {
+        if self.permission_rules.contains(&rule) {
+            return Ok(());
+        }
+        config::append_permission_rule(&self.user_config_path, &rule)?;
+        self.permission_rules.push(rule);
+        self.rebuild_current_agent();
+        Ok(())
+    }
+
+    /// Install a channel-backed broker for interactive approval prompts and
+    /// return the receiver the UI answers on.
+    pub fn install_interactive_broker(
+        &mut self,
+    ) -> tokio::sync::mpsc::UnboundedReceiver<ApprovalRequest> {
+        let (broker, rx) =
+            ChannelPermissionBroker::new(self.store.clone(), self.session_id_shared.clone());
+        self.set_permission_broker(Some(Arc::new(broker)));
+        rx
+    }
+
+    pub fn set_user_input_broker(&mut self, broker: Option<Arc<dyn UserInputBroker>>) {
+        *self
+            .user_input_slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = broker;
+    }
+
+    /// Install a channel-backed broker for `ask_user` prompts and return the
+    /// receiver the UI answers on.
+    pub fn install_interactive_user_input(
+        &mut self,
+    ) -> tokio::sync::mpsc::UnboundedReceiver<UserInputRequest> {
+        let (broker, rx) =
+            ChannelUserInputBroker::new(self.store.clone(), self.session_id_shared.clone());
+        self.set_user_input_broker(Some(Arc::new(broker)));
+        rx
+    }
+
+    pub fn model_infos(&self) -> Vec<loom_providers::ModelInfo> {
+        self.catalog.iter().cloned().collect()
+    }
+
+    pub fn set_plan_mode(&mut self, active: bool) {
+        self.plan.set_active(active);
+    }
+
+    pub fn is_plan_mode(&self) -> bool {
+        self.plan.is_active()
+    }
+
+    pub fn plan_path(&self) -> &Path {
+        self.plan.plan_path()
+    }
+
+    pub fn plan_contents(&self) -> Option<String> {
+        self.plan.plan_contents()
+    }
+
+    pub fn agent(&self) -> Agent {
+        self.agent.clone()
+    }
+
+    pub fn tools(&self) -> &[Arc<dyn Tool>] {
+        &self.tools
+    }
+
+    pub fn resources(&self) -> &ResourceSet {
+        &self.resources
+    }
+
+    pub fn resource_errors(&self) -> Vec<String> {
+        self.resources
+            .errors
+            .iter()
+            .map(ToString::to_string)
+            .collect()
+    }
+
+    pub fn toolkit(&self) -> &Toolkit {
+        &self.toolkit
+    }
+
+    pub fn active_tool_definitions(&self) -> Vec<ToolDefinition> {
+        self.toolkit.active_definitions()
+    }
+
+    /// Drain extension diagnostics as formatted strings "source: message".
+    /// Reports current extension set load errors once per generation, drained
+    /// runtime errors, and resource load errors not yet reported.
+    pub fn take_extension_errors(&mut self) -> Vec<String> {
+        let mut errors = Vec::new();
+        #[cfg(feature = "scripting")]
+        if let Some(host) = self.extensions.clone() {
+            let set = host.current();
+            if set.generation() != self.extension_generation_reported {
+                for error in set.load_errors() {
+                    errors.push(error.to_string());
+                }
+                self.extension_generation_reported = set.generation();
+            }
+            for error in set.take_runtime_errors() {
+                errors.push(error.to_string());
+            }
+        }
+        for error in &self.resources.errors {
+            let formatted = error.to_string();
+            if !self.reported_resource_errors.contains(&formatted) {
+                self.reported_resource_errors.push(formatted.clone());
+                errors.push(formatted);
+            }
+        }
+        errors
+    }
+
+    pub fn steering_handle(&self) -> SteerHandle {
+        SteerHandle {
+            agent: self.agent.clone(),
+            pending: self.pending_steering.clone(),
+        }
+    }
+
+    pub fn load_session(&self) -> Result<Session, LoomError> {
+        self.store.load(&self.session_id)
+    }
+
+    pub fn project(&self) -> Result<Vec<Message>, LoomError> {
+        self.load_session()?.project()
+    }
+
+    pub fn sessions(&self) -> Result<Vec<SessionSummary>, LoomError> {
+        self.store.list()
+    }
+}

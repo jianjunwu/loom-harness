@@ -856,20 +856,49 @@ async fn extension_resources_commands_and_metadata_flow_to_protocol() {
 
     let (generation, extensions) = backend.list_extensions(&session_id).await.unwrap();
     assert_eq!(generation, 1);
-    assert_eq!(extensions.len(), 1);
-    assert_eq!(extensions[0].name, "resources");
-    assert_eq!(extensions[0].version, "0.0.0");
-    assert_eq!(extensions[0].api_version.as_deref(), Some("1"));
+    let builtin_names: Vec<&str> = extensions
+        .iter()
+        .filter(|info| info.source.as_deref() == Some("builtin"))
+        .map(|info| info.name.as_str())
+        .collect();
+    assert_eq!(
+        builtin_names,
+        [
+            "builtin:context",
+            "builtin:plan",
+            "builtin:ask_user",
+            "builtin:delegate",
+            "builtin:skill",
+            "builtin:tool_search",
+            "builtin:mcp",
+            "builtin:compaction",
+        ]
+    );
+    for builtin in extensions
+        .iter()
+        .filter(|info| info.source.as_deref() == Some("builtin"))
+    {
+        assert_eq!(builtin.version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(builtin.api_version.as_deref(), Some("1"));
+        assert!(!builtin.capabilities.is_empty(), "{builtin:?}");
+        assert!(builtin.errors.is_empty(), "{builtin:?}");
+    }
+    let resources = extensions
+        .iter()
+        .find(|info| info.name == "resources")
+        .expect("loaded Lua extension metadata");
+    assert_eq!(resources.version, "0.0.0");
+    assert_eq!(resources.api_version.as_deref(), Some("1"));
     assert!(
-        extensions[0]
+        resources
             .source
             .as_deref()
             .is_some_and(|source| source.ends_with("resources.lua")),
         "{:?}",
-        extensions[0].source
+        resources.source
     );
-    assert!(!extensions[0].capabilities.is_empty());
-    assert!(extensions[0].errors.is_empty());
+    assert!(!resources.capabilities.is_empty());
+    assert!(resources.errors.is_empty());
 }
 
 #[tokio::test]

@@ -1,0 +1,13 @@
+//! Thin frontends layered over the coding-agent runtime: REPL, headless CLI,
+//! `/ext` CLI, rendering, and the app-server process entry.
+//!
+//! Runtime modules (`session`, `config`, `tools`, `extensions`, `builtins`,
+//! `mcp`, `packages`, `permission`, `prompt`) never depend on these modules.
+
+pub mod app_server;
+pub mod cli;
+pub mod ext_cli;
+pub mod ext_commands;
+pub mod headless;
+pub mod render;
+pub mod repl;
