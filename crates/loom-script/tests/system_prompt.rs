@@ -107,7 +107,7 @@ end)
 
     let mut rewrite = request("rewrite", Some("orig"));
     assert_eq!(
-        hook.before_model_call(&mut rewrite).await.unwrap(),
+        hook.before_provider_request(&mut rewrite).await.unwrap(),
         HookDecision::Continue
     );
     assert_eq!(rewrite.system, Some("rewritten:orig".to_string()));
@@ -115,7 +115,7 @@ end)
     // Omitting `system` (Lua nil) in the returned table clears the prompt.
     let mut clear = request("clear", Some("drop me"));
     assert_eq!(
-        hook.before_model_call(&mut clear).await.unwrap(),
+        hook.before_provider_request(&mut clear).await.unwrap(),
         HookDecision::Continue
     );
     assert_eq!(clear.model, "cleared");
@@ -124,7 +124,7 @@ end)
     // A missing system prompt is exposed to Lua as nil.
     let mut inspect = request("inspect", None);
     assert_eq!(
-        hook.before_model_call(&mut inspect).await.unwrap(),
+        hook.before_provider_request(&mut inspect).await.unwrap(),
         HookDecision::Continue
     );
     assert_eq!(inspect.model, "seen:nil");

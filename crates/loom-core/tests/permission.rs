@@ -235,7 +235,7 @@ struct FixedModelHook {
 
 #[async_trait]
 impl Hook for FixedModelHook {
-    async fn before_model_call(
+    async fn before_provider_request(
         &self,
         _request: &mut ModelRequest,
     ) -> Result<HookDecision, LoomError> {
@@ -530,6 +530,7 @@ fn broker_returning_ask_is_fail_closed_deny() {
 #[test]
 fn policy_sees_post_hook_rewritten_call_and_read_only_override() {
     let provider = provider_with_call("call-1", "alias", json!({"old": true}));
+    let (alias_tool, _) = test_tool("alias", false);
     let (tool, handle) = test_tool("reader", true);
     let policy = StaticPolicy::new(PermissionDecision::allow());
     let hook = FixedToolHook {
@@ -537,6 +538,7 @@ fn policy_sees_post_hook_rewritten_call_and_read_only_override() {
         rewrite: Some(("reader".into(), json!({"path": "rewritten"}))),
     };
     let agent = Agent::builder(provider, "m")
+        .tool(alias_tool)
         .tool(tool)
         .permission_policy(policy.clone())
         .hook(Arc::new(hook))

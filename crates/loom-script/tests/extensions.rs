@@ -4,9 +4,10 @@ use std::sync::Arc;
 
 use futures::StreamExt;
 use loom_core::{
-    Agent, AgentEndReason, AgentEvent, AgentInput, CancellationToken, ContentBlock, ErrorKind,
-    Hook, HookDecision, HookRegistry, LoomError, Message, ModelEvent, ModelParams, ModelProvider,
-    ModelRequest, Role, Tool, ToolCallContext, ToolContext, ToolResult,
+    Agent, AgentEndReason, AgentEvent, AgentInput, CancellationToken, ContentBlock,
+    ContextTransform, ErrorKind, Hook, HookDecision, HookRegistry, LoomError, Message, ModelEvent,
+    ModelParams, ModelProvider, ModelRequest, Role, SystemPrompt, Tool, ToolCallContext,
+    ToolContext, ToolDefinition, ToolResult,
 };
 use loom_script::{
     ExtensionCommandInfo, ExtensionHost, ExtensionSet, default_config_dir, extension_dirs,
@@ -389,11 +390,26 @@ end)
     hook.transform_input(&mut input).await.unwrap();
     assert_eq!(input, AgentInput::text("skip"));
 
+    let prompt = SystemPrompt::new();
+    let tools: &[ToolDefinition] = &[];
+    let params = ModelParams::default();
     let mut messages = vec![Message::user("old")];
-    hook.transform_context(&mut messages).await.unwrap();
+    let mut context = ContextTransform {
+        messages: &mut messages,
+        system_prompt: &prompt,
+        tools,
+        params: &params,
+    };
+    hook.transform_context(&mut context).await.unwrap();
     assert_eq!(messages, vec![Message::user("replaced:old")]);
     let mut empty: Vec<Message> = Vec::new();
-    hook.transform_context(&mut empty).await.unwrap();
+    let mut context = ContextTransform {
+        messages: &mut empty,
+        system_prompt: &prompt,
+        tools,
+        params: &params,
+    };
+    hook.transform_context(&mut context).await.unwrap();
     assert!(empty.is_empty());
 
     let mut request = ModelRequest {
@@ -405,7 +421,7 @@ end)
         cancel: CancellationToken::new(),
     };
     assert_eq!(
-        hook.before_model_call(&mut request).await.unwrap(),
+        hook.before_provider_request(&mut request).await.unwrap(),
         HookDecision::Continue
     );
     assert_eq!(request.model, "changed-model");
@@ -422,12 +438,16 @@ end)
         cancel: CancellationToken::new(),
     };
     assert_eq!(
-        hook.before_model_call(&mut deny_request).await.unwrap(),
+        hook.before_provider_request(&mut deny_request)
+            .await
+            .unwrap(),
         HookDecision::Deny("not allowed".to_string())
     );
     deny_request.model = "deny_bool".to_string();
     assert_eq!(
-        hook.before_model_call(&mut deny_request).await.unwrap(),
+        hook.before_provider_request(&mut deny_request)
+            .await
+            .unwrap(),
         HookDecision::Deny("denied by extension".to_string())
     );
     let mut skip_request = ModelRequest {
@@ -439,16 +459,18 @@ end)
         cancel: CancellationToken::new(),
     };
     assert_eq!(
-        hook.before_model_call(&mut skip_request).await.unwrap(),
+        hook.before_provider_request(&mut skip_request)
+            .await
+            .unwrap(),
         HookDecision::Continue
     );
     assert_eq!(skip_request.model, "skip");
 
     let mut message = Message::assistant_text("hi");
-    hook.after_model_call(&mut message).await.unwrap();
+    hook.after_provider_response(&mut message).await.unwrap();
     assert_eq!(message, Message::assistant_text("after:hi"));
     let mut message = Message::assistant_text("skip");
-    hook.after_model_call(&mut message).await.unwrap();
+    hook.after_provider_response(&mut message).await.unwrap();
     assert_eq!(message, Message::assistant_text("skip"));
     assert!(set.take_runtime_errors().is_empty());
 }
@@ -861,7 +883,7 @@ loom.on("after_model_call", function(ev) return { role = "bogus", content = {} }
     assert_eq!(errors[0].source, "hook:after_tool_call");
 
     let mut message = Message::assistant_text("unchanged");
-    hook.after_model_call(&mut message).await.unwrap();
+    hook.after_provider_response(&mut message).await.unwrap();
     assert_eq!(message, Message::assistant_text("unchanged"));
     let errors = set.take_runtime_errors();
     assert_eq!(errors.len(), 1);

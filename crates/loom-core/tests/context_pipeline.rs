@@ -1,0 +1,578 @@
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use futures::StreamExt;
+use futures::executor::block_on;
+use serde_json::{Value, json};
+
+use loom_core::{
+    Agent, AgentEndReason, AgentEvent, CancellationToken, ContentBlock, ContextTransform, Hook,
+    HookDecision, HookEvent, LoomError, Message, Middleware, ModelCallNext, ModelEvent,
+    ModelParams, ModelRequest, ModelStream, PromptSection, Role, SystemPrompt, SystemPromptNext,
+    Tool, ToolContext, ToolResult,
+};
+use loom_testing::ScriptedProvider;
+
+fn run_all(agent: &Agent) -> Vec<AgentEvent> {
+    let cancel = CancellationToken::new();
+    block_on(agent.run(vec![], "hello", cancel).collect::<Vec<_>>())
+}
+
+fn block_text(content: &[ContentBlock]) -> String {
+    content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("")
+}
+
+fn message_text(message: &Message) -> String {
+    block_text(&message.content)
+}
+
+fn log_index(log: &[String], needle: &str) -> usize {
+    log.iter()
+        .position(|entry| entry == needle)
+        .unwrap_or_else(|| panic!("missing {needle:?} in log {log:?}"))
+}
+
+struct ProbeTool {
+    schema: Value,
+}
+
+#[async_trait]
+impl Tool for ProbeTool {
+    fn name(&self) -> &str {
+        "probe"
+    }
+
+    fn description(&self) -> &str {
+        "probe tool"
+    }
+
+    fn parameters(&self) -> Value {
+        self.schema.clone()
+    }
+
+    async fn execute(&self, _args: Value, _ctx: ToolContext) -> ToolResult {
+        ToolResult::text("probe done")
+    }
+}
+
+struct PipelineHook {
+    log: Arc<Mutex<Vec<String>>>,
+    seen: Arc<Mutex<Vec<String>>>,
+    tool_schema: Value,
+}
+
+#[async_trait]
+impl Hook for PipelineHook {
+    async fn on_system_prompt(&self, sections: &mut Vec<PromptSection>) -> Result<(), LoomError> {
+        self.log.lock().unwrap().push("on_system_prompt".into());
+        sections.push(PromptSection::new("hook", "Hook", "hook body"));
+        Ok(())
+    }
+
+    async fn transform_context(&self, context: &mut ContextTransform<'_>) -> Result<(), LoomError> {
+        self.log.lock().unwrap().push("transform_context".into());
+        let mut seen = self.seen.lock().unwrap();
+        let sections = context
+            .system_prompt
+            .sections
+            .iter()
+            .map(|section| section.id.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
+        seen.push(format!("sections:{sections}"));
+        let tools = context
+            .tools
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
+        seen.push(format!("tools:{tools}"));
+        seen.push(format!(
+            "tool_schema_matches:{}",
+            context.tools.len() == 1 && context.tools[0].parameters == self.tool_schema
+        ));
+        seen.push(format!(
+            "params:{:?}:{:?}",
+            context.params.max_tokens, context.params.temperature
+        ));
+        let prompt = context.system_prompt.render();
+        seen.push(format!(
+            "prompt_has_all:{}",
+            prompt.contains("base body")
+                && prompt.contains("hook body")
+                && prompt.contains("mw body")
+        ));
+        seen.push(format!("messages_before:{}", context.messages.len()));
+        context.messages.push(Message::user("ctx-injected"));
+        Ok(())
+    }
+
+    async fn convert_to_llm(&self, messages: &mut Vec<Message>) -> Result<(), LoomError> {
+        self.log.lock().unwrap().push("convert_to_llm".into());
+        messages.push(Message::user("llm-only"));
+        Ok(())
+    }
+
+    async fn before_provider_request(
+        &self,
+        request: &mut ModelRequest,
+    ) -> Result<HookDecision, LoomError> {
+        self.log
+            .lock()
+            .unwrap()
+            .push("before_provider_request".into());
+        let last = request
+            .messages
+            .last()
+            .map(message_text)
+            .unwrap_or_default();
+        self.seen.lock().unwrap().push(format!(
+            "request:{}:{}:{}:{}:{}:{}",
+            request.model,
+            request.system.as_deref().unwrap_or(""),
+            request.messages.len(),
+            request.tools.len(),
+            request.params.max_tokens.unwrap_or(0),
+            last,
+        ));
+        Ok(HookDecision::Continue)
+    }
+
+    async fn after_provider_response(&self, message: &mut Message) -> Result<(), LoomError> {
+        self.log
+            .lock()
+            .unwrap()
+            .push("after_provider_response".into());
+        self.seen
+            .lock()
+            .unwrap()
+            .push(format!("response:{}", message_text(message)));
+        if let Some(ContentBlock::Text { text }) = message.content.first_mut() {
+            text.push_str("-after");
+        }
+        Ok(())
+    }
+
+    async fn on_event(&self, event: &HookEvent) -> Result<(), LoomError> {
+        let name = match event {
+            HookEvent::AgentStart => "AgentStart",
+            HookEvent::SystemPromptAssembled { .. } => "SystemPromptAssembled",
+            HookEvent::TurnStart { .. } => "TurnStart",
+            HookEvent::TurnEnd { .. } => "TurnEnd",
+            HookEvent::ModelCallStart { .. } => "ModelCallStart",
+            HookEvent::ModelCallEnd { .. } => "ModelCallEnd",
+            HookEvent::AgentEnd { .. } => "AgentEnd",
+            _ => "Other",
+        };
+        self.log.lock().unwrap().push(format!("event:{name}"));
+        Ok(())
+    }
+}
+
+struct PromptMiddleware {
+    log: Arc<Mutex<Vec<String>>>,
+    seen: Arc<Mutex<Vec<String>>>,
+}
+
+#[async_trait]
+impl Middleware for PromptMiddleware {
+    async fn system_prompt(
+        &self,
+        mut prompt: SystemPrompt,
+        next: SystemPromptNext,
+    ) -> SystemPrompt {
+        self.log
+            .lock()
+            .unwrap()
+            .push("middleware_system_prompt".into());
+        prompt.push(PromptSection::new("mw", "MW", "mw body"));
+        next(prompt).await
+    }
+
+    async fn model_call(&self, request: ModelRequest, next: ModelCallNext) -> ModelStream {
+        self.log
+            .lock()
+            .unwrap()
+            .push("middleware_model_call".into());
+        self.seen.lock().unwrap().push(format!(
+            "mw_request:{}:{}:{}:{}:{}",
+            request.model,
+            request.system.as_deref().unwrap_or(""),
+            request.messages.len(),
+            request.tools.len(),
+            request.params.max_tokens.unwrap_or(0),
+        ));
+        next(request).await
+    }
+}
+
+#[test]
+fn transform_context_sees_full_context_in_pipeline_order_and_mutates_transcript() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let schema = json!({
+        "type": "object",
+        "properties": {"x": {"type": "integer"}},
+    });
+    let mut system_prompt = SystemPrompt::new();
+    system_prompt.push(PromptSection::new("base", "Base", "base body"));
+    let params = ModelParams {
+        max_tokens: Some(77),
+        temperature: Some(0.25),
+        thinking: None,
+        response_schema: None,
+    };
+    let provider = Arc::new(ScriptedProvider::new(vec![vec![ModelEvent::Message(
+        Message::assistant_text("ok"),
+    )]]));
+    let agent = Agent::builder(provider.clone(), "test-model")
+        .system_prompt(system_prompt)
+        .params(params)
+        .tool(Arc::new(ProbeTool {
+            schema: schema.clone(),
+        }))
+        .hook(Arc::new(PipelineHook {
+            log: log.clone(),
+            seen: seen.clone(),
+            tool_schema: schema,
+        }))
+        .middleware(Arc::new(PromptMiddleware {
+            log: log.clone(),
+            seen: seen.clone(),
+        }))
+        .build();
+
+    let events = run_all(&agent);
+
+    assert_eq!(
+        events.last(),
+        Some(&AgentEvent::AgentEnd {
+            reason: AgentEndReason::Completed
+        })
+    );
+    let log = log.lock().unwrap().clone();
+    let ordered = [
+        "event:AgentStart",
+        "on_system_prompt",
+        "middleware_system_prompt",
+        "transform_context",
+        "event:SystemPromptAssembled",
+        "convert_to_llm",
+        "before_provider_request",
+        "event:TurnStart",
+        "event:ModelCallStart",
+        "middleware_model_call",
+        "after_provider_response",
+        "event:ModelCallEnd",
+        "event:TurnEnd",
+    ];
+    let positions: Vec<usize> = ordered
+        .iter()
+        .map(|needle| log_index(&log, needle))
+        .collect();
+    assert!(
+        positions.windows(2).all(|pair| pair[0] < pair[1]),
+        "unexpected hook/middleware order: {log:?}"
+    );
+
+    let seen = seen.lock().unwrap().clone();
+    for expected in [
+        "sections:base,hook,mw",
+        "tools:probe",
+        "tool_schema_matches:true",
+        "params:Some(77):Some(0.25)",
+        "prompt_has_all:true",
+        "messages_before:1",
+        "response:ok",
+        "request:test-model:# Base",
+    ] {
+        assert!(
+            seen.iter().any(|entry| entry.starts_with(expected)),
+            "missing {expected:?} in {seen:?}"
+        );
+    }
+    assert!(
+        seen.iter().any(|entry| {
+            entry.starts_with("request:test-model:") && entry.ends_with(":3:1:77:llm-only")
+        }),
+        "before_provider_request should see converted request: {seen:?}"
+    );
+    assert!(
+        seen.iter().any(|entry| {
+            entry.starts_with("mw_request:test-model:") && entry.ends_with(":3:1:77")
+        }),
+        "model_call middleware should see full request: {seen:?}"
+    );
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 1);
+    let request = &requests[0];
+    let system = request.system.as_deref().unwrap();
+    assert!(system.contains("base body"));
+    assert!(system.contains("hook body"));
+    assert!(system.contains("mw body"));
+    assert_eq!(request.tools.len(), 1);
+    assert_eq!(request.tools[0].name, "probe");
+    assert_eq!(request.params.max_tokens, Some(77));
+    let texts: Vec<String> = request.messages.iter().map(message_text).collect();
+    assert_eq!(texts, vec!["hello", "ctx-injected", "llm-only"]);
+
+    let message_end = events
+        .iter()
+        .find_map(|event| match event {
+            AgentEvent::MessageEnd { message } => Some(message.clone()),
+            _ => None,
+        })
+        .expect("message end event");
+    assert_eq!(message_text(&message_end), "ok-after");
+}
+
+struct ConvertOnlyHook {
+    observed: Arc<Mutex<Vec<Vec<Message>>>>,
+}
+
+#[async_trait]
+impl Hook for ConvertOnlyHook {
+    async fn transform_context(&self, context: &mut ContextTransform<'_>) -> Result<(), LoomError> {
+        self.observed.lock().unwrap().push(context.messages.clone());
+        Ok(())
+    }
+
+    async fn convert_to_llm(&self, messages: &mut Vec<Message>) -> Result<(), LoomError> {
+        for message in messages.iter_mut() {
+            message
+                .content
+                .retain(|block| !matches!(block, ContentBlock::Custom { .. }));
+        }
+        messages.push(Message::user("llm-hint"));
+        Ok(())
+    }
+}
+
+#[test]
+fn convert_to_llm_only_rewrites_request_copy_not_working_transcript() {
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        vec![ModelEvent::Message(Message::assistant(vec![
+            ContentBlock::tool_call("c1", "probe", json!({})),
+        ]))],
+        vec![ModelEvent::Message(Message::assistant_text("done"))],
+    ]));
+    let agent = Agent::builder(provider.clone(), "m")
+        .tool(Arc::new(ProbeTool {
+            schema: json!({"type": "object"}),
+        }))
+        .hook(Arc::new(ConvertOnlyHook {
+            observed: observed.clone(),
+        }))
+        .build();
+    let context = vec![Message::new(
+        Role::User,
+        vec![
+            ContentBlock::text("context"),
+            ContentBlock::Custom {
+                kind: "note".into(),
+                data: json!({"hidden": true}),
+            },
+        ],
+    )];
+    let cancel = CancellationToken::new();
+    let events = block_on(agent.run(context, "hello", cancel).collect::<Vec<_>>());
+    assert_eq!(
+        events.last(),
+        Some(&AgentEvent::AgentEnd {
+            reason: AgentEndReason::Completed
+        })
+    );
+
+    let observed = observed.lock().unwrap().clone();
+    assert_eq!(observed.len(), 2);
+    assert!(matches!(
+        observed[0][0].content.get(1),
+        Some(ContentBlock::Custom { kind, .. }) if kind == "note"
+    ));
+    assert!(matches!(
+        observed[1][0].content.get(1),
+        Some(ContentBlock::Custom { kind, .. }) if kind == "note"
+    ));
+    assert!(observed.iter().flat_map(|m| m.iter()).all(|message| {
+        !message
+            .content
+            .iter()
+            .any(|block| matches!(block, ContentBlock::Text { text } if text == "llm-hint"))
+    }));
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 2);
+    for request in &requests {
+        assert!(
+            request
+                .messages
+                .iter()
+                .flat_map(|message| &message.content)
+                .all(|block| !matches!(block, ContentBlock::Custom { .. }))
+        );
+        assert!(
+            request
+                .messages
+                .iter()
+                .flat_map(|message| &message.content)
+                .filter(|block| matches!(block, ContentBlock::Text { text } if text == "llm-hint"))
+                .count()
+                == 1
+        );
+    }
+    assert_eq!(requests[0].messages.len(), 3);
+    assert_eq!(requests[1].messages.len(), 5);
+    let tool_results = requests[1]
+        .messages
+        .iter()
+        .flat_map(|message| &message.content)
+        .filter(|block| matches!(block, ContentBlock::ToolResult { .. }))
+        .count();
+    assert_eq!(tool_results, 1);
+}
+
+struct FailingConvertHook;
+
+#[async_trait]
+impl Hook for FailingConvertHook {
+    async fn convert_to_llm(&self, _messages: &mut Vec<Message>) -> Result<(), LoomError> {
+        Err(LoomError::new(
+            loom_core::ErrorKind::InvalidRequest,
+            "convert failed",
+        ))
+    }
+}
+
+#[test]
+fn convert_to_llm_error_ends_run_before_provider_request() {
+    let provider = Arc::new(ScriptedProvider::new(vec![vec![ModelEvent::Message(
+        Message::assistant_text("unused"),
+    )]]));
+    let agent = Agent::builder(provider.clone(), "m")
+        .hook(Arc::new(FailingConvertHook))
+        .build();
+
+    let events = run_all(&agent);
+
+    assert!(provider.requests().is_empty());
+    let error = events
+        .iter()
+        .find_map(|event| match event {
+            AgentEvent::Error { error } => Some(error.clone()),
+            _ => None,
+        })
+        .expect("error event");
+    assert_eq!(error.message, "convert failed");
+    assert_eq!(
+        events.last(),
+        Some(&AgentEvent::AgentEnd {
+            reason: AgentEndReason::Error
+        })
+    );
+}
+
+struct GateHook {
+    name: &'static str,
+    decision: HookDecision,
+    log: Arc<Mutex<Vec<String>>>,
+    capture: Option<Arc<Mutex<Option<String>>>>,
+}
+
+#[async_trait]
+impl Hook for GateHook {
+    async fn before_provider_request(
+        &self,
+        request: &mut ModelRequest,
+    ) -> Result<HookDecision, LoomError> {
+        self.log.lock().unwrap().push(self.name.to_string());
+        if let Some(capture) = &self.capture {
+            *capture.lock().unwrap() = Some(format!(
+                "{}:{:?}:{}:{}:{}",
+                request.model,
+                request.system,
+                request.messages.len(),
+                request.tools.len(),
+                request.params.max_tokens.unwrap_or(0),
+            ));
+        }
+        Ok(self.decision.clone())
+    }
+}
+
+#[test]
+fn provider_gate_hooks_run_in_order_and_first_non_continue_wins() {
+    for decision in [
+        HookDecision::Deny("blocked".into()),
+        HookDecision::Ask("needs approval".into()),
+    ] {
+        let reason = match &decision {
+            HookDecision::Deny(reason) | HookDecision::Ask(reason) => reason.clone(),
+            HookDecision::Continue => unreachable!(),
+        };
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let capture = Arc::new(Mutex::new(None));
+        let provider = Arc::new(ScriptedProvider::new(vec![vec![ModelEvent::Message(
+            Message::assistant_text("unused"),
+        )]]));
+        let params = ModelParams {
+            max_tokens: Some(42),
+            ..Default::default()
+        };
+        let agent = Agent::builder(provider.clone(), "gate-model")
+            .system_prompt(SystemPrompt::new())
+            .params(params)
+            .tool(Arc::new(ProbeTool {
+                schema: json!({"type": "object"}),
+            }))
+            .hook(Arc::new(GateHook {
+                name: "first",
+                decision: HookDecision::Continue,
+                log: log.clone(),
+                capture: Some(capture.clone()),
+            }))
+            .hook(Arc::new(GateHook {
+                name: "second",
+                decision,
+                log: log.clone(),
+                capture: None,
+            }))
+            .hook(Arc::new(GateHook {
+                name: "third",
+                decision: HookDecision::Continue,
+                log: log.clone(),
+                capture: None,
+            }))
+            .build();
+
+        let events = run_all(&agent);
+
+        assert!(provider.requests().is_empty());
+        assert_eq!(*log.lock().unwrap(), vec!["first", "second"]);
+        let captured = capture.lock().unwrap().clone().unwrap();
+        assert!(
+            captured.starts_with("gate-model:") && captured.ends_with(":1:1:42"),
+            "first hook should see normalized request: {captured}"
+        );
+        assert_eq!(
+            events,
+            vec![
+                AgentEvent::AgentStart,
+                AgentEvent::Error {
+                    error: LoomError::provider(format!("model call denied: {reason}")),
+                },
+                AgentEvent::AgentEnd {
+                    reason: AgentEndReason::Error
+                },
+            ]
+        );
+    }
+}

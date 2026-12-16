@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use loom_core::{
-    AgentInput, ContentBlock, Hook, HookDecision, HookEvent as CoreHookEvent, LoomError, Message,
-    ModelParams, ModelRequest, PromptSection, ToolCallContext, ToolResult,
+    AgentInput, ContentBlock, ContextTransform, Hook, HookDecision, HookEvent as CoreHookEvent,
+    LoomError, Message, ModelParams, ModelRequest, PromptSection, ToolCallContext, ToolResult,
 };
 use mlua::{Lua, Value};
 use serde_json::{Value as JsonValue, json};
@@ -100,6 +100,9 @@ fn invalid_return(event: HookEvent, value: &Value, expected: &str) -> String {
 }
 
 #[async_trait]
+// Lua event names (`transform_context`, `before_model_call`,
+// `after_model_call`) stay stable across the Rust method renames.
+// `convert_to_llm` intentionally keeps the trait's no-op default for now.
 impl Hook for LuaHook {
     async fn transform_input(&self, input: &mut AgentInput) -> Result<(), LoomError> {
         const EVENT: HookEvent = HookEvent::TransformInput;
@@ -143,7 +146,7 @@ impl Hook for LuaHook {
         Ok(())
     }
 
-    async fn transform_context(&self, messages: &mut Vec<Message>) -> Result<(), LoomError> {
+    async fn transform_context(&self, context: &mut ContextTransform<'_>) -> Result<(), LoomError> {
         const EVENT: HookEvent = HookEvent::TransformContext;
         let guard = self.runtime.lua.lock().await;
         let caller = HookCaller {
@@ -152,7 +155,7 @@ impl Hook for LuaHook {
             hooks: &self.hooks,
         };
         for reg in caller.hooks_for(EVENT) {
-            let messages_json = match serialize(&*messages) {
+            let messages_json = match serialize(&*context.messages) {
                 Ok(value) => value,
                 Err(e) => {
                     caller.record(EVENT, format!("failed to serialize messages: {e}"));
@@ -182,7 +185,7 @@ impl Hook for LuaHook {
                             match value {
                                 Value::Table(_) => {
                                     match lua_to_json(value).and_then(parse_messages_json) {
-                                        Ok(new_messages) => *messages = new_messages,
+                                        Ok(new_messages) => *context.messages = new_messages,
                                         Err(e) => caller.record(
                                             EVENT,
                                             format!("invalid `messages` value: {e}"),
@@ -204,7 +207,7 @@ impl Hook for LuaHook {
                 None => {
                     let parsed = lua_to_json(Value::Table(table)).and_then(parse_messages_json);
                     match parsed {
-                        Ok(new_messages) => *messages = new_messages,
+                        Ok(new_messages) => *context.messages = new_messages,
                         Err(e) => caller.record(EVENT, format!("invalid messages returned: {e}")),
                     }
                 }
@@ -213,7 +216,7 @@ impl Hook for LuaHook {
         Ok(())
     }
 
-    async fn before_model_call(
+    async fn before_provider_request(
         &self,
         request: &mut ModelRequest,
     ) -> Result<HookDecision, LoomError> {
@@ -366,7 +369,7 @@ impl Hook for LuaHook {
         Ok(HookDecision::Continue)
     }
 
-    async fn after_model_call(&self, message: &mut Message) -> Result<(), LoomError> {
+    async fn after_provider_response(&self, message: &mut Message) -> Result<(), LoomError> {
         const EVENT: HookEvent = HookEvent::AfterModelCall;
         let guard = self.runtime.lua.lock().await;
         let caller = HookCaller {

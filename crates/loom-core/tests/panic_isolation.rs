@@ -185,7 +185,7 @@ struct PanicModelHook;
 
 #[async_trait]
 impl Hook for PanicModelHook {
-    async fn before_model_call(
+    async fn before_provider_request(
         &self,
         _request: &mut ModelRequest,
     ) -> Result<HookDecision, LoomError> {
@@ -217,7 +217,7 @@ fn hook_panic_in_transform_input_ends_run_with_hook_phase_error() {
 }
 
 #[test]
-fn hook_panic_in_before_model_call_yields_single_error_before_turn_start() {
+fn hook_panic_in_before_provider_request_yields_single_error_before_turn_start() {
     let provider = Arc::new(ScriptedProvider::new(vec![vec![ModelEvent::Message(
         Message::assistant_text("unused"),
     )]]));

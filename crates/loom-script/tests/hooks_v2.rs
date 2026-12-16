@@ -2,8 +2,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use loom_core::{
-    AgentEndReason, AgentInput, CancellationToken, ContentBlock, Hook, HookDecision, HookEvent,
-    Message, ModelParams, ModelRequest, PromptSection, ToolCallContext, ToolResult,
+    AgentEndReason, AgentInput, CancellationToken, ContentBlock, ContextTransform, Hook,
+    HookDecision, HookEvent, Message, ModelParams, ModelRequest, PromptSection, SystemPrompt,
+    ToolCallContext, ToolDefinition, ToolResult,
 };
 use loom_script::{ExtensionHost, ExtensionSet};
 use serde_json::{Value, json};
@@ -500,28 +501,28 @@ end)
 
     let mut req = request("deny", None);
     assert_eq!(
-        hook.before_model_call(&mut req).await.unwrap(),
+        hook.before_provider_request(&mut req).await.unwrap(),
         HookDecision::Deny("no model".to_string())
     );
     let mut req = request("deny_default", None);
     assert_eq!(
-        hook.before_model_call(&mut req).await.unwrap(),
+        hook.before_provider_request(&mut req).await.unwrap(),
         HookDecision::Deny("denied by extension".to_string())
     );
     let mut req = request("ask", None);
     assert_eq!(
-        hook.before_model_call(&mut req).await.unwrap(),
+        hook.before_provider_request(&mut req).await.unwrap(),
         HookDecision::Ask("confirm".to_string())
     );
     let mut req = request("ask_default", None);
     assert_eq!(
-        hook.before_model_call(&mut req).await.unwrap(),
+        hook.before_provider_request(&mut req).await.unwrap(),
         HookDecision::Ask("approval required by extension".to_string())
     );
 
     let mut req = request("modify", Some("orig system"));
     assert_eq!(
-        hook.before_model_call(&mut req).await.unwrap(),
+        hook.before_provider_request(&mut req).await.unwrap(),
         HookDecision::Continue
     );
     assert_eq!(req.model, "new-model");
@@ -531,7 +532,7 @@ end)
 
     let mut req = request("modify_no_system", Some("orig system"));
     assert_eq!(
-        hook.before_model_call(&mut req).await.unwrap(),
+        hook.before_provider_request(&mut req).await.unwrap(),
         HookDecision::Continue
     );
     assert_eq!(req.model, "kept-system");
@@ -539,14 +540,14 @@ end)
 
     let mut req = request("continue", Some("orig system"));
     assert_eq!(
-        hook.before_model_call(&mut req).await.unwrap(),
+        hook.before_provider_request(&mut req).await.unwrap(),
         HookDecision::Continue
     );
     assert_eq!(req.model, "continue");
 
     let mut req = request("unknown", None);
     assert_eq!(
-        hook.before_model_call(&mut req).await.unwrap(),
+        hook.before_provider_request(&mut req).await.unwrap(),
         HookDecision::Continue
     );
     let errors = set.take_runtime_errors();
@@ -555,7 +556,7 @@ end)
 
     let mut req = request("legacy", Some("orig system"));
     assert_eq!(
-        hook.before_model_call(&mut req).await.unwrap(),
+        hook.before_provider_request(&mut req).await.unwrap(),
         HookDecision::Continue
     );
     assert_eq!(req.model, "legacy-model");
@@ -664,19 +665,46 @@ end)
         assert_eq!(errors[0].source, "hook:transform_input");
     }
 
+    let prompt = SystemPrompt::new();
+    let tools: &[ToolDefinition] = &[];
+    let params = ModelParams::default();
     let mut messages = vec![Message::user("mod")];
-    hook.transform_context(&mut messages).await.unwrap();
+    let mut context = ContextTransform {
+        messages: &mut messages,
+        system_prompt: &prompt,
+        tools,
+        params: &params,
+    };
+    hook.transform_context(&mut context).await.unwrap();
     assert_eq!(messages, vec![Message::user("changed")]);
     let mut messages = vec![Message::user("cont")];
-    hook.transform_context(&mut messages).await.unwrap();
+    let mut context = ContextTransform {
+        messages: &mut messages,
+        system_prompt: &prompt,
+        tools,
+        params: &params,
+    };
+    hook.transform_context(&mut context).await.unwrap();
     assert_eq!(messages, vec![Message::user("cont")]);
     let mut messages = vec![Message::user("legacy")];
-    hook.transform_context(&mut messages).await.unwrap();
+    let mut context = ContextTransform {
+        messages: &mut messages,
+        system_prompt: &prompt,
+        tools,
+        params: &params,
+    };
+    hook.transform_context(&mut context).await.unwrap();
     assert_eq!(messages, vec![Message::user("legacy")]);
     assert!(set.take_runtime_errors().is_empty());
     for case in ["deny", "ask"] {
         let mut messages = vec![Message::user(case)];
-        hook.transform_context(&mut messages).await.unwrap();
+        let mut context = ContextTransform {
+            messages: &mut messages,
+            system_prompt: &prompt,
+            tools,
+            params: &params,
+        };
+        hook.transform_context(&mut context).await.unwrap();
         assert_eq!(messages, vec![Message::user(case)]);
         let errors = set.take_runtime_errors();
         assert_eq!(errors.len(), 1);
@@ -684,17 +712,17 @@ end)
     }
 
     let mut message = Message::assistant_text("mod");
-    hook.after_model_call(&mut message).await.unwrap();
+    hook.after_provider_response(&mut message).await.unwrap();
     assert_eq!(message, Message::assistant_text("changed"));
     let mut message = Message::assistant_text("cont");
-    hook.after_model_call(&mut message).await.unwrap();
+    hook.after_provider_response(&mut message).await.unwrap();
     assert_eq!(message, Message::assistant_text("cont"));
     let mut message = Message::assistant_text("legacy");
-    hook.after_model_call(&mut message).await.unwrap();
+    hook.after_provider_response(&mut message).await.unwrap();
     assert_eq!(message, Message::assistant_text("legacy"));
     assert!(set.take_runtime_errors().is_empty());
     let mut message = Message::assistant_text("deny");
-    hook.after_model_call(&mut message).await.unwrap();
+    hook.after_provider_response(&mut message).await.unwrap();
     assert_eq!(message, Message::assistant_text("deny"));
     let errors = set.take_runtime_errors();
     assert_eq!(errors.len(), 1);
@@ -747,7 +775,7 @@ end)
 
     let mut req = request("m1", None);
     assert_eq!(
-        hook.before_model_call(&mut req).await.unwrap(),
+        hook.before_provider_request(&mut req).await.unwrap(),
         HookDecision::Ask("approval required by extension".to_string())
     );
 

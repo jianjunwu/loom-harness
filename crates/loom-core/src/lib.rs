@@ -18,8 +18,11 @@ pub mod permission;
 pub mod prompt;
 pub mod provider;
 pub mod retry;
+pub mod streaming_json;
 pub mod tool;
+mod tool_batch;
 mod tool_exec;
+pub mod tool_validate;
 pub mod toolkit;
 
 pub use agent::{Agent, AgentBuilder, AgentConfig, AgentRun, SteeringQueue};
@@ -30,7 +33,7 @@ pub use event::{
     AgentEndReason, AgentEvent, CompactionOutcome, CompactionTrigger, MessageDelta, ModelEvent,
     RetryOutcome,
 };
-pub use hooks::{Hook, HookDecision, HookEvent, HookRegistry, ToolCallContext};
+pub use hooks::{ContextTransform, Hook, HookDecision, HookEvent, HookRegistry, ToolCallContext};
 pub use interaction::{
     InteractionKind, InteractionResolution, PendingInteraction, UserInputBroker,
 };
@@ -47,8 +50,10 @@ pub use permission::{
 pub use prompt::{PromptDiff, PromptSection, SystemPrompt};
 pub use provider::{ModelParams, ModelProvider, ModelRequest, ModelStream, ThinkingConfig};
 pub use retry::{RetryConfig, RetryMiddleware, backoff_delay};
+pub use streaming_json::{StreamingJsonParser, parse_partial_json};
 pub use tool::{
     ExecutionMode, Tool, ToolContext, ToolDefinition, ToolSpec, ToolUpdateSender, parse_tool_args,
     schema_for,
 };
+pub use tool_validate::{coerce_tool_arguments, validate_tool_arguments};
 pub use toolkit::{SearchOutcome, ToolGroup, Toolkit};

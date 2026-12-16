@@ -11,7 +11,7 @@ use loom_core::agent::Agent;
 use loom_core::cancellation::CancellationToken;
 use loom_core::error::LoomError;
 use loom_core::event::{AgentEndReason, AgentEvent, MessageDelta, ModelEvent};
-use loom_core::hooks::{Hook, HookDecision, ToolCallContext};
+use loom_core::hooks::{ContextTransform, Hook, HookDecision, ToolCallContext};
 use loom_core::message::{AgentInput, ContentBlock, Message, Role, ToolResult};
 use loom_core::provider::{ModelProvider, ModelRequest, ModelStream};
 use loom_core::tool::{ExecutionMode, Tool, ToolContext};
@@ -421,8 +421,8 @@ fn batch_with_a_sequential_tool_runs_entirely_sequentially() {
         tool_events,
         vec![
             "tool_start:seq_a",
-            "tool_end:seq_a:false",
             "tool_start:par_b",
+            "tool_end:seq_a:false",
             "tool_end:par_b:false",
         ]
     );
@@ -771,9 +771,9 @@ impl Hook for RecordingHook {
         Ok(())
     }
 
-    async fn transform_context(&self, messages: &mut Vec<Message>) -> Result<(), LoomError> {
+    async fn transform_context(&self, context: &mut ContextTransform<'_>) -> Result<(), LoomError> {
         self.log.lock().unwrap().push("transform_context".into());
-        for message in messages.iter_mut() {
+        for message in context.messages.iter_mut() {
             if message.role == Role::User {
                 for block in &mut message.content {
                     if let ContentBlock::Text { text } = block
@@ -788,20 +788,23 @@ impl Hook for RecordingHook {
         Ok(())
     }
 
-    async fn before_model_call(
+    async fn before_provider_request(
         &self,
         request: &mut ModelRequest,
     ) -> Result<HookDecision, LoomError> {
         self.log
             .lock()
             .unwrap()
-            .push(format!("before_model_call:{}", request.model));
+            .push(format!("before_provider_request:{}", request.model));
         request.params.temperature = Some(0.5);
         Ok(HookDecision::Continue)
     }
 
-    async fn after_model_call(&self, message: &mut Message) -> Result<(), LoomError> {
-        self.log.lock().unwrap().push("after_model_call".into());
+    async fn after_provider_response(&self, message: &mut Message) -> Result<(), LoomError> {
+        self.log
+            .lock()
+            .unwrap()
+            .push("after_provider_response".into());
         if let Some(ContentBlock::Text { text }) = message.content.first_mut() {
             text.push_str("-hook");
         }
@@ -868,7 +871,7 @@ fn hooks_are_invoked_and_can_mutate_lifecycle_data() {
     assert_eq!(requests[0].messages.len(), 1);
     assert_eq!(message_text(&requests[0].messages[0]), "hi-ti-ctx");
 
-    // before_model_call saw the request and changed params.
+    // before_provider_request saw the request and changed params.
     assert_eq!(requests[0].params.temperature, Some(0.5));
     assert_eq!(requests[1].params.temperature, Some(0.5));
 
@@ -926,7 +929,7 @@ fn hooks_are_invoked_and_can_mutate_lifecycle_data() {
     assert!(!echo_end.1);
     assert_eq!(result_text(&echo_end.0), "rewritten-result");
 
-    // after_model_call mutated the assistant message before MessageEnd.
+    // after_provider_response mutated the assistant message before MessageEnd.
     let message_ends: Vec<&Message> = events
         .iter()
         .filter_map(|event| match event {
@@ -975,8 +978,8 @@ fn hooks_are_invoked_and_can_mutate_lifecycle_data() {
     for expected in [
         "transform_input:hi",
         "transform_context",
-        "before_model_call:test-model",
-        "after_model_call",
+        "before_provider_request:test-model",
+        "after_provider_response",
         "before_tool_call:echo",
         "before_tool_call:denied",
         "after_tool_call:echo",

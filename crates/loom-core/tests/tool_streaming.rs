@@ -225,9 +225,9 @@ fn sequential_batch_runs_whole_batch_in_source_order() {
         labels,
         vec![
             "start:a",
+            "start:b",
             "update:c1",
             "end:a",
-            "start:b",
             "update:c2",
             "end:b"
         ]

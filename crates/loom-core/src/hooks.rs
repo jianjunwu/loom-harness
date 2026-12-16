@@ -8,8 +8,9 @@ use crate::cancellation::CancellationToken;
 use crate::error::LoomError;
 use crate::event::AgentEndReason;
 use crate::message::{AgentInput, Message, ToolResult};
-use crate::prompt::PromptSection;
-use crate::provider::ModelRequest;
+use crate::prompt::{PromptSection, SystemPrompt};
+use crate::provider::{ModelParams, ModelRequest};
+use crate::tool::ToolDefinition;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HookDecision {
@@ -17,7 +18,7 @@ pub enum HookDecision {
     Deny(String),
     /// Approval request. `before_tool_call` may resolve it via a
     /// [`PermissionBroker`](crate::permission::PermissionBroker);
-    /// `before_model_call` fails closed because there is no approval path.
+    /// `before_provider_request` fails closed because there is no approval path.
     Ask(String),
 }
 
@@ -27,6 +28,19 @@ pub struct ToolCallContext {
     pub tool_name: String,
     pub arguments: serde_json::Value,
     pub cancel: CancellationToken,
+}
+
+/// Full context visible to [`Hook::transform_context`].
+///
+/// The messages are mutable and become the working transcript; the assembled
+/// system prompt, active tool definitions, and model params are read-only so
+/// context transforms can reason about the complete request without rewriting
+/// unrelated state.
+pub struct ContextTransform<'a> {
+    pub messages: &'a mut Vec<Message>,
+    pub system_prompt: &'a SystemPrompt,
+    pub tools: &'a [ToolDefinition],
+    pub params: &'a ModelParams,
 }
 
 /// Lifecycle notification delivered to hooks via [`HookRegistry::emit`].
@@ -75,18 +89,28 @@ pub trait Hook: Send + Sync {
         Ok(())
     }
 
-    async fn transform_context(&self, _messages: &mut Vec<Message>) -> Result<(), LoomError> {
+    async fn transform_context(
+        &self,
+        _context: &mut ContextTransform<'_>,
+    ) -> Result<(), LoomError> {
         Ok(())
     }
 
-    async fn before_model_call(
+    /// Rewrite the model-visible copy of the messages after `transform_context`
+    /// and before the provider request is built. Changes are request-only; the
+    /// working transcript retains the original messages.
+    async fn convert_to_llm(&self, _messages: &mut Vec<Message>) -> Result<(), LoomError> {
+        Ok(())
+    }
+
+    async fn before_provider_request(
         &self,
         _request: &mut ModelRequest,
     ) -> Result<HookDecision, LoomError> {
         Ok(HookDecision::Continue)
     }
 
-    async fn after_model_call(&self, _message: &mut Message) -> Result<(), LoomError> {
+    async fn after_provider_response(&self, _message: &mut Message) -> Result<(), LoomError> {
         Ok(())
     }
 
@@ -148,19 +172,29 @@ impl HookRegistry {
         Ok(())
     }
 
-    pub async fn transform_context(&self, messages: &mut Vec<Message>) -> Result<(), LoomError> {
+    pub async fn transform_context(
+        &self,
+        context: &mut ContextTransform<'_>,
+    ) -> Result<(), LoomError> {
         for hook in &self.hooks {
-            hook.transform_context(messages).await?;
+            hook.transform_context(context).await?;
         }
         Ok(())
     }
 
-    pub async fn before_model_call(
+    pub async fn convert_to_llm(&self, messages: &mut Vec<Message>) -> Result<(), LoomError> {
+        for hook in &self.hooks {
+            hook.convert_to_llm(messages).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn before_provider_request(
         &self,
         request: &mut ModelRequest,
     ) -> Result<HookDecision, LoomError> {
         for hook in &self.hooks {
-            match hook.before_model_call(request).await? {
+            match hook.before_provider_request(request).await? {
                 HookDecision::Continue => {}
                 decision => return Ok(decision),
             }
@@ -168,9 +202,9 @@ impl HookRegistry {
         Ok(HookDecision::Continue)
     }
 
-    pub async fn after_model_call(&self, message: &mut Message) -> Result<(), LoomError> {
+    pub async fn after_provider_response(&self, message: &mut Message) -> Result<(), LoomError> {
         for hook in &self.hooks {
-            hook.after_model_call(message).await?;
+            hook.after_provider_response(message).await?;
         }
         Ok(())
     }
