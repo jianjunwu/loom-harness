@@ -1,0 +1,291 @@
+use std::sync::Arc;
+
+use loom_core::PermissionMode;
+use loom_protocol::error_codes;
+use loom_protocol::jsonrpc::{Request, RpcError};
+use loom_protocol::params::{
+    ModelListParams, SessionDeleteParams, SessionForkParams, SessionListParams, SessionPlanParams,
+    SessionSetModelParams, SessionSetNameParams, SessionSetPermissionModeParams,
+};
+use loom_protocol::results::{
+    ModelListResult, SessionDeleteResult, SessionForkResult, SessionListEntry, SessionListResult,
+    SessionPlanResult, SessionSetModelResult, SessionSetNameResult, SessionSetPermissionModeResult,
+};
+use loom_session::{EntryKind, Session, SessionStore};
+use serde_json::{Value, json};
+
+use super::session::{get_registered, load_or_get};
+use super::{parse_params, parse_params_or_default, to_value};
+use crate::error::{is_session_not_found, map_loom_error, map_store_error};
+use crate::runtime::SessionRuntime;
+use crate::server::ConnectionState;
+
+/// Namespace for session metadata entries such as the display name.
+const NAME_NAMESPACE: &str = "session";
+
+fn map_backend_error(error: loom_core::LoomError) -> RpcError {
+    map_loom_error(error, error_codes::INTERNAL_ERROR)
+}
+
+/// Refuses control mutations while a turn is running so backend state never
+/// changes mid-turn.
+async fn ensure_idle(runtime: &Arc<SessionRuntime>, message: &str) -> Result<(), RpcError> {
+    if runtime.shared.state.lock().await.active.is_some() {
+        return Err(RpcError::invalid_state(message));
+    }
+    Ok(())
+}
+
+/// Store resolution for catalog-wide operations: the configured store wins,
+/// then any registered runtime's store (sessions share one archive per host).
+async fn resolve_store(state: &Arc<ConnectionState>) -> Result<Arc<dyn SessionStore>, RpcError> {
+    if let Some(store) = &state.config.store {
+        return Ok(store.clone());
+    }
+    let sessions = state.sessions.lock().await;
+    if let Some(runtime) = sessions.values().next() {
+        return Ok(runtime.shared.store.clone());
+    }
+    Err(RpcError::invalid_state("no session store configured"))
+}
+
+/// Store resolution for single-session operations: prefer the store owned by
+/// that session's registered runtime before falling back to the configured
+/// store or another registered runtime's store.
+async fn resolve_store_for(
+    state: &Arc<ConnectionState>,
+    session_id: &str,
+) -> Result<Arc<dyn SessionStore>, RpcError> {
+    if let Some(runtime) = get_registered(state, session_id).await {
+        return Ok(runtime.shared.store.clone());
+    }
+    resolve_store(state).await
+}
+
+fn latest_session_name(session: &Session) -> Option<String> {
+    let mut name = None;
+    for entry in &session.entries {
+        if let EntryKind::Custom {
+            namespace: Some(namespace),
+            data,
+        } = &entry.kind
+            && namespace == NAME_NAMESPACE
+            && let Some(value) = data.get("name").and_then(Value::as_str)
+        {
+            name = Some(value.to_string());
+        }
+    }
+    name
+}
+
+pub(super) async fn model_list(
+    state: &Arc<ConnectionState>,
+    request: &Request,
+) -> Result<Value, RpcError> {
+    let params: ModelListParams = parse_params_or_default(request)?;
+    let models = if let Some(session_id) = &params.session_id {
+        let runtime = load_or_get(state, session_id).await?;
+        let backend = runtime.backend.lock().await;
+        backend.models()
+    } else if let Some(source) = &state.config.models {
+        source()
+    } else {
+        let runtime = {
+            let sessions = state.sessions.lock().await;
+            sessions.values().next().cloned()
+        };
+        match runtime {
+            Some(runtime) => {
+                let backend = runtime.backend.lock().await;
+                backend.models()
+            }
+            None => Vec::new(),
+        }
+    };
+    to_value(ModelListResult { models })
+}
+
+pub(super) async fn session_list(
+    state: &Arc<ConnectionState>,
+    request: &Request,
+) -> Result<Value, RpcError> {
+    let _params: SessionListParams = parse_params_or_default(request)?;
+    let store = resolve_store(state).await?;
+    let summaries = store.list().map_err(map_store_error)?;
+    let mut sessions = Vec::with_capacity(summaries.len());
+    for summary in summaries {
+        let session = store.load(&summary.id).map_err(map_store_error)?;
+        sessions.push(SessionListEntry {
+            session_id: summary.id,
+            name: latest_session_name(&session),
+            leaf: summary.leaf,
+            entry_count: summary.entry_count,
+            message_count: summary.message_count,
+        });
+    }
+    to_value(SessionListResult { sessions })
+}
+
+pub(super) async fn session_set_model(
+    state: &Arc<ConnectionState>,
+    request: &Request,
+) -> Result<Value, RpcError> {
+    let params: SessionSetModelParams = parse_params(request)?;
+    if params.model.trim().is_empty() {
+        return Err(RpcError::invalid_params("model must not be empty"));
+    }
+    let runtime = load_or_get(state, &params.session_id).await?;
+    ensure_idle(&runtime, "cannot change model while a turn is running").await?;
+    let mut backend = runtime.backend.lock().await;
+    ensure_idle(&runtime, "cannot change model while a turn is running").await?;
+    backend
+        .set_model(&params.model)
+        .await
+        .map_err(map_backend_error)?;
+    runtime.shared.state.lock().await.model = Some(params.model.clone());
+    drop(backend);
+    to_value(SessionSetModelResult {
+        session_id: runtime.shared.session_id.clone(),
+        model: params.model,
+    })
+}
+
+pub(super) async fn session_set_permission_mode(
+    state: &Arc<ConnectionState>,
+    request: &Request,
+) -> Result<Value, RpcError> {
+    let params: SessionSetPermissionModeParams = parse_params(request)?;
+    if !PermissionMode::BUILTIN_MODES.contains(&params.mode.as_str()) {
+        return Err(RpcError::invalid_params(format!(
+            "unknown permission mode: {}",
+            params.mode
+        )));
+    }
+    let runtime = load_or_get(state, &params.session_id).await?;
+    ensure_idle(
+        &runtime,
+        "cannot change permission mode while a turn is running",
+    )
+    .await?;
+    let mut backend = runtime.backend.lock().await;
+    ensure_idle(
+        &runtime,
+        "cannot change permission mode while a turn is running",
+    )
+    .await?;
+    backend
+        .set_permission_mode(&params.mode)
+        .await
+        .map_err(map_backend_error)?;
+    drop(backend);
+    to_value(SessionSetPermissionModeResult {
+        session_id: runtime.shared.session_id.clone(),
+        mode: params.mode,
+    })
+}
+
+pub(super) async fn session_fork(
+    state: &Arc<ConnectionState>,
+    request: &Request,
+) -> Result<Value, RpcError> {
+    let params: SessionForkParams = parse_params(request)?;
+    let runtime = load_or_get(state, &params.session_id).await?;
+    ensure_idle(&runtime, "cannot fork while a turn is running").await?;
+    let mut backend = runtime.backend.lock().await;
+    ensure_idle(&runtime, "cannot fork while a turn is running").await?;
+    backend
+        .fork(params.from_entry_id)
+        .await
+        .map_err(map_backend_error)?;
+    drop(backend);
+    let session = runtime
+        .shared
+        .store
+        .load(&runtime.shared.session_id)
+        .map_err(map_store_error)?;
+    to_value(SessionForkResult {
+        session_id: runtime.shared.session_id.clone(),
+        leaf: session.leaf,
+    })
+}
+
+pub(super) async fn session_plan(
+    state: &Arc<ConnectionState>,
+    request: &Request,
+) -> Result<Value, RpcError> {
+    let params: SessionPlanParams = parse_params(request)?;
+    let runtime = load_or_get(state, &params.session_id).await?;
+    let mut backend = runtime.backend.lock().await;
+    let plan = backend
+        .plan(params.active)
+        .await
+        .map_err(map_backend_error)?;
+    drop(backend);
+    to_value(SessionPlanResult {
+        session_id: runtime.shared.session_id.clone(),
+        active: plan.active,
+        plan: plan.contents,
+    })
+}
+
+pub(super) async fn session_set_name(
+    state: &Arc<ConnectionState>,
+    request: &Request,
+) -> Result<Value, RpcError> {
+    let params: SessionSetNameParams = parse_params(request)?;
+    if params.name.trim().is_empty() {
+        return Err(RpcError::invalid_params("name must not be empty"));
+    }
+    let store = resolve_store_for(state, &params.session_id).await?;
+    store.load(&params.session_id).map_err(map_store_error)?;
+    store
+        .append(
+            &params.session_id,
+            EntryKind::Custom {
+                data: json!({"name": params.name}),
+                namespace: Some(NAME_NAMESPACE.to_string()),
+            },
+        )
+        .map_err(map_store_error)?;
+    to_value(SessionSetNameResult {
+        session_id: params.session_id,
+        name: params.name,
+    })
+}
+
+pub(super) async fn session_delete(
+    state: &Arc<ConnectionState>,
+    request: &Request,
+) -> Result<Value, RpcError> {
+    let params: SessionDeleteParams = parse_params(request)?;
+    let store = resolve_store_for(state, &params.session_id).await?;
+    store.load(&params.session_id).map_err(map_store_error)?;
+    let runtime = {
+        let mut sessions = state.sessions.lock().await;
+        sessions.remove(&params.session_id)
+    };
+    if let Some(runtime) = runtime {
+        {
+            let mut runtime_state = runtime.shared.state.lock().await;
+            if let Some(active) = runtime_state.active.as_mut() {
+                active.cancel.cancel();
+            }
+        }
+        let _ = crate::broker::resolve_all_pending(&runtime.shared, "cancelled").await;
+        runtime.shared.close_journal();
+    }
+    match store.delete(&params.session_id) {
+        Ok(()) => {}
+        Err(error) if is_session_not_found(&error) => {
+            return Err(RpcError::session_not_found(&params.session_id));
+        }
+        Err(error) => return Err(map_store_error(error)),
+    }
+    if let Some(dir) = &state.config.journal_dir {
+        crate::journal::remove_files(dir, &params.session_id);
+    }
+    to_value(SessionDeleteResult {
+        session_id: params.session_id,
+        deleted: true,
+    })
+}

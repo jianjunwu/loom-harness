@@ -1,10 +1,13 @@
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use loom_core::{BlobStore, ErrorKind, ErrorPhase, LoomError};
 use loom_protocol::jsonrpc::{Incoming, Notification, Request, RequestId, Response, RpcError};
 use loom_protocol::methods;
+use loom_protocol::results::ModelSummary;
+use loom_session::SessionStore;
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncWrite, BufReader};
 use tokio::sync::mpsc;
@@ -13,6 +16,10 @@ use crate::attachments::Upload;
 use crate::backend::BackendFactory;
 use crate::handlers;
 use crate::runtime::SessionRuntime;
+
+/// Source of model summaries for `model/list` when no session runtime is
+/// selected.
+pub type ModelListSource = Arc<dyn Fn() -> Vec<ModelSummary> + Send + Sync>;
 
 /// Server runtime configuration. Defaults are chosen for a single local
 /// client; tests may override capacities and limits.
@@ -25,6 +32,14 @@ pub struct ServerConfig {
     pub max_journal_events: usize,
     pub server_name: String,
     pub server_version: String,
+    /// When set, session event journals and epochs persist under this
+    /// directory across server restarts.
+    pub journal_dir: Option<PathBuf>,
+    /// Store used by `session/list`, `session/set_name`, and `session/delete`
+    /// when no registered runtime owns the session.
+    pub store: Option<Arc<dyn SessionStore>>,
+    /// Fallback model catalog for `model/list` without a session runtime.
+    pub models: Option<ModelListSource>,
 }
 
 impl ServerConfig {
@@ -37,7 +52,25 @@ impl ServerConfig {
             max_journal_events: 4096,
             server_name: "loom-app-server".to_string(),
             server_version: env!("CARGO_PKG_VERSION").to_string(),
+            journal_dir: None,
+            store: None,
+            models: None,
         }
+    }
+
+    pub fn with_journal_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.journal_dir = Some(dir.into());
+        self
+    }
+
+    pub fn with_store(mut self, store: Arc<dyn SessionStore>) -> Self {
+        self.store = Some(store);
+        self
+    }
+
+    pub fn with_models(mut self, models: ModelListSource) -> Self {
+        self.models = Some(models);
+        self
     }
 }
 

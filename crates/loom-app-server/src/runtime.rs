@@ -1,4 +1,5 @@
 use std::collections::{HashMap, VecDeque};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -15,6 +16,7 @@ use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 use uuid::Uuid;
 
 use crate::backend::{SessionBackend, SteerSink};
+use crate::journal::JournalFile;
 use crate::server::Outbound;
 
 /// Process-global epoch source; every newly registered session runtime gets a
@@ -45,15 +47,19 @@ pub struct RuntimeShared {
     /// events stay ordered. Lock order is `interaction_lock` then `state`.
     pub interaction_lock: AsyncMutex<()>,
     max_journal_events: usize,
+    /// Durable journal when `ServerConfig::journal_dir` is configured.
+    journal: Option<JournalFile>,
 }
 
 pub struct RuntimeState {
-    /// Fixed for the lifetime of this runtime. A process restart (or a new
-    /// runtime for a reloaded session) yields a fresh epoch, which makes
-    /// clients fall back to a snapshot instead of a stale cursor.
+    /// Fixed for the lifetime of this runtime unless restored from a durable
+    /// journal. A process restart without a durable journal (or a new runtime
+    /// for a reloaded session) yields a fresh epoch, which makes clients fall
+    /// back to a snapshot instead of a stale cursor.
     pub log_epoch: u64,
     pub seq: u64,
     pub journal: VecDeque<SessionEventParams>,
+    pub model: Option<String>,
     pub active: Option<ActiveTurnState>,
     pub follow_ups: VecDeque<QueuedTurn>,
     pub waiters: HashMap<String, oneshot::Sender<PermissionDecision>>,
@@ -88,7 +94,6 @@ pub struct QueuedTurn {
 pub struct SessionRuntime {
     pub(crate) shared: Arc<RuntimeShared>,
     pub(crate) backend: AsyncMutex<Box<dyn SessionBackend>>,
-    pub(crate) model: Option<String>,
 }
 
 impl RuntimeShared {
@@ -98,29 +103,87 @@ impl RuntimeShared {
         outbound: mpsc::Sender<Outbound>,
         max_journal_events: usize,
     ) -> Self {
+        Self::assemble(
+            session_id,
+            store,
+            outbound,
+            max_journal_events,
+            None,
+            next_log_epoch(),
+            0,
+            VecDeque::new(),
+            None,
+        )
+    }
+
+    /// Constructs shared runtime state, restoring epoch, seq, and journal tail
+    /// from `journal_dir` when configured.
+    pub fn with_journal(
+        session_id: String,
+        store: Arc<dyn SessionStore>,
+        outbound: mpsc::Sender<Outbound>,
+        max_journal_events: usize,
+        model: Option<String>,
+        journal_dir: Option<&Path>,
+    ) -> Result<Self, LoomError> {
+        let max_journal_events = max_journal_events.max(1);
+        let (journal, log_epoch, seq, entries) = match journal_dir {
+            Some(dir) => {
+                let (file, restore) = JournalFile::open(dir, &session_id, max_journal_events)?;
+                (Some(file), restore.log_epoch, restore.seq, restore.journal)
+            }
+            None => (None, next_log_epoch(), 0, VecDeque::new()),
+        };
+        Ok(Self::assemble(
+            session_id,
+            store,
+            outbound,
+            max_journal_events,
+            model,
+            log_epoch,
+            seq,
+            entries,
+            journal,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn assemble(
+        session_id: String,
+        store: Arc<dyn SessionStore>,
+        outbound: mpsc::Sender<Outbound>,
+        max_journal_events: usize,
+        model: Option<String>,
+        log_epoch: u64,
+        seq: u64,
+        journal: VecDeque<SessionEventParams>,
+        journal_file: Option<JournalFile>,
+    ) -> Self {
         Self {
             session_id,
             store,
             outbound,
             state: AsyncMutex::new(RuntimeState {
-                log_epoch: next_log_epoch(),
-                seq: 0,
-                journal: VecDeque::new(),
+                log_epoch,
+                seq,
+                journal,
+                model,
                 active: None,
                 follow_ups: VecDeque::new(),
                 waiters: HashMap::new(),
                 compacting: false,
             }),
             interaction_lock: AsyncMutex::new(()),
-            max_journal_events: max_journal_events.max(1),
+            max_journal_events,
+            journal: journal_file,
         }
     }
 
-    /// Assigns the next `seq`, records the event in the bounded journal, and
-    /// enqueues the `session/event` notification while holding the state lock.
-    /// Holding the lock across the awaited enqueue keeps seq order, journal
-    /// order, and outbound order identical and applies backpressure without
-    /// dropping events.
+    /// Assigns the next `seq`, records the event in the bounded journal (and
+    /// durable journal file when configured), and enqueues the `session/event`
+    /// notification while holding the state lock. Holding the lock across the
+    /// awaited enqueue keeps seq order, journal order, and outbound order
+    /// identical and applies backpressure without dropping events.
     pub async fn emit(&self, event: SessionEvent) {
         let mut state = self.state.lock().await;
         state.seq += 1;
@@ -135,12 +198,25 @@ impl RuntimeShared {
         while state.journal.len() > self.max_journal_events {
             state.journal.pop_front();
         }
+        if let Some(journal) = &self.journal {
+            // A journal write failure must not break the live event stream; the
+            // client still receives the event and can fall back to a snapshot.
+            let _ = journal.record(&params, &state.journal);
+        }
         let value = serde_json::to_value(&params).expect("session event params serialize");
         let notification = Notification::new(methods::SESSION_EVENT).with_params(value);
         let _ = self
             .outbound
             .send(Outbound::Notification(notification))
             .await;
+    }
+
+    /// Stops durable journal writes for a deleted session so late turn events
+    /// cannot recreate files after deletion.
+    pub fn close_journal(&self) {
+        if let Some(journal) = &self.journal {
+            journal.close();
+        }
     }
 }
 
@@ -166,7 +242,7 @@ impl SessionRuntime {
             }),
             messages,
             pending_interactions,
-            model: self.model.clone(),
+            model: state.model.clone(),
         })
     }
 }

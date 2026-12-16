@@ -35,6 +35,16 @@ pub fn storage_error(error: LoomError) -> RpcError {
     RpcError::with_error_info(error_codes::STORAGE_ERROR, error)
 }
 
+/// Maps store failures so missing sessions keep the domain `session_not_found`
+/// code while other storage failures surface as `storage_error`.
+pub fn map_store_error(error: LoomError) -> RpcError {
+    if is_session_not_found(&error) {
+        RpcError::with_error_info(error_codes::SESSION_NOT_FOUND, error)
+    } else {
+        storage_error(error)
+    }
+}
+
 pub fn internal_error(message: impl Into<String>) -> RpcError {
     RpcError::new(error_codes::INTERNAL_ERROR, message)
 }

@@ -33,6 +33,11 @@ pub trait SessionStore: Send + Sync {
     fn set_leaf(&self, id: &str, leaf: &EntryId) -> Result<(), LoomError>;
     /// Fork: verify `entry_id` exists in the session, set the leaf to it, and return the reloaded session.
     fn fork(&self, id: &str, entry_id: &EntryId) -> Result<Session, LoomError>;
+    /// Delete a session and its history. Stores that cannot delete sessions
+    /// inherit this default error so existing mocks keep compiling.
+    fn delete(&self, _id: &str) -> Result<(), LoomError> {
+        Err(LoomError::session("session deletion is not supported"))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -282,5 +287,20 @@ impl SessionStore for FileSessionStore {
         Self::write_lines(&path, &[record.to_json_line()])?;
         session.leaf = Some(entry_id.clone());
         Ok(session)
+    }
+
+    fn delete(&self, id: &str) -> Result<(), LoomError> {
+        validate_session_id(id)?;
+        let path = self.session_path(id);
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                Err(LoomError::session(format!("session not found: {id}")))
+            }
+            Err(err) => Err(LoomError::session(format!(
+                "failed to delete session file {}: {err}",
+                path.display()
+            ))),
+        }
     }
 }

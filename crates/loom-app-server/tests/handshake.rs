@@ -58,6 +58,40 @@ async fn initialize_handshake_sequence_and_capabilities() {
     );
     assert_eq!(result["capabilities"]["compaction_events"], true);
     assert_eq!(result["capabilities"]["retry_events"], true);
+    assert_eq!(result["capabilities"]["durable_journal"], false);
+    let methods = result["capabilities"]["methods"]
+        .as_array()
+        .expect("methods array");
+    let method_names: Vec<&str> = methods.iter().filter_map(Value::as_str).collect();
+    for expected in [
+        "initialize",
+        "model/list",
+        "session/create",
+        "session/load",
+        "session/subscribe",
+        "session/resume",
+        "session/prompt",
+        "session/cancel",
+        "session/compact",
+        "session/list",
+        "session/set_model",
+        "session/set_permission_mode",
+        "session/fork",
+        "session/plan",
+        "session/set_name",
+        "session/delete",
+        "interaction/resolve",
+        "attachment/begin",
+        "attachment/chunk",
+        "attachment/commit",
+        "attachment/abort",
+        "artifact/read",
+    ] {
+        assert!(
+            method_names.contains(&expected),
+            "missing capability method {expected}"
+        );
+    }
 
     // A second initialize is rejected as invalid_state (-32003).
     let duplicate = client

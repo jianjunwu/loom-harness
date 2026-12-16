@@ -165,6 +165,40 @@ async fn subscribe_replays_events_after_cursor_in_order_after_response() {
 }
 
 #[tokio::test]
+async fn repeated_subscribes_have_independent_cursors() {
+    let env = TestEnv::new(vec![RunBehavior::Script(short_script())]);
+    let (mut client, session_id, epoch) = setup_done_session(&env).await;
+
+    let first = client
+        .call(
+            "session/subscribe",
+            json!({"session_id": session_id, "after_seq": 0, "log_epoch": epoch}),
+        )
+        .await;
+    assert_eq!(first["replayed"], true);
+    let seqs = read_replay(&mut client, TOTAL_EVENTS as usize).await;
+    assert_eq!(seqs, (1..=TOTAL_EVENTS).collect::<Vec<_>>());
+
+    let second = client
+        .call(
+            "session/subscribe",
+            json!({"session_id": session_id, "after_seq": 4, "log_epoch": epoch}),
+        )
+        .await;
+    assert_eq!(second["replayed"], true);
+    let seqs = read_replay(&mut client, 3).await;
+    assert_eq!(seqs, vec![5, 6, 7]);
+
+    // A later snapshot-only subscribe still works on the same connection.
+    let third = client
+        .call("session/subscribe", json!({"session_id": session_id}))
+        .await;
+    assert_eq!(third["replayed"], false);
+    assert_eq!(third["snapshot"]["seq"], TOTAL_EVENTS);
+    assert_no_events_pending(&mut client, &session_id).await;
+}
+
+#[tokio::test]
 async fn subscribe_journal_eviction_falls_back_to_snapshot() {
     let env = TestEnv::new(vec![RunBehavior::Script(short_script())]);
     let (mut client, session_id, epoch) = setup_done_session(&env).await;

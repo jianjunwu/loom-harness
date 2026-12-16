@@ -2,9 +2,19 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use loom_core::{
-    AgentEndReason, AgentEvent, AgentInput, CancellationToken, LoomError, PermissionBroker,
+    AgentEndReason, AgentEvent, AgentInput, CancellationToken, ErrorKind, LoomError,
+    PermissionBroker,
 };
+use loom_protocol::results::ModelSummary;
 use loom_session::SessionStore;
+
+/// Result of a plan-mode query or transition. `contents` is the persisted plan
+/// text when one is loaded.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PlanState {
+    pub active: bool,
+    pub contents: Option<String>,
+}
 
 /// Control surface for injecting steering input into a running turn.
 pub trait SteerSink: Send + Sync {
@@ -44,4 +54,44 @@ pub trait SessionBackend: Send {
     ) -> Result<AgentEndReason, LoomError>;
 
     async fn compact(&mut self) -> Result<bool, LoomError>;
+
+    /// Switch the session's active model. Backends that cannot switch models
+    /// keep the default error.
+    async fn set_model(&mut self, _model: &str) -> Result<(), LoomError> {
+        Err(LoomError::new(
+            ErrorKind::InvalidRequest,
+            "backend does not support model selection",
+        ))
+    }
+
+    /// Switch the session's permission mode.
+    async fn set_permission_mode(&mut self, _mode: &str) -> Result<(), LoomError> {
+        Err(LoomError::new(
+            ErrorKind::InvalidRequest,
+            "backend does not support permission modes",
+        ))
+    }
+
+    /// Move the session leaf to `from_entry_id` (or fork at the current leaf
+    /// when `None`).
+    async fn fork(&mut self, _from_entry_id: Option<String>) -> Result<(), LoomError> {
+        Err(LoomError::new(
+            ErrorKind::InvalidRequest,
+            "backend does not support fork",
+        ))
+    }
+
+    /// Query or transition plan mode: `Some(true)` enters, `Some(false)` exits,
+    /// `None` queries.
+    async fn plan(&mut self, _active: Option<bool>) -> Result<PlanState, LoomError> {
+        Err(LoomError::new(
+            ErrorKind::InvalidRequest,
+            "backend does not support plan control",
+        ))
+    }
+
+    /// Models selectable through `session/set_model` for this backend.
+    fn models(&self) -> Vec<ModelSummary> {
+        Vec::new()
+    }
 }

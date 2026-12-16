@@ -16,10 +16,11 @@ pub mod backend;
 pub mod broker;
 pub mod error;
 pub mod handlers;
+pub mod journal;
 pub mod runtime;
 pub mod server;
 pub mod translate;
 pub mod turn;
 
-pub use backend::{BackendFactory, BackendRequest, SessionBackend, SteerSink};
+pub use backend::{BackendFactory, BackendRequest, PlanState, SessionBackend, SteerSink};
 pub use server::{ServerConfig, serve};

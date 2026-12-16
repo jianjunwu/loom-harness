@@ -282,7 +282,35 @@ fn invalid_session_ids_are_rejected() {
         );
         assert_session_error_contains(store.set_leaf(bad, &leaf), "invalid session id");
         assert_session_error_contains(store.fork(bad, &leaf), "invalid session id");
+        assert_session_error_contains(store.delete(bad), "invalid session id");
     }
+}
+
+#[test]
+fn delete_removes_session_and_missing_errors() {
+    let tmp = TempDir::new();
+    let root = tmp.path().join("sessions");
+    let store = FileSessionStore::new(&root);
+    let keep = store.create().unwrap();
+    let doomed = store.create().unwrap();
+    store.append(&doomed.id, user("bye")).unwrap();
+    assert!(store.session_path(&doomed.id).exists());
+
+    store.delete(&doomed.id).unwrap();
+    assert!(!store.session_path(&doomed.id).exists());
+    assert_session_error_contains(store.load(&doomed.id), "session not found");
+    assert_eq!(
+        store
+            .list()
+            .unwrap()
+            .into_iter()
+            .map(|summary| summary.id)
+            .collect::<Vec<_>>(),
+        vec![keep.id.clone()]
+    );
+
+    assert_session_error_contains(store.delete(&doomed.id), "session not found");
+    assert_session_error_contains(store.delete("nope"), "session not found");
 }
 
 #[test]

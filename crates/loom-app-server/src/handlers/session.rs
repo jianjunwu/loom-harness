@@ -34,7 +34,7 @@ use crate::runtime::{
 use crate::server::{ConnectionState, Outbound};
 use crate::turn::{emit_user_message, spawn_turn};
 
-async fn get_registered(
+pub(super) async fn get_registered(
     state: &Arc<ConnectionState>,
     session_id: &str,
 ) -> Option<Arc<SessionRuntime>> {
@@ -55,24 +55,25 @@ fn create_runtime(
     if load_stale {
         resolve_stale_pending(store.as_ref(), &session_id)?;
     }
-    let shared = Arc::new(RuntimeShared::new(
+    let shared = Arc::new(RuntimeShared::with_journal(
         session_id,
         store,
         state.outbound.clone(),
         state.config.max_journal_events,
-    ));
+        model,
+        state.config.journal_dir.as_deref(),
+    )?);
     let broker = Arc::new(ProtocolPermissionBroker::new(shared.clone()));
     backend.set_permission_broker(Some(broker));
     Ok(Arc::new(SessionRuntime {
         shared,
         backend: AsyncMutex::new(backend),
-        model,
     }))
 }
 
 /// Returns the registered runtime for `session_id`, loading it through the
 /// backend factory (with stale interaction cleanup) if necessary.
-async fn load_or_get(
+pub(super) async fn load_or_get(
     state: &Arc<ConnectionState>,
     session_id: &str,
 ) -> Result<Arc<SessionRuntime>, RpcError> {

@@ -1,3 +1,4 @@
+mod control;
 mod files;
 mod session;
 
@@ -84,6 +85,11 @@ pub async fn initialize(state: &ConnectionState, request: &Request) -> Result<Va
             steering: vec!["steer".to_string(), "follow_up".to_string()],
             compaction_events: true,
             retry_events: true,
+            methods: methods::ALL
+                .iter()
+                .map(|method| (*method).to_string())
+                .collect(),
+            durable_journal: state.config.journal_dir.is_some(),
         },
     };
     to_value(result)
@@ -110,6 +116,16 @@ pub async fn dispatch(state: Arc<ConnectionState>, request: Request) {
         }
         methods::SESSION_CANCEL => session::cancel(&state, &request).await,
         methods::SESSION_COMPACT => session::compact(&state, &request).await,
+        methods::MODEL_LIST => control::model_list(&state, &request).await,
+        methods::SESSION_LIST => control::session_list(&state, &request).await,
+        methods::SESSION_SET_MODEL => control::session_set_model(&state, &request).await,
+        methods::SESSION_SET_PERMISSION_MODE => {
+            control::session_set_permission_mode(&state, &request).await
+        }
+        methods::SESSION_FORK => control::session_fork(&state, &request).await,
+        methods::SESSION_PLAN => control::session_plan(&state, &request).await,
+        methods::SESSION_SET_NAME => control::session_set_name(&state, &request).await,
+        methods::SESSION_DELETE => control::session_delete(&state, &request).await,
         methods::INTERACTION_RESOLVE => session::resolve_interaction(&state, &request).await,
         methods::ATTACHMENT_BEGIN => files::attachment_begin(&state, &request).await,
         methods::ATTACHMENT_CHUNK => files::attachment_chunk(&state, &request).await,

@@ -2,6 +2,8 @@
 
 pub const INITIALIZE: &str = "initialize";
 
+pub const MODEL_LIST: &str = "model/list";
+
 pub const SESSION_CREATE: &str = "session/create";
 pub const SESSION_LOAD: &str = "session/load";
 pub const SESSION_SUBSCRIBE: &str = "session/subscribe";
@@ -9,6 +11,13 @@ pub const SESSION_RESUME: &str = "session/resume";
 pub const SESSION_PROMPT: &str = "session/prompt";
 pub const SESSION_CANCEL: &str = "session/cancel";
 pub const SESSION_COMPACT: &str = "session/compact";
+pub const SESSION_LIST: &str = "session/list";
+pub const SESSION_SET_MODEL: &str = "session/set_model";
+pub const SESSION_SET_PERMISSION_MODE: &str = "session/set_permission_mode";
+pub const SESSION_FORK: &str = "session/fork";
+pub const SESSION_PLAN: &str = "session/plan";
+pub const SESSION_SET_NAME: &str = "session/set_name";
+pub const SESSION_DELETE: &str = "session/delete";
 
 pub const INTERACTION_RESOLVE: &str = "interaction/resolve";
 
@@ -21,3 +30,30 @@ pub const ARTIFACT_READ: &str = "artifact/read";
 
 /// Server-to-client notification carrying a [`crate::SessionEventParams`].
 pub const SESSION_EVENT: &str = "session/event";
+
+/// Every request method the protocol defines, in a stable order. Advertised in
+/// `initialize` capabilities so clients can feature-detect methods.
+pub const ALL: &[&str] = &[
+    INITIALIZE,
+    MODEL_LIST,
+    SESSION_CREATE,
+    SESSION_LOAD,
+    SESSION_SUBSCRIBE,
+    SESSION_RESUME,
+    SESSION_PROMPT,
+    SESSION_CANCEL,
+    SESSION_COMPACT,
+    SESSION_LIST,
+    SESSION_SET_MODEL,
+    SESSION_SET_PERMISSION_MODE,
+    SESSION_FORK,
+    SESSION_PLAN,
+    SESSION_SET_NAME,
+    SESSION_DELETE,
+    INTERACTION_RESOLVE,
+    ATTACHMENT_BEGIN,
+    ATTACHMENT_CHUNK,
+    ATTACHMENT_COMMIT,
+    ATTACHMENT_ABORT,
+    ARTIFACT_READ,
+];

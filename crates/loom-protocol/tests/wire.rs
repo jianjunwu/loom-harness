@@ -73,20 +73,29 @@ fn initialize_roundtrip_and_capabilities_defaults() {
             steering: vec!["steer".into(), "follow_up".into()],
             compaction_events: true,
             retry_events: true,
+            methods: vec!["initialize".into(), "model/list".into()],
+            durable_journal: true,
         },
     };
     let value = serde_json::to_value(&result).unwrap();
     assert_eq!(value["capabilities"]["media"][0], "image");
     assert_eq!(value["capabilities"]["streaming"]["tool_output"], true);
+    assert_eq!(value["capabilities"]["methods"][0], "initialize");
+    assert_eq!(value["capabilities"]["durable_journal"], true);
     let roundtrip: InitializeResult = serde_json::from_value(value).unwrap();
     assert_eq!(roundtrip, result);
 
-    // Missing capability fields deserialize to false/empty.
-    let sparse: ServerCapabilities = serde_json::from_value(json!({"attachments": true})).unwrap();
+    // Missing capability fields deserialize to false/empty, including the
+    // newer method list and durable journal flag for old servers.
+    let sparse: ServerCapabilities =
+        serde_json::from_value(json!({"attachments": true, "compaction_events": true})).unwrap();
     assert!(sparse.attachments);
+    assert!(sparse.compaction_events);
     assert!(!sparse.streaming.text);
     assert!(sparse.media.is_empty());
     assert!(!sparse.retry_events);
+    assert!(sparse.methods.is_empty());
+    assert!(!sparse.durable_journal);
 }
 
 #[test]
@@ -176,6 +185,46 @@ fn session_params_roundtrip() {
             limit: 16,
         })
         .unwrap(),
+        serde_json::to_value(ModelListParams { session_id: None }).unwrap(),
+        serde_json::to_value(ModelListParams {
+            session_id: Some("s1".into()),
+        })
+        .unwrap(),
+        serde_json::to_value(SessionListParams {}).unwrap(),
+        serde_json::to_value(SessionSetModelParams {
+            session_id: "s1".into(),
+            model: "claude-sonnet".into(),
+        })
+        .unwrap(),
+        serde_json::to_value(SessionSetPermissionModeParams {
+            session_id: "s1".into(),
+            mode: "accept-edits".into(),
+        })
+        .unwrap(),
+        serde_json::to_value(SessionForkParams {
+            session_id: "s1".into(),
+            from_entry_id: Some("e1".into()),
+        })
+        .unwrap(),
+        serde_json::to_value(SessionPlanParams {
+            session_id: "s1".into(),
+            active: Some(true),
+        })
+        .unwrap(),
+        serde_json::to_value(SessionPlanParams {
+            session_id: "s1".into(),
+            active: None,
+        })
+        .unwrap(),
+        serde_json::to_value(SessionSetNameParams {
+            session_id: "s1".into(),
+            name: "notes".into(),
+        })
+        .unwrap(),
+        serde_json::to_value(SessionDeleteParams {
+            session_id: "s1".into(),
+        })
+        .unwrap(),
     ];
     for value in cases {
         // Every params object roundtrips through JSON unchanged.
@@ -257,6 +306,16 @@ fn session_params_roundtrip() {
 
     let create: SessionCreateParams = serde_json::from_value(json!({})).unwrap();
     assert_eq!(create, SessionCreateParams::default());
+
+    // Defaultable list params and optional fields.
+    let model_list: ModelListParams = serde_json::from_value(json!({})).unwrap();
+    assert_eq!(model_list, ModelListParams::default());
+    let session_list: SessionListParams = serde_json::from_value(json!({})).unwrap();
+    assert_eq!(session_list, SessionListParams::default());
+    let fork: SessionForkParams = serde_json::from_value(json!({"session_id": "s1"})).unwrap();
+    assert_eq!(fork.from_entry_id, None);
+    let plan: SessionPlanParams = serde_json::from_value(json!({"session_id": "s1"})).unwrap();
+    assert_eq!(plan.active, None);
 }
 
 #[test]
@@ -373,6 +432,56 @@ fn results_roundtrip_and_wire_names() {
             data_base64: "AAAA".into(),
             total_bytes: 4,
             next_offset: Some(4),
+        })
+        .unwrap(),
+        serde_json::to_value(ModelListResult {
+            models: vec![ModelSummary {
+                id: "claude-sonnet".into(),
+                provider: "anthropic".into(),
+                context_window: 200_000,
+                max_output_tokens: 8192,
+            }],
+        })
+        .unwrap(),
+        serde_json::to_value(SessionListResult {
+            sessions: vec![SessionListEntry {
+                session_id: "s1".into(),
+                name: Some("notes".into()),
+                leaf: Some("e2".into()),
+                entry_count: 3,
+                message_count: 2,
+            }],
+        })
+        .unwrap(),
+        serde_json::to_value(SessionSetModelResult {
+            session_id: "s1".into(),
+            model: "claude-sonnet".into(),
+        })
+        .unwrap(),
+        serde_json::to_value(SessionSetPermissionModeResult {
+            session_id: "s1".into(),
+            mode: "accept-edits".into(),
+        })
+        .unwrap(),
+        serde_json::to_value(SessionForkResult {
+            session_id: "s1".into(),
+            leaf: Some("e1".into()),
+        })
+        .unwrap(),
+        serde_json::to_value(SessionPlanResult {
+            session_id: "s1".into(),
+            active: true,
+            plan: Some("plan body".into()),
+        })
+        .unwrap(),
+        serde_json::to_value(SessionSetNameResult {
+            session_id: "s1".into(),
+            name: "notes".into(),
+        })
+        .unwrap(),
+        serde_json::to_value(SessionDeleteResult {
+            session_id: "s1".into(),
+            deleted: true,
         })
         .unwrap(),
     ];
