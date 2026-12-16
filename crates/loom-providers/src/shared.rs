@@ -2,21 +2,67 @@ use std::pin::Pin;
 
 use futures::future::Either;
 use futures::{Stream, StreamExt};
-use loom_core::{CancellationToken, ContentBlock, LoomError};
+use loom_core::{CancellationToken, ContentBlock, ErrorKind, ErrorPhase, LoomError, MediaKind};
 
-/// Classify provider error messages that describe an over-long request as
-/// `ContextOverflow` so callers can compact instead of surfacing a generic
-/// provider failure.
-pub(crate) fn provider_error_from_message(message: String) -> LoomError {
-    let error = LoomError::provider(message);
-    if error.is_context_overflow() {
-        match error {
-            LoomError::Provider(message) => LoomError::context_overflow(message),
-            other => other,
-        }
-    } else {
-        error
+/// Structured error for media kinds/sources an adapter cannot encode. Raised
+/// during request validation (phase Setup) so the caller can surface it as a
+/// protocol error instead of silently dropping content.
+pub(crate) fn unsupported_media(message: impl Into<String>) -> LoomError {
+    LoomError::new(ErrorKind::UnsupportedMedia, message).with_phase(ErrorPhase::Setup)
+}
+
+pub(crate) fn media_kind_label(kind: MediaKind) -> &'static str {
+    match kind {
+        MediaKind::Image => "image",
+        MediaKind::Audio => "audio",
+        MediaKind::Video => "video",
+        MediaKind::File => "file",
     }
+}
+
+/// Classify a provider-supplied stream error message (Anthropic `error` frames
+/// and OpenAI inline error objects arrive as free-form text rather than HTTP
+/// status codes) into the structured taxonomy. Overflow and rate-limit wording
+/// is recovered from the message and provider code so retry and compaction
+/// logic can act on it.
+pub(crate) fn provider_error_from_message(
+    message: String,
+    provider_code: Option<&str>,
+) -> LoomError {
+    let mut error = LoomError::new(ErrorKind::Upstream, message).with_phase(ErrorPhase::Stream);
+    if let Some(code) = provider_code.filter(|code| !code.is_empty()) {
+        error = error.with_provider_code(code);
+    }
+    let lowered_message = error.message.to_lowercase();
+    let lowered_code = error
+        .provider_code
+        .as_deref()
+        .unwrap_or_default()
+        .to_lowercase();
+    let code_overflow = lowered_code.contains("context_length")
+        || lowered_code.contains("context length")
+        || lowered_code.contains("prompt_too_long");
+    if error.is_context_overflow() || code_overflow {
+        error.kind = ErrorKind::ContextOverflow;
+        error.retryable = false;
+    } else if lowered_code.contains("rate_limit")
+        || lowered_message.contains("rate_limit")
+        || lowered_message.contains("rate limit")
+        || lowered_message.contains("too many requests")
+    {
+        error.kind = ErrorKind::RateLimit;
+        error.retryable = true;
+    }
+    error
+}
+
+/// Stream decode/truncation failure: the response arrived but violated the
+/// expected wire format. Not retryable because bytes may already have been
+/// surfaced to the caller by the time the failure is noticed.
+pub(crate) fn stream_protocol_error(message: impl Into<String>) -> LoomError {
+    LoomError::new(ErrorKind::Upstream, message)
+        .with_retryable(false)
+        .with_phase(ErrorPhase::Stream)
 }
 
 pub(crate) enum NextOutcome<T> {

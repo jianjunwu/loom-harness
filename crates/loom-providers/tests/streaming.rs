@@ -1,11 +1,9 @@
-use std::time::Duration;
-
 use futures::StreamExt;
 use loom_core::{
-    CancellationToken, ContentBlock, LoomError, Message, ModelEvent, ModelParams, ModelProvider,
-    ModelRequest, StopReason, Usage,
+    CancellationToken, ContentBlock, Message, ModelEvent, ModelParams, ModelProvider, ModelRequest,
+    StopReason, Usage,
 };
-use loom_providers::{AnthropicProvider, OpenAiProvider, RetryConfig};
+use loom_providers::{AnthropicProvider, OpenAiProvider};
 use serde_json::{Value, json};
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -109,16 +107,24 @@ data: {"type":"message_stop"}
 
     let expected = vec![
         ModelEvent::ThinkingDelta {
+            index: 0,
             delta: "Let me ".into(),
         },
         ModelEvent::ThinkingDelta {
+            index: 0,
             delta: "think.".into(),
+        },
+        ModelEvent::SignatureDelta {
+            index: 0,
+            delta: "sig123".into(),
         },
         ModelEvent::BlockEnd { index: 0 },
         ModelEvent::TextDelta {
+            index: 1,
             delta: "Hello ".into(),
         },
         ModelEvent::TextDelta {
+            index: 1,
             delta: "world".into(),
         },
         ModelEvent::BlockEnd { index: 1 },
@@ -173,142 +179,6 @@ data: {"type":"message_stop"}
 }
 
 #[tokio::test]
-async fn anthropic_retries_429_with_retry_after_then_succeeds() {
-    let server = MockServer::start().await;
-    let sse = r#"data: {"type":"message_start","message":{"usage":{"input_tokens":1,"output_tokens":0}}}
-
-data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
-
-data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}
-
-data: {"type":"content_block_stop","index":0}
-
-data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}
-
-data: {"type":"message_stop"}
-
-"#;
-    Mock::given(method("POST"))
-        .and(path("/v1/messages"))
-        .respond_with(
-            ResponseTemplate::new(429)
-                .insert_header("retry-after", "0")
-                .set_body_json(json!({
-                    "type": "error",
-                    "error": {"type": "rate_limit_error", "message": "slow down"}
-                })),
-        )
-        .up_to_n_times(1)
-        .mount(&server)
-        .await;
-    Mock::given(method("POST"))
-        .and(path("/v1/messages"))
-        .respond_with(sse_template(sse))
-        .mount(&server)
-        .await;
-
-    let provider = AnthropicProvider::new("test-key")
-        .with_base_url(server.uri())
-        .with_retry(RetryConfig {
-            max_retries: 2,
-            initial_backoff: Duration::from_millis(1),
-            max_backoff: Duration::from_millis(100),
-        });
-    let events: Vec<ModelEvent> = provider
-        .stream(anthropic_request("claude-sonnet-4-5"))
-        .collect()
-        .await;
-
-    assert!(matches!(events.last(), Some(ModelEvent::Message(_))));
-    assert_eq!(
-        events,
-        vec![
-            ModelEvent::TextDelta { delta: "ok".into() },
-            ModelEvent::BlockEnd { index: 0 },
-            ModelEvent::Message(Message {
-                role: loom_core::Role::Assistant,
-                content: vec![ContentBlock::Text { text: "ok".into() }],
-                stop_reason: Some(StopReason::EndTurn),
-                usage: Some(Usage {
-                    input_tokens: 1,
-                    output_tokens: 1,
-                    cache_read_input_tokens: None,
-                    cache_creation_input_tokens: None,
-                }),
-            }),
-        ]
-    );
-    assert_eq!(server.received_requests().await.unwrap().len(), 2);
-}
-
-#[tokio::test]
-async fn anthropic_exhausted_500_emits_single_error_event() {
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/v1/messages"))
-        .respond_with(
-            ResponseTemplate::new(500)
-                .set_body_json(json!({"type": "error", "error": {"message": "boom"}})),
-        )
-        .mount(&server)
-        .await;
-
-    let provider = AnthropicProvider::new("test-key")
-        .with_base_url(server.uri())
-        .with_retry(RetryConfig {
-            max_retries: 1,
-            initial_backoff: Duration::from_millis(1),
-            max_backoff: Duration::from_millis(5),
-        });
-    let events: Vec<ModelEvent> = provider
-        .stream(anthropic_request("claude-sonnet-4-5"))
-        .collect()
-        .await;
-
-    assert_eq!(events.len(), 1);
-    match &events[0] {
-        ModelEvent::Error(LoomError::Provider(message)) => {
-            assert!(message.contains("500"), "message was: {message}");
-            assert!(message.contains("anthropic"), "message was: {message}");
-        }
-        other => panic!("expected provider error, got {other:?}"),
-    }
-    assert_eq!(server.received_requests().await.unwrap().len(), 2);
-}
-
-#[tokio::test]
-async fn anthropic_401_emits_error_without_retrying() {
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/v1/messages"))
-        .respond_with(ResponseTemplate::new(401).set_body_json(json!({
-            "type": "error",
-            "error": {"type": "authentication_error", "message": "invalid x-api-key"}
-        })))
-        .mount(&server)
-        .await;
-
-    let provider = AnthropicProvider::new("bad-key").with_base_url(server.uri());
-    let events: Vec<ModelEvent> = provider
-        .stream(anthropic_request("claude-sonnet-4-5"))
-        .collect()
-        .await;
-
-    assert_eq!(events.len(), 1);
-    match &events[0] {
-        ModelEvent::Error(LoomError::Provider(message)) => {
-            assert!(message.contains("401"), "message was: {message}");
-            assert!(
-                message.contains("invalid x-api-key"),
-                "message was: {message}"
-            );
-        }
-        other => panic!("expected provider error, got {other:?}"),
-    }
-    assert_eq!(server.received_requests().await.unwrap().len(), 1);
-}
-
-#[tokio::test]
 async fn openai_happy_path_streams_events_and_sends_expected_request() {
     let server = MockServer::start().await;
     let sse = r#"data: {"id":"chatcmpl-1","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"Think "},"finish_reason":null}]}
@@ -344,41 +214,45 @@ data: [DONE]
 
     let expected = vec![
         ModelEvent::ThinkingDelta {
+            index: 0,
             delta: "Think ".into(),
         },
         ModelEvent::ThinkingDelta {
+            index: 0,
             delta: "hard.".into(),
         },
         ModelEvent::TextDelta {
+            index: 1,
             delta: "Hello".into(),
         },
         ModelEvent::TextDelta {
+            index: 1,
             delta: " world".into(),
         },
         ModelEvent::ToolCallStart {
-            index: 0,
+            index: 2,
             id: "call_a".into(),
             name: "read".into(),
         },
         ModelEvent::ToolCallStart {
-            index: 1,
+            index: 3,
             id: "call_b".into(),
             name: "write".into(),
         },
         ModelEvent::ToolCallArgsDelta {
-            index: 0,
+            index: 2,
             delta: "{\"path\":".into(),
         },
         ModelEvent::ToolCallArgsDelta {
-            index: 1,
+            index: 3,
             delta: "{\"path\":".into(),
         },
         ModelEvent::ToolCallArgsDelta {
-            index: 0,
+            index: 2,
             delta: "\"a.txt\"}".into(),
         },
         ModelEvent::ToolCallArgsDelta {
-            index: 1,
+            index: 3,
             delta: "\"b.txt\"}".into(),
         },
         ModelEvent::Message(Message {
@@ -429,34 +303,6 @@ data: [DONE]
         body["messages"][1],
         json!({"role": "user", "content": "hello"})
     );
-}
-
-#[tokio::test]
-async fn cancellation_during_retry_backoff_ends_silently() {
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/v1/messages"))
-        .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
-        .mount(&server)
-        .await;
-
-    let provider = AnthropicProvider::new("test-key")
-        .with_base_url(server.uri())
-        .with_retry(RetryConfig {
-            max_retries: 3,
-            initial_backoff: Duration::from_secs(5),
-            max_backoff: Duration::from_secs(10),
-        });
-    let request = anthropic_request("claude-sonnet-4-5");
-    let cancel = request.cancel.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(30));
-        cancel.cancel();
-    });
-
-    let events: Vec<ModelEvent> = provider.stream(request).collect().await;
-    assert!(events.is_empty());
-    assert_eq!(server.received_requests().await.unwrap().len(), 1);
 }
 
 #[tokio::test]

@@ -1,15 +1,16 @@
 use std::collections::BTreeMap;
 
 use loom_core::{
-    ContentBlock, LoomError, Message, ModelEvent, ModelProvider, ModelRequest, ModelStream, Role,
-    StopReason, Usage,
+    ContentBlock, LoomError, MediaKind, MediaSource, Message, ModelEvent, ModelProvider,
+    ModelRequest, ModelStream, Role, StopReason, Usage,
 };
 use serde_json::{Map, Value, json};
 
-use crate::images::{ANTHROPIC_MAX_IMAGE_BYTES, validate_request_images};
-use crate::retry::{RetryConfig, SendOutcome, send_with_retry};
+use crate::errors::{SendOutcome, classify_stream_read_error, send_once};
+use crate::images::{ANTHROPIC_MEDIA_LIMITS, validate_request_media};
 use crate::shared::{
-    NextOutcome, json_f32, next_stream_or_cancel, provider_error_from_message, text_of_block,
+    NextOutcome, json_f32, media_kind_label, next_stream_or_cancel, provider_error_from_message,
+    stream_protocol_error, unsupported_media,
 };
 use crate::sse::SseDecoder;
 
@@ -17,13 +18,16 @@ const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 const DEFAULT_MAX_TOKENS: u32 = 4096;
 const DEFAULT_THINKING_BUDGET: u32 = 1024;
+const PDF_MEDIA_TYPE: &str = "application/pdf";
+/// Anthropic rejects media inside error tool results, so detached media is
+/// re-attached after all tool_result blocks with this caption.
+const DETACHED_MEDIA_CAPTION: &str = "(media from failed tool results is attached here)";
 
 #[derive(Clone)]
 pub struct AnthropicProvider {
     client: reqwest::Client,
     api_key: String,
     base_url: String,
-    retry: RetryConfig,
 }
 
 impl AnthropicProvider {
@@ -32,7 +36,6 @@ impl AnthropicProvider {
             client: reqwest::Client::new(),
             api_key: api_key.into(),
             base_url: DEFAULT_BASE_URL.to_string(),
-            retry: RetryConfig::default(),
         }
     }
 
@@ -47,11 +50,6 @@ impl AnthropicProvider {
 
     pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
         self.base_url = base_url.into();
-        self
-    }
-
-    pub fn with_retry(mut self, retry: RetryConfig) -> Self {
-        self.retry = retry;
         self
     }
 
@@ -74,35 +72,25 @@ impl ModelProvider for AnthropicProvider {
         let client = self.client.clone();
         let api_key = self.api_key.clone();
         let base_url = self.base_url.clone();
-        let retry = self.retry.clone();
 
         Box::pin(async_stream::stream! {
-            if let Err(error) = validate_request_images(&request, ANTHROPIC_MAX_IMAGE_BYTES) {
+            if let Err(error) = validate_request_media(&request, ANTHROPIC_MEDIA_LIMITS) {
                 yield ModelEvent::Error(error);
                 return;
             }
-            let ModelRequest {
-                model,
-                system,
-                messages,
-                tools,
-                params,
-                cancel,
-            } = request;
-            let request = ModelRequest {
-                model,
-                system,
-                messages,
-                tools,
-                params,
-                cancel: cancel.clone(),
+            let body = match build_anthropic_request(&request) {
+                Ok(body) => body,
+                Err(error) => {
+                    yield ModelEvent::Error(error);
+                    return;
+                }
             };
-            let body = build_anthropic_request(&request);
-            drop(request);
+            let cancel = request.cancel.clone();
             let body_text = serde_json::to_string(&body).unwrap_or_else(|_| "{}".to_string());
             let url = format!("{}/v1/messages", base_url.trim_end_matches('/'));
 
-            let outcome = send_with_retry("anthropic", &retry, &cancel, || {
+            // One attempt only: retries are owned by the core RetryMiddleware.
+            let outcome = send_once("anthropic", &cancel, || {
                 client
                     .post(&url)
                     .header("x-api-key", &api_key)
@@ -160,9 +148,7 @@ impl ModelProvider for AnthropicProvider {
                         }
                     }
                     NextOutcome::Item(Err(error)) => {
-                        yield ModelEvent::Error(LoomError::provider(format!(
-                            "anthropic stream read error: {error}"
-                        )));
+                        yield ModelEvent::Error(classify_stream_read_error("anthropic", &error));
                         terminated = true;
                         break 'read;
                     }
@@ -170,7 +156,7 @@ impl ModelProvider for AnthropicProvider {
             }
 
             if !cancelled && !terminated {
-                yield ModelEvent::Error(LoomError::provider(
+                yield ModelEvent::Error(stream_protocol_error(
                     "anthropic stream ended before message_stop",
                 ));
             }
@@ -178,7 +164,7 @@ impl ModelProvider for AnthropicProvider {
     }
 }
 
-pub fn build_anthropic_request(request: &ModelRequest) -> Value {
+pub fn build_anthropic_request(request: &ModelRequest) -> Result<Value, LoomError> {
     let mut body = Map::new();
     body.insert("model".into(), json!(request.model));
     body.insert(
@@ -209,52 +195,11 @@ pub fn build_anthropic_request(request: &ModelRequest) -> Value {
             // legacy `Role::System` entries are ignored to avoid double-sending it.
             Role::System => {}
             Role::User => {
-                let mut content = Vec::new();
-                for block in &message.content {
-                    match block {
-                        ContentBlock::Text { text } => {
-                            content.push(json!({"type": "text", "text": text}));
-                        }
-                        ContentBlock::Hint { hint } => {
-                            content.push(json!({"type": "text", "text": hint}));
-                        }
-                        ContentBlock::Custom { .. } => {}
-                        ContentBlock::Image { media_type, data } => {
-                            content.push(json!({
-                                "type": "image",
-                                "source": {
-                                    "type": "base64",
-                                    "media_type": media_type,
-                                    "data": data,
-                                }
-                            }));
-                        }
-                        ContentBlock::ToolResult {
-                            tool_call_id,
-                            content: nested,
-                            is_error,
-                            ..
-                        } => {
-                            content.push(anthropic_tool_result(tool_call_id, nested, *is_error));
-                        }
-                        _ => {}
-                    }
-                }
+                let content = map_anthropic_user_blocks(&message.content, true)?;
                 push_mapped_message(&mut mapped_messages, "user", content);
             }
             Role::Tool => {
-                let mut content = Vec::new();
-                for block in &message.content {
-                    if let ContentBlock::ToolResult {
-                        tool_call_id,
-                        content: nested,
-                        is_error,
-                        ..
-                    } = block
-                    {
-                        content.push(anthropic_tool_result(tool_call_id, nested, *is_error));
-                    }
-                }
+                let content = map_anthropic_user_blocks(&message.content, false)?;
                 push_mapped_message(&mut mapped_messages, "user", content);
             }
             Role::Assistant => {
@@ -325,7 +270,7 @@ pub fn build_anthropic_request(request: &ModelRequest) -> Value {
         body.insert("tools".into(), Value::Array(tools));
     }
 
-    Value::Object(body)
+    Ok(Value::Object(body))
 }
 
 fn push_mapped_message(messages: &mut Vec<(String, Vec<Value>)>, role: &str, content: Vec<Value>) {
@@ -341,16 +286,155 @@ fn push_mapped_message(messages: &mut Vec<(String, Vec<Value>)>, role: &str, con
     messages.push((role.to_string(), content));
 }
 
-fn anthropic_tool_result(tool_call_id: &str, content: &[ContentBlock], is_error: bool) -> Value {
-    let text: String = content.iter().filter_map(text_of_block).collect();
+/// Map a user-role block list (user content or tool results) into Anthropic
+/// content blocks. Tool results whose `is_error` is set have their media
+/// detached and appended after all tool_result blocks in the same message,
+/// because Anthropic rejects images/documents inside error tool results.
+fn map_anthropic_user_blocks(
+    blocks: &[ContentBlock],
+    allow_plain_media: bool,
+) -> Result<Vec<Value>, LoomError> {
+    let mut content = Vec::new();
+    let mut detached = Vec::new();
+    for block in blocks {
+        match block {
+            ContentBlock::Text { text } => {
+                content.push(json!({"type": "text", "text": text}));
+            }
+            ContentBlock::Hint { hint } => {
+                content.push(json!({"type": "text", "text": hint}));
+            }
+            ContentBlock::Media {
+                kind,
+                media_type,
+                source,
+                ..
+            } if allow_plain_media => {
+                content.push(anthropic_media_block(*kind, media_type, source)?);
+            }
+            ContentBlock::ToolResult {
+                tool_call_id,
+                content: nested,
+                is_error,
+                ..
+            } => {
+                let mapped = anthropic_tool_result(tool_call_id, nested, *is_error)?;
+                content.push(mapped.tool_result);
+                detached.extend(mapped.detached_media);
+            }
+            _ => {}
+        }
+    }
+    if !detached.is_empty() {
+        content.push(json!({"type": "text", "text": DETACHED_MEDIA_CAPTION}));
+        content.extend(detached);
+    }
+    Ok(content)
+}
+
+struct MappedToolResult {
+    tool_result: Value,
+    detached_media: Vec<Value>,
+}
+
+fn anthropic_tool_result(
+    tool_call_id: &str,
+    content: &[ContentBlock],
+    is_error: bool,
+) -> Result<MappedToolResult, LoomError> {
+    let mut blocks = Vec::new();
+    let mut detached_media = Vec::new();
+    for block in content {
+        match block {
+            ContentBlock::Text { text } => {
+                blocks.push(json!({"type": "text", "text": text}));
+            }
+            ContentBlock::Hint { hint } => {
+                blocks.push(json!({"type": "text", "text": hint}));
+            }
+            ContentBlock::Media {
+                kind,
+                media_type,
+                source,
+                ..
+            } => {
+                let media = anthropic_media_block(*kind, media_type, source)?;
+                if is_error {
+                    let label = if *kind == MediaKind::Image {
+                        "image"
+                    } else {
+                        "document"
+                    };
+                    blocks.push(json!({
+                        "type": "text",
+                        "text": format!("({label} attached after the tool results)"),
+                    }));
+                    detached_media.push(media);
+                } else {
+                    blocks.push(media);
+                }
+            }
+            _ => {}
+        }
+    }
+    if blocks.is_empty() {
+        blocks.push(json!({"type": "text", "text": ""}));
+    }
     let mut object = Map::new();
     object.insert("type".into(), json!("tool_result"));
     object.insert("tool_use_id".into(), json!(tool_call_id));
-    object.insert("content".into(), json!([{"type": "text", "text": text}]));
+    object.insert("content".into(), Value::Array(blocks));
     if is_error {
         object.insert("is_error".into(), Value::Bool(true));
     }
-    Value::Object(object)
+    Ok(MappedToolResult {
+        tool_result: Value::Object(object),
+        detached_media,
+    })
+}
+
+fn anthropic_media_block(
+    kind: MediaKind,
+    media_type: &str,
+    source: &MediaSource,
+) -> Result<Value, LoomError> {
+    match (kind, source) {
+        (MediaKind::Image, MediaSource::Base64 { data }) => Ok(json!({
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": media_type,
+                "data": data,
+            }
+        })),
+        (MediaKind::Image, MediaSource::Url { url }) => Ok(json!({
+            "type": "image",
+            "source": {
+                "type": "url",
+                "url": url,
+            }
+        })),
+        (MediaKind::File, MediaSource::Base64 { data }) if media_type == PDF_MEDIA_TYPE => {
+            Ok(json!({
+                "type": "document",
+                "source": {
+                    "type": "base64",
+                    "media_type": PDF_MEDIA_TYPE,
+                    "data": data,
+                }
+            }))
+        }
+        (MediaKind::File, MediaSource::Url { .. }) => Err(unsupported_media(format!(
+            "anthropic does not support url-sourced document media ({media_type})"
+        ))),
+        (_, MediaSource::Artifact(_)) => Err(unsupported_media(format!(
+            "media artifact for {media_type} must be resolved before calling anthropic"
+        ))),
+        _ => Err(unsupported_media(format!(
+            "anthropic does not support {} media ({media_type})",
+            media_kind_label(kind)
+        ))),
+    }
 }
 
 #[derive(Debug, Default)]
@@ -436,7 +520,7 @@ fn handle_anthropic_payload(payload: &str, state: &mut AnthropicState) -> (Vec<M
         Ok(value) => value,
         Err(error) => {
             return (
-                vec![ModelEvent::Error(LoomError::provider(format!(
+                vec![ModelEvent::Error(stream_protocol_error(format!(
                     "anthropic stream invalid JSON: {error}"
                 )))],
                 true,
@@ -468,6 +552,7 @@ fn handle_anthropic_payload(payload: &str, state: &mut AnthropicState) -> (Vec<M
                         .to_string();
                     if !text.is_empty() {
                         events.push(ModelEvent::TextDelta {
+                            index,
                             delta: text.clone(),
                         });
                     }
@@ -486,6 +571,7 @@ fn handle_anthropic_payload(payload: &str, state: &mut AnthropicState) -> (Vec<M
                         .to_string();
                     if !thinking.is_empty() {
                         events.push(ModelEvent::ThinkingDelta {
+                            index,
                             delta: thinking.clone(),
                         });
                     }
@@ -538,6 +624,7 @@ fn handle_anthropic_payload(payload: &str, state: &mut AnthropicState) -> (Vec<M
                         acc.push_str(text);
                     }
                     events.push(ModelEvent::TextDelta {
+                        index,
                         delta: text.to_string(),
                     });
                 }
@@ -549,6 +636,7 @@ fn handle_anthropic_payload(payload: &str, state: &mut AnthropicState) -> (Vec<M
                         acc.push_str(thinking);
                     }
                     events.push(ModelEvent::ThinkingDelta {
+                        index,
                         delta: thinking.to_string(),
                     });
                 }
@@ -558,6 +646,12 @@ fn handle_anthropic_payload(payload: &str, state: &mut AnthropicState) -> (Vec<M
                         state.blocks.get_mut(&index)
                     {
                         acc.push_str(signature);
+                    }
+                    if !signature.is_empty() {
+                        events.push(ModelEvent::SignatureDelta {
+                            index,
+                            delta: signature.to_string(),
+                        });
                     }
                 }
                 "input_json_delta" => {
@@ -619,7 +713,7 @@ fn handle_anthropic_payload(payload: &str, state: &mut AnthropicState) -> (Vec<M
                             match serde_json::from_str::<Value>(json) {
                                 Ok(value) => value,
                                 Err(error) => {
-                                    events.push(ModelEvent::Error(LoomError::provider(format!(
+                                    events.push(ModelEvent::Error(stream_protocol_error(format!(
                                         "invalid tool arguments JSON: {error}"
                                     ))));
                                     return (events, true);
@@ -645,16 +739,22 @@ fn handle_anthropic_payload(payload: &str, state: &mut AnthropicState) -> (Vec<M
         "error" => {
             let error = value.get("error");
             let error_type = error
-                .and_then(|e| e.get("type"))
+                .and_then(|error| error.get("type"))
                 .and_then(Value::as_str)
                 .unwrap_or("unknown");
             let message = error
-                .and_then(|e| e.get("message"))
+                .and_then(|error| error.get("message"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            events.push(ModelEvent::Error(provider_error_from_message(format!(
-                "anthropic stream error ({error_type}): {message}"
-            ))));
+            let code = if error_type == "unknown" {
+                None
+            } else {
+                Some(error_type)
+            };
+            events.push(ModelEvent::Error(provider_error_from_message(
+                format!("anthropic stream error ({error_type}): {message}"),
+                code,
+            )));
             return (events, true);
         }
         _ => {}

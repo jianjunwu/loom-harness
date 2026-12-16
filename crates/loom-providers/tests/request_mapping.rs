@@ -96,7 +96,7 @@ fn anthropic_request_mapping_full() {
         }),
     };
     let req = request_with_system(Some("system one\n\nsystem two"), messages, tools, params);
-    let body = build_anthropic_request(&req);
+    let body = build_anthropic_request(&req).unwrap();
 
     assert_eq!(body["model"], "test-model");
     assert_eq!(body["max_tokens"], 4096);
@@ -155,7 +155,10 @@ fn anthropic_request_mapping_full() {
         json!({
             "type": "tool_result",
             "tool_use_id": "call_2",
-            "content": [{"type": "text", "text": "denied by policy"}],
+            "content": [
+                {"type": "text", "text": "denied "},
+                {"type": "text", "text": "by policy"}
+            ],
             "is_error": true
         })
     );
@@ -179,10 +182,7 @@ fn anthropic_images_params_and_empty_message_dropping() {
             role: Role::User,
             content: vec![
                 ContentBlock::text("see image"),
-                ContentBlock::Image {
-                    media_type: "image/png".into(),
-                    data: "YWJj".into(),
-                },
+                ContentBlock::image("image/png", "YWJj"),
             ],
             stop_reason: None,
             usage: None,
@@ -207,7 +207,7 @@ fn anthropic_images_params_and_empty_message_dropping() {
             budget_tokens: Some(2048),
         }),
     };
-    let body = build_anthropic_request(&request(messages, vec![], params));
+    let body = build_anthropic_request(&request(messages, vec![], params)).unwrap();
 
     assert_eq!(body["max_tokens"], 1234);
     assert!(body.get("temperature").is_none());
@@ -242,7 +242,8 @@ fn anthropic_thinking_budget_override_and_no_system_when_empty() {
             budget_tokens: Some(2048),
         }),
     };
-    let body = build_anthropic_request(&request(vec![Message::user("hi")], vec![], params));
+    let body =
+        build_anthropic_request(&request(vec![Message::user("hi")], vec![], params)).unwrap();
     assert_eq!(
         body["thinking"],
         json!({"type": "enabled", "budget_tokens": 2048})
@@ -253,7 +254,8 @@ fn anthropic_thinking_budget_override_and_no_system_when_empty() {
         vec![Message::system("legacy system"), Message::user("hi")],
         vec![],
         ModelParams::default(),
-    ));
+    ))
+    .unwrap();
     assert!(body.get("system").is_none());
     assert_eq!(body["messages"].as_array().unwrap().len(), 1);
 }
@@ -272,10 +274,7 @@ fn openai_request_mapping_full() {
             role: Role::User,
             content: vec![
                 ContentBlock::text("look"),
-                ContentBlock::Image {
-                    media_type: "image/jpeg".into(),
-                    data: "ZGF0YQ==".into(),
-                },
+                ContentBlock::image("image/jpeg", "ZGF0YQ=="),
             ],
             stop_reason: None,
             usage: None,
@@ -332,7 +331,7 @@ fn openai_request_mapping_full() {
         }),
     };
     let req = request_with_system(Some("canonical system"), messages, tools, params);
-    let body = build_openai_request(&req);
+    let body = build_openai_request(&req).unwrap();
 
     assert_eq!(body["model"], "test-model");
     assert_eq!(body["stream"], true);
@@ -419,7 +418,8 @@ fn openai_request_optional_params_and_plain_user_and_no_tools() {
         vec![Message::user("only text")],
         vec![],
         ModelParams::default(),
-    ));
+    ))
+    .unwrap();
     assert_eq!(
         body["messages"],
         json!([{"role": "user", "content": "only text"}])
@@ -441,7 +441,8 @@ fn anthropic_system_only_from_request_system_and_legacy_system_messages_ignored(
         ],
         vec![],
         ModelParams::default(),
-    ));
+    ))
+    .unwrap();
     assert_eq!(body["system"], "canonical system");
     let messages = body["messages"].as_array().unwrap();
     assert_eq!(messages.len(), 1);
@@ -456,7 +457,8 @@ fn anthropic_system_only_from_request_system_and_legacy_system_messages_ignored(
         vec![Message::system("legacy only"), Message::user("hello")],
         vec![],
         ModelParams::default(),
-    ));
+    ))
+    .unwrap();
     assert!(body.get("system").is_none());
     assert_eq!(body["messages"].as_array().unwrap().len(), 1);
 }
@@ -490,7 +492,7 @@ fn anthropic_hint_renders_as_text_and_custom_is_skipped() {
             is_error: false,
         }]),
     ];
-    let body = build_anthropic_request(&request(messages, vec![], ModelParams::default()));
+    let body = build_anthropic_request(&request(messages, vec![], ModelParams::default())).unwrap();
 
     let messages = body["messages"].as_array().unwrap();
     assert_eq!(messages.len(), 3);
@@ -513,7 +515,10 @@ fn anthropic_hint_renders_as_text_and_custom_is_skipped() {
         json!([{
             "type": "tool_result",
             "tool_use_id": "call_1",
-            "content": [{"type": "text", "text": "text hint"}]
+            "content": [
+                {"type": "text", "text": "text "},
+                {"type": "text", "text": "hint"}
+            ]
         }])
     );
 }
@@ -528,10 +533,7 @@ fn openai_system_prepended_legacy_system_ignored_hint_text_and_custom_skipped() 
                 ContentBlock::text("look"),
                 ContentBlock::hint("look hint"),
                 ContentBlock::custom("app-only", json!({"secret": true})),
-                ContentBlock::Image {
-                    media_type: "image/png".into(),
-                    data: "YWJj".into(),
-                },
+                ContentBlock::image("image/png", "YWJj"),
             ],
             stop_reason: None,
             usage: None,
@@ -557,7 +559,8 @@ fn openai_system_prepended_legacy_system_ignored_hint_text_and_custom_skipped() 
         messages,
         vec![],
         ModelParams::default(),
-    ));
+    ))
+    .unwrap();
 
     let messages = body["messages"].as_array().unwrap();
     assert_eq!(messages.len(), 4);
@@ -593,7 +596,8 @@ fn openai_system_prepended_legacy_system_ignored_hint_text_and_custom_skipped() 
         vec![Message::system("legacy only"), Message::user("hello")],
         vec![],
         ModelParams::default(),
-    ));
+    ))
+    .unwrap();
     assert_eq!(
         body["messages"],
         json!([{"role": "user", "content": "hello"}])

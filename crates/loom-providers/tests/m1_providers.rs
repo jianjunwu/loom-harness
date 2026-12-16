@@ -1,7 +1,7 @@
 use futures::StreamExt;
 use loom_core::{
-    CancellationToken, ContentBlock, LoomError, Message, ModelEvent, ModelParams, ModelProvider,
-    ModelRequest, Role, Usage,
+    CancellationToken, ContentBlock, ErrorKind, ErrorPhase, LoomError, Message, ModelEvent,
+    ModelParams, ModelProvider, ModelRequest, Role, Usage,
 };
 use loom_providers::{
     ANTHROPIC_MAX_IMAGE_BYTES, AnthropicProvider, Modality, ModelCapabilities, ModelCatalog,
@@ -23,10 +23,18 @@ fn request_with_content(content: Vec<ContentBlock>) -> ModelRequest {
 }
 
 fn image(media_type: &str, data: &str) -> ContentBlock {
-    ContentBlock::Image {
-        media_type: media_type.into(),
-        data: data.into(),
-    }
+    ContentBlock::image(media_type, data)
+}
+
+fn assert_unsupported(err: &LoomError, needle: &str) {
+    assert_eq!(err.kind, ErrorKind::UnsupportedMedia, "error: {err:?}");
+    assert_eq!(err.phase, Some(ErrorPhase::Setup), "error: {err:?}");
+    assert!(!err.retryable, "error: {err:?}");
+    assert!(
+        err.message.contains(needle),
+        "expected {needle:?} in message: {}",
+        err.message
+    );
 }
 
 fn sse_template(body: &str) -> ResponseTemplate {
@@ -89,6 +97,7 @@ fn builtin_catalog_capabilities() {
         assert!(info.declared.supports_input(Modality::Text));
         assert!(info.declared.supports_input(Modality::Image));
         assert!(!info.declared.supports_input(Modality::Audio));
+        assert!(!info.declared.supports_input(Modality::Video));
         assert!(!info.declared.supports_input(Modality::File));
         assert!(info.declared.tool_call);
         assert!(info.declared.prompt_caching);
@@ -225,6 +234,9 @@ fn catalog_serde_round_trip() {
 
     let modality: Modality = serde_json::from_str("\"image\"").unwrap();
     assert_eq!(modality, Modality::Image);
+    let video: Modality = serde_json::from_str("\"video\"").unwrap();
+    assert_eq!(video, Modality::Video);
+    assert_eq!(serde_json::to_value(Modality::Video).unwrap(), "video");
 
     let minimal: ModelCapabilities =
         serde_json::from_str(r#"{"context_window":100,"max_output_tokens":10}"#).unwrap();
@@ -262,27 +274,22 @@ fn validate_images_rejects_invalid_inputs() {
         max,
     )
     .unwrap_err();
-    assert_eq!(
-        err,
-        LoomError::Provider("unsupported image media type: image/svg+xml".into())
-    );
+    assert_unsupported(&err, "unsupported image media type: image/svg+xml");
 
     let err = validate_request_images(&request_with_content(vec![image("image/png", "   ")]), max)
         .unwrap_err();
-    assert!(matches!(err, LoomError::Provider(msg) if msg.contains("invalid image data")));
+    assert_unsupported(&err, "invalid image data");
 
     let err = validate_request_images(&request_with_content(vec![image("image/png", "!!!!")]), max)
         .unwrap_err();
-    assert!(matches!(err, LoomError::Provider(msg) if msg.contains("invalid image data")));
+    assert_unsupported(&err, "invalid image data");
 
     for bad in ["YWJ", "YW=j", "Y===", "AA=A", "===="] {
         let err =
             validate_request_images(&request_with_content(vec![image("image/png", bad)]), max)
                 .unwrap_err();
-        assert!(
-            matches!(err, LoomError::Provider(ref msg) if msg.contains("invalid image data")),
-            "data {bad:?} produced {err:?}"
-        );
+        assert_unsupported(&err, "invalid image data");
+        assert_eq!(err.kind, ErrorKind::UnsupportedMedia, "data {bad:?}");
     }
 }
 
@@ -292,10 +299,7 @@ fn validate_images_checks_decoded_size_and_nested_tool_results() {
     let request = request_with_content(vec![image("image/png", "YWJjZGVm")]);
     assert!(validate_request_images(&request, 6).is_ok());
     let err = validate_request_images(&request, 5).unwrap_err();
-    assert_eq!(
-        err,
-        LoomError::Provider("image exceeds maximum size of 5 bytes".into())
-    );
+    assert_unsupported(&err, "image exceeds maximum size of 5 bytes");
 
     // One byte padded: "YQ==" decodes to 1 byte.
     let padded = request_with_content(vec![image("image/png", "YQ==")]);
@@ -324,10 +328,7 @@ fn validate_images_checks_decoded_size_and_nested_tool_results() {
         cancel: CancellationToken::new(),
     };
     let err = validate_request_images(&nested, 1024).unwrap_err();
-    assert_eq!(
-        err,
-        LoomError::Provider("unsupported image media type: image/svg+xml".into())
-    );
+    assert_unsupported(&err, "unsupported image media type: image/svg+xml");
 }
 
 #[tokio::test]
@@ -343,11 +344,8 @@ async fn providers_reject_invalid_image_without_network() {
     let anthropic = AnthropicProvider::new("test-key").with_base_url("http://127.0.0.1:9");
     let event = anthropic.stream(request.clone()).next().await.unwrap();
     match event {
-        ModelEvent::Error(LoomError::Provider(message)) => {
-            assert!(
-                message.contains("unsupported image media type"),
-                "message: {message}"
-            );
+        ModelEvent::Error(error) => {
+            assert_unsupported(&error, "unsupported image media type");
         }
         other => panic!("expected provider error, got {other:?}"),
     }
@@ -355,11 +353,8 @@ async fn providers_reject_invalid_image_without_network() {
     let openai = OpenAiProvider::new("test-key").with_base_url("http://127.0.0.1:9/v1");
     let event = openai.stream(request).next().await.unwrap();
     match event {
-        ModelEvent::Error(LoomError::Provider(message)) => {
-            assert!(
-                message.contains("unsupported image media type"),
-                "message: {message}"
-            );
+        ModelEvent::Error(error) => {
+            assert_unsupported(&error, "unsupported image media type");
         }
         other => panic!("expected provider error, got {other:?}"),
     }
@@ -400,10 +395,18 @@ async fn http_400_context_overflow_maps_to_context_overflow() {
         .await;
     assert_eq!(events.len(), 1);
     match &events[0] {
-        ModelEvent::Error(LoomError::ContextOverflow(message)) => {
+        ModelEvent::Error(error) => {
+            assert_eq!(error.kind, ErrorKind::ContextOverflow, "error: {error:?}");
+            assert!(!error.retryable);
+            assert_eq!(error.http_status, Some(400));
+            assert_eq!(
+                error.provider_code.as_deref(),
+                Some("invalid_request_error")
+            );
             assert!(
-                message.contains("maximum context length"),
-                "message: {message}"
+                error.message.contains("maximum context length"),
+                "message: {}",
+                error.message
             );
         }
         other => panic!("expected context overflow, got {other:?}"),
@@ -421,12 +424,12 @@ async fn http_400_context_overflow_maps_to_context_overflow() {
     let events: Vec<ModelEvent> = provider.stream(text_request("gpt-4o")).collect().await;
     assert!(matches!(
         events.as_slice(),
-        [ModelEvent::Error(LoomError::ContextOverflow(_))]
+        [ModelEvent::Error(error)] if error.kind == ErrorKind::ContextOverflow
     ));
 }
 
 #[tokio::test]
-async fn normal_http_400_stays_provider_error() {
+async fn normal_http_400_stays_invalid_request() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/v1/messages"))
@@ -444,7 +447,11 @@ async fn normal_http_400_stays_provider_error() {
         .await;
     assert!(matches!(
         events.as_slice(),
-        [ModelEvent::Error(LoomError::Provider(_))]
+        [ModelEvent::Error(error)]
+            if error.kind == ErrorKind::InvalidRequest
+                && !error.retryable
+                && error.http_status == Some(400)
+                && error.phase == Some(ErrorPhase::Transport)
     ));
 }
 
@@ -460,8 +467,11 @@ async fn sse_error_frames_classify_context_overflow() {
     let provider = OpenAiProvider::new("test-key").with_base_url(server.uri());
     let events: Vec<ModelEvent> = provider.stream(text_request("gpt-4o")).collect().await;
     match events.as_slice() {
-        [ModelEvent::Error(LoomError::ContextOverflow(message))] => {
-            assert!(message.contains("openai stream error"));
+        [ModelEvent::Error(error)] => {
+            assert_eq!(error.kind, ErrorKind::ContextOverflow, "error: {error:?}");
+            assert!(!error.retryable);
+            assert_eq!(error.phase, Some(ErrorPhase::Stream));
+            assert!(error.message.contains("openai stream error"));
         }
         other => panic!("expected context overflow, got {other:?}"),
     }
@@ -479,15 +489,21 @@ async fn sse_error_frames_classify_context_overflow() {
         .collect()
         .await;
     match events.as_slice() {
-        [ModelEvent::Error(LoomError::ContextOverflow(message))] => {
-            assert!(message.contains("anthropic stream error"));
+        [ModelEvent::Error(error)] => {
+            assert_eq!(error.kind, ErrorKind::ContextOverflow, "error: {error:?}");
+            assert!(!error.retryable);
+            assert_eq!(
+                error.provider_code.as_deref(),
+                Some("invalid_request_error")
+            );
+            assert!(error.message.contains("anthropic stream error"));
         }
         other => panic!("expected context overflow, got {other:?}"),
     }
 }
 
 #[tokio::test]
-async fn normal_sse_error_stays_provider_error() {
+async fn normal_sse_error_stays_upstream_error() {
     let server = MockServer::start().await;
     let sse = "data: {\"error\":{\"message\":\"server exploded\"}}\n\n";
     Mock::given(method("POST"))
@@ -498,8 +514,10 @@ async fn normal_sse_error_stays_provider_error() {
     let provider = OpenAiProvider::new("test-key").with_base_url(server.uri());
     let events: Vec<ModelEvent> = provider.stream(text_request("gpt-4o")).collect().await;
     match events.as_slice() {
-        [ModelEvent::Error(LoomError::Provider(message))] => {
-            assert!(message.contains("server exploded"));
+        [ModelEvent::Error(error)] => {
+            assert_eq!(error.kind, ErrorKind::Upstream, "error: {error:?}");
+            assert_eq!(error.phase, Some(ErrorPhase::Stream));
+            assert!(error.message.contains("server exploded"));
         }
         other => panic!("expected provider error, got {other:?}"),
     }

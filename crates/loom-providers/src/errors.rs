@@ -1,0 +1,174 @@
+use futures::future::Either;
+use loom_core::retry::parse_retry_after;
+use loom_core::{CancellationToken, ErrorKind, ErrorPhase, LoomError};
+use reqwest::StatusCode;
+
+pub(crate) enum SendOutcome {
+    Response(reqwest::Response),
+    Error(LoomError),
+    Cancelled,
+}
+
+/// Send exactly one HTTP request. Retries are owned by the core
+/// `RetryMiddleware`; providers only classify failures so the middleware can
+/// decide whether a retry is safe.
+pub(crate) async fn send_once<F>(label: &str, cancel: &CancellationToken, build: F) -> SendOutcome
+where
+    F: FnOnce() -> reqwest::RequestBuilder,
+{
+    if cancel.is_cancelled() {
+        return SendOutcome::Cancelled;
+    }
+    let send_fut = Box::pin(build().send());
+    let cancel_fut = Box::pin(cancel.cancelled());
+    let result = match futures::future::select(send_fut, cancel_fut).await {
+        Either::Left((result, _)) => result,
+        Either::Right(_) => return SendOutcome::Cancelled,
+    };
+    match result {
+        Ok(response) => {
+            let status = response.status();
+            if status.is_success() {
+                return SendOutcome::Response(response);
+            }
+            let retry_after = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string);
+            let body = response.text().await.unwrap_or_default();
+            SendOutcome::Error(classify_http_error(
+                label,
+                status,
+                retry_after.as_deref(),
+                &body,
+            ))
+        }
+        Err(error) => SendOutcome::Error(classify_transport_error(label, &error)),
+    }
+}
+
+fn truncate_snippet(body: &str) -> String {
+    const MAX_CHARS: usize = 500;
+    if body.chars().count() <= MAX_CHARS {
+        body.to_string()
+    } else {
+        let mut snippet: String = body.chars().take(MAX_CHARS).collect();
+        snippet.push_str("...");
+        snippet
+    }
+}
+
+fn provider_error_detail(body: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    let error = value.get("error");
+    if let Some(message) = error
+        .and_then(|error| error.get("message"))
+        .and_then(|message| message.as_str())
+    {
+        return Some(message.to_string());
+    }
+    if let Some(message) = error.and_then(|error| error.as_str()) {
+        return Some(message.to_string());
+    }
+    value
+        .get("message")
+        .and_then(|message| message.as_str())
+        .map(|message| message.to_string())
+}
+
+/// Extract the provider's machine-readable error code from a JSON error body.
+/// OpenAI puts the specific code in `error.code` and a broader category in
+/// `error.type`; Anthropic only sends `error.type`. Prefer the more specific
+/// `code` when both exist.
+fn provider_code_from_body(body: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    let error = value.get("error");
+    let candidates = [
+        error.and_then(|error| error.get("code")),
+        error.and_then(|error| error.get("type")),
+    ];
+    candidates
+        .into_iter()
+        .flatten()
+        .find_map(|candidate| match candidate {
+            serde_json::Value::String(code) if !code.is_empty() => Some(code.clone()),
+            serde_json::Value::Number(code) => Some(code.to_string()),
+            _ => None,
+        })
+}
+
+pub(crate) fn format_http_error(label: &str, status: StatusCode, body: &str) -> String {
+    let detail = provider_error_detail(body).unwrap_or_else(|| truncate_snippet(body.trim()));
+    format!("{label} API error (HTTP {}): {detail}", status.as_u16())
+}
+
+/// Context-overflow responses arrive as plain HTTP 400s with provider-specific
+/// wording; upgrade them so the compaction middleware can recover.
+fn reclassify_overflow(mut error: LoomError) -> LoomError {
+    if error.kind != ErrorKind::ContextOverflow && error.is_context_overflow() {
+        error.kind = ErrorKind::ContextOverflow;
+        error.retryable = false;
+    }
+    error
+}
+
+/// Classify a non-success HTTP response using its status code, optional
+/// `Retry-After` header value, and body.
+pub(crate) fn classify_http_error(
+    label: &str,
+    status: StatusCode,
+    retry_after: Option<&str>,
+    body: &str,
+) -> LoomError {
+    let code = status.as_u16();
+    let (kind, retryable) = match code {
+        401 | 403 => (ErrorKind::Auth, false),
+        429 => (ErrorKind::RateLimit, true),
+        408 => (ErrorKind::Timeout, true),
+        404 => (ErrorKind::NotFound, false),
+        // Includes 409 conflict: the request itself is wrong, retrying the
+        // same payload will not fix it.
+        400..=499 => (ErrorKind::InvalidRequest, false),
+        500..=599 => (ErrorKind::Upstream, true),
+        _ => (ErrorKind::InvalidRequest, false),
+    };
+    let message = format_http_error(label, status, body);
+    let mut error = LoomError::new(kind, message)
+        .with_retryable(retryable)
+        .with_http_status(code)
+        .with_phase(ErrorPhase::Transport);
+    if let Some(retry_after) = retry_after
+        && let Some(delay) = parse_retry_after(retry_after)
+    {
+        let ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
+        error = error.with_retry_after_ms(ms);
+    }
+    if let Some(provider_code) = provider_code_from_body(body) {
+        error = error.with_provider_code(provider_code);
+    }
+    reclassify_overflow(error)
+}
+
+/// Failure to reach the provider (DNS, connection refused, TLS, request
+/// timeout). Always retryable; the core retry middleware decides how often.
+pub(crate) fn classify_transport_error(label: &str, error: &reqwest::Error) -> LoomError {
+    let kind = if error.is_timeout() {
+        ErrorKind::Timeout
+    } else {
+        ErrorKind::Network
+    };
+    LoomError::new(kind, format!("{label} request failed: {error}"))
+        .with_phase(ErrorPhase::Transport)
+}
+
+/// Failure while reading the response body after the status line succeeded.
+pub(crate) fn classify_stream_read_error(label: &str, error: &reqwest::Error) -> LoomError {
+    let kind = if error.is_timeout() {
+        ErrorKind::Timeout
+    } else {
+        ErrorKind::Network
+    };
+    LoomError::new(kind, format!("{label} stream read error: {error}"))
+        .with_phase(ErrorPhase::Stream)
+}

@@ -1,4 +1,4 @@
-use loom_core::Usage;
+use loom_core::{ContentBlock, ErrorKind, ErrorPhase, LoomError, MediaKind, ModelRequest, Usage};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -7,7 +7,75 @@ pub enum Modality {
     Text,
     Image,
     Audio,
+    Video,
     File,
+}
+
+impl Modality {
+    pub fn name(self) -> &'static str {
+        match self {
+            Modality::Text => "text",
+            Modality::Image => "image",
+            Modality::Audio => "audio",
+            Modality::Video => "video",
+            Modality::File => "file",
+        }
+    }
+}
+
+/// Map a media block kind to the input modality a model must declare to
+/// accept it.
+pub fn media_kind_to_modality(kind: MediaKind) -> Modality {
+    match kind {
+        MediaKind::Image => Modality::Image,
+        MediaKind::Audio => Modality::Audio,
+        MediaKind::Video => Modality::Video,
+        MediaKind::File => Modality::File,
+    }
+}
+
+/// Reject requests containing media whose modality the target model does not
+/// declare as an input. Walks nested `ToolResult` content recursively so media
+/// produced by tools is gated like user attachments, and never silently drops
+/// or downgrades a block.
+pub fn validate_request_capabilities(
+    request: &ModelRequest,
+    capabilities: &ModelCapabilities,
+) -> Result<(), LoomError> {
+    for message in &request.messages {
+        validate_blocks_capabilities(&message.content, capabilities)?;
+    }
+    Ok(())
+}
+
+fn validate_blocks_capabilities(
+    blocks: &[ContentBlock],
+    capabilities: &ModelCapabilities,
+) -> Result<(), LoomError> {
+    for block in blocks {
+        match block {
+            ContentBlock::Media {
+                kind, media_type, ..
+            } => {
+                let modality = media_kind_to_modality(*kind);
+                if !capabilities.supports_input(modality) {
+                    return Err(LoomError::new(
+                        ErrorKind::UnsupportedMedia,
+                        format!(
+                            "model does not support {} input required by {media_type}",
+                            modality.name()
+                        ),
+                    )
+                    .with_phase(ErrorPhase::Setup));
+                }
+            }
+            ContentBlock::ToolResult { content, .. } => {
+                validate_blocks_capabilities(content, capabilities)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
