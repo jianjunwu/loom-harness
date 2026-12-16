@@ -33,20 +33,23 @@ pub fn resolve_interaction(
     interaction_id: &str,
     resolution: InteractionResolution,
 ) -> Result<SessionEntry, LoomError> {
-    let session = store.load(session_id)?;
-    let is_pending = pending_interactions(&session)?
-        .iter()
-        .any(|interaction| interaction.id == interaction_id);
-    if !is_pending {
-        return Err(LoomError::session(format!(
-            "interaction is not pending: {interaction_id}"
-        )));
-    }
-    store.append(
-        session_id,
-        EntryKind::InteractionResolved {
+    let entry = store.append_transaction(session_id, &mut |session| {
+        let is_pending = pending_interactions(session)?
+            .iter()
+            .any(|interaction| interaction.id == interaction_id);
+        if !is_pending {
+            return Err(LoomError::session(format!(
+                "interaction is not pending: {interaction_id}"
+            )));
+        }
+        Ok(Some(EntryKind::InteractionResolved {
             interaction_id: interaction_id.to_string(),
-            resolution,
-        },
-    )
+            resolution: resolution.clone(),
+        }))
+    })?;
+    entry.ok_or_else(|| {
+        LoomError::session(format!(
+            "interaction is not pending: {interaction_id}"
+        ))
+    })
 }

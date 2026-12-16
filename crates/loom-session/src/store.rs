@@ -61,6 +61,22 @@ pub trait SessionStore: Send + Sync {
             }
         }
     }
+    /// Load the session under the store's mutation lock, let `decide` inspect
+    /// it, and append the returned entry (if any) before releasing the lock.
+    /// Default impls are not atomic; stores that can hold a lock across the
+    /// check and append should override this so read-modify-append operations
+    /// (interaction resolution, prompt snapshots) cannot race.
+    fn append_transaction(
+        &self,
+        id: &str,
+        decide: &mut dyn FnMut(&Session) -> Result<Option<EntryKind>, LoomError>,
+    ) -> Result<Option<SessionEntry>, LoomError> {
+        let session = self.load(id)?;
+        match decide(&session)? {
+            Some(kind) => Ok(Some(self.append(id, kind)?)),
+            None => Ok(None),
+        }
+    }
     /// Delete a session and its history. Stores that cannot delete sessions
     /// inherit this default error so existing mocks keep compiling.
     fn delete(&self, _id: &str) -> Result<(), LoomError> {
@@ -409,6 +425,33 @@ impl SessionStore for FileSessionStore {
         let entry_id = Self::generate_entry_id(&session);
         let entry = SessionEntry::new(entry_id, parent_id, kind);
         self.append_entry_lines(id, &contents, valid_bytes, entry)
+    }
+
+    fn append_transaction(
+        &self,
+        id: &str,
+        decide: &mut dyn FnMut(&Session) -> Result<Option<EntryKind>, LoomError>,
+    ) -> Result<Option<SessionEntry>, LoomError> {
+        validate_session_id(id)?;
+        let path = self.session_path(id);
+        let lock = self.session_lock(&path);
+        let _guard = lock.lock().unwrap_or_else(|err| err.into_inner());
+        let (session, contents, valid_bytes) = self.load_for_mutation(id)?;
+        if let Some(leaf) = session.leaf.as_deref()
+            && session.get(leaf).is_none()
+        {
+            return Err(LoomError::session(format!(
+                "leaf references unknown entry: {leaf}"
+            )));
+        }
+        let Some(kind) = decide(&session)? else {
+            return Ok(None);
+        };
+        let parent_id = session.leaf.clone();
+        let entry_id = Self::generate_entry_id(&session);
+        let entry = SessionEntry::new(entry_id, parent_id, kind);
+        self.append_entry_lines(id, &contents, valid_bytes, entry)
+            .map(Some)
     }
 
     fn append_from(
