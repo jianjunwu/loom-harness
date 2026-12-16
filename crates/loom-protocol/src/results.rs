@@ -2,6 +2,8 @@ use serde::{Deserialize, Serialize};
 
 use loom_core::{ArtifactRef, MediaKind, Message, PendingInteraction};
 
+use crate::events::SessionUsageSummary;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionIdResult {
     pub session_id: String,
@@ -103,6 +105,8 @@ pub struct Snapshot {
     pub messages: Vec<Message>,
     #[serde(default)]
     pub pending_interactions: Vec<PendingInteraction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<SessionUsageSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
 }

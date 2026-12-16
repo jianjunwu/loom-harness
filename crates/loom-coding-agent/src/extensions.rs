@@ -12,7 +12,7 @@ use loom_resources::ResourceSet;
 use loom_session::EntryKind;
 use loom_session::SessionStore;
 
-use crate::config::{self, ResolvedModel};
+use crate::config::{self, Config, ResolvedModel};
 use crate::context_files::ContextPromptHook;
 use crate::permission::PlanModeState;
 use crate::prompt::PlanPromptHook;
@@ -104,6 +104,7 @@ pub(crate) fn load_extensions(
 
 pub(crate) fn select_provider(
     #[cfg_attr(not(feature = "scripting"), allow(unused_variables))] extensions: &Extensions,
+    config: &Config,
     resolved: &ResolvedModel,
 ) -> Result<Arc<dyn ModelProvider>, LoomError> {
     #[cfg(feature = "scripting")]
@@ -118,7 +119,7 @@ pub(crate) fn select_provider(
             return Ok(provider);
         }
     }
-    config::build_provider(resolved)
+    config::build_provider_with_config(config, resolved)
 }
 
 pub(crate) fn extension_tools(extensions: &Extensions) -> Vec<Arc<dyn Tool>> {

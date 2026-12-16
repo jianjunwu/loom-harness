@@ -96,10 +96,12 @@ async fn run_turn_task(
             shared.emit(event).await;
         }
     }
+    let usage = backend.usage_summary();
     // Promote a queued follow-up atomically with clearing the active turn so a
     // concurrent prompt cannot start a second turn in the gap.
     let next = {
         let mut state = shared.state.lock().await;
+        state.usage = usage;
         let is_current = state
             .active
             .as_ref()

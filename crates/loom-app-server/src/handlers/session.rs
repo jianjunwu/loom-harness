@@ -52,16 +52,18 @@ fn create_runtime(
     let session_id = backend.session_id();
     let store: Arc<dyn SessionStore> = backend.store();
     let model = backend.model();
+    let usage = backend.usage_summary();
     if load_stale {
         resolve_stale_pending(store.as_ref(), &session_id)?;
     }
-    let shared = Arc::new(RuntimeShared::with_journal(
+    let shared = Arc::new(RuntimeShared::with_journal_and_usage(
         session_id,
         store,
         state.outbound.clone(),
         state.config.max_journal_events,
         model,
         state.config.journal_dir.as_deref(),
+        usage,
     )?);
     let broker = Arc::new(ProtocolPermissionBroker::new(shared.clone()));
     backend.set_permission_broker(Some(broker.clone()));

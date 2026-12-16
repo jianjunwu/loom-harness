@@ -1,0 +1,287 @@
+use loom_coding_agent::config::{
+    Config, FALLBACK_CONTEXT_WINDOW, FALLBACK_MAX_OUTPUT_TOKENS, ModelOverride, build_catalog,
+    build_provider_with_env, resolve_model_with_env, resolved_thinking,
+};
+use loom_core::ErrorKind;
+use loom_providers::Modality;
+
+const PROVIDERS_TOML: &str = r#"
+model = "custom-llama"
+base_url = "https://resolved.invalid/v1"
+
+[providers.local]
+kind = "openai-compatible"
+base_url = "https://local.invalid/v1"
+api_key_env = "LOCAL_KEY"
+prompt_cache = true
+
+[[providers.local.models]]
+id = "custom-llama"
+context_window = 32000
+max_output_tokens = 2048
+supports_images = true
+prompt_caching = true
+reasoning = true
+supports_tool_call = false
+pricing = { input_per_million = 1.0, output_per_million = 2.0, cache_read_per_million = 0.1 }
+
+[[providers.local.models]]
+id = "bare-model"
+"#;
+
+fn parse_toml(text: &str) -> Config {
+    toml::from_str(text).expect("valid config TOML")
+}
+
+fn resolved_for(config: &Config) -> loom_coding_agent::config::ResolvedModel {
+    let catalog = build_catalog(config);
+    resolve_model_with_env(config, &catalog, &|_| None).expect("model resolves")
+}
+
+#[test]
+fn parses_provider_settings_and_models() {
+    let config = parse_toml(PROVIDERS_TOML);
+    let local = config.providers.get("local").expect("local provider");
+    assert_eq!(local.kind, "openai-compatible");
+    assert_eq!(local.base_url.as_deref(), Some("https://local.invalid/v1"));
+    assert_eq!(local.api_key_env.as_deref(), Some("LOCAL_KEY"));
+    assert_eq!(local.prompt_cache, Some(true));
+    assert_eq!(local.models.len(), 2);
+
+    let model = &local.models[0];
+    assert_eq!(model.id, "custom-llama");
+    assert_eq!(model.context_window, Some(32_000));
+    assert_eq!(model.max_output_tokens, Some(2048));
+    assert_eq!(model.supports_images, Some(true));
+    assert_eq!(model.prompt_caching, Some(true));
+    assert_eq!(model.reasoning, Some(true));
+    assert_eq!(model.supports_tool_call, Some(false));
+    let pricing = model.pricing.as_ref().expect("pricing");
+    assert_eq!(pricing.input_per_million, Some(1.0));
+    assert_eq!(pricing.output_per_million, Some(2.0));
+    assert_eq!(pricing.cache_read_per_million, Some(0.1));
+    assert_eq!(pricing.cache_write_per_million, None);
+
+    let bare = &local.models[1];
+    assert_eq!(bare.id, "bare-model");
+    assert!(bare.context_window.is_none());
+    assert!(bare.pricing.is_none());
+}
+
+#[test]
+fn catalog_registers_configured_provider_models_with_defaults() {
+    let config = parse_toml(PROVIDERS_TOML);
+    let catalog = build_catalog(&config);
+
+    let info = catalog.get("custom-llama").expect("custom-llama");
+    assert_eq!(info.provider, "local");
+    assert_eq!(info.effective.context_window, 32_000);
+    assert_eq!(info.effective.max_output_tokens, 2048);
+    assert_eq!(
+        info.effective.input_modalities,
+        vec![Modality::Text, Modality::Image]
+    );
+    assert_eq!(info.effective.output_modalities, vec![Modality::Text]);
+    assert!(!info.effective.tool_call);
+    assert!(info.effective.reasoning);
+    assert!(info.effective.prompt_caching);
+    assert_eq!(
+        info.effective
+            .pricing
+            .as_ref()
+            .and_then(|pricing| pricing.input_per_million),
+        Some(1.0)
+    );
+
+    let bare = catalog.get("bare-model").expect("bare-model");
+    assert_eq!(bare.provider, "local");
+    assert_eq!(bare.effective.context_window, FALLBACK_CONTEXT_WINDOW);
+    assert_eq!(bare.effective.max_output_tokens, FALLBACK_MAX_OUTPUT_TOKENS);
+    assert_eq!(bare.effective.input_modalities, vec![Modality::Text]);
+    assert_eq!(bare.effective.output_modalities, vec![Modality::Text]);
+    assert!(bare.effective.tool_call);
+    assert!(!bare.effective.reasoning);
+    assert!(!bare.effective.prompt_caching);
+    assert!(bare.effective.pricing.is_none());
+}
+
+#[test]
+fn resolve_model_selects_configured_provider_and_config_model_override_wins() {
+    let mut config = parse_toml(PROVIDERS_TOML);
+    let catalog = build_catalog(&config);
+    let resolved = resolve_model_with_env(&config, &catalog, &|_| None).unwrap();
+    assert_eq!(resolved.model, "custom-llama");
+    assert_eq!(resolved.provider, "local");
+    assert_eq!(
+        resolved.base_url.as_deref(),
+        Some("https://resolved.invalid/v1")
+    );
+
+    config.models.insert(
+        "custom-llama".to_string(),
+        ModelOverride {
+            provider: None,
+            context_window: Some(1000),
+            max_output_tokens: None,
+        },
+    );
+    let catalog = build_catalog(&config);
+    let overridden = catalog.get("custom-llama").expect("custom-llama");
+    assert_eq!(overridden.provider, "local");
+    assert_eq!(overridden.effective.context_window, 1000);
+    assert_eq!(overridden.effective.max_output_tokens, 2048);
+}
+
+#[test]
+fn provider_layers_merge_by_field() {
+    let dir = tempfile::tempdir().unwrap();
+    let user_path = dir.path().join("user.toml");
+    let project_path = dir.path().join("project.toml");
+    std::fs::write(
+        &user_path,
+        r#"
+[providers.local]
+kind = "openai-compatible"
+base_url = "https://user.invalid/v1"
+api_key_env = "USER_KEY"
+prompt_cache = false
+
+[[providers.local.models]]
+id = "m1"
+context_window = 8000
+supports_images = false
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &project_path,
+        r#"
+[providers.local]
+base_url = "https://project.invalid/v1"
+prompt_cache = true
+
+[[providers.local.models]]
+id = "m1"
+max_output_tokens = 1024
+"#,
+    )
+    .unwrap();
+
+    let merged = Config::load_paths(Some(&project_path), Some(&user_path)).unwrap();
+    let local = merged.providers.get("local").expect("local provider");
+    assert_eq!(local.kind, "openai-compatible");
+    assert_eq!(
+        local.base_url.as_deref(),
+        Some("https://project.invalid/v1")
+    );
+    assert_eq!(local.api_key_env.as_deref(), Some("USER_KEY"));
+    assert_eq!(local.prompt_cache, Some(true));
+    assert_eq!(local.models.len(), 1);
+    let model = &local.models[0];
+    assert_eq!(model.context_window, Some(8000));
+    assert_eq!(model.max_output_tokens, Some(1024));
+    assert_eq!(model.supports_images, Some(false));
+}
+
+#[test]
+fn build_provider_with_env_dispatches_on_kind_and_reads_custom_key_env() {
+    let config = parse_toml(PROVIDERS_TOML);
+    let resolved = resolved_for(&config);
+    let env = |key: &str| (key == "LOCAL_KEY").then(|| "dummy-key".to_string());
+    let provider = build_provider_with_env(&config, &resolved, &env).expect("provider builds");
+    assert_eq!(provider.name(), "openai");
+
+    let missing = build_provider_with_env(&config, &resolved, &|_| None)
+        .err()
+        .expect("missing key error");
+    assert_eq!(missing.kind, ErrorKind::Config);
+    assert!(missing.message.contains("LOCAL_KEY"), "{}", missing.message);
+}
+
+#[test]
+fn build_provider_with_env_supports_anthropic_and_responses_kinds() {
+    let anthropic_config = parse_toml(
+        r#"
+model = "claude-proxy"
+[providers.anthropic]
+kind = "anthropic"
+[[providers.anthropic.models]]
+id = "claude-proxy"
+"#,
+    );
+    let resolved = resolved_for(&anthropic_config);
+    let env = |key: &str| (key == "ANTHROPIC_API_KEY").then(|| "dummy".to_string());
+    let provider = build_provider_with_env(&anthropic_config, &resolved, &env).unwrap();
+    assert_eq!(provider.name(), "anthropic");
+
+    let responses_config = parse_toml(
+        r#"
+model = "resp-model"
+[providers.responses]
+kind = "openai-responses"
+base_url = "https://responses.invalid/v1"
+[[providers.responses.models]]
+id = "resp-model"
+"#,
+    );
+    let resolved = resolved_for(&responses_config);
+    let env = |key: &str| (key == "OPENAI_API_KEY").then(|| "dummy".to_string());
+    let provider = build_provider_with_env(&responses_config, &resolved, &env).unwrap();
+    assert_eq!(provider.name(), "openai-responses");
+}
+
+#[test]
+fn build_provider_with_env_rejects_unknown_kind_and_missing_compatible_base_url() {
+    let unknown = parse_toml(
+        r#"
+model = "mystery-model"
+[providers.mystery]
+kind = "frobnicate"
+[[providers.mystery.models]]
+id = "mystery-model"
+"#,
+    );
+    let resolved = resolved_for(&unknown);
+    let env = |_: &str| Some("dummy".to_string());
+    let error = build_provider_with_env(&unknown, &resolved, &env)
+        .err()
+        .expect("unknown kind error");
+    assert_eq!(error.kind, ErrorKind::Config);
+    assert!(
+        error.message.contains("unknown provider kind"),
+        "{}",
+        error.message
+    );
+
+    let missing_base_url = parse_toml(
+        r#"
+model = "compat-model"
+[providers.compat]
+kind = "openai-compatible"
+[[providers.compat.models]]
+id = "compat-model"
+"#,
+    );
+    let resolved = resolved_for(&missing_base_url);
+    let error = build_provider_with_env(&missing_base_url, &resolved, &env)
+        .err()
+        .expect("missing base_url error");
+    assert_eq!(error.kind, ErrorKind::Config);
+    assert!(error.message.contains("base_url"), "{}", error.message);
+}
+
+#[test]
+fn resolved_thinking_parses_levels_and_clamps_budget() {
+    let config = parse_toml("thinking = \"high\"\n");
+    assert_eq!(
+        resolved_thinking(&config).unwrap(),
+        Some(loom_core::ThinkingConfig {
+            enabled: true,
+            budget_tokens: Some(8192),
+        })
+    );
+
+    let invalid = parse_toml("thinking = \"extreme\"\n");
+    let error = resolved_thinking(&invalid).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Config);
+}

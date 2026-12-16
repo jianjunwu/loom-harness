@@ -7,6 +7,7 @@ use loom_core::{
     AgentEndReason, AgentEvent, AgentInput, CancellationToken, ErrorKind, LoomError, ModelProvider,
     PermissionBroker, PermissionMode, UserInputBroker,
 };
+use loom_protocol::SessionUsageSummary;
 use loom_protocol::results::ModelSummary;
 use loom_session::SessionStore;
 
@@ -70,6 +71,27 @@ impl SessionBackend for CodingSessionBackend {
             .compact(true)
             .await
             .map(|entry| entry.is_some())
+    }
+
+    fn usage_summary(&self) -> Option<SessionUsageSummary> {
+        let report = self.session.cost_report().ok()?;
+        let mut summary = SessionUsageSummary {
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_read_input_tokens: 0,
+            cache_creation_input_tokens: 0,
+            cost_usd: None,
+        };
+        for model in &report.models {
+            summary.input_tokens += model.input_tokens;
+            summary.output_tokens += model.output_tokens;
+            summary.cache_read_input_tokens += model.cache_read_input_tokens;
+            summary.cache_creation_input_tokens += model.cache_creation_input_tokens;
+        }
+        if report.priced {
+            summary.cost_usd = Some(report.total_usd);
+        }
+        Some(summary)
     }
 
     fn models(&self) -> Vec<ModelSummary> {
@@ -144,11 +166,11 @@ fn resolve_provider(
         }
         config.model = Some(model);
         let resolved = config::resolve_model_with_env(config, catalog, &|_| None)?;
-        return config::build_provider(&resolved);
+        return config::build_provider_with_config(config, &resolved);
     }
     let resolved = config::resolve_model_with_env(config, catalog, &|key| std::env::var(key).ok())?;
     config.model = Some(resolved.model.clone());
-    config::build_provider(&resolved)
+    config::build_provider_with_config(config, &resolved)
 }
 
 /// Builds the backend factory used by `serve`: creates new sessions or

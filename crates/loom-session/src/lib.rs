@@ -28,4 +28,4 @@ pub use microcompact::{MicroCompactionConfig, microcompact_messages};
 pub use prompt::{PromptSnapshotRecord, latest_prompt_snapshot, record_prompt_snapshot};
 pub use session::{Session, project_messages};
 pub use store::{FileSessionStore, SessionStore, SessionSummary, validate_session_id};
-pub use usage::{latest_usage, record_usage};
+pub use usage::{ModelUsageTotals, latest_usage, record_usage, usage_totals};

@@ -9,7 +9,8 @@ use loom_core::{
 };
 use loom_protocol::methods;
 use loom_protocol::{
-    ActiveTurn, Notification, SessionEvent, SessionEventParams, SessionStatus, Snapshot,
+    ActiveTurn, Notification, SessionEvent, SessionEventParams, SessionStatus, SessionUsageSummary,
+    Snapshot,
 };
 use loom_session::SessionStore;
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
@@ -60,6 +61,7 @@ pub struct RuntimeState {
     pub seq: u64,
     pub journal: VecDeque<SessionEventParams>,
     pub model: Option<String>,
+    pub usage: Option<SessionUsageSummary>,
     pub active: Option<ActiveTurnState>,
     pub follow_ups: VecDeque<QueuedTurn>,
     pub waiters: HashMap<String, oneshot::Sender<PermissionDecision>>,
@@ -110,6 +112,7 @@ impl RuntimeShared {
             outbound,
             max_journal_events,
             None,
+            None,
             next_log_epoch(),
             0,
             VecDeque::new(),
@@ -127,6 +130,28 @@ impl RuntimeShared {
         model: Option<String>,
         journal_dir: Option<&Path>,
     ) -> Result<Self, LoomError> {
+        Self::with_journal_and_usage(
+            session_id,
+            store,
+            outbound,
+            max_journal_events,
+            model,
+            journal_dir,
+            None,
+        )
+    }
+
+    /// Like [`Self::with_journal`], seeding the initial snapshot usage summary.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_journal_and_usage(
+        session_id: String,
+        store: Arc<dyn SessionStore>,
+        outbound: mpsc::Sender<Outbound>,
+        max_journal_events: usize,
+        model: Option<String>,
+        journal_dir: Option<&Path>,
+        usage: Option<SessionUsageSummary>,
+    ) -> Result<Self, LoomError> {
         let max_journal_events = max_journal_events.max(1);
         let (journal, log_epoch, seq, entries) = match journal_dir {
             Some(dir) => {
@@ -141,6 +166,7 @@ impl RuntimeShared {
             outbound,
             max_journal_events,
             model,
+            usage,
             log_epoch,
             seq,
             entries,
@@ -155,6 +181,7 @@ impl RuntimeShared {
         outbound: mpsc::Sender<Outbound>,
         max_journal_events: usize,
         model: Option<String>,
+        usage: Option<SessionUsageSummary>,
         log_epoch: u64,
         seq: u64,
         journal: VecDeque<SessionEventParams>,
@@ -169,6 +196,7 @@ impl RuntimeShared {
                 seq,
                 journal,
                 model,
+                usage,
                 active: None,
                 follow_ups: VecDeque::new(),
                 waiters: HashMap::new(),
@@ -244,6 +272,7 @@ impl SessionRuntime {
             }),
             messages,
             pending_interactions,
+            usage: state.usage.clone(),
             model: state.model.clone(),
         })
     }

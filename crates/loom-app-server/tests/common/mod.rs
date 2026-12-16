@@ -17,7 +17,9 @@ use loom_core::{
     PermissionRequest, Role, StopReason, ToolResult, Usage, UserInputBroker,
 };
 use loom_protocol::jsonrpc::{Request, RequestId};
-use loom_protocol::{SessionEvent, SessionEventParams, read_frame, write_frame};
+use loom_protocol::{
+    SessionEvent, SessionEventParams, SessionUsageSummary, read_frame, write_frame,
+};
 use loom_session::{EntryKind, FileSessionStore, SessionStore};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -94,6 +96,7 @@ pub struct SharedHooks {
     pub user_input_results: Mutex<Vec<Result<String, String>>>,
     pub compacts: Mutex<VecDeque<Result<bool, LoomError>>>,
     pub compact_calls: Mutex<usize>,
+    pub usage_summary: Mutex<Option<SessionUsageSummary>>,
 }
 
 struct TestSteerSink(Arc<Mutex<Vec<AgentInput>>>);
@@ -149,6 +152,10 @@ impl SessionBackend for TestBackend {
 
     fn steering_handle(&self) -> Box<dyn SteerSink> {
         Box::new(TestSteerSink(self.hooks.steers.clone()))
+    }
+
+    fn usage_summary(&self) -> Option<SessionUsageSummary> {
+        self.hooks.usage_summary.lock().unwrap().clone()
     }
 
     async fn run_turn(
@@ -357,6 +364,7 @@ impl TestEnv {
             user_input_results: Mutex::new(Vec::new()),
             compacts: Mutex::new(VecDeque::new()),
             compact_calls: Mutex::new(0),
+            usage_summary: Mutex::new(None),
         });
         let requests = Arc::new(Mutex::new(Vec::new()));
         let model = Some("test-model".to_string());
@@ -415,6 +423,10 @@ impl TestEnv {
 
     pub fn inputs(&self) -> Vec<AgentInput> {
         self.hooks.inputs.lock().unwrap().clone()
+    }
+
+    pub fn set_usage_summary(&self, summary: Option<SessionUsageSummary>) {
+        *self.hooks.usage_summary.lock().unwrap() = summary;
     }
 }
 

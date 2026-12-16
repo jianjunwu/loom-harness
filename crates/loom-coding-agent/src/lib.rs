@@ -5,6 +5,7 @@ pub mod attachments;
 pub mod compaction;
 pub mod config;
 pub mod context_files;
+pub mod cost;
 pub mod extensions;
 pub mod media;
 pub mod permission;
@@ -12,6 +13,7 @@ pub mod prompt;
 pub mod render;
 pub mod repl;
 pub mod session;
+mod session_build;
 pub mod tools;
 
 pub use app_server::app_server_factory;

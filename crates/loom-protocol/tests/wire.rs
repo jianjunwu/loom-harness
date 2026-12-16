@@ -346,6 +346,7 @@ fn results_roundtrip_and_wire_names() {
             json!({"command": "ls"}),
             None,
         )],
+        usage: None,
         model: Some("claude".into()),
     };
     let value = serde_json::to_value(&snapshot).unwrap();
@@ -367,10 +368,12 @@ fn results_roundtrip_and_wire_names() {
         active_turn: None,
         messages: vec![],
         pending_interactions: vec![],
+        usage: None,
         model: None,
     };
     let value = serde_json::to_value(&idle).unwrap();
     assert!(value.get("active_turn").is_none());
+    assert!(value.get("usage").is_none());
     assert!(value.get("model").is_none());
     assert_eq!(serde_json::from_value::<Snapshot>(value).unwrap(), idle);
 

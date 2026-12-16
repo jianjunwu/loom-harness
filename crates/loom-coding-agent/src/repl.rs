@@ -115,6 +115,8 @@ pub fn usage() -> String {
     text.push_str("    /fork <entry-id> Fork the session at an entry\n");
     text.push_str("    /compact         Compact the session history\n");
     text.push_str("    /mode [name]     Show or set the permission mode\n");
+    text.push_str("    /thinking [level] Show or set the thinking level\n");
+    text.push_str("    /cost            Show token usage and estimated cost\n");
     text.push_str("    /plan            Show the current plan\n");
     text.push_str("    /init            Ask the model to create or update AGENTS.md\n");
     text.push_str("    /quit            Exit the REPL\n");
@@ -140,6 +142,33 @@ pub const INIT_PROMPT: &str = "Inspect this workspace with the available tools a
 AGENTS.md at the workspace root. Describe the build, test, and lint commands, the architecture and \
 layout, coding conventions, and known gotchas. Keep it concise and only document what you verified \
 from the repository.";
+
+fn format_cost_report(report: &crate::cost::CostReport) -> String {
+    if report.models.is_empty() {
+        return "no usage recorded".to_string();
+    }
+    let mut lines = Vec::with_capacity(report.models.len() + 1);
+    for model in &report.models {
+        let name = model.model.as_deref().unwrap_or("unknown");
+        let cost = match model.cost_usd {
+            Some(cost) => format!("${cost:.6}"),
+            None => "unpriced".to_string(),
+        };
+        lines.push(format!(
+            "{name}: input={} output={} cache_read={} cache_write={} cost={cost}",
+            model.input_tokens,
+            model.output_tokens,
+            model.cache_read_input_tokens,
+            model.cache_creation_input_tokens,
+        ));
+    }
+    if report.priced {
+        lines.push(format!("total: ${:.6}", report.total_usd));
+    } else {
+        lines.push("total: unpriced".to_string());
+    }
+    lines.join("\n")
+}
 
 /// A trimmed line starts with `/`.
 pub fn is_command(line: &str) -> bool {
@@ -247,6 +276,26 @@ pub async fn handle_command(
                 CommandAction::Output(format!("no plan yet ({})", session.plan_path().display()))
             }
         },
+        "thinking" => {
+            if arg.is_empty() {
+                let level = session.thinking_level().unwrap_or("unset");
+                let state = match session.thinking_config() {
+                    Some(config) if config.enabled => match config.budget_tokens {
+                        Some(budget) => format!("enabled, budget {budget} tokens"),
+                        None => "enabled".to_string(),
+                    },
+                    _ => "disabled".to_string(),
+                };
+                CommandAction::Output(format!("thinking: {level} ({state})"))
+            } else {
+                session.set_thinking_level(arg)?;
+                CommandAction::Output(format!("thinking set to {}", arg.trim()))
+            }
+        }
+        "cost" => {
+            let report = session.cost_report()?;
+            CommandAction::Output(format_cost_report(&report))
+        }
         "init" => CommandAction::Input(INIT_PROMPT.to_string()),
         other => {
             if let Some(output) = session.run_extension_command(other, arg).await? {

@@ -3,7 +3,8 @@ use std::path::{Path, PathBuf};
 
 use loom_core::{Message, Usage};
 use loom_session::{
-    EntryKind, FileSessionStore, Session, SessionEntry, SessionStore, latest_usage, record_usage,
+    EntryKind, FileSessionStore, ModelUsageTotals, Session, SessionEntry, SessionStore,
+    latest_usage, record_usage, usage_totals,
 };
 
 struct TempDir {
@@ -175,4 +176,125 @@ fn record_usage_appends_entry_with_model_and_updates_leaf() {
         }
     );
     assert_eq!(latest_usage(&loaded).unwrap(), Some(usage(1, 2)));
+}
+
+fn model_usage_entry(
+    id: &str,
+    parent: Option<&str>,
+    value: Usage,
+    model: Option<&str>,
+) -> SessionEntry {
+    SessionEntry::new(
+        id,
+        parent.map(str::to_string),
+        EntryKind::Usage {
+            usage: value,
+            model: model.map(str::to_string),
+        },
+    )
+}
+
+#[test]
+fn usage_totals_is_empty_without_usage_entries() {
+    let session = Session {
+        id: "s".to_string(),
+        entries: vec![],
+        leaf: None,
+    };
+    assert_eq!(usage_totals(&session).unwrap(), vec![]);
+}
+
+#[test]
+fn usage_totals_groups_by_model_ordered_with_none_first() {
+    let zombie = Usage {
+        input_tokens: 1,
+        output_tokens: 2,
+        cache_read_input_tokens: None,
+        cache_creation_input_tokens: Some(3),
+    };
+    let b = Usage {
+        input_tokens: 10,
+        output_tokens: 20,
+        cache_read_input_tokens: Some(5),
+        cache_creation_input_tokens: Some(7),
+    };
+    let a = Usage {
+        input_tokens: 100,
+        output_tokens: 200,
+        cache_read_input_tokens: Some(50),
+        cache_creation_input_tokens: None,
+    };
+    let entries = vec![
+        model_usage_entry("g1", None, b, Some("model-b")),
+        model_usage_entry("g2", Some("g1"), a, Some("model-a")),
+        model_usage_entry("g3", Some("g2"), zombie, None),
+        model_usage_entry("g4", Some("g3"), b, Some("model-b")),
+    ];
+    let session = Session {
+        id: "s".to_string(),
+        entries,
+        leaf: Some("g4".to_string()),
+    };
+    let totals = usage_totals(&session).unwrap();
+    assert_eq!(
+        totals,
+        vec![
+            ModelUsageTotals {
+                model: None,
+                input_tokens: 1,
+                output_tokens: 2,
+                cache_read_input_tokens: 0,
+                cache_creation_input_tokens: 3,
+            },
+            ModelUsageTotals {
+                model: Some("model-a".to_string()),
+                input_tokens: 100,
+                output_tokens: 200,
+                cache_read_input_tokens: 50,
+                cache_creation_input_tokens: 0,
+            },
+            ModelUsageTotals {
+                model: Some("model-b".to_string()),
+                input_tokens: 20,
+                output_tokens: 40,
+                cache_read_input_tokens: 10,
+                cache_creation_input_tokens: 14,
+            },
+        ]
+    );
+}
+
+#[test]
+fn usage_totals_covers_compaction_history_but_only_current_branch() {
+    let entries = vec![
+        model_usage_entry("g1", None, usage(100, 10), Some("model-a")),
+        SessionEntry::new(
+            "c1",
+            Some("g1".to_string()),
+            EntryKind::Compaction {
+                summary: "summary".to_string(),
+                replaces_up_to: "g1".to_string(),
+                tokens_before: Some(100),
+                first_kept_entry_id: None,
+            },
+        ),
+        model_usage_entry("g2", Some("c1"), usage(20, 2), Some("model-a")),
+        // Sibling branch usage that is not on the current path.
+        model_usage_entry("g3", Some("c1"), usage(999, 999), Some("model-a")),
+    ];
+    let session = Session {
+        id: "s".to_string(),
+        entries,
+        leaf: Some("g2".to_string()),
+    };
+    assert_eq!(
+        usage_totals(&session).unwrap(),
+        vec![ModelUsageTotals {
+            model: Some("model-a".to_string()),
+            input_tokens: 120,
+            output_tokens: 12,
+            cache_read_input_tokens: 0,
+            cache_creation_input_tokens: 0,
+        }]
+    );
 }

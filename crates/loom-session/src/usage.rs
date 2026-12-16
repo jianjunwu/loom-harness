@@ -1,8 +1,53 @@
+use std::collections::BTreeMap;
+
 use loom_core::{LoomError, Usage};
 
 use crate::entry::{EntryKind, SessionEntry};
 use crate::session::Session;
 use crate::store::SessionStore;
+
+/// Token totals for one model (or unattributed usage) across the session's
+/// current path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelUsageTotals {
+    pub model: Option<String>,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_input_tokens: u64,
+    pub cache_creation_input_tokens: u64,
+}
+
+/// Aggregate every `Usage` entry on the session's current path grouped by
+/// model. Unlike [`latest_usage`], compaction does not reset these totals: they
+/// report lifetime spend for the current branch. Rows are ordered by model id
+/// ascending, with unattributed (`None`) usage first.
+pub fn usage_totals(session: &Session) -> Result<Vec<ModelUsageTotals>, LoomError> {
+    let path = session.current_path()?;
+    let mut by_model: BTreeMap<Option<String>, ModelUsageTotals> = BTreeMap::new();
+    for entry in path {
+        let EntryKind::Usage { usage, model } = &entry.kind else {
+            continue;
+        };
+        let totals = by_model
+            .entry(model.clone())
+            .or_insert_with(|| ModelUsageTotals {
+                model: model.clone(),
+                input_tokens: 0,
+                output_tokens: 0,
+                cache_read_input_tokens: 0,
+                cache_creation_input_tokens: 0,
+            });
+        totals.input_tokens = totals.input_tokens.saturating_add(usage.input_tokens);
+        totals.output_tokens = totals.output_tokens.saturating_add(usage.output_tokens);
+        totals.cache_read_input_tokens = totals
+            .cache_read_input_tokens
+            .saturating_add(usage.cache_read_input_tokens.unwrap_or(0));
+        totals.cache_creation_input_tokens = totals
+            .cache_creation_input_tokens
+            .saturating_add(usage.cache_creation_input_tokens.unwrap_or(0));
+    }
+    Ok(by_model.into_values().collect())
+}
 
 /// Latest `Usage` entry on the session's current path that still describes the
 /// current context window, if any.

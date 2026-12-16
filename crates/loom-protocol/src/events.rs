@@ -92,6 +92,21 @@ pub struct TruncatedOutput {
     pub artifact_ref: ArtifactRef,
 }
 
+/// Aggregate token usage and optional estimated cost for a session snapshot.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionUsageSummary {
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+    #[serde(default)]
+    pub cache_read_input_tokens: u64,
+    #[serde(default)]
+    pub cache_creation_input_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 // Wire schema is fixed by the protocol; boxing the widest variants would
 // change the public shape for consumers constructing events directly.

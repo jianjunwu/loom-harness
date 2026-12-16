@@ -5,6 +5,7 @@ use loom_core::{
     AgentEndReason, AgentEvent, AgentInput, CancellationToken, ErrorKind, LoomError,
     PermissionBroker, UserInputBroker,
 };
+use loom_protocol::SessionUsageSummary;
 use loom_protocol::results::ModelSummary;
 use loom_session::SessionStore;
 
@@ -97,5 +98,11 @@ pub trait SessionBackend: Send {
     /// Models selectable through `session/set_model` for this backend.
     fn models(&self) -> Vec<ModelSummary> {
         Vec::new()
+    }
+
+    /// Aggregate usage included in session snapshots when available. Called at
+    /// runtime creation and after each completed turn.
+    fn usage_summary(&self) -> Option<SessionUsageSummary> {
+        None
     }
 }

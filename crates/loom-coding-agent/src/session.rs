@@ -3,16 +3,15 @@ use std::sync::{Arc, Mutex};
 
 use futures::StreamExt;
 use loom_core::{
-    Agent, AgentEndReason, AgentEvent, AgentInput, BlobStore, CancellationToken, CompactionHandler,
-    CompactionMiddleware, ContentBlock, HookRegistry, LoomError, Message, ModelProvider,
-    OutputBudgetConfig, PermissionBroker, PermissionMode, RetryMiddleware, SystemPrompt, Tool,
-    ToolDefinition, ToolGroup, Toolkit, UserInputBroker,
+    Agent, AgentEndReason, AgentEvent, AgentInput, BlobStore, CancellationToken, ContentBlock,
+    LoomError, Message, ModelProvider, PermissionBroker, PermissionMode, ThinkingConfig, Tool,
+    ToolDefinition, Toolkit, UserInputBroker,
 };
-use loom_policy::{PermissionRule, PolicyEngine};
+use loom_policy::PermissionRule;
 use loom_providers::ModelCatalog;
-use loom_resources::{ResourceSet, SkillTool, load_resources};
+use loom_resources::{ResourceSet, load_resources};
 use loom_session::{
-    EntryKind, FileSessionStore, Session, SessionEntry, SessionStore, SessionSummary, Summarizer,
+    EntryKind, FileSessionStore, Session, SessionEntry, SessionStore, SessionSummary,
     compact_session, compact_session_forced, limit_context_media, needs_compaction_with_usage,
     record_prompt_snapshot, record_usage,
 };
@@ -21,147 +20,23 @@ use crate::approval::{
     ApprovalRequest, ChannelPermissionBroker, ChannelUserInputBroker, UserInputRequest,
 };
 use crate::artifacts::FileBlobStore;
-use crate::compaction::{CodingCompactionHandler, latest_relevant_usage};
+use crate::compaction::latest_relevant_usage;
 use crate::config::{self, Config, ResolvedModel};
+use crate::cost::{CostReport, cost_report_for};
 use crate::extensions::{
     Extensions, extension_hooks, extension_tools, load_extensions, select_provider,
 };
-use crate::media::MediaMiddleware;
-use crate::permission::{CodingPermissionPolicy, PlanModeState};
+use crate::permission::PlanModeState;
 use crate::prompt::system_prompt_for;
-use crate::tools;
+use crate::session_build::{
+    AgentBuild, UserInputSlot, append_initial_entries, assemble_tools, rebuild_agent,
+    resolve_session_settings, tool_names_from_definitions,
+};
 
 pub use crate::compaction::{ProviderSummarizer, render_transcript};
 pub use crate::prompt::{build_system_prompt, build_system_prompt_sections};
 
-pub const SESSIONS_SUBDIR: &str = ".loom/sessions";
-
-pub fn sessions_dir(workspace: &Path) -> PathBuf {
-    workspace.join(SESSIONS_SUBDIR)
-}
-
-/// User-level resource/config directory: explicit `LOOM_CONFIG_DIR`, then
-/// `$HOME/.config/loom`, falling back to the workspace `.loom` directory.
-pub fn config_dir(workspace: &Path) -> PathBuf {
-    if let Ok(dir) = std::env::var("LOOM_CONFIG_DIR") {
-        let trimmed = dir.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
-        }
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        let trimmed = home.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed).join(".config").join("loom");
-        }
-    }
-    workspace.join(".loom")
-}
-
-fn builtin_groups(settings: &config::ToolsSettings) -> Vec<ToolGroup> {
-    let active = |name: &str| match &settings.active_groups {
-        Some(groups) => groups.iter().any(|group| group == name),
-        None => true,
-    };
-    vec![
-        ToolGroup::new(
-            "files",
-            "Read, write, and edit files in the workspace.",
-            ["read", "write", "edit"],
-            active("files"),
-        ),
-        ToolGroup::new(
-            "search",
-            "Find files and search file contents.",
-            ["glob", "grep"],
-            active("search"),
-        ),
-        ToolGroup::new(
-            "shell",
-            "Run shell commands in the workspace.",
-            ["bash"],
-            active("shell"),
-        ),
-        ToolGroup::new(
-            "planning",
-            "Enter or exit read-only planning mode.",
-            ["enter_plan_mode", "exit_plan_mode"],
-            active("planning"),
-        ),
-    ]
-}
-
-type UserInputSlot = Arc<Mutex<Option<Arc<dyn UserInputBroker>>>>;
-
-fn resolve_session_settings(
-    config: &Config,
-    workspace: &Path,
-) -> Result<(Vec<PermissionRule>, PathBuf, UserInputSlot), LoomError> {
-    let permission_rules = config::permission_rules(config)?;
-    config::validate_tool_groups(config)?;
-    let user_config_path =
-        Config::user_config_path().unwrap_or_else(|| config_dir(workspace).join("config.toml"));
-    Ok((
-        permission_rules,
-        user_config_path,
-        Arc::new(Mutex::new(None)),
-    ))
-}
-
-fn assemble_tools(
-    workspace: &Path,
-    resources: &Arc<ResourceSet>,
-    mut extension_tools: Vec<Arc<dyn Tool>>,
-    plan: PlanModeState,
-    config: &Config,
-    user_input: UserInputSlot,
-) -> Vec<Arc<dyn Tool>> {
-    let mut tools = tools::builtin_tools_with_image_limit(
-        workspace.to_path_buf(),
-        plan,
-        config.media.resolved_read_max_image_bytes(),
-    );
-    tools.push(Arc::new(tools::AskUserTool::new(user_input)));
-    tools.append(&mut extension_tools);
-    if !resources.skills.is_empty() {
-        tools.push(Arc::new(SkillTool::new(resources.clone())));
-    }
-    if config.tools.default_timeout_ms.is_some() || !config.tools.timeouts.is_empty() {
-        tools = tools
-            .into_iter()
-            .map(|tool| {
-                let timeout = config.tools.resolve_timeout(tool.name());
-                Arc::new(tools::TimeoutTool::new(tool, timeout)) as Arc<dyn Tool>
-            })
-            .collect();
-    }
-    tools
-}
-
-fn tool_names_from_definitions(definitions: &[ToolDefinition]) -> Vec<String> {
-    definitions
-        .iter()
-        .map(|definition| definition.name.clone())
-        .collect()
-}
-
-#[derive(Clone)]
-pub struct SteerHandle {
-    agent: Agent,
-    pending: Arc<Mutex<Vec<AgentInput>>>,
-}
-
-impl SteerHandle {
-    /// Queue steering input for the running turn.
-    pub fn steer(&self, input: impl Into<AgentInput>) {
-        let input = input.into();
-        self.agent.steer(input.clone());
-        self.pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(input);
-    }
-}
+pub use crate::session_build::{SESSIONS_SUBDIR, SteerHandle, config_dir, sessions_dir};
 
 pub struct CodingSession {
     workspace: PathBuf,
@@ -222,10 +97,11 @@ impl CodingSession {
         workspace: PathBuf,
         config: Config,
         catalog: ModelCatalog,
-        resolved: ResolvedModel,
+        mut resolved: ResolvedModel,
         explicit_provider: Option<Arc<dyn ModelProvider>>,
         provider_override: Option<Arc<dyn ModelProvider>>,
     ) -> Result<Self, LoomError> {
+        resolved.params.thinking = config::resolved_thinking(&config)?;
         let permission_mode = config::resolved_permission_mode(&config)?;
         let (permission_rules, user_config_path, user_input_slot) =
             resolve_session_settings(&config, &workspace)?;
@@ -248,7 +124,7 @@ impl CodingSession {
         );
         let provider = match explicit_provider {
             Some(provider) => provider,
-            None => select_provider(&extensions, &resolved)?,
+            None => select_provider(&extensions, &config, &resolved)?,
         };
         let tools = assemble_tools(
             &workspace,
@@ -341,10 +217,11 @@ impl CodingSession {
         config: Config,
         catalog: ModelCatalog,
         session_id: &str,
-        resolved: ResolvedModel,
+        mut resolved: ResolvedModel,
         explicit_provider: Option<Arc<dyn ModelProvider>>,
         provider_override: Option<Arc<dyn ModelProvider>>,
     ) -> Result<Self, LoomError> {
+        resolved.params.thinking = config::resolved_thinking(&config)?;
         let permission_mode = config::resolved_permission_mode(&config)?;
         let (permission_rules, user_config_path, user_input_slot) =
             resolve_session_settings(&config, &workspace)?;
@@ -368,7 +245,7 @@ impl CodingSession {
         );
         let provider = match explicit_provider {
             Some(provider) => provider,
-            None => select_provider(&extensions, &resolved)?,
+            None => select_provider(&extensions, &config, &resolved)?,
         };
         let tools = assemble_tools(
             &workspace,
@@ -449,6 +326,34 @@ impl CodingSession {
 
     pub fn info(&self) -> &loom_providers::ModelInfo {
         &self.resolved.info
+    }
+
+    /// Configured thinking level name, if one was set through config or
+    /// [`Self::set_thinking_level`].
+    pub fn thinking_level(&self) -> Option<&str> {
+        self.config.thinking.as_deref()
+    }
+
+    /// Effective thinking configuration sent on model requests.
+    pub fn thinking_config(&self) -> Option<&ThinkingConfig> {
+        self.resolved.params.thinking.as_ref()
+    }
+
+    /// Switch the session's thinking level, validating the level name and
+    /// rebuilding the agent with the resolved (clamped) thinking budget.
+    pub fn set_thinking_level(&mut self, level: &str) -> Result<(), LoomError> {
+        let trimmed = level.trim();
+        ThinkingConfig::from_level(trimmed)?;
+        self.config.thinking = Some(trimmed.to_string());
+        self.resolved.params.thinking = config::resolved_thinking(&self.config)?;
+        self.rebuild_current_agent();
+        Ok(())
+    }
+
+    /// Per-model token totals and estimated cost for the current session path.
+    pub fn cost_report(&self) -> Result<CostReport, LoomError> {
+        let session = self.load_session()?;
+        cost_report_for(&self.catalog, &session)
     }
 
     pub fn permission_mode(&self) -> &PermissionMode {
@@ -606,7 +511,8 @@ impl CodingSession {
             // An extension-provided provider may have changed with the reload;
             // only explicit overrides pin the provider across reloads.
             if self.provider_override.is_none()
-                && let Ok(provider) = select_provider(&self.extensions, &self.resolved)
+                && let Ok(provider) =
+                    select_provider(&self.extensions, &self.config, &self.resolved)
             {
                 self.provider = provider;
             }
@@ -865,7 +771,7 @@ impl CodingSession {
         &self,
         resolved: &ResolvedModel,
     ) -> Result<Arc<dyn ModelProvider>, LoomError> {
-        select_provider(&self.extensions, resolved)
+        select_provider(&self.extensions, &self.config, resolved)
     }
 
     pub fn switch_model(&mut self, model: &str) -> Result<(), LoomError> {
@@ -875,13 +781,15 @@ impl CodingSession {
         };
         self.catalog = config::build_catalog(&self.config);
         // An explicit `/model <id>` switch must not be shadowed by LOOM_MODEL.
-        let new_resolved = config::resolve_model_with_env(&temp_config, &self.catalog, &|key| {
-            if key == "LOOM_MODEL" {
-                None
-            } else {
-                std::env::var(key).ok()
-            }
-        })?;
+        let mut new_resolved =
+            config::resolve_model_with_env(&temp_config, &self.catalog, &|key| {
+                if key == "LOOM_MODEL" {
+                    None
+                } else {
+                    std::env::var(key).ok()
+                }
+            })?;
+        new_resolved.params.thinking = config::resolved_thinking(&self.config)?;
         let new_provider = match &self.provider_override {
             Some(provider) => provider.clone(),
             None => self.select_provider_for(&new_resolved)?,
@@ -966,104 +874,4 @@ impl CodingSession {
             _ => None,
         }))
     }
-}
-
-struct AgentBuild<'a> {
-    workspace: &'a Path,
-    provider: &'a Arc<dyn ModelProvider>,
-    resolved: &'a ResolvedModel,
-    store: &'a Arc<dyn SessionStore>,
-    session_id: &'a str,
-    tools: &'a [Arc<dyn Tool>],
-    resources: &'a Arc<ResourceSet>,
-    hooks: HookRegistry,
-    config: &'a Config,
-    permission_mode: &'a PermissionMode,
-    permission_rules: &'a [PermissionRule],
-    permission_broker: Option<&'a Arc<dyn PermissionBroker>>,
-    plan: &'a PlanModeState,
-}
-
-fn rebuild_agent(build: AgentBuild<'_>) -> (Agent, Toolkit, SystemPrompt) {
-    let toolkit = Toolkit::new(build.tools.to_vec(), builtin_groups(&build.config.tools));
-    let definitions = toolkit.active_definitions();
-    let system_prompt =
-        system_prompt_for(build.workspace, &definitions, build.resources, build.plan);
-    let agent = build_agent(&build, toolkit.clone(), system_prompt.clone());
-    (agent, toolkit, system_prompt)
-}
-
-fn build_agent(build: &AgentBuild<'_>, toolkit: Toolkit, system_prompt: SystemPrompt) -> Agent {
-    let compaction_config = config::compaction_config(build.resolved, build.config);
-    let summarizer: Arc<dyn Summarizer> = Arc::new(ProviderSummarizer::new(
-        build.provider.clone(),
-        build.resolved.model.clone(),
-        build.resolved.params.clone(),
-    ));
-    let blob_store: Arc<dyn BlobStore> = Arc::new(FileBlobStore::for_workspace(build.workspace));
-    let handler: Arc<dyn CompactionHandler> = Arc::new(CodingCompactionHandler::new(
-        build.store.clone(),
-        build.session_id.to_string(),
-        compaction_config,
-        summarizer,
-        blob_store.clone(),
-    ));
-    let policy = Arc::new(CodingPermissionPolicy::new(
-        PolicyEngine::with_rules(
-            build.permission_mode.clone(),
-            build.permission_rules.to_vec(),
-        ),
-        build.plan.clone(),
-    ));
-    // Middleware order is outermost-first: media resolution/capability gating
-    // runs before retry so those errors are never retried, retry wraps
-    // compaction so a compacted-and-retried call stays inside the retry budget,
-    // and compaction sits closest to the provider.
-    let media = MediaMiddleware::new(
-        blob_store.clone(),
-        build.resolved.info.effective_capabilities().clone(),
-    );
-    let retry = RetryMiddleware::new(build.config.retry.resolved());
-    let compaction = CompactionMiddleware::new(handler);
-    let mut builder = Agent::builder(build.provider.clone(), build.resolved.model.clone())
-        .toolkit(toolkit)
-        .hooks(build.hooks.clone())
-        .params(build.resolved.params.clone())
-        .system_prompt(system_prompt)
-        .permission_mode(build.permission_mode.clone())
-        .permission_policy(policy)
-        .blob_store(blob_store)
-        .middleware(Arc::new(media))
-        .middleware(Arc::new(retry))
-        .middleware(Arc::new(compaction));
-    if let Some(broker) = build.permission_broker {
-        builder = builder.permission_broker(Arc::clone(broker));
-    }
-    if let Some(max_output_chars) = build.config.output_budget_chars
-        && max_output_chars > 0
-    {
-        builder = builder.output_budget(OutputBudgetConfig::new(max_output_chars));
-    }
-    if let Some(max_turns) = build.config.max_turns {
-        builder = builder.max_turns(max_turns);
-    }
-    builder.build()
-}
-
-fn append_initial_entries(
-    store: &dyn SessionStore,
-    session_id: &str,
-    resolved: &ResolvedModel,
-    prompt: &SystemPrompt,
-    tools: &[String],
-) -> Result<(), LoomError> {
-    store.append(
-        session_id,
-        EntryKind::ModelChange {
-            model: resolved.model.clone(),
-            provider: Some(resolved.provider.clone()),
-        },
-    )?;
-    record_prompt_snapshot(store, session_id, &prompt.render(), &prompt.sections, tools)?;
-    Ok(())
 }

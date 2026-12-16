@@ -10,6 +10,7 @@ use loom_core::{
 use loom_policy::PermissionRule;
 use loom_providers::{
     AnthropicProvider, Modality, ModelCapabilities, ModelCatalog, ModelInfo, OpenAiProvider,
+    OpenAiResponsesProvider,
 };
 use loom_session::CompactionConfig;
 
@@ -27,8 +28,19 @@ pub struct Config {
     pub base_url: Option<String>,
     #[serde(default)]
     pub params: ModelParams,
+    /// Thinking level override (`off`, `low`, `medium`, `high`); overrides
+    /// `params.thinking` when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<String>,
+    /// Opt into provider prompt caching when the catalog does not declare it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache: Option<bool>,
     #[serde(default)]
     pub models: BTreeMap<String, ModelOverride>,
+    /// Named provider backends; each provider's models join the catalog under
+    /// its provider name.
+    #[serde(default)]
+    pub providers: BTreeMap<String, ProviderSettings>,
     pub compaction: Option<CompactionSettings>,
     /// Project-level resources (`.loom/skills`, `.loom/prompts`) are a trust
     /// boundary; they stay disabled unless explicitly trusted.
@@ -183,6 +195,88 @@ pub struct ModelOverride {
     pub max_output_tokens: Option<usize>,
 }
 
+/// `[providers.<name>]`: a named provider backend and its model entries.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ProviderSettings {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_env: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache: Option<bool>,
+    #[serde(default)]
+    pub models: Vec<ProviderModelConfig>,
+}
+
+impl ProviderSettings {
+    fn merged_with(&self, overlay: &ProviderSettings) -> ProviderSettings {
+        let mut models = self.models.clone();
+        for overlay_model in &overlay.models {
+            if let Some(index) = models.iter().position(|model| model.id == overlay_model.id) {
+                let merged = models[index].merged_with(overlay_model);
+                models[index] = merged;
+            } else {
+                models.push(overlay_model.clone());
+            }
+        }
+        ProviderSettings {
+            kind: if overlay.kind.trim().is_empty() {
+                self.kind.clone()
+            } else {
+                overlay.kind.clone()
+            },
+            base_url: overlay.base_url.clone().or_else(|| self.base_url.clone()),
+            api_key_env: overlay
+                .api_key_env
+                .clone()
+                .or_else(|| self.api_key_env.clone()),
+            prompt_cache: overlay.prompt_cache.or(self.prompt_cache),
+            models,
+        }
+    }
+}
+
+/// One model entry under `[[providers.<name>.models]]`.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ProviderModelConfig {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_images: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_caching: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_tool_call: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pricing: Option<loom_providers::ModelPricing>,
+}
+
+impl ProviderModelConfig {
+    fn merged_with(&self, overlay: &ProviderModelConfig) -> ProviderModelConfig {
+        ProviderModelConfig {
+            id: if overlay.id.trim().is_empty() {
+                self.id.clone()
+            } else {
+                overlay.id.clone()
+            },
+            context_window: overlay.context_window.or(self.context_window),
+            max_output_tokens: overlay.max_output_tokens.or(self.max_output_tokens),
+            supports_images: overlay.supports_images.or(self.supports_images),
+            prompt_caching: overlay.prompt_caching.or(self.prompt_caching),
+            reasoning: overlay.reasoning.or(self.reasoning),
+            supports_tool_call: overlay.supports_tool_call.or(self.supports_tool_call),
+            pricing: overlay.pricing.clone().or_else(|| self.pricing.clone()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct CompactionSettings {
     pub reserve_ratio: Option<f64>,
@@ -244,6 +338,14 @@ impl Config {
             };
             models.insert(id.clone(), merged);
         }
+        let mut providers = self.providers.clone();
+        for (name, overlay_settings) in &overlay.providers {
+            let merged = match providers.get(name) {
+                Some(base) => base.merged_with(overlay_settings),
+                None => overlay_settings.clone(),
+            };
+            providers.insert(name.clone(), merged);
+        }
         let compaction = match (&self.compaction, &overlay.compaction) {
             (Some(base), Some(overlay)) => Some(base.merged_with(overlay)),
             (Some(base), None) => Some(base.clone()),
@@ -255,7 +357,10 @@ impl Config {
             provider: overlay.provider.clone().or_else(|| self.provider.clone()),
             base_url: overlay.base_url.clone().or_else(|| self.base_url.clone()),
             params: merge_params(&self.params, &overlay.params),
+            thinking: overlay.thinking.clone().or_else(|| self.thinking.clone()),
+            prompt_cache: overlay.prompt_cache.or(self.prompt_cache),
             models,
+            providers,
             compaction,
             // Trust and permission mode are repository-controlled inputs and
             // must never be granted or weakened by the project layer; they come
@@ -531,10 +636,37 @@ fn fallback_capabilities(context_window: usize, max_output_tokens: usize) -> Mod
     }
 }
 
-/// Builtin catalog plus config.model overrides. Declared capabilities stay
-/// untouched for builtins; config overrides only clamp the effective values.
+/// Builtin catalog plus configured provider models and `config.models`
+/// overrides. Configured provider models register under their provider name;
+/// declared capabilities stay untouched for builtins, and `config.models`
+/// overrides apply last and only clamp the effective values.
 pub fn build_catalog(config: &Config) -> ModelCatalog {
     let mut catalog = ModelCatalog::builtin();
+    for (provider_name, settings) in &config.providers {
+        for model in &settings.models {
+            let capabilities = ModelCapabilities {
+                context_window: model.context_window.unwrap_or(FALLBACK_CONTEXT_WINDOW),
+                max_output_tokens: model
+                    .max_output_tokens
+                    .unwrap_or(FALLBACK_MAX_OUTPUT_TOKENS),
+                input_modalities: if model.supports_images.unwrap_or(false) {
+                    vec![Modality::Text, Modality::Image]
+                } else {
+                    vec![Modality::Text]
+                },
+                output_modalities: vec![Modality::Text],
+                tool_call: model.supports_tool_call.unwrap_or(true),
+                reasoning: model.reasoning.unwrap_or(false),
+                prompt_caching: model.prompt_caching.unwrap_or(false),
+                pricing: model.pricing.clone(),
+            };
+            catalog.insert(ModelInfo::new(
+                model.id.clone(),
+                provider_name.clone(),
+                capabilities,
+            ));
+        }
+    }
     for (id, model_override) in &config.models {
         let info = match catalog.get(id) {
             Some(existing) => {
@@ -649,26 +781,138 @@ pub fn resolve_model(config: &Config, catalog: &ModelCatalog) -> Result<Resolved
     resolve_model_with_env(config, catalog, &|key| std::env::var(key).ok())
 }
 
-/// Build a real provider from the resolved model.
+/// Resolve the effective thinking configuration. A top-level `thinking` level
+/// overrides `params.thinking`; invalid levels are a config error. When
+/// thinking is enabled with a budget and `params.max_tokens` is `Some(n)`, the
+/// budget is clamped to at most `n - 1` so the reply still has room (clamped
+/// budgets stay at least 1).
+pub fn resolved_thinking(config: &Config) -> Result<Option<ThinkingConfig>, LoomError> {
+    let thinking = match &config.thinking {
+        Some(level) => Some(ThinkingConfig::from_level(level)?),
+        None => config.params.thinking.clone(),
+    };
+    Ok(thinking.map(|mut thinking| {
+        if thinking.enabled
+            && let Some(budget) = thinking.budget_tokens
+            && let Some(max_tokens) = config.params.max_tokens
+        {
+            let limit = max_tokens.saturating_sub(1).max(1);
+            thinking.budget_tokens = Some(budget.min(limit).max(1));
+        }
+        thinking
+    }))
+}
+
+fn env_key(env: &dyn Fn(&str) -> Option<String>, key: &str) -> Result<String, LoomError> {
+    non_empty(env, key).ok_or_else(|| LoomError::config(format!("{key} is not set or is empty")))
+}
+
+/// Build a real provider from the resolved model using default config (no
+/// `[providers.<name>]` entries).
 pub fn build_provider(resolved: &ResolvedModel) -> Result<Arc<dyn ModelProvider>, LoomError> {
-    match resolved.provider.as_str() {
-        "anthropic" => {
-            let provider = AnthropicProvider::from_env()?;
-            let provider = match &resolved.base_url {
-                Some(base_url) => provider.with_base_url(base_url.clone()),
-                None => provider,
-            };
-            Ok(Arc::new(provider))
+    build_provider_with_env(&Config::default(), resolved, &|key| std::env::var(key).ok())
+}
+
+/// Build a provider using config-defined provider settings (base URL, API key
+/// env var, prompt caching) when one matches the resolved provider.
+pub fn build_provider_with_config(
+    config: &Config,
+    resolved: &ResolvedModel,
+) -> Result<Arc<dyn ModelProvider>, LoomError> {
+    build_provider_with_env(config, resolved, &|key| std::env::var(key).ok())
+}
+
+/// Testable provider constructor with an injected environment lookup.
+pub fn build_provider_with_env(
+    config: &Config,
+    resolved: &ResolvedModel,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<Arc<dyn ModelProvider>, LoomError> {
+    if let Some(settings) = config.providers.get(&resolved.provider) {
+        let effective_prompt_cache = settings
+            .prompt_cache
+            .or(config.prompt_cache)
+            .unwrap_or(resolved.info.effective_capabilities().prompt_caching);
+        let base_url = settings
+            .base_url
+            .clone()
+            .or_else(|| resolved.base_url.clone());
+        let kind = settings.kind.trim();
+        match kind {
+            "anthropic" => {
+                let key_env = settings
+                    .api_key_env
+                    .as_deref()
+                    .unwrap_or("ANTHROPIC_API_KEY");
+                let key = env_key(env, key_env)?;
+                let mut provider =
+                    AnthropicProvider::from_api_key(key).with_prompt_cache(effective_prompt_cache);
+                if let Some(base_url) = base_url {
+                    provider = provider.with_base_url(base_url);
+                }
+                Ok(Arc::new(provider))
+            }
+            "openai" | "openai-compatible" => {
+                if kind == "openai-compatible" && base_url.is_none() {
+                    return Err(LoomError::config(format!(
+                        "provider `{}` with kind `openai-compatible` requires `base_url`",
+                        resolved.provider
+                    )));
+                }
+                let key_env = settings.api_key_env.as_deref().unwrap_or("OPENAI_API_KEY");
+                let key = env_key(env, key_env)?;
+                let mut provider = OpenAiProvider::from_api_key(key);
+                if let Some(base_url) = base_url {
+                    provider = provider.with_base_url(base_url);
+                }
+                Ok(Arc::new(provider))
+            }
+            "openai-responses" => {
+                let key_env = settings.api_key_env.as_deref().unwrap_or("OPENAI_API_KEY");
+                let key = env_key(env, key_env)?;
+                let mut provider = OpenAiResponsesProvider::from_api_key(key);
+                if let Some(base_url) = base_url {
+                    provider = provider.with_base_url(base_url);
+                }
+                Ok(Arc::new(provider))
+            }
+            other => Err(LoomError::config(format!(
+                "unknown provider kind `{other}` for provider `{}`",
+                resolved.provider
+            ))),
         }
-        "openai" => {
-            let provider = OpenAiProvider::from_env()?;
-            let provider = match &resolved.base_url {
-                Some(base_url) => provider.with_base_url(base_url.clone()),
-                None => provider,
-            };
-            Ok(Arc::new(provider))
+    } else {
+        let effective_prompt_cache = config
+            .prompt_cache
+            .unwrap_or(resolved.info.effective_capabilities().prompt_caching);
+        match resolved.provider.as_str() {
+            "anthropic" => {
+                let key = env_key(env, "ANTHROPIC_API_KEY")?;
+                let mut provider =
+                    AnthropicProvider::from_api_key(key).with_prompt_cache(effective_prompt_cache);
+                if let Some(base_url) = &resolved.base_url {
+                    provider = provider.with_base_url(base_url.clone());
+                }
+                Ok(Arc::new(provider))
+            }
+            "openai" => {
+                let key = env_key(env, "OPENAI_API_KEY")?;
+                let mut provider = OpenAiProvider::from_api_key(key);
+                if let Some(base_url) = &resolved.base_url {
+                    provider = provider.with_base_url(base_url.clone());
+                }
+                Ok(Arc::new(provider))
+            }
+            "openai-responses" => {
+                let key = env_key(env, "OPENAI_API_KEY")?;
+                let mut provider = OpenAiResponsesProvider::from_api_key(key);
+                if let Some(base_url) = &resolved.base_url {
+                    provider = provider.with_base_url(base_url.clone());
+                }
+                Ok(Arc::new(provider))
+            }
+            provider => Err(LoomError::config(format!("unknown provider: {provider}"))),
         }
-        provider => Err(LoomError::config(format!("unknown provider: {provider}"))),
     }
 }
 

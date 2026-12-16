@@ -15,7 +15,10 @@ pub use codec::{
 };
 #[cfg(feature = "io")]
 pub use codec::{read_frame, write_frame};
-pub use events::{MessageDelta, SessionEvent, SessionEventParams, ToolUpdate, TruncatedOutput};
+pub use events::{
+    MessageDelta, SessionEvent, SessionEventParams, SessionUsageSummary, ToolUpdate,
+    TruncatedOutput,
+};
 pub use jsonrpc::{
     Incoming, JSONRPC_VERSION, Notification, Request, RequestId, Response, RpcError,
     parse_incoming, to_line, try_to_line,
