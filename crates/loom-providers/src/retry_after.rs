@@ -76,10 +76,28 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap_year(year) => 29,
+        2 => 28,
+        _ => 0,
+    }
+}
+
 fn civil_to_unix(year: i64, month: i64, day: i64, time: &str) -> Option<i64> {
     // Bound the year to the four-digit range HTTP dates use so the civil-date
-    // arithmetic below cannot overflow on hostile input.
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || !(1970..=9999).contains(&year) {
+    // arithmetic below cannot overflow on hostile input, and reject days that
+    // do not exist in the given month instead of rolling into the next month.
+    if !(1..=12).contains(&month)
+        || !(1..=days_in_month(year, month)).contains(&day)
+        || !(1970..=9999).contains(&year)
+    {
         return None;
     }
     let secs = parse_time_of_day(time)?;

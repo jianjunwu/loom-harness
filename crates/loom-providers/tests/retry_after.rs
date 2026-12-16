@@ -46,6 +46,12 @@ fn parse_http_date_supports_standard_formats() {
         None
     );
     assert_eq!(parse_http_date("Fri, 01 Jan 999999 00:00:00 GMT"), None);
+    // Impossible calendar dates must be rejected rather than rolled over.
+    assert_eq!(parse_http_date("Sun, 31 Feb 2030 00:00:00 GMT"), None);
+    assert_eq!(parse_http_date("Sun, 31 Apr 2030 00:00:00 GMT"), None);
+    assert_eq!(parse_http_date("Thu, 29 Feb 2030 00:00:00 GMT"), None);
+    assert!(parse_http_date("Thu, 29 Feb 2028 00:00:00 GMT").is_some());
+    assert_eq!(parse_retry_after("Sun, 31 Feb 2030 00:00:00 GMT"), None);
 
     // Past HTTP-dates saturate to zero; far-future dates yield a large delay.
     assert_eq!(
