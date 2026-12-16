@@ -417,6 +417,12 @@ async fn execute_tool_call_inner(
                     result = ToolResult::with_error(error.clone(), error.message.clone());
                 }
                 Either::Left((Either::Right((_, _)), _)) => {
+                    // Cancellation may have raced the timeout (including a
+                    // tool cancelling its own call token); cancelled wins.
+                    if cancel.is_cancelled() || tool_cancel.is_cancelled() {
+                        tool_cancel.cancel();
+                        return ToolOutcome::Cancelled;
+                    }
                     // Cancelling the child token stops the body; this is a
                     // timeout result, not an external cancellation.
                     child_cancelled_by_executor = true;

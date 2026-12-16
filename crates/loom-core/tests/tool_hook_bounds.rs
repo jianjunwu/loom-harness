@@ -108,6 +108,62 @@ fn after_tool_call_is_bounded_by_tool_timeout() {
     );
 }
 
+struct BlockThenCancelTool {
+    timeout: Duration,
+}
+
+#[async_trait]
+impl Tool for BlockThenCancelTool {
+    fn name(&self) -> &str {
+        "blocker"
+    }
+
+    fn description(&self) -> &str {
+        "blocks past its timeout, then cancels its call token"
+    }
+
+    fn parameters(&self) -> Value {
+        json!({"type": "object"})
+    }
+
+    fn timeout(&self) -> Option<Duration> {
+        Some(self.timeout)
+    }
+
+    async fn execute(&self, _args: Value, ctx: ToolContext) -> ToolResult {
+        std::thread::sleep(Duration::from_millis(40));
+        ctx.cancel.cancel();
+        futures::future::pending::<()>().await;
+        ToolResult::text("unreachable")
+    }
+}
+
+#[test]
+fn cancellation_wins_when_timeout_and_cancel_are_ready_together() {
+    let provider = Arc::new(ScriptedProvider::new(vec![vec![ModelEvent::Message(
+        Message::assistant(vec![ContentBlock::tool_call("c1", "blocker", json!({}))]),
+    )]]));
+    let cancel = CancellationToken::new();
+    let agent = Agent::builder(provider, "m")
+        .tool(Arc::new(BlockThenCancelTool {
+            timeout: Duration::from_millis(10),
+        }))
+        .build();
+
+    let events = run_bounded(&agent, cancel);
+
+    assert_eq!(
+        tool_end(&events).error_kind_of(),
+        Some(ErrorKind::Cancelled)
+    );
+    assert_eq!(
+        events.last(),
+        Some(&AgentEvent::AgentEnd {
+            reason: AgentEndReason::Cancelled
+        })
+    );
+}
+
 #[test]
 fn after_tool_call_is_bounded_by_cancellation() {
     let agent = Agent::builder(echo_provider(), "m")
