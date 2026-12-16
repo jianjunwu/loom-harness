@@ -1,0 +1,360 @@
+use std::sync::{Arc, Mutex};
+
+use loom_core::LoomError;
+use loom_mcp::{HttpConfig, HttpTransport, McpClient, OAuthToken, OAuthTokenStore, Transport};
+use serde_json::{Value, json};
+use wiremock::matchers::{body_partial_json, header, method, path};
+use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+fn json_response(id: u64, result: Value) -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_json(json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": result,
+    }))
+}
+
+fn initialize_result() -> Value {
+    json!({
+        "protocolVersion": "2025-06-18",
+        "capabilities": {},
+        "serverInfo": {"name": "demo", "version": "2.0.0"},
+    })
+}
+
+fn header_str<'a>(request: &'a Request, name: &str) -> Option<&'a str> {
+    request
+        .headers
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+}
+
+fn body_json(request: &Request) -> Value {
+    serde_json::from_slice(&request.body).unwrap()
+}
+
+#[derive(Default)]
+struct MemTokenStore {
+    token: Mutex<Option<OAuthToken>>,
+    loaded_servers: Mutex<Vec<String>>,
+}
+
+impl OAuthTokenStore for MemTokenStore {
+    fn load(&self, server: &str) -> Option<OAuthToken> {
+        self.loaded_servers.lock().unwrap().push(server.to_string());
+        self.token.lock().unwrap().clone()
+    }
+
+    fn save(&self, _server: &str, token: &OAuthToken) -> Result<(), LoomError> {
+        *self.token.lock().unwrap() = Some(token.clone());
+        Ok(())
+    }
+
+    fn clear(&self, _server: &str) -> Result<(), LoomError> {
+        *self.token.lock().unwrap() = None;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn http_initialize_session_propagation_and_tool_calls() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/mcp"))
+        .and(body_partial_json(json!({"method": "initialize"})))
+        .respond_with(
+            json_response(1, initialize_result()).insert_header("Mcp-Session-Id", "sess-123"),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/mcp"))
+        .and(body_partial_json(
+            json!({"method": "notifications/initialized"}),
+        ))
+        .respond_with(ResponseTemplate::new(202))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/mcp"))
+        .and(body_partial_json(json!({"method": "tools/list"})))
+        .respond_with(json_response(
+            2,
+            json!({"tools": [{"name": "echo", "description": "Echo", "inputSchema": {"type": "object"}}]}),
+        ))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/mcp"))
+        .and(body_partial_json(json!({"method": "tools/call"})))
+        .respond_with(json_response(
+            3,
+            json!({"content": [{"type": "text", "text": "42"}], "isError": false}),
+        ))
+        .mount(&server)
+        .await;
+
+    let config =
+        HttpConfig::new(format!("{}/mcp", server.uri())).with_header("x-api-key", "secret");
+    let client = McpClient::connect_http(config).await.unwrap();
+
+    assert_eq!(client.server_info().name, "demo");
+    assert_eq!(client.server_info().version.as_deref(), Some("2.0.0"));
+
+    let tools = client.list_tools().await.unwrap();
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0].name, "echo");
+
+    let result = client
+        .call_tool("echo", json!({"text": "hi"}))
+        .await
+        .unwrap();
+    assert!(!result.is_error);
+    assert_eq!(result.content, vec![loom_core::ContentBlock::text("42")]);
+
+    let received = server.received_requests().await.unwrap();
+    let methods: Vec<String> = received
+        .iter()
+        .map(|req| body_json(req)["method"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        methods,
+        vec![
+            "initialize",
+            "notifications/initialized",
+            "tools/list",
+            "tools/call"
+        ]
+    );
+
+    let init = &received[0];
+    assert_eq!(header_str(init, "x-api-key"), Some("secret"));
+    assert_eq!(header_str(init, "content-type"), Some("application/json"));
+    let accept = header_str(init, "accept").unwrap();
+    assert!(accept.contains("application/json"));
+    assert!(accept.contains("text/event-stream"));
+    assert_eq!(header_str(init, "mcp-session-id"), None);
+    assert_eq!(body_json(init)["jsonrpc"], "2.0");
+    assert_eq!(body_json(init)["id"], 1);
+
+    for req in &received[1..] {
+        assert_eq!(header_str(req, "mcp-session-id"), Some("sess-123"));
+        assert_eq!(header_str(req, "x-api-key"), Some("secret"));
+    }
+    let notification = body_json(&received[1]);
+    assert!(notification.get("id").is_none());
+    assert_eq!(notification["jsonrpc"], "2.0");
+
+    let call = body_json(&received[3]);
+    assert_eq!(
+        call["params"],
+        json!({"name": "echo", "arguments": {"text": "hi"}})
+    );
+}
+
+#[tokio::test]
+async fn http_sse_response_skips_notifications_and_joins_multiline_data() {
+    let server = MockServer::start().await;
+    let sse_body = concat!(
+        ": keep-alive comment\n",
+        "event: message\n",
+        "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progress\":1}}\n",
+        "\n",
+        "event: message\n",
+        "id: evt-5\n",
+        "data: {\"jsonrpc\":\"2.0\",\n",
+        "data: \"id\":1,\"result\":{\"tools\":[{\"name\":\"sse-tool\",\"description\":\"From SSE\"}]}}\n",
+        "\n",
+    );
+    Mock::given(method("POST"))
+        .and(path("/mcp"))
+        .and(body_partial_json(json!({"method": "tools/list"})))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(sse_body, "text/event-stream; charset=utf-8"),
+        )
+        .mount(&server)
+        .await;
+
+    let transport = HttpTransport::new(HttpConfig::new(format!("{}/mcp", server.uri())));
+    let result = transport.request("tools/list", json!({})).await.unwrap();
+    assert_eq!(result["tools"][0]["name"], "sse-tool");
+    assert_eq!(result["tools"][0]["description"], "From SSE");
+}
+
+#[tokio::test]
+async fn http_sse_stream_without_matching_response_errors() {
+    let server = MockServer::start().await;
+    let sse_body = concat!(
+        "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/finished\"}\n",
+        "\n",
+    );
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(sse_body, "text/event-stream"))
+        .mount(&server)
+        .await;
+
+    let transport = HttpTransport::new(HttpConfig::new(format!("{}/mcp", server.uri())));
+    let err = transport
+        .request("tools/list", json!({}))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        LoomError::Tool("mcp http stream ended without response".into())
+    );
+}
+
+#[tokio::test]
+async fn http_oauth_bearer_header_from_token_store() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/mcp"))
+        .and(header("authorization", "Bearer tok-abc"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"jsonrpc": "2.0", "result": {"tools": []}})),
+        )
+        .mount(&server)
+        .await;
+
+    let store = Arc::new(MemTokenStore::default());
+    *store.token.lock().unwrap() = Some(OAuthToken {
+        access_token: "tok-abc".into(),
+        refresh_token: Some("refresh-1".into()),
+        expires_at: Some(1_900_000_000),
+        token_type: Some("Bearer".into()),
+    });
+    let config =
+        HttpConfig::new(format!("{}/mcp", server.uri())).with_oauth(store.clone(), "github");
+    let transport = HttpTransport::new(config);
+    let result = transport.request("tools/list", json!({})).await.unwrap();
+    assert_eq!(result, json!({"tools": []}));
+    assert_eq!(store.loaded_servers.lock().unwrap().as_slice(), &["github"]);
+
+    // An unrecognized token_type falls back to Bearer.
+    *store.token.lock().unwrap() = Some(OAuthToken {
+        access_token: "tok-abc".into(),
+        refresh_token: None,
+        expires_at: None,
+        token_type: Some("custom".into()),
+    });
+    let result = transport.request("tools/list", json!({})).await.unwrap();
+    assert_eq!(result, json!({"tools": []}));
+
+    // Without a stored token no Authorization header is sent.
+    let server2 = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(json_response(1, json!({"tools": []})))
+        .mount(&server2)
+        .await;
+    let empty_store = Arc::new(MemTokenStore::default());
+    let transport = HttpTransport::new(
+        HttpConfig::new(format!("{}/mcp", server2.uri())).with_oauth(empty_store, "github"),
+    );
+    transport.request("tools/list", json!({})).await.unwrap();
+    let received = server2.received_requests().await.unwrap();
+    assert_eq!(header_str(&received[0], "authorization"), None);
+}
+
+#[tokio::test]
+async fn http_non_2xx_errors_include_status_and_body() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(body_partial_json(json!({"method": "tools/list"})))
+        .respond_with(ResponseTemplate::new(500).set_body_string("upstream exploded"))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(body_partial_json(
+            json!({"method": "notifications/initialized"}),
+        ))
+        .respond_with(ResponseTemplate::new(503).set_body_string("try later"))
+        .mount(&server)
+        .await;
+    // A huge body is truncated in the rendered error.
+    Mock::given(method("POST"))
+        .and(body_partial_json(json!({"method": "tools/call"})))
+        .respond_with(ResponseTemplate::new(400).set_body_string("x".repeat(2000)))
+        .mount(&server)
+        .await;
+
+    let transport = HttpTransport::new(HttpConfig::new(format!("{}/mcp", server.uri())));
+
+    let err = transport
+        .request("tools/list", json!({}))
+        .await
+        .unwrap_err();
+    let LoomError::Tool(message) = err else {
+        panic!("expected tool error");
+    };
+    assert!(message.contains("HTTP 500"), "{message}");
+    assert!(message.contains("upstream exploded"), "{message}");
+
+    let err = transport
+        .notify("notifications/initialized", None)
+        .await
+        .unwrap_err();
+    let LoomError::Tool(message) = err else {
+        panic!("expected tool error");
+    };
+    assert!(message.contains("HTTP 503"), "{message}");
+    assert!(message.contains("try later"), "{message}");
+
+    let err = transport
+        .request("tools/call", json!({}))
+        .await
+        .unwrap_err();
+    let LoomError::Tool(message) = err else {
+        panic!("expected tool error");
+    };
+    assert!(message.contains("HTTP 400"), "{message}");
+    assert!(
+        message.ends_with("..."),
+        "body should be truncated: {message}"
+    );
+    assert!(message.len() < 700, "body should be bounded: {message}");
+}
+
+#[tokio::test]
+async fn http_without_session_header_omits_it_and_maps_rpc_errors() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/mcp"))
+        .and(body_partial_json(json!({"method": "initialize"})))
+        .respond_with(json_response(1, initialize_result()))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/mcp"))
+        .and(body_partial_json(
+            json!({"method": "notifications/initialized"}),
+        ))
+        .respond_with(ResponseTemplate::new(202))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/mcp"))
+        .and(body_partial_json(json!({"method": "tools/list"})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "error": {"code": -32601, "message": "tools disabled"}
+        })))
+        .mount(&server)
+        .await;
+
+    let config = HttpConfig::new(format!("{}/mcp", server.uri())).with_header("x-custom", "yes");
+    let client = McpClient::connect_http(config).await.unwrap();
+    let err = client.list_tools().await.unwrap_err();
+    assert_eq!(
+        err,
+        LoomError::Tool("mcp error -32601: tools disabled".into())
+    );
+
+    let received = server.received_requests().await.unwrap();
+    assert_eq!(received.len(), 3);
+    for req in &received {
+        assert_eq!(header_str(req, "mcp-session-id"), None);
+        assert_eq!(header_str(req, "x-custom"), Some("yes"));
+    }
+}

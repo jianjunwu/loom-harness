@@ -1,0 +1,131 @@
+//! MCP wire types shared by the client and the core tool adapter.
+
+use loom_core::{ContentBlock, LoomError};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+fn default_input_schema() -> Value {
+    Value::Object(serde_json::Map::new())
+}
+
+fn default_server_name() -> String {
+    "unknown".to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct McpTool {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// JSON Schema for the tool arguments; servers may omit it, so an empty
+    /// object schema is the tolerant default.
+    #[serde(default = "default_input_schema", rename = "inputSchema")]
+    pub input_schema: Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct McpServerInfo {
+    #[serde(default = "default_server_name")]
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+}
+
+impl Default for McpServerInfo {
+    fn default() -> Self {
+        Self {
+            name: default_server_name(),
+            version: None,
+        }
+    }
+}
+
+impl McpServerInfo {
+    /// Extract `serverInfo` from an `initialize` result. Missing or malformed
+    /// fields fall back to defaults so a minimal server does not break handshake.
+    pub(crate) fn from_initialize_result(result: &Value) -> Self {
+        result
+            .get("serverInfo")
+            .and_then(|info| serde_json::from_value(info.clone()).ok())
+            .unwrap_or_default()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct McpCallResult {
+    pub content: Vec<ContentBlock>,
+    #[serde(default)]
+    pub is_error: bool,
+}
+
+/// Map an MCP `tools/call` result onto loom content blocks.
+///
+/// Text and image blocks map natively; any other content type is preserved
+/// as compact JSON text so the model still sees it.
+pub(crate) fn parse_call_result(result: Value) -> Result<McpCallResult, LoomError> {
+    let obj = result
+        .as_object()
+        .ok_or_else(|| LoomError::Tool("invalid tools/call result: expected an object".into()))?;
+
+    let is_error = match obj.get("isError") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(other) => {
+            return Err(LoomError::Tool(format!(
+                "invalid tools/call result: isError must be a boolean, got {other}"
+            )));
+        }
+    };
+
+    let content = match obj.get("content") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(map_content_item)
+            .collect::<Result<Vec<_>, _>>()?,
+        Some(other) => {
+            return Err(LoomError::Tool(format!(
+                "invalid tools/call result: content must be an array, got {other}"
+            )));
+        }
+    };
+
+    Ok(McpCallResult { content, is_error })
+}
+
+fn map_content_item(item: &Value) -> Result<ContentBlock, LoomError> {
+    let Some(obj) = item.as_object() else {
+        return Ok(ContentBlock::text(compact(item)));
+    };
+    match obj.get("type").and_then(Value::as_str) {
+        Some("text") => {
+            let text = obj.get("text").and_then(Value::as_str).ok_or_else(|| {
+                LoomError::Tool(format!(
+                    "invalid tools/call result: text content missing string text: {item}"
+                ))
+            })?;
+            Ok(ContentBlock::text(text))
+        }
+        Some("image") => {
+            let data = obj.get("data").and_then(Value::as_str).ok_or_else(|| {
+                LoomError::Tool(format!(
+                    "invalid tools/call result: image content missing string data: {item}"
+                ))
+            })?;
+            let media_type = obj.get("mimeType").and_then(Value::as_str).ok_or_else(|| {
+                LoomError::Tool(format!(
+                    "invalid tools/call result: image content missing string mimeType: {item}"
+                ))
+            })?;
+            Ok(ContentBlock::Image {
+                media_type: media_type.to_string(),
+                data: data.to_string(),
+            })
+        }
+        _ => Ok(ContentBlock::text(compact(item))),
+    }
+}
+
+fn compact(value: &Value) -> String {
+    serde_json::to_string(value).unwrap_or_else(|_| value.to_string())
+}
