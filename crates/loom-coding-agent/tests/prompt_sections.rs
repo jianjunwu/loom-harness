@@ -55,11 +55,7 @@ async fn run(session: &mut CodingSession, input: &str) -> AgentEndReason {
 }
 
 fn tool_definitions(session: &CodingSession) -> Vec<ToolDefinition> {
-    session
-        .tools()
-        .iter()
-        .map(|tool| ToolDefinition::from(&tool.spec()))
-        .collect()
+    session.active_tool_definitions()
 }
 
 #[test]
@@ -77,7 +73,8 @@ fn system_prompt_sections_render_v1_equivalent_text() {
         },
     ];
     let workspace = Path::new("/tmp/loom-sections-ws");
-    let sections = build_system_prompt_sections(workspace, &definitions);
+    let resources = loom_resources::ResourceSet::default();
+    let sections = build_system_prompt_sections(workspace, &definitions, &resources);
     let ids: Vec<&str> = sections.sections.iter().map(|s| s.id.as_str()).collect();
     assert_eq!(ids, vec!["role", "workspace", "tools", "guidelines"]);
     let titles: Vec<&str> = sections.sections.iter().map(|s| s.title.as_str()).collect();
@@ -105,7 +102,10 @@ fn system_prompt_sections_render_v1_equivalent_text() {
     );
 
     let rendered = sections.render();
-    assert_eq!(build_system_prompt(workspace, &definitions), rendered);
+    assert_eq!(
+        build_system_prompt(workspace, &definitions, &resources),
+        rendered
+    );
     assert!(rendered.starts_with("# Role\n"));
     assert!(rendered.contains("\n\n# Workspace\n"));
     assert!(rendered.contains("\n\n# Tools\n- read: Read a file\n- write: Write a file"));
@@ -137,9 +137,18 @@ async fn new_session_records_prompt_snapshot_and_v2_entries() {
     );
     assert_eq!(
         snapshot.tools,
-        vec!["read", "write", "edit", "bash", "glob", "grep"]
+        vec![
+            "read",
+            "write",
+            "edit",
+            "bash",
+            "glob",
+            "grep",
+            "tool_search"
+        ]
     );
-    let expected = build_system_prompt(&workspace, &tool_definitions(&session));
+    let expected =
+        build_system_prompt(&workspace, &tool_definitions(&session), session.resources());
     assert_eq!(snapshot.prompt, expected);
     assert_eq!(
         snapshot.prompt,
@@ -184,7 +193,8 @@ async fn request_system_equals_rendered_sections_for_a_turn() {
     assert_eq!(run(&mut session, "hello").await, AgentEndReason::Completed);
     let requests = provider.requests();
     assert_eq!(requests.len(), 1);
-    let expected = build_system_prompt(&workspace, &tool_definitions(&session));
+    let expected =
+        build_system_prompt(&workspace, &tool_definitions(&session), session.resources());
     assert_eq!(requests[0].system.as_deref(), Some(expected.as_str()));
     assert!(
         requests[0]
@@ -278,7 +288,8 @@ async fn resume_legacy_v1_session_reassembles_prompt_at_request_time() {
     assert_eq!(run(&mut resumed, "hello").await, AgentEndReason::Completed);
     let requests = provider.requests();
     assert_eq!(requests.len(), 1);
-    let expected = build_system_prompt(&workspace, &tool_definitions(&resumed));
+    let expected =
+        build_system_prompt(&workspace, &tool_definitions(&resumed), resumed.resources());
     assert_eq!(requests[0].system.as_deref(), Some(expected.as_str()));
     assert!(expected.contains("You are loom"));
     assert_eq!(requests[0].messages, vec![Message::user("hello")]);

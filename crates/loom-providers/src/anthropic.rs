@@ -6,8 +6,11 @@ use loom_core::{
 };
 use serde_json::{Map, Value, json};
 
+use crate::images::{ANTHROPIC_MAX_IMAGE_BYTES, validate_request_images};
 use crate::retry::{RetryConfig, SendOutcome, send_with_retry};
-use crate::shared::{NextOutcome, json_f32, next_stream_or_cancel, text_of_block};
+use crate::shared::{
+    NextOutcome, json_f32, next_stream_or_cancel, provider_error_from_message, text_of_block,
+};
 use crate::sse::SseDecoder;
 
 const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
@@ -72,16 +75,20 @@ impl ModelProvider for AnthropicProvider {
         let api_key = self.api_key.clone();
         let base_url = self.base_url.clone();
         let retry = self.retry.clone();
-        let ModelRequest {
-            model,
-            system,
-            messages,
-            tools,
-            params,
-            cancel,
-        } = request;
 
         Box::pin(async_stream::stream! {
+            if let Err(error) = validate_request_images(&request, ANTHROPIC_MAX_IMAGE_BYTES) {
+                yield ModelEvent::Error(error);
+                return;
+            }
+            let ModelRequest {
+                model,
+                system,
+                messages,
+                tools,
+                params,
+                cancel,
+            } = request;
             let request = ModelRequest {
                 model,
                 system,
@@ -645,7 +652,7 @@ fn handle_anthropic_payload(payload: &str, state: &mut AnthropicState) -> (Vec<M
                 .and_then(|e| e.get("message"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            events.push(ModelEvent::Error(LoomError::provider(format!(
+            events.push(ModelEvent::Error(provider_error_from_message(format!(
                 "anthropic stream error ({error_type}): {message}"
             ))));
             return (events, true);

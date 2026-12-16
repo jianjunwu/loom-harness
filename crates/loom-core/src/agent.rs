@@ -10,20 +10,25 @@ use crate::event::{AgentEndReason, AgentEvent, ModelEvent};
 use crate::hooks::{Hook, HookDecision, HookEvent, HookRegistry, ToolCallContext};
 use crate::message::{ContentBlock, Message, ToolResult};
 use crate::middleware::{Middleware, MiddlewareRegistry};
+use crate::output::{ArtifactStore, OutputBudgetConfig, apply_output_budget};
 use crate::prompt::SystemPrompt;
 use crate::provider::{ModelParams, ModelProvider, ModelRequest, ModelStream};
 use crate::tool::{ExecutionMode, Tool, ToolContext, ToolDefinition};
+use crate::toolkit::Toolkit;
 
 /// Stream of events emitted by an [`Agent`] run.
 pub type AgentRun = futures::stream::BoxStream<'static, AgentEvent>;
 
-/// Configuration for an [`Agent`].
-#[derive(Debug, Clone, Default)]
+/// Configuration for an [`Agent`]. `Debug` is omitted because the artifact
+/// store is a trait object.
+#[derive(Clone, Default)]
 pub struct AgentConfig {
     pub model: String,
     pub params: ModelParams,
     pub max_turns: Option<usize>,
     pub system_prompt: SystemPrompt,
+    pub artifact_store: Option<Arc<dyn ArtifactStore>>,
+    pub output_budget: Option<OutputBudgetConfig>,
 }
 
 /// Queue of user messages injected between turns (pi-style steering).
@@ -58,6 +63,7 @@ impl SteeringQueue {
 pub struct Agent {
     provider: Arc<dyn ModelProvider>,
     tools: Vec<Arc<dyn Tool>>,
+    toolkit: Option<Toolkit>,
     hooks: HookRegistry,
     middlewares: MiddlewareRegistry,
     config: AgentConfig,
@@ -70,11 +76,14 @@ pub struct AgentBuilder {
     provider: Arc<dyn ModelProvider>,
     model: String,
     tools: Vec<Arc<dyn Tool>>,
+    toolkit: Option<Toolkit>,
     hooks: HookRegistry,
     middlewares: MiddlewareRegistry,
     params: ModelParams,
     max_turns: Option<usize>,
     system_prompt: SystemPrompt,
+    artifact_store: Option<Arc<dyn ArtifactStore>>,
+    output_budget: Option<OutputBudgetConfig>,
 }
 
 impl AgentBuilder {
@@ -85,6 +94,23 @@ impl AgentBuilder {
 
     pub fn tools(mut self, tools: impl IntoIterator<Item = Arc<dyn Tool>>) -> Self {
         self.tools.extend(tools);
+        self
+    }
+
+    /// When set, the toolkit owns tool visibility and execution and takes
+    /// precedence over `tool`/`tools` if both are configured.
+    pub fn toolkit(mut self, toolkit: Toolkit) -> Self {
+        self.toolkit = Some(toolkit);
+        self
+    }
+
+    pub fn artifact_store(mut self, store: Arc<dyn ArtifactStore>) -> Self {
+        self.artifact_store = Some(store);
+        self
+    }
+
+    pub fn output_budget(mut self, budget: OutputBudgetConfig) -> Self {
+        self.output_budget = Some(budget);
         self
     }
 
@@ -127,6 +153,7 @@ impl AgentBuilder {
         Agent {
             provider: self.provider,
             tools: self.tools,
+            toolkit: self.toolkit,
             hooks: self.hooks,
             middlewares: self.middlewares,
             config: AgentConfig {
@@ -134,6 +161,8 @@ impl AgentBuilder {
                 params: self.params,
                 max_turns: self.max_turns,
                 system_prompt: self.system_prompt,
+                artifact_store: self.artifact_store,
+                output_budget: self.output_budget,
             },
             steering: SteeringQueue::new(),
         }
@@ -146,11 +175,14 @@ impl Agent {
             provider,
             model: model.into(),
             tools: Vec::new(),
+            toolkit: None,
             hooks: HookRegistry::new(),
             middlewares: MiddlewareRegistry::new(),
             params: ModelParams::default(),
             max_turns: None,
             system_prompt: SystemPrompt::default(),
+            artifact_store: None,
+            output_budget: None,
         }
     }
 
@@ -163,6 +195,7 @@ impl Agent {
         Self {
             provider,
             tools,
+            toolkit: None,
             hooks,
             middlewares: MiddlewareRegistry::new(),
             config,
@@ -187,6 +220,7 @@ impl Agent {
             let Agent {
                 provider,
                 tools,
+                toolkit,
                 hooks,
                 middlewares,
                 config,
@@ -261,13 +295,16 @@ impl Agent {
                         Some(rendered_system)
                     },
                     messages: messages.clone(),
-                    tools: tools
-                        .iter()
-                        .map(|t| {
-                            let spec = t.spec();
-                            ToolDefinition::from(&spec)
-                        })
-                        .collect(),
+                    tools: match &toolkit {
+                        Some(toolkit) => toolkit.active_definitions(),
+                        None => tools
+                            .iter()
+                            .map(|t| {
+                                let spec = t.spec();
+                                ToolDefinition::from(&spec)
+                            })
+                            .collect(),
+                    },
                     params: config.params.clone(),
                     cancel: cancel.clone(),
                 };
@@ -306,7 +343,8 @@ impl Agent {
 
                 let provider_for_call = provider.clone();
                 let call_fut = middlewares.run_model_call(request, move |req| {
-                    Box::pin(async move { provider_for_call.stream(req) })
+                    let provider = provider_for_call.clone();
+                    Box::pin(async move { provider.stream(req) })
                 });
                 futures::pin_mut!(call_fut);
                 let cancel_fut = cancel.cancelled();
@@ -380,8 +418,21 @@ impl Agent {
                 let has_tool_calls = !tool_calls.is_empty();
 
                 if has_tool_calls {
+                    // Snapshot active tools once per batch so every call sees a
+                    // consistent set; tool_search activations apply next turn.
+                    let active_tools: Vec<Arc<dyn Tool>> = match &toolkit {
+                        Some(toolkit) => toolkit.active_tools(),
+                        None => tools.clone(),
+                    };
+                    let exec = ToolExec {
+                        tools: &active_tools,
+                        hooks: &hooks,
+                        middlewares: &middlewares,
+                        config: &config,
+                        cancel: &cancel,
+                    };
                     let sequential = tool_calls.iter().any(|(_, name, _)| {
-                        tools
+                        active_tools
                             .iter()
                             .find(|t| t.name() == name)
                             .map(|t| t.execution_mode() == ExecutionMode::Sequential)
@@ -409,10 +460,7 @@ impl Agent {
                                 break 'run AgentEndReason::Error;
                             }
                             let outcome = run_tool_call(
-                                &tools,
-                                &hooks,
-                                &middlewares,
-                                &cancel,
+                                exec,
                                 id.clone(),
                                 name.clone(),
                                 arguments.clone(),
@@ -484,15 +532,7 @@ impl Agent {
                         let futures: Vec<_> = tool_calls
                             .iter()
                             .map(|(id, name, arguments)| {
-                                run_tool_call(
-                                    &tools,
-                                    &hooks,
-                                    &middlewares,
-                                    &cancel,
-                                    id.clone(),
-                                    name.clone(),
-                                    arguments.clone(),
-                                )
+                                run_tool_call(exec, id.clone(), name.clone(), arguments.clone())
                             })
                             .collect();
                         let outcomes = futures::future::join_all(futures).await;
@@ -602,15 +642,28 @@ enum ToolOutcome {
     Cancelled,
 }
 
+#[derive(Clone, Copy)]
+struct ToolExec<'a> {
+    tools: &'a [Arc<dyn Tool>],
+    hooks: &'a HookRegistry,
+    middlewares: &'a MiddlewareRegistry,
+    config: &'a AgentConfig,
+    cancel: &'a CancellationToken,
+}
+
 async fn run_tool_call(
-    tools: &[Arc<dyn Tool>],
-    hooks: &HookRegistry,
-    middlewares: &MiddlewareRegistry,
-    cancel: &CancellationToken,
+    exec: ToolExec<'_>,
     call_id: String,
     tool_name: String,
     arguments: serde_json::Value,
 ) -> ToolOutcome {
+    let ToolExec {
+        tools,
+        hooks,
+        middlewares,
+        config,
+        cancel,
+    } = exec;
     let tool_cancel = cancel.child_token();
     let mut ctx = ToolCallContext {
         call_id,
@@ -697,6 +750,19 @@ async fn run_tool_call(
                 result = ToolResult::error(format!("unknown tool: {}", ctx.tool_name));
             }
         }
+    }
+
+    if let Some(budget) = &config.output_budget
+        && budget.max_output_chars > 0
+    {
+        result = apply_output_budget(
+            result,
+            &ctx.call_id,
+            &ctx.tool_name,
+            budget.max_output_chars,
+            config.artifact_store.as_deref(),
+        )
+        .await;
     }
 
     if finished && let Err(e) = hooks.after_tool_call(&ctx, &mut result).await {

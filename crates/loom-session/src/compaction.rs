@@ -56,22 +56,42 @@ pub fn estimate_tokens(messages: &[Message]) -> usize {
     messages.iter().map(estimate_message_tokens).sum()
 }
 
-pub fn needs_compaction(messages: &[Message], config: &CompactionConfig) -> bool {
-    if config.context_window == 0 {
-        return false;
-    }
+fn compaction_threshold(config: &CompactionConfig) -> usize {
     let threshold = (config.context_window as f64 * (1.0 - config.reserve_ratio)).floor();
-    let threshold = if threshold <= 0.0 {
+    if threshold <= 0.0 {
         0
     } else {
         threshold as usize
-    };
-    estimate_tokens(messages) > threshold
+    }
+}
+
+pub fn needs_compaction(messages: &[Message], config: &CompactionConfig) -> bool {
+    needs_compaction_with_usage(messages, config, None)
+}
+
+/// Usage-driven compaction trigger. A provider-reported input token count wins
+/// over the local character estimate because it reflects the real request.
+pub fn needs_compaction_with_usage(
+    messages: &[Message],
+    config: &CompactionConfig,
+    last_input_tokens: Option<u64>,
+) -> bool {
+    if config.context_window == 0 {
+        return false;
+    }
+    let threshold = compaction_threshold(config);
+    match last_input_tokens {
+        Some(tokens) => tokens as usize > threshold,
+        None => estimate_tokens(messages) > threshold,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CompactionPlan {
     pub replaces_up_to: EntryId,
+    /// Backing entry id of the first kept message. Synthetic summary messages
+    /// have no entry id and are skipped; `None` when no kept message is backed.
+    pub first_kept_entry_id: Option<EntryId>,
     pub messages_to_summarize: Vec<Message>,
     pub kept_messages: Vec<Message>,
     pub estimated_tokens: usize,
@@ -95,28 +115,7 @@ pub fn plan_compaction_forced(
     plan_compaction_with(session, config, true)
 }
 
-fn plan_compaction_with(
-    session: &Session,
-    config: &CompactionConfig,
-    force: bool,
-) -> Result<Option<CompactionPlan>, LoomError> {
-    let path = session.current_path()?;
-    let effective = effective_messages(&path)?;
-
-    // v2 projection never contains System messages, so an empty effective
-    // transcript means there is nothing to compact.
-    if effective.is_empty() {
-        return Ok(None);
-    }
-
-    let projected: Vec<Message> = effective
-        .iter()
-        .map(|(_, message)| message.clone())
-        .collect();
-    if !force && !needs_compaction(&projected, config) {
-        return Ok(None);
-    }
-
+fn build_turns(effective: &[(Option<EntryId>, Message)]) -> Vec<Vec<usize>> {
     let mut turns: Vec<Vec<usize>> = Vec::new();
     for (idx, (_, message)) in effective.iter().enumerate() {
         if message.role == Role::User || turns.is_empty() {
@@ -125,12 +124,15 @@ fn plan_compaction_with(
             last.push(idx);
         }
     }
+    turns
+}
 
-    if turns.len() <= config.keep_turns {
-        return Ok(None);
-    }
-
-    let split_at = turns.len() - config.keep_turns;
+fn build_plan(
+    effective: &[(Option<EntryId>, Message)],
+    path: &[&SessionEntry],
+    turns: &[Vec<usize>],
+    split_at: usize,
+) -> Result<Option<CompactionPlan>, LoomError> {
     let mut messages_to_summarize = Vec::new();
     let mut replaces_up_to: Option<EntryId> = None;
     for turn in &turns[..split_at] {
@@ -144,9 +146,16 @@ fn plan_compaction_with(
     }
 
     let mut kept_messages = Vec::new();
+    let mut first_kept_entry_id: Option<EntryId> = None;
     for turn in &turns[split_at..] {
         for &idx in turn {
-            kept_messages.push(effective[idx].1.clone());
+            let (entry_id, message) = &effective[idx];
+            if first_kept_entry_id.is_none()
+                && let Some(entry_id) = entry_id
+            {
+                first_kept_entry_id = Some(entry_id.clone());
+            }
+            kept_messages.push(message.clone());
         }
     }
 
@@ -155,12 +164,10 @@ fn plan_compaction_with(
         None => {
             // Only synthetic summary messages were summarized: keep pointing at
             // the existing compaction boundary.
-            let mut existing_boundary: Option<EntryId> = None;
-            for entry in &path {
-                if let EntryKind::Compaction { replaces_up_to, .. } = &entry.kind {
-                    existing_boundary = Some(replaces_up_to.clone());
-                }
-            }
+            let existing_boundary = path.iter().rev().find_map(|entry| match &entry.kind {
+                EntryKind::Compaction { replaces_up_to, .. } => Some(replaces_up_to.clone()),
+                _ => None,
+            });
             match existing_boundary {
                 Some(boundary) => boundary,
                 None => return Ok(None),
@@ -168,18 +175,102 @@ fn plan_compaction_with(
         }
     };
 
-    let estimated_tokens = estimate_tokens(&projected);
+    let estimated_tokens: usize = effective
+        .iter()
+        .map(|(_, message)| estimate_message_tokens(message))
+        .sum();
     Ok(Some(CompactionPlan {
         replaces_up_to,
+        first_kept_entry_id,
         messages_to_summarize,
         kept_messages,
         estimated_tokens,
     }))
 }
 
+fn split_at_plan(
+    session: &Session,
+    config: &CompactionConfig,
+    split_at: impl FnOnce(&[(Option<EntryId>, Message)], &[Vec<usize>]) -> usize,
+) -> Result<Option<CompactionPlan>, LoomError> {
+    let path = session.current_path()?;
+    let effective = effective_messages(&path)?;
+
+    // v2 projection never contains System messages, so an empty effective
+    // transcript means there is nothing to compact.
+    if effective.is_empty() {
+        return Ok(None);
+    }
+
+    let turns = build_turns(&effective);
+    if turns.len() <= config.keep_turns {
+        return Ok(None);
+    }
+    let split_at = split_at(&effective, &turns);
+    build_plan(&effective, &path, &turns, split_at)
+}
+
+fn plan_compaction_with(
+    session: &Session,
+    config: &CompactionConfig,
+    force: bool,
+) -> Result<Option<CompactionPlan>, LoomError> {
+    let projected = session.project()?;
+    if !force && !needs_compaction(&projected, config) {
+        return Ok(None);
+    }
+    split_at_plan(session, config, |_, turns| turns.len() - config.keep_turns)
+}
+
+/// Plan a partial compaction: summarize the fewest oldest whole turns so the
+/// remaining transcript estimate is at or below `target_tokens`. Always
+/// summarizes at least one older turn and never touches the newest
+/// `keep_turns` turns.
+pub fn plan_partial_compaction(
+    session: &Session,
+    config: &CompactionConfig,
+    target_tokens: usize,
+) -> Result<Option<CompactionPlan>, LoomError> {
+    split_at_plan(session, config, |effective, turns| {
+        let max_summable = turns.len() - config.keep_turns;
+        let turn_tokens: Vec<usize> = turns
+            .iter()
+            .map(|turn| {
+                turn.iter()
+                    .map(|&idx| estimate_message_tokens(&effective[idx].1))
+                    .sum()
+            })
+            .collect();
+        for candidate in 1..=max_summable {
+            let remaining: usize = turn_tokens[candidate..].iter().sum();
+            if remaining <= target_tokens {
+                return candidate;
+            }
+        }
+        // Keeping only `keep_turns` is still over target: summarize every turn
+        // older than `keep_turns`.
+        max_summable
+    })
+}
+
 #[async_trait]
 pub trait Summarizer: Send + Sync {
     async fn summarize(&self, messages: &[Message]) -> Result<String, LoomError>;
+
+    async fn summarize_with_instructions(
+        &self,
+        messages: &[Message],
+        _instructions: Option<&str>,
+    ) -> Result<String, LoomError> {
+        self.summarize(messages).await
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CompactionOptions {
+    pub force: bool,
+    pub instructions: Option<String>,
+    pub partial_target_tokens: Option<usize>,
 }
 
 /// If needed, plan -> summarize -> append a compaction entry.
@@ -189,7 +280,14 @@ pub async fn compact_session(
     config: &CompactionConfig,
     summarizer: &dyn Summarizer,
 ) -> Result<Option<SessionEntry>, LoomError> {
-    compact_session_with(store, session_id, config, summarizer, false).await
+    compact_session_with_options(
+        store,
+        session_id,
+        config,
+        summarizer,
+        &CompactionOptions::default(),
+    )
+    .await
 }
 
 /// Like [`compact_session`], but compacts whenever there are turns to
@@ -200,7 +298,11 @@ pub async fn compact_session_forced(
     config: &CompactionConfig,
     summarizer: &dyn Summarizer,
 ) -> Result<Option<SessionEntry>, LoomError> {
-    compact_session_with(store, session_id, config, summarizer, true).await
+    let options = CompactionOptions {
+        force: true,
+        ..CompactionOptions::default()
+    };
+    compact_session_with_options(store, session_id, config, summarizer, &options).await
 }
 
 pub async fn compact_session_with(
@@ -210,13 +312,35 @@ pub async fn compact_session_with(
     summarizer: &dyn Summarizer,
     force: bool,
 ) -> Result<Option<SessionEntry>, LoomError> {
+    let options = CompactionOptions {
+        force,
+        ..CompactionOptions::default()
+    };
+    compact_session_with_options(store, session_id, config, summarizer, &options).await
+}
+
+/// Compaction with explicit options: forced planning, summarizer instructions,
+/// or a partial compaction target token budget.
+pub async fn compact_session_with_options(
+    store: &dyn SessionStore,
+    session_id: &str,
+    config: &CompactionConfig,
+    summarizer: &dyn Summarizer,
+    options: &CompactionOptions,
+) -> Result<Option<SessionEntry>, LoomError> {
     let session = store.load(session_id)?;
-    let Some(plan) = plan_compaction_with(&session, config, force)? else {
+    let plan = match options.partial_target_tokens {
+        Some(target_tokens) => plan_partial_compaction(&session, config, target_tokens)?,
+        None => plan_compaction_with(&session, config, options.force)?,
+    };
+    let Some(plan) = plan else {
         return Ok(None);
     };
     let projected = session.project()?;
     let tokens_before = estimate_tokens(&projected);
-    let summary = summarizer.summarize(&plan.messages_to_summarize).await?;
+    let summary = summarizer
+        .summarize_with_instructions(&plan.messages_to_summarize, options.instructions.as_deref())
+        .await?;
     if summary.trim().is_empty() {
         return Err(LoomError::session("summarizer returned an empty summary"));
     }
@@ -224,8 +348,7 @@ pub async fn compact_session_with(
         summary,
         replaces_up_to: plan.replaces_up_to,
         tokens_before: Some(tokens_before),
-        // M1 evolves compaction planning to use inclusive first-kept boundaries.
-        first_kept_entry_id: None,
+        first_kept_entry_id: plan.first_kept_entry_id,
     };
     let entry = store.append(session_id, kind)?;
     Ok(Some(entry))

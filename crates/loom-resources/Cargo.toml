@@ -1,0 +1,13 @@
+[package]
+name = "loom-resources"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+loom-core = { path = "../loom-core" }
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+futures.workspace = true

@@ -4,16 +4,21 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use futures::StreamExt;
 use loom_core::{
-    Agent, AgentEndReason, AgentEvent, CancellationToken, ContentBlock, HookRegistry, LoomError,
-    Message, ModelEvent, ModelParams, ModelProvider, ModelRequest, PromptSection, Role,
-    SystemPrompt, Tool, ToolDefinition,
+    Agent, AgentEndReason, AgentEvent, CancellationToken, CompactionHandler, CompactionMiddleware,
+    ContentBlock, HookRegistry, LoomError, Message, ModelEvent, ModelParams, ModelProvider,
+    ModelRequest, OutputBudgetConfig, PromptSection, Role, SystemPrompt, Tool, ToolDefinition,
+    ToolGroup, Toolkit,
 };
 use loom_providers::ModelCatalog;
+use loom_resources::{ResourceSet, SkillTool, load_resources};
 use loom_session::{
     EntryKind, FileSessionStore, Session, SessionEntry, SessionStore, SessionSummary, Summarizer,
-    compact_session, compact_session_forced, needs_compaction, record_prompt_snapshot,
+    compact_session, compact_session_forced, needs_compaction_with_usage, record_prompt_snapshot,
+    record_usage,
 };
 
+use crate::artifacts::FileArtifactStore;
+use crate::compaction::{CodingCompactionHandler, latest_relevant_usage};
 use crate::config::{self, Config, ResolvedModel};
 use crate::tools;
 
@@ -62,6 +67,67 @@ pub fn sessions_dir(workspace: &Path) -> PathBuf {
     workspace.join(SESSIONS_SUBDIR)
 }
 
+/// User-level resource/config directory: explicit `LOOM_CONFIG_DIR`, then
+/// `$HOME/.config/loom`, falling back to the workspace `.loom` directory.
+pub fn config_dir(workspace: &Path) -> PathBuf {
+    if let Ok(dir) = std::env::var("LOOM_CONFIG_DIR") {
+        let trimmed = dir.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join(".config").join("loom");
+        }
+    }
+    workspace.join(".loom")
+}
+
+fn builtin_groups() -> Vec<ToolGroup> {
+    vec![
+        ToolGroup::new(
+            "files",
+            "Read, write, and edit files in the workspace.",
+            ["read", "write", "edit"],
+            true,
+        ),
+        ToolGroup::new(
+            "search",
+            "Find files and search file contents.",
+            ["glob", "grep"],
+            true,
+        ),
+        ToolGroup::new(
+            "shell",
+            "Run shell commands in the workspace.",
+            ["bash"],
+            true,
+        ),
+    ]
+}
+
+fn assemble_tools(
+    workspace: &Path,
+    resources: &Arc<ResourceSet>,
+    mut extension_tools: Vec<Arc<dyn Tool>>,
+) -> Vec<Arc<dyn Tool>> {
+    let mut tools = tools::builtin_tools(workspace.to_path_buf());
+    tools.append(&mut extension_tools);
+    if !resources.skills.is_empty() {
+        tools.push(Arc::new(SkillTool::new(resources.clone())));
+    }
+    tools
+}
+
+fn tool_names_from_definitions(definitions: &[ToolDefinition]) -> Vec<String> {
+    definitions
+        .iter()
+        .map(|definition| definition.name.clone())
+        .collect()
+}
+
 const GUIDELINES: [&str; 5] = [
     "- Use tools to inspect and modify files in the workspace.",
     "- Prefer read and edit over bash for file edits.",
@@ -72,7 +138,11 @@ const GUIDELINES: [&str; 5] = [
 
 /// Structured, deterministic system prompt. Sections stay addressable so
 /// snapshots can report per-section changes; the wire prompt is `render()`.
-pub fn build_system_prompt_sections(workspace: &Path, tools: &[ToolDefinition]) -> SystemPrompt {
+pub fn build_system_prompt_sections(
+    workspace: &Path,
+    tools: &[ToolDefinition],
+    resources: &ResourceSet,
+) -> SystemPrompt {
     let workspace_path = std::fs::canonicalize(workspace)
         .or_else(|_| std::path::absolute(workspace))
         .unwrap_or_else(|_| workspace.to_path_buf());
@@ -95,6 +165,9 @@ pub fn build_system_prompt_sections(workspace: &Path, tools: &[ToolDefinition]) 
         workspace_path.display().to_string(),
     ));
     prompt.push(PromptSection::new("tools", "Tools", tool_lines));
+    if let Some(skills) = resources.skills_metadata_body() {
+        prompt.push(PromptSection::new("skills", "Skills", skills));
+    }
     prompt.push(PromptSection::new(
         "guidelines",
         "Guidelines",
@@ -104,20 +177,20 @@ pub fn build_system_prompt_sections(workspace: &Path, tools: &[ToolDefinition]) 
 }
 
 /// Rendered system prompt text for backward-compatible callers and snapshots.
-pub fn build_system_prompt(workspace: &Path, tools: &[ToolDefinition]) -> String {
-    build_system_prompt_sections(workspace, tools).render()
+pub fn build_system_prompt(
+    workspace: &Path,
+    tools: &[ToolDefinition],
+    resources: &ResourceSet,
+) -> String {
+    build_system_prompt_sections(workspace, tools, resources).render()
 }
 
-fn system_prompt_for(workspace: &Path, tools: &[Arc<dyn Tool>]) -> SystemPrompt {
-    let definitions: Vec<ToolDefinition> = tools
-        .iter()
-        .map(|tool| ToolDefinition::from(&tool.spec()))
-        .collect();
-    build_system_prompt_sections(workspace, &definitions)
-}
-
-fn tool_names(tools: &[Arc<dyn Tool>]) -> Vec<String> {
-    tools.iter().map(|tool| tool.name().to_string()).collect()
+fn system_prompt_for(
+    workspace: &Path,
+    definitions: &[ToolDefinition],
+    resources: &ResourceSet,
+) -> SystemPrompt {
+    build_system_prompt_sections(workspace, definitions, resources)
 }
 
 const SUMMARIZER_SYSTEM_PROMPT: &str = "You summarize conversations for context compaction. Keep decisions, files changed, commands run, and open tasks; reply with the summary text only.";
@@ -266,6 +339,8 @@ pub struct CodingSession {
     provider: Arc<dyn ModelProvider>,
     provider_override: Option<Arc<dyn ModelProvider>>,
     tools: Vec<Arc<dyn Tool>>,
+    resources: Arc<ResourceSet>,
+    toolkit: Toolkit,
     agent: Agent,
     pending_steering: Arc<Mutex<Vec<String>>>,
     #[cfg(feature = "scripting")]
@@ -321,18 +396,23 @@ impl CodingSession {
             Arc::new(FileSessionStore::new(sessions_dir(&workspace)));
         let session = store.create()?;
         let session_id = session.id;
+        let resources = Arc::new(load_resources(
+            &workspace,
+            &config_dir(&workspace),
+            config.trust_project,
+        ));
         let tools = {
             #[cfg(feature = "scripting")]
             {
-                let mut tools = tools::builtin_tools(workspace.clone());
-                if let Some(host) = &extensions {
-                    tools.extend(host.current().tools());
-                }
-                tools
+                let extension_tools = extensions
+                    .as_ref()
+                    .map(|host| host.current().tools())
+                    .unwrap_or_default();
+                assemble_tools(&workspace, &resources, extension_tools)
             }
             #[cfg(not(feature = "scripting"))]
             {
-                tools::builtin_tools(workspace.clone())
+                assemble_tools(&workspace, &resources, Vec::new())
             }
         };
         let hooks = {
@@ -346,9 +426,24 @@ impl CodingSession {
             }
             hooks
         };
-        append_initial_entries(store.as_ref(), &session_id, &workspace, &tools, &resolved)?;
-        let system_prompt = system_prompt_for(&workspace, &tools);
-        let agent = build_agent(provider.clone(), &tools, &resolved, hooks, system_prompt);
+        let (agent, toolkit, system_prompt) = rebuild_agent(
+            &workspace,
+            provider.clone(),
+            &resolved,
+            store.clone(),
+            &session_id,
+            &tools,
+            &resources,
+            hooks,
+            &config,
+        );
+        append_initial_entries(
+            store.as_ref(),
+            &session_id,
+            &resolved,
+            &system_prompt,
+            &tool_names_from_definitions(&toolkit.active_definitions()),
+        )?;
         Ok(Self {
             workspace,
             config,
@@ -359,6 +454,8 @@ impl CodingSession {
             provider,
             provider_override,
             tools,
+            resources,
+            toolkit,
             agent,
             pending_steering: Arc::new(Mutex::new(Vec::new())),
             #[cfg(feature = "scripting")]
@@ -415,18 +512,23 @@ impl CodingSession {
         let store: Arc<dyn SessionStore> =
             Arc::new(FileSessionStore::new(sessions_dir(&workspace)));
         store.load(session_id)?;
+        let resources = Arc::new(load_resources(
+            &workspace,
+            &config_dir(&workspace),
+            config.trust_project,
+        ));
         let tools = {
             #[cfg(feature = "scripting")]
             {
-                let mut tools = tools::builtin_tools(workspace.clone());
-                if let Some(host) = &extensions {
-                    tools.extend(host.current().tools());
-                }
-                tools
+                let extension_tools = extensions
+                    .as_ref()
+                    .map(|host| host.current().tools())
+                    .unwrap_or_default();
+                assemble_tools(&workspace, &resources, extension_tools)
             }
             #[cfg(not(feature = "scripting"))]
             {
-                tools::builtin_tools(workspace.clone())
+                assemble_tools(&workspace, &resources, Vec::new())
             }
         };
         let hooks = {
@@ -440,8 +542,17 @@ impl CodingSession {
             }
             hooks
         };
-        let system_prompt = system_prompt_for(&workspace, &tools);
-        let agent = build_agent(provider.clone(), &tools, &resolved, hooks, system_prompt);
+        let (agent, toolkit, _system_prompt) = rebuild_agent(
+            &workspace,
+            provider.clone(),
+            &resolved,
+            store.clone(),
+            session_id,
+            &tools,
+            &resources,
+            hooks,
+            &config,
+        );
         Ok(Self {
             workspace,
             config,
@@ -452,6 +563,8 @@ impl CodingSession {
             provider,
             provider_override,
             tools,
+            resources,
+            toolkit,
             agent,
             pending_steering: Arc::new(Mutex::new(Vec::new())),
             #[cfg(feature = "scripting")]
@@ -486,6 +599,26 @@ impl CodingSession {
 
     pub fn tools(&self) -> &[Arc<dyn Tool>] {
         &self.tools
+    }
+
+    pub fn resources(&self) -> &ResourceSet {
+        &self.resources
+    }
+
+    pub fn resource_errors(&self) -> Vec<String> {
+        self.resources
+            .errors
+            .iter()
+            .map(ToString::to_string)
+            .collect()
+    }
+
+    pub fn toolkit(&self) -> &Toolkit {
+        &self.toolkit
+    }
+
+    pub fn active_tool_definitions(&self) -> Vec<ToolDefinition> {
+        self.toolkit.active_definitions()
     }
 
     /// Drain extension diagnostics as formatted strings "source: message".
@@ -528,21 +661,24 @@ impl CodingSession {
                 return false;
             }
             let set = host.current();
-            let mut tools = tools::builtin_tools(self.workspace.clone());
-            tools.extend(set.tools());
+            let tools = assemble_tools(&self.workspace, &self.resources, set.tools());
             let mut hooks = HookRegistry::new();
             for hook in set.hooks() {
                 hooks.add(hook);
             }
-            let system_prompt = system_prompt_for(&self.workspace, &tools);
-            let agent = build_agent(
+            let (agent, toolkit, _system_prompt) = rebuild_agent(
+                &self.workspace,
                 self.provider.clone(),
-                &tools,
                 &self.resolved,
+                self.store.clone(),
+                &self.session_id,
+                &tools,
+                &self.resources,
                 hooks,
-                system_prompt,
+                &self.config,
             );
             self.tools = tools;
+            self.toolkit = toolkit;
             self.agent = agent;
             true
         }
@@ -615,19 +751,28 @@ impl CodingSession {
         let input = input.into();
 
         let compaction_config = config::compaction_config(&self.resolved, &self.config);
-        let projected = self.project()?;
-        if needs_compaction(&projected, &compaction_config) {
-            self.compact(false).await?;
+        let session = self.load_session()?;
+        let relevant_usage = latest_relevant_usage(&session)?;
+        let projected = session.project()?;
+        if needs_compaction_with_usage(
+            &projected,
+            &compaction_config,
+            relevant_usage.map(|usage| usage.input_tokens),
+        ) {
+            // A usage-based trigger can fire while the local character estimate
+            // is still under threshold, so compact forcefully once triggered.
+            self.compact(true).await?;
         }
         let context = self.project()?;
 
-        let sections = system_prompt_for(&self.workspace, &self.tools);
+        let definitions = self.toolkit.active_definitions();
+        let sections = system_prompt_for(&self.workspace, &definitions, &self.resources);
         record_prompt_snapshot(
             self.store.as_ref(),
             &self.session_id,
             &sections.render(),
             &sections.sections,
-            &tool_names(&self.tools),
+            &tool_names_from_definitions(&definitions),
         )?;
 
         let store = self.store.clone();
@@ -667,6 +812,14 @@ impl CodingSession {
                             message: message.clone(),
                         },
                     )?;
+                    if let Some(usage) = message.usage {
+                        record_usage(
+                            store.as_ref(),
+                            &session_id,
+                            &usage,
+                            Some(self.resolved.model.as_str()),
+                        )?;
+                    }
                 }
                 AgentEvent::TurnEnd { .. } => {
                     if !turn_tool_results.is_empty() {
@@ -767,16 +920,20 @@ impl CodingSession {
                 provider: Some(new_resolved.provider.clone()),
             },
         )?;
-        let system_prompt = system_prompt_for(&self.workspace, &self.tools);
-        let agent = build_agent(
+        let (agent, toolkit, _system_prompt) = rebuild_agent(
+            &self.workspace,
             new_provider.clone(),
-            &self.tools,
             &new_resolved,
+            self.store.clone(),
+            &self.session_id,
+            &self.tools,
+            &self.resources,
             self.extension_hooks(),
-            system_prompt,
+            &self.config,
         );
         self.resolved = new_resolved;
         self.provider = new_provider;
+        self.toolkit = toolkit;
         self.agent = agent;
         self.pending_steering = Arc::new(Mutex::new(Vec::new()));
         Ok(())
@@ -785,22 +942,26 @@ impl CodingSession {
     pub fn new_session(&mut self) -> Result<String, LoomError> {
         let session = self.store.create()?;
         let new_id = session.id;
+        let (agent, toolkit, system_prompt) = rebuild_agent(
+            &self.workspace,
+            self.provider.clone(),
+            &self.resolved,
+            self.store.clone(),
+            &new_id,
+            &self.tools,
+            &self.resources,
+            self.extension_hooks(),
+            &self.config,
+        );
         append_initial_entries(
             self.store.as_ref(),
             &new_id,
-            &self.workspace,
-            &self.tools,
             &self.resolved,
+            &system_prompt,
+            &tool_names_from_definitions(&toolkit.active_definitions()),
         )?;
-        let system_prompt = system_prompt_for(&self.workspace, &self.tools);
-        let agent = build_agent(
-            self.provider.clone(),
-            &self.tools,
-            &self.resolved,
-            self.extension_hooks(),
-            system_prompt,
-        );
         self.session_id = new_id.clone();
+        self.toolkit = toolkit;
         self.agent = agent;
         self.pending_steering = Arc::new(Mutex::new(Vec::new()));
         Ok(new_id)
@@ -813,27 +974,83 @@ impl CodingSession {
     }
 }
 
-fn build_agent(
+#[allow(clippy::too_many_arguments)]
+fn rebuild_agent(
+    workspace: &Path,
     provider: Arc<dyn ModelProvider>,
-    tools: &[Arc<dyn Tool>],
     resolved: &ResolvedModel,
+    store: Arc<dyn SessionStore>,
+    session_id: &str,
+    tools: &[Arc<dyn Tool>],
+    resources: &ResourceSet,
+    hooks: HookRegistry,
+    config: &Config,
+) -> (Agent, Toolkit, SystemPrompt) {
+    let toolkit = Toolkit::new(tools.to_vec(), builtin_groups());
+    let definitions = toolkit.active_definitions();
+    let system_prompt = system_prompt_for(workspace, &definitions, resources);
+    let agent = build_agent(
+        workspace,
+        provider,
+        resolved,
+        store,
+        session_id,
+        toolkit.clone(),
+        hooks,
+        system_prompt.clone(),
+        config,
+    );
+    (agent, toolkit, system_prompt)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_agent(
+    workspace: &Path,
+    provider: Arc<dyn ModelProvider>,
+    resolved: &ResolvedModel,
+    store: Arc<dyn SessionStore>,
+    session_id: &str,
+    toolkit: Toolkit,
     hooks: HookRegistry,
     system_prompt: SystemPrompt,
+    config: &Config,
 ) -> Agent {
-    Agent::builder(provider, resolved.model.clone())
-        .tools(tools.iter().cloned())
+    let compaction_config = config::compaction_config(resolved, config);
+    let summarizer: Arc<dyn Summarizer> = Arc::new(ProviderSummarizer::new(
+        provider.clone(),
+        resolved.model.clone(),
+        resolved.params.clone(),
+    ));
+    let handler: Arc<dyn CompactionHandler> = Arc::new(CodingCompactionHandler::new(
+        store,
+        session_id.to_string(),
+        compaction_config,
+        summarizer,
+    ));
+    let mut builder = Agent::builder(provider, resolved.model.clone())
+        .toolkit(toolkit)
         .hooks(hooks)
         .params(resolved.params.clone())
         .system_prompt(system_prompt)
-        .build()
+        .middleware(Arc::new(CompactionMiddleware::new(handler)));
+    if let Some(max_output_chars) = config.output_budget_chars
+        && max_output_chars > 0
+    {
+        builder = builder
+            .artifact_store(Arc::new(FileArtifactStore::new(
+                workspace.join(".loom").join("artifacts"),
+            )))
+            .output_budget(OutputBudgetConfig::new(max_output_chars));
+    }
+    builder.build()
 }
 
 fn append_initial_entries(
     store: &dyn SessionStore,
     session_id: &str,
-    workspace: &Path,
-    tools: &[Arc<dyn Tool>],
     resolved: &ResolvedModel,
+    prompt: &SystemPrompt,
+    tools: &[String],
 ) -> Result<(), LoomError> {
     store.append(
         session_id,
@@ -842,9 +1059,6 @@ fn append_initial_entries(
             provider: Some(resolved.provider.clone()),
         },
     )?;
-    let sections = system_prompt_for(workspace, tools);
-    let prompt = sections.render();
-    let names = tool_names(tools);
-    record_prompt_snapshot(store, session_id, &prompt, &sections.sections, &names)?;
+    record_prompt_snapshot(store, session_id, &prompt.render(), &prompt.sections, tools)?;
     Ok(())
 }

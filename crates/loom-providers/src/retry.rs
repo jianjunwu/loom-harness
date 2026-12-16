@@ -5,6 +5,8 @@ use futures_timer::Delay;
 use loom_core::{CancellationToken, LoomError};
 use reqwest::StatusCode;
 
+use crate::shared::provider_error_from_message;
+
 #[derive(Debug, Clone)]
 pub struct RetryConfig {
     pub max_retries: u32,
@@ -151,9 +153,8 @@ where
                 }
 
                 let body = response.text().await.unwrap_or_default();
-                return SendOutcome::Error(LoomError::provider(format_http_error(
-                    label, status, &body,
-                )));
+                let message = format_http_error(label, status, &body);
+                return SendOutcome::Error(provider_error_from_message(message));
             }
             Err(error) => {
                 if attempt < retry.max_retries {

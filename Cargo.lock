@@ -701,6 +701,7 @@ dependencies = [
  "glob",
  "loom-core",
  "loom-providers",
+ "loom-resources",
  "loom-script",
  "loom-session",
  "regex",
@@ -711,6 +712,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "toml",
+ "uuid",
 ]
 
 [[package]]
@@ -740,6 +742,17 @@ dependencies = [
  "serde_json",
  "tokio",
  "wiremock",
+]
+
+[[package]]
+name = "loom-resources"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "futures",
+ "loom-core",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

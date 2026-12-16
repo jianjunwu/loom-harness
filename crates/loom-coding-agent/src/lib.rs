@@ -1,3 +1,5 @@
+pub mod artifacts;
+pub mod compaction;
 pub mod config;
 pub mod render;
 pub mod repl;

@@ -6,7 +6,7 @@ use loom_coding_agent::config::{
     resolve_model_with_env,
 };
 use loom_core::{LoomError, ModelParams, ThinkingConfig};
-use loom_providers::{ModelCatalog, ModelInfo};
+use loom_providers::{Modality, ModelCapabilities, ModelCatalog, ModelInfo};
 
 const FULL_TOML: &str = r#"
 model = "claude-sonnet-4-5"
@@ -246,19 +246,37 @@ fn build_catalog_builtin_known_and_unknown() {
 
     let overridden = catalog.get("claude-sonnet-4-5").expect("overridden");
     assert_eq!(overridden.provider, "anthropic");
-    assert_eq!(overridden.context_window, 300_000);
-    assert_eq!(overridden.max_output_tokens, 64_000);
+    assert_eq!(overridden.declared.context_window, 200_000);
+    assert_eq!(overridden.declared.max_output_tokens, 64_000);
+    assert_eq!(overridden.effective.context_window, 300_000);
+    assert_eq!(overridden.effective.max_output_tokens, 64_000);
 
     let custom = catalog.get("my-custom").expect("custom");
     assert_eq!(custom.provider, "openai");
-    assert_eq!(custom.context_window, 64_000);
-    assert_eq!(custom.max_output_tokens, 2048);
+    assert_eq!(custom.declared.context_window, 64_000);
+    assert_eq!(custom.declared.max_output_tokens, 2048);
+    assert_eq!(custom.effective.context_window, 64_000);
+    assert_eq!(custom.effective.max_output_tokens, 2048);
 
     // Unknown model with inferred provider and fallbacks.
     let inferred = catalog.get("claude-custom").expect("claude-custom");
     assert_eq!(inferred.provider, "anthropic");
-    assert_eq!(inferred.context_window, FALLBACK_CONTEXT_WINDOW);
-    assert_eq!(inferred.max_output_tokens, FALLBACK_MAX_OUTPUT_TOKENS);
+    assert_eq!(inferred.declared.context_window, FALLBACK_CONTEXT_WINDOW);
+    assert_eq!(
+        inferred.declared.max_output_tokens,
+        FALLBACK_MAX_OUTPUT_TOKENS
+    );
+    assert_eq!(inferred.effective.context_window, FALLBACK_CONTEXT_WINDOW);
+    assert_eq!(
+        inferred.effective.max_output_tokens,
+        FALLBACK_MAX_OUTPUT_TOKENS
+    );
+    assert_eq!(inferred.effective.input_modalities, vec![Modality::Text]);
+    assert_eq!(inferred.effective.output_modalities, vec![Modality::Text]);
+    assert!(inferred.effective.tool_call);
+    assert!(!inferred.effective.reasoning);
+    assert!(!inferred.effective.prompt_caching);
+    assert!(inferred.effective.pricing.is_none());
 
     // Unknown model without provider or inferable prefix.
     let mut models2 = BTreeMap::new();
@@ -269,8 +287,11 @@ fn build_catalog_builtin_known_and_unknown() {
     });
     let mystery = catalog2.get("mystery-model").expect("mystery");
     assert_eq!(mystery.provider, "unknown");
-    assert_eq!(mystery.context_window, FALLBACK_CONTEXT_WINDOW);
-    assert_eq!(mystery.max_output_tokens, FALLBACK_MAX_OUTPUT_TOKENS);
+    assert_eq!(mystery.effective.context_window, FALLBACK_CONTEXT_WINDOW);
+    assert_eq!(
+        mystery.effective.max_output_tokens,
+        FALLBACK_MAX_OUTPUT_TOKENS
+    );
 }
 
 #[test]
@@ -332,8 +353,8 @@ fn resolve_env_overrides_config() {
     assert_eq!(resolved.params.thinking, config.params.thinking);
     assert_eq!(resolved.info.id, "claude-sonnet-4-5");
     assert_eq!(resolved.info.provider, "anthropic");
-    assert_eq!(resolved.info.context_window, 200_000);
-    assert_eq!(resolved.info.max_output_tokens, 64_000);
+    assert_eq!(resolved.info.effective.context_window, 200_000);
+    assert_eq!(resolved.info.effective.max_output_tokens, 64_000);
 }
 
 #[test]
@@ -375,8 +396,14 @@ fn resolve_provider_prefix_and_unknown_errors() {
     assert_eq!(resolved.provider, "anthropic");
     assert_eq!(resolved.info.id, "claude-x");
     assert_eq!(resolved.info.provider, "anthropic");
-    assert_eq!(resolved.info.context_window, FALLBACK_CONTEXT_WINDOW);
-    assert_eq!(resolved.info.max_output_tokens, FALLBACK_MAX_OUTPUT_TOKENS);
+    assert_eq!(
+        resolved.info.effective.context_window,
+        FALLBACK_CONTEXT_WINDOW
+    );
+    assert_eq!(
+        resolved.info.effective.max_output_tokens,
+        FALLBACK_MAX_OUTPUT_TOKENS
+    );
 
     // Unknown model, no provider -> Config error.
     let unknown = Config {
@@ -404,8 +431,8 @@ fn resolve_provider_prefix_and_unknown_errors() {
     let resolved = resolve_model_with_env(&config, &catalog, &no_env).unwrap();
     assert_eq!(resolved.provider, "openai");
     assert_eq!(resolved.info.provider, "openai");
-    assert_eq!(resolved.info.context_window, 32_000);
-    assert_eq!(resolved.info.max_output_tokens, 1024);
+    assert_eq!(resolved.info.effective.context_window, 32_000);
+    assert_eq!(resolved.info.effective.max_output_tokens, 1024);
 
     // Catalog entry source for provider (not just config.provider).
     let config = Config {
@@ -415,15 +442,8 @@ fn resolve_provider_prefix_and_unknown_errors() {
     let catalog = ModelCatalog::builtin();
     let resolved = resolve_model_with_env(&config, &catalog, &no_env).unwrap();
     assert_eq!(resolved.provider, "openai");
-    assert_eq!(
-        resolved.info,
-        ModelInfo {
-            id: "gpt-4o".to_string(),
-            provider: "openai".to_string(),
-            context_window: 128_000,
-            max_output_tokens: 16_384,
-        }
-    );
+    let expected = catalog.get("gpt-4o").cloned().unwrap();
+    assert_eq!(resolved.info, expected);
 }
 
 #[test]
@@ -434,12 +454,20 @@ fn build_provider_unknown_provider_errors() {
         provider: "frobnicate".to_string(),
         base_url: None,
         params: ModelParams::default(),
-        info: ModelInfo {
-            id: "mystery".to_string(),
-            provider: "frobnicate".to_string(),
-            context_window: 1,
-            max_output_tokens: 1,
-        },
+        info: ModelInfo::new(
+            "mystery",
+            "frobnicate",
+            ModelCapabilities {
+                context_window: 1,
+                max_output_tokens: 1,
+                input_modalities: vec![Modality::Text],
+                output_modalities: vec![Modality::Text],
+                tool_call: true,
+                reasoning: false,
+                prompt_caching: false,
+                pricing: None,
+            },
+        ),
     };
     let error = match build_provider(&resolved) {
         Ok(_) => panic!("expected error for unknown provider"),
@@ -482,4 +510,70 @@ fn compaction_config_defaults_and_overrides() {
     assert_eq!(overridden.context_window, 128_000);
     assert_eq!(overridden.reserve_ratio, 0.35);
     assert_eq!(overridden.keep_turns, 4);
+}
+
+#[test]
+fn parse_and_merge_trust_project_and_output_budget() {
+    let parsed = test_config(
+        r#"
+trust_project = true
+output_budget_chars = 4096
+"#,
+    );
+    assert!(parsed.trust_project);
+    assert_eq!(parsed.output_budget_chars, Some(4096));
+
+    let default = Config::default();
+    assert!(!default.trust_project);
+    assert_eq!(default.output_budget_chars, None);
+
+    let dir = tempfile::tempdir().unwrap();
+    let user_path = dir.path().join("user.toml");
+    let project_path = dir.path().join("project.toml");
+    std::fs::write(
+        &user_path,
+        "trust_project = true\noutput_budget_chars = 100\n",
+    )
+    .unwrap();
+    std::fs::write(&project_path, "output_budget_chars = 200\n").unwrap();
+
+    let config = Config::load_paths(Some(&project_path), Some(&user_path)).unwrap();
+    assert!(
+        config.trust_project,
+        "project layer omitting trust_project must not revoke user trust"
+    );
+    assert_eq!(
+        config.output_budget_chars,
+        Some(200),
+        "project layer wins field by field"
+    );
+
+    // Project-only trust and user-only budget both survive.
+    let project_trust = Config::load_paths(Some(&project_path), None).unwrap();
+    assert!(!project_trust.trust_project);
+    assert_eq!(project_trust.output_budget_chars, Some(200));
+}
+
+#[test]
+fn effective_capabilities_override_feeds_compaction_config() {
+    let mut config = Config {
+        model: Some("gpt-4o".to_string()),
+        ..Config::default()
+    };
+    config.models.insert(
+        "gpt-4o".to_string(),
+        ModelOverride {
+            provider: None,
+            context_window: Some(32_000),
+            max_output_tokens: Some(2_048),
+        },
+    );
+    let catalog = build_catalog(&config);
+    let resolved = resolve_model_with_env(&config, &catalog, &no_env).unwrap();
+    assert_eq!(resolved.info.declared.context_window, 128_000);
+    assert_eq!(resolved.info.effective.context_window, 32_000);
+    assert_eq!(resolved.info.declared.max_output_tokens, 16_384);
+    assert_eq!(resolved.info.effective.max_output_tokens, 2_048);
+    let compaction = compaction_config(&resolved, &config);
+    assert_eq!(compaction.context_window, 32_000);
 }

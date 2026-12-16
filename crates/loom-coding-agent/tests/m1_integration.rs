@@ -1,0 +1,765 @@
+use std::sync::Arc;
+
+use loom_coding_agent::artifacts::FileArtifactStore;
+use loom_coding_agent::compaction::{CodingCompactionHandler, latest_relevant_usage};
+use loom_coding_agent::config::{CompactionSettings, Config, ModelOverride};
+use loom_coding_agent::session::{
+    CodingSession, ProviderSummarizer, SESSIONS_SUBDIR, sessions_dir,
+};
+use loom_core::{
+    AgentEndReason, AgentEvent, Artifact, ArtifactStore, CancellationToken, CompactionHandler,
+    CompactionTrigger, ContentBlock, LoomError, Message, ModelEvent, ModelParams, Role,
+    ScriptedProvider, Usage,
+};
+use loom_session::{CompactionConfig, EntryKind, FileSessionStore, SessionStore, latest_usage};
+use serde_json::{Value, json};
+use tempfile::tempdir;
+
+fn test_config() -> Config {
+    let mut config = Config {
+        model: Some("test-model".to_string()),
+        provider: Some("openai".to_string()),
+        ..Config::default()
+    };
+    config.models.insert(
+        "test-model".to_string(),
+        ModelOverride {
+            provider: Some("openai".to_string()),
+            context_window: None,
+            max_output_tokens: None,
+        },
+    );
+    config
+}
+
+fn assistant_text(text: &str) -> Vec<ModelEvent> {
+    vec![ModelEvent::Message(Message::assistant_text(text))]
+}
+
+fn assistant_with_usage(text: &str, usage: Usage) -> Vec<ModelEvent> {
+    let mut message = Message::assistant_text(text);
+    message.usage = Some(usage);
+    vec![ModelEvent::Message(message)]
+}
+
+fn assistant_tool_call(id: &str, name: &str, arguments: Value) -> Vec<ModelEvent> {
+    let mut message = Message::assistant(vec![ContentBlock::tool_call(id, name, arguments)]);
+    message.stop_reason = Some(loom_core::StopReason::ToolUse);
+    vec![ModelEvent::Message(message)]
+}
+
+fn make_workspace() -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    (dir, workspace)
+}
+
+async fn run(session: &mut CodingSession, input: &str) -> AgentEndReason {
+    let cancel = CancellationToken::new();
+    session
+        .run_turn(input, cancel, &mut |_: &AgentEvent| {})
+        .await
+        .unwrap()
+}
+
+fn text_of(message: &Message) -> String {
+    let mut parts = Vec::new();
+    for block in &message.content {
+        match block {
+            ContentBlock::Text { text } => parts.push(text.as_str()),
+            ContentBlock::ToolResult { content, .. } => {
+                for inner in content {
+                    if let ContentBlock::Text { text } = inner {
+                        parts.push(text.as_str());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    parts.join("\n")
+}
+
+fn seed(store: &dyn SessionStore, id: &str, messages: &[Message]) -> Vec<String> {
+    messages
+        .iter()
+        .map(|message| {
+            store
+                .append(
+                    id,
+                    EntryKind::Message {
+                        message: message.clone(),
+                    },
+                )
+                .unwrap()
+                .id
+        })
+        .collect()
+}
+
+fn sample_usage(input_tokens: u64) -> Usage {
+    Usage {
+        input_tokens,
+        output_tokens: 7,
+        cache_read_input_tokens: None,
+        cache_creation_input_tokens: None,
+    }
+}
+
+#[tokio::test]
+async fn turn_records_usage_entry_after_assistant_message() {
+    let (_dir, workspace) = make_workspace();
+    let usage = sample_usage(123);
+    let provider = Arc::new(ScriptedProvider::new(vec![assistant_with_usage(
+        "hello", usage,
+    )]));
+    let mut session =
+        CodingSession::new_with_provider(&workspace, test_config(), provider).unwrap();
+
+    assert_eq!(run(&mut session, "hi").await, AgentEndReason::Completed);
+
+    let loaded = session.load_session().unwrap();
+    let usage_entries: Vec<_> = loaded
+        .entries
+        .iter()
+        .filter_map(|entry| match &entry.kind {
+            EntryKind::Usage {
+                usage: observed,
+                model,
+            } => Some((*observed, model.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(usage_entries, vec![(usage, Some("test-model".to_string()))]);
+    assert_eq!(latest_usage(&loaded).unwrap(), Some(usage));
+    assert_eq!(latest_relevant_usage(&loaded).unwrap(), Some(usage));
+
+    let path = loaded.current_path().unwrap();
+    let usage_index = path
+        .iter()
+        .position(|entry| matches!(entry.kind, EntryKind::Usage { .. }))
+        .unwrap();
+    assert!(matches!(
+        &path[usage_index - 1].kind,
+        EntryKind::Message { message } if message.role == Role::Assistant
+    ));
+}
+
+#[tokio::test]
+async fn project_skill_requires_trust_and_loads_when_trusted() {
+    let (_dir, workspace) = make_workspace();
+    let skill_dir = workspace.join(".loom/skills/m1-demo-trust-gate");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: m1-demo-trust-gate\ndescription: Demo skill for integration tests\n---\n\nFollow the demo skill body.\n",
+    )
+    .unwrap();
+
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        assistant_tool_call("call_skill", "skill", json!({"name": "m1-demo-trust-gate"})),
+        assistant_text("used skill"),
+    ]));
+    let mut trusted_config = test_config();
+    trusted_config.trust_project = true;
+    let mut session =
+        CodingSession::new_with_provider(&workspace, trusted_config, provider.clone()).unwrap();
+
+    assert!(session.resources().skill("m1-demo-trust-gate").is_some());
+    assert!(session.resource_errors().is_empty());
+    let active_names: Vec<String> = session
+        .active_tool_definitions()
+        .into_iter()
+        .map(|definition| definition.name)
+        .collect();
+    assert!(
+        active_names.contains(&"skill".to_string()),
+        "{active_names:?}"
+    );
+    assert!(active_names.contains(&"tool_search".to_string()));
+
+    let loaded = session.load_session().unwrap();
+    let snapshot = loom_session::latest_prompt_snapshot(&loaded)
+        .unwrap()
+        .expect("initial snapshot");
+    assert!(
+        snapshot
+            .sections
+            .iter()
+            .any(|section| section.id == "skills" && section.title == "Skills")
+    );
+    assert!(snapshot.tools.contains(&"skill".to_string()));
+    assert!(
+        snapshot
+            .prompt
+            .contains("- m1-demo-trust-gate: Demo skill for integration tests")
+    );
+
+    assert_eq!(
+        run(&mut session, "use the skill").await,
+        AgentEndReason::Completed
+    );
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 2);
+    let request_tools: Vec<&str> = requests[0]
+        .tools
+        .iter()
+        .map(|tool| tool.name.as_str())
+        .collect();
+    assert!(request_tools.contains(&"skill"), "{request_tools:?}");
+    let projected = session.project().unwrap();
+    let tool_message = projected
+        .iter()
+        .find(|message| message.role == Role::Tool)
+        .expect("tool result message");
+    assert!(text_of(tool_message).contains("Follow the demo skill body."));
+
+    let untrusted = CodingSession::new_with_provider(
+        &workspace,
+        test_config(),
+        Arc::new(ScriptedProvider::new(vec![])),
+    )
+    .unwrap();
+    assert!(untrusted.resources().skill("m1-demo-trust-gate").is_none());
+    assert!(untrusted.resource_errors().is_empty());
+    let untrusted_tools: Vec<String> = untrusted
+        .active_tool_definitions()
+        .into_iter()
+        .map(|definition| definition.name)
+        .collect();
+    assert!(!untrusted_tools.contains(&"skill".to_string()));
+    let untrusted_loaded = untrusted.load_session().unwrap();
+    let untrusted_snapshot = loom_session::latest_prompt_snapshot(&untrusted_loaded)
+        .unwrap()
+        .expect("initial snapshot");
+    assert!(
+        !untrusted_snapshot
+            .sections
+            .iter()
+            .any(|section| section.id == "skills")
+    );
+    assert!(!untrusted_snapshot.prompt.contains("# Skills"));
+}
+
+#[tokio::test]
+async fn toolkit_exposes_builtin_groups_and_tool_search() {
+    let (_dir, workspace) = make_workspace();
+    let provider = Arc::new(ScriptedProvider::new(vec![assistant_text("ok")]));
+    let mut session =
+        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+
+    let groups = session.toolkit().groups();
+    let described: Vec<(String, bool, Vec<String>)> = groups
+        .iter()
+        .map(|group| {
+            (
+                group.name.clone(),
+                group.default_active,
+                group.tools.clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        described,
+        vec![
+            (
+                "files".to_string(),
+                true,
+                vec!["read".to_string(), "write".to_string(), "edit".to_string()]
+            ),
+            (
+                "search".to_string(),
+                true,
+                vec!["glob".to_string(), "grep".to_string()]
+            ),
+            ("shell".to_string(), true, vec!["bash".to_string()]),
+        ]
+    );
+    assert_eq!(
+        groups
+            .iter()
+            .map(|group| group.description.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            "Read, write, and edit files in the workspace.",
+            "Find files and search file contents.",
+            "Run shell commands in the workspace.",
+        ]
+    );
+
+    let names: Vec<String> = session
+        .active_tool_definitions()
+        .into_iter()
+        .map(|definition| definition.name)
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "read",
+            "write",
+            "edit",
+            "bash",
+            "glob",
+            "grep",
+            "tool_search"
+        ]
+    );
+
+    assert_eq!(run(&mut session, "hi").await, AgentEndReason::Completed);
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 1);
+    let request_names: Vec<String> = requests[0]
+        .tools
+        .iter()
+        .map(|tool| tool.name.clone())
+        .collect();
+    assert_eq!(
+        request_names,
+        [
+            "read",
+            "write",
+            "edit",
+            "bash",
+            "glob",
+            "grep",
+            "tool_search"
+        ]
+    );
+    assert!(
+        requests[0]
+            .system
+            .as_deref()
+            .unwrap()
+            .contains("- tool_search: ")
+    );
+    let loaded = session.load_session().unwrap();
+    let snapshot = loom_session::latest_prompt_snapshot(&loaded)
+        .unwrap()
+        .expect("snapshot");
+    assert_eq!(
+        snapshot.tools,
+        [
+            "read",
+            "write",
+            "edit",
+            "bash",
+            "glob",
+            "grep",
+            "tool_search"
+        ]
+        .map(String::from)
+    );
+}
+
+#[tokio::test]
+async fn file_artifact_store_writes_json_and_maps_errors() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("nested/.loom/artifacts");
+    let store = FileArtifactStore::new(&root);
+    assert_eq!(store.root(), root.as_path());
+
+    let content = vec![ContentBlock::text("artifact payload")];
+    let artifact = Artifact {
+        tool_call_id: "call_1".to_string(),
+        tool_name: "bash".to_string(),
+        content: content.clone(),
+    };
+    let stored = store.store(artifact.clone()).await.unwrap();
+    assert!(root.is_dir(), "store must lazily create its root");
+    assert_eq!(stored.id.len(), 32);
+    assert!(stored.id.chars().all(|c| c.is_ascii_hexdigit()));
+    let expected_path = root.join(format!("{}.json", stored.id));
+    assert_eq!(stored.location, expected_path.display().to_string());
+    let bytes = std::fs::read(&expected_path).unwrap();
+    assert_eq!(stored.bytes, bytes.len());
+    let parsed: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(parsed, serde_json::to_value(&content).unwrap());
+
+    let second = store.store(artifact).await.unwrap();
+    assert_ne!(second.id, stored.id);
+
+    let blocker = dir.path().join("blocker");
+    std::fs::write(&blocker, "not a directory").unwrap();
+    let failing = FileArtifactStore::new(blocker.join("artifacts"));
+    let error = failing
+        .store(Artifact {
+            tool_call_id: "call_2".to_string(),
+            tool_name: "bash".to_string(),
+            content: vec![ContentBlock::text("x")],
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(error, LoomError::Tool(_)), "{error:?}");
+}
+
+#[tokio::test]
+async fn output_budget_truncates_tool_output_and_stores_artifact() {
+    let (_dir, workspace) = make_workspace();
+    let mut config = test_config();
+    config.output_budget_chars = Some(40);
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        assistant_tool_call(
+            "call_bash",
+            "bash",
+            json!({"command": "printf '%0200d' 0", "timeout": 5}),
+        ),
+        assistant_text("done"),
+    ]));
+    let mut session = CodingSession::new_with_provider(&workspace, config, provider).unwrap();
+
+    assert_eq!(
+        run(&mut session, "print zeros").await,
+        AgentEndReason::Completed
+    );
+
+    let projected = session.project().unwrap();
+    let tool_message = projected
+        .iter()
+        .find(|message| message.role == Role::Tool)
+        .expect("tool result message");
+    let text = text_of(tool_message);
+    assert!(text.contains("[output truncated:"), "{text}");
+    assert!(text.contains("full output stored as artifact"), "{text}");
+    assert!(text.contains(".loom/artifacts"), "{text}");
+    assert!(
+        !text.contains(&"0".repeat(200)),
+        "budgeted transcript still contains the full output"
+    );
+
+    let artifacts_dir = workspace.join(".loom/artifacts");
+    let files: Vec<_> = std::fs::read_dir(&artifacts_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(files.len(), 1, "{files:?}");
+    assert_eq!(
+        files[0].extension().and_then(|ext| ext.to_str()),
+        Some("json")
+    );
+    let json_text = std::fs::read_to_string(&files[0]).unwrap();
+    assert!(json_text.contains(&"0".repeat(200)));
+}
+
+#[tokio::test]
+async fn compaction_handler_records_first_kept_and_propagates_summarizer_error() {
+    let dir = tempdir().unwrap();
+    let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(dir.path().join("sessions")));
+    let session = store.create().unwrap();
+    let id = session.id.clone();
+    let entries = seed(
+        store.as_ref(),
+        &id,
+        &[
+            Message::user("u1"),
+            Message::assistant_text("a1"),
+            Message::user("u2"),
+            Message::assistant_text("a2"),
+        ],
+    );
+    let config = CompactionConfig {
+        context_window: 100,
+        reserve_ratio: 0.2,
+        keep_turns: 1,
+    };
+
+    let failing_provider = Arc::new(ScriptedProvider::new(vec![vec![ModelEvent::Error(
+        LoomError::provider("summarizer down"),
+    )]]));
+    let failing_summarizer: Arc<dyn loom_session::Summarizer> = Arc::new(ProviderSummarizer::new(
+        failing_provider,
+        "test-model",
+        ModelParams::default(),
+    ));
+    let failing_handler = CodingCompactionHandler::new(
+        store.clone(),
+        id.clone(),
+        config.clone(),
+        failing_summarizer,
+    );
+    let error = failing_handler
+        .compact(CompactionTrigger::Overflow { attempt: 1 })
+        .await
+        .unwrap_err();
+    assert_eq!(error, LoomError::provider("summarizer down"));
+    assert!(
+        !store
+            .load(&id)
+            .unwrap()
+            .entries
+            .iter()
+            .any(|entry| matches!(entry.kind, EntryKind::Compaction { .. }))
+    );
+
+    let provider = Arc::new(ScriptedProvider::new(vec![assistant_text("summary text")]));
+    let summarizer: Arc<dyn loom_session::Summarizer> = Arc::new(ProviderSummarizer::new(
+        provider,
+        "test-model",
+        ModelParams::default(),
+    ));
+    let handler = CodingCompactionHandler::new(store.clone(), id.clone(), config, summarizer);
+    assert_eq!(handler.config().keep_turns, 1);
+    let replacement = handler
+        .compact(CompactionTrigger::Overflow { attempt: 1 })
+        .await
+        .unwrap()
+        .expect("compaction occurred");
+    assert_eq!(
+        replacement,
+        vec![
+            Message::user("[compaction summary]\nsummary text"),
+            Message::user("u2"),
+            Message::assistant_text("a2"),
+        ]
+    );
+
+    let loaded = store.load(&id).unwrap();
+    let compaction = loaded
+        .entries
+        .iter()
+        .find_map(|entry| match &entry.kind {
+            EntryKind::Compaction {
+                summary,
+                replaces_up_to,
+                tokens_before,
+                first_kept_entry_id,
+            } => Some((
+                summary.clone(),
+                replaces_up_to.clone(),
+                *tokens_before,
+                first_kept_entry_id.clone(),
+            )),
+            _ => None,
+        })
+        .expect("compaction entry");
+    assert_eq!(compaction.0, "summary text");
+    assert_eq!(compaction.1, entries[1]);
+    assert!(compaction.2.is_some());
+    assert_eq!(compaction.3, Some(entries[2].clone()));
+}
+
+#[tokio::test]
+async fn usage_above_threshold_triggers_pre_turn_compaction() {
+    let (_dir, workspace) = make_workspace();
+    let mut config = test_config();
+    config.models.get_mut("test-model").unwrap().context_window = Some(100);
+    config.compaction = Some(CompactionSettings {
+        reserve_ratio: None,
+        keep_turns: Some(1),
+    });
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        assistant_text("summary text"),
+        assistant_text("final answer"),
+    ]));
+    let mut session =
+        CodingSession::new_with_provider(&workspace, config, provider.clone()).unwrap();
+    let store = FileSessionStore::new(sessions_dir(&workspace));
+    let id = session.session_id().to_string();
+    seed(
+        &store,
+        &id,
+        &[
+            Message::user("u1"),
+            Message::assistant_text("a1"),
+            Message::user("u2"),
+            Message::assistant_text("a2"),
+        ],
+    );
+    store
+        .append(
+            &id,
+            EntryKind::Usage {
+                usage: sample_usage(95),
+                model: Some("test-model".to_string()),
+            },
+        )
+        .unwrap();
+
+    assert_eq!(run(&mut session, "u3").await, AgentEndReason::Completed);
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests[0]
+            .system
+            .as_deref()
+            .is_some_and(|system| system.contains("summarize"))
+    );
+    assert_eq!(
+        requests[1].messages[0],
+        Message::user("[compaction summary]\nsummary text")
+    );
+    let loaded = session.load_session().unwrap();
+    let compactions: Vec<_> = loaded
+        .entries
+        .iter()
+        .filter(|entry| matches!(entry.kind, EntryKind::Compaction { .. }))
+        .collect();
+    assert_eq!(compactions.len(), 1);
+}
+
+#[tokio::test]
+async fn stale_usage_before_last_compaction_is_ignored() {
+    let (_dir, workspace) = make_workspace();
+    let mut config = test_config();
+    config.compaction = Some(CompactionSettings {
+        reserve_ratio: None,
+        keep_turns: Some(1),
+    });
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        assistant_text("summary text"),
+        assistant_text("final answer"),
+    ]));
+    let mut session =
+        CodingSession::new_with_provider(&workspace, config, provider.clone()).unwrap();
+    let store = FileSessionStore::new(sessions_dir(&workspace));
+    let id = session.session_id().to_string();
+    seed(
+        &store,
+        &id,
+        &[
+            Message::user("u1"),
+            Message::assistant_text("a1"),
+            Message::user("u2"),
+            Message::assistant_text("a2"),
+        ],
+    );
+    store
+        .append(
+            &id,
+            EntryKind::Usage {
+                usage: sample_usage(999_999),
+                model: Some("test-model".to_string()),
+            },
+        )
+        .unwrap();
+
+    assert!(session.compact(true).await.unwrap().is_some());
+    assert_eq!(
+        session
+            .load_session()
+            .unwrap()
+            .entries
+            .iter()
+            .filter(|entry| matches!(entry.kind, EntryKind::Compaction { .. }))
+            .count(),
+        1
+    );
+    assert!(
+        latest_relevant_usage(&session.load_session().unwrap())
+            .unwrap()
+            .is_none()
+    );
+
+    assert_eq!(run(&mut session, "u3").await, AgentEndReason::Completed);
+    let requests = provider.requests();
+    assert_eq!(
+        requests.len(),
+        2,
+        "stale usage must not trigger a second compaction"
+    );
+    assert_eq!(
+        requests[1].messages[0],
+        Message::user("[compaction summary]\nsummary text")
+    );
+    let loaded = session.load_session().unwrap();
+    assert_eq!(
+        loaded
+            .entries
+            .iter()
+            .filter(|entry| matches!(entry.kind, EntryKind::Compaction { .. }))
+            .count(),
+        1
+    );
+    assert_eq!(
+        session.project().unwrap().last().unwrap(),
+        &Message::assistant_text("final answer")
+    );
+}
+
+#[tokio::test]
+async fn overflow_error_recovers_by_compacting_and_retrying() {
+    let (_dir, workspace) = make_workspace();
+    let mut config = test_config();
+    config.compaction = Some(CompactionSettings {
+        reserve_ratio: None,
+        keep_turns: Some(1),
+    });
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        vec![ModelEvent::Error(LoomError::context_overflow(
+            "context window exceeded",
+        ))],
+        assistant_text("overflow summary"),
+        assistant_text("recovered answer"),
+    ]));
+    let mut session =
+        CodingSession::new_with_provider(&workspace, config, provider.clone()).unwrap();
+    let store = FileSessionStore::new(sessions_dir(&workspace));
+    let id = session.session_id().to_string();
+    seed(
+        &store,
+        &id,
+        &[
+            Message::user("u1"),
+            Message::assistant_text("a1"),
+            Message::user("u2"),
+            Message::assistant_text("a2"),
+        ],
+    );
+
+    assert_eq!(run(&mut session, "u3").await, AgentEndReason::Completed);
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 3);
+    assert!(
+        requests[1]
+            .system
+            .as_deref()
+            .is_some_and(|system| system.contains("summarize"))
+    );
+    assert_eq!(
+        requests[2].messages,
+        vec![
+            Message::user("[compaction summary]\noverflow summary"),
+            Message::user("u3"),
+        ]
+    );
+
+    let loaded = session.load_session().unwrap();
+    let u3_id = loaded
+        .entries
+        .iter()
+        .find_map(|entry| match &entry.kind {
+            EntryKind::Message { message }
+                if message.role == Role::User && text_of(message) == "u3" =>
+            {
+                Some(entry.id.clone())
+            }
+            _ => None,
+        })
+        .expect("u3 entry");
+    let compaction = loaded
+        .entries
+        .iter()
+        .find_map(|entry| match &entry.kind {
+            EntryKind::Compaction {
+                summary,
+                first_kept_entry_id,
+                ..
+            } => Some((summary.clone(), first_kept_entry_id.clone())),
+            _ => None,
+        })
+        .expect("compaction entry");
+    assert_eq!(compaction.0, "overflow summary");
+    assert_eq!(compaction.1, Some(u3_id));
+    assert_eq!(
+        session.project().unwrap(),
+        vec![
+            Message::user("[compaction summary]\noverflow summary"),
+            Message::user("u3"),
+            Message::assistant_text("recovered answer"),
+        ]
+    );
+    assert_eq!(session.session_id(), id);
+    assert!(workspace.join(SESSIONS_SUBDIR).is_dir());
+}

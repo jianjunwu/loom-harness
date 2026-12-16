@@ -3,7 +3,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use loom_core::{LoomError, ModelParams, ModelProvider, ThinkingConfig};
-use loom_providers::{AnthropicProvider, ModelCatalog, ModelInfo, OpenAiProvider};
+use loom_providers::{
+    AnthropicProvider, Modality, ModelCapabilities, ModelCatalog, ModelInfo, OpenAiProvider,
+};
 use loom_session::CompactionConfig;
 
 pub const DEFAULT_MODEL: &str = "claude-sonnet-4-5";
@@ -20,6 +22,12 @@ pub struct Config {
     #[serde(default)]
     pub models: BTreeMap<String, ModelOverride>,
     pub compaction: Option<CompactionSettings>,
+    /// Project-level resources (`.loom/skills`, `.loom/prompts`) are a trust
+    /// boundary; they stay disabled unless explicitly trusted.
+    #[serde(default)]
+    pub trust_project: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_budget_chars: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -103,6 +111,11 @@ impl Config {
             params: merge_params(&self.params, &overlay.params),
             models,
             compaction,
+            // A plain bool cannot distinguish omitted from explicit false, so
+            // trust is monotonic across layers: once user config trusts project
+            // resources the project layer cannot silently revoke it.
+            trust_project: self.trust_project || overlay.trust_project,
+            output_budget_chars: overlay.output_budget_chars.or(self.output_budget_chars),
         }
     }
 
@@ -169,38 +182,59 @@ pub struct ResolvedModel {
     pub info: ModelInfo,
 }
 
-/// Builtin catalog plus config.model overrides.
+/// Conservative capabilities for models absent from the catalog and config.
+fn fallback_capabilities(context_window: usize, max_output_tokens: usize) -> ModelCapabilities {
+    ModelCapabilities {
+        context_window,
+        max_output_tokens,
+        input_modalities: vec![Modality::Text],
+        output_modalities: vec![Modality::Text],
+        tool_call: true,
+        reasoning: false,
+        prompt_caching: false,
+        pricing: None,
+    }
+}
+
+/// Builtin catalog plus config.model overrides. Declared capabilities stay
+/// untouched for builtins; config overrides only clamp the effective values.
 pub fn build_catalog(config: &Config) -> ModelCatalog {
     let mut catalog = ModelCatalog::builtin();
     for (id, model_override) in &config.models {
         let info = match catalog.get(id) {
-            Some(existing) => ModelInfo {
-                id: existing.id.clone(),
-                provider: model_override
-                    .provider
-                    .clone()
-                    .unwrap_or_else(|| existing.provider.clone()),
-                context_window: model_override
-                    .context_window
-                    .unwrap_or(existing.context_window),
-                max_output_tokens: model_override
-                    .max_output_tokens
-                    .unwrap_or(existing.max_output_tokens),
-            },
-            None => ModelInfo {
-                id: id.clone(),
-                provider: model_override
+            Some(existing) => {
+                let mut info = existing.clone();
+                if let Some(provider) = &model_override.provider {
+                    info.provider = provider.clone();
+                }
+                let mut effective = existing.effective.clone();
+                if let Some(context_window) = model_override.context_window {
+                    effective.context_window = context_window;
+                }
+                if let Some(max_output_tokens) = model_override.max_output_tokens {
+                    effective.max_output_tokens = max_output_tokens;
+                }
+                info.with_effective(effective)
+            }
+            None => {
+                let provider = model_override
                     .provider
                     .clone()
                     .or_else(|| infer_provider_from_id(id))
-                    .unwrap_or_else(|| "unknown".to_string()),
-                context_window: model_override
-                    .context_window
-                    .unwrap_or(FALLBACK_CONTEXT_WINDOW),
-                max_output_tokens: model_override
-                    .max_output_tokens
-                    .unwrap_or(FALLBACK_MAX_OUTPUT_TOKENS),
-            },
+                    .unwrap_or_else(|| "unknown".to_string());
+                ModelInfo::new(
+                    id.clone(),
+                    provider,
+                    fallback_capabilities(
+                        model_override
+                            .context_window
+                            .unwrap_or(FALLBACK_CONTEXT_WINDOW),
+                        model_override
+                            .max_output_tokens
+                            .unwrap_or(FALLBACK_MAX_OUTPUT_TOKENS),
+                    ),
+                )
+            }
         };
         catalog.insert(info);
     }
@@ -259,11 +293,12 @@ pub fn resolve_model_with_env(
     let base_url = non_empty(env, "LOOM_BASE_URL")
         .or_else(|| config.base_url.clone().filter(|url| !url.trim().is_empty()));
 
-    let info = catalog.get(&model).cloned().unwrap_or_else(|| ModelInfo {
-        id: model.clone(),
-        provider: provider.clone(),
-        context_window: FALLBACK_CONTEXT_WINDOW,
-        max_output_tokens: FALLBACK_MAX_OUTPUT_TOKENS,
+    let info = catalog.get(&model).cloned().unwrap_or_else(|| {
+        ModelInfo::new(
+            model.clone(),
+            provider.clone(),
+            fallback_capabilities(FALLBACK_CONTEXT_WINDOW, FALLBACK_MAX_OUTPUT_TOKENS),
+        )
     });
 
     Ok(ResolvedModel {
@@ -304,7 +339,7 @@ pub fn build_provider(resolved: &ResolvedModel) -> Result<Arc<dyn ModelProvider>
 
 pub fn compaction_config(resolved: &ResolvedModel, config: &Config) -> CompactionConfig {
     CompactionConfig {
-        context_window: resolved.info.context_window,
+        context_window: resolved.info.effective.context_window,
         reserve_ratio: config
             .compaction
             .as_ref()

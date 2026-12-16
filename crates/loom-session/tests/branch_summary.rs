@@ -1,0 +1,257 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use async_trait::async_trait;
+use futures::executor::block_on;
+use loom_core::{LoomError, Message};
+use loom_session::{
+    EntryKind, FileSessionStore, Session, SessionEntry, SessionStore, Summarizer,
+    append_branch_summary, branch_since, summarize_branch,
+};
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "loom-session-branch-test-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&path).unwrap();
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn message_entry(id: &str, parent: Option<&str>, message: Message) -> SessionEntry {
+    SessionEntry::new(
+        id,
+        parent.map(str::to_string),
+        EntryKind::Message { message },
+    )
+}
+
+fn session_from(entries: Vec<SessionEntry>, leaf: Option<&str>) -> Session {
+    Session {
+        id: "s".to_string(),
+        entries,
+        leaf: leaf.map(str::to_string),
+    }
+}
+
+fn linear_session() -> Session {
+    session_from(
+        vec![
+            message_entry("u1", None, Message::user("q1")),
+            message_entry("a1", Some("u1"), Message::assistant_text("r1")),
+            message_entry("u2", Some("a1"), Message::user("q2")),
+            message_entry("a2", Some("u2"), Message::assistant_text("r2")),
+        ],
+        Some("a2"),
+    )
+}
+
+struct MockSummarizer {
+    seen: Mutex<Vec<Message>>,
+    response: String,
+}
+
+impl MockSummarizer {
+    fn new(response: impl Into<String>) -> Self {
+        Self {
+            seen: Mutex::new(Vec::new()),
+            response: response.into(),
+        }
+    }
+}
+
+#[async_trait]
+impl Summarizer for MockSummarizer {
+    async fn summarize(&self, messages: &[Message]) -> Result<String, LoomError> {
+        self.seen.lock().unwrap().extend_from_slice(messages);
+        Ok(self.response.clone())
+    }
+}
+
+#[test]
+fn branch_since_returns_messages_strictly_after_ancestor() {
+    let session = linear_session();
+    assert_eq!(
+        branch_since(&session, "a1").unwrap(),
+        vec![Message::user("q2"), Message::assistant_text("r2")]
+    );
+    assert_eq!(
+        branch_since(&session, "u1").unwrap(),
+        vec![
+            Message::assistant_text("r1"),
+            Message::user("q2"),
+            Message::assistant_text("r2"),
+        ]
+    );
+    // Ancestor is the leaf: empty branch.
+    assert_eq!(branch_since(&session, "a2").unwrap(), Vec::<Message>::new());
+}
+
+#[test]
+fn branch_since_errors_for_unknown_or_off_path_ancestor() {
+    let mut entries = linear_session().entries;
+    entries.push(message_entry("u3", Some("a1"), Message::user("other")));
+    let session = session_from(entries, Some("a2"));
+
+    for ancestor in ["ghost", "u3"] {
+        match branch_since(&session, ancestor) {
+            Err(LoomError::Session(msg)) => {
+                assert!(msg.contains(ancestor), "{msg}");
+                assert!(msg.contains("not on path"), "{msg}");
+            }
+            other => panic!("expected session error, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn branch_since_projects_branch_summaries_and_compaction_boundaries() {
+    let entries = vec![
+        message_entry("u1", None, Message::user("q1")),
+        SessionEntry::new(
+            "b1",
+            Some("u1".to_string()),
+            EntryKind::BranchSummary {
+                summary: "earlier work".to_string(),
+                from_leaf: None,
+            },
+        ),
+        message_entry("a1", Some("b1"), Message::assistant_text("r1")),
+        SessionEntry::new(
+            "c1",
+            Some("a1".to_string()),
+            EntryKind::Compaction {
+                summary: "S".to_string(),
+                replaces_up_to: "b1".to_string(),
+                tokens_before: None,
+                first_kept_entry_id: Some("a1".to_string()),
+            },
+        ),
+        message_entry("u2", Some("c1"), Message::user("q2")),
+    ];
+    let session = session_from(entries, Some("u2"));
+    assert_eq!(
+        branch_since(&session, "u1").unwrap(),
+        vec![
+            Message::user("[compaction summary]\nS"),
+            Message::assistant_text("r1"),
+            Message::user("q2"),
+        ]
+    );
+}
+
+#[test]
+fn summarize_branch_uses_branch_messages_and_rejects_empty() {
+    let tmp = TempDir::new();
+    let store = FileSessionStore::new(tmp.path().join("sessions"));
+    let session = store.create().unwrap();
+    let id = session.id;
+    let u1 = store
+        .append(
+            &id,
+            EntryKind::Message {
+                message: Message::user("q1"),
+            },
+        )
+        .unwrap();
+    store
+        .append(
+            &id,
+            EntryKind::Message {
+                message: Message::assistant_text("r1"),
+            },
+        )
+        .unwrap();
+    let a1 = store
+        .append(
+            &id,
+            EntryKind::Message {
+                message: Message::assistant_text("r2"),
+            },
+        )
+        .unwrap();
+
+    let summarizer = MockSummarizer::new("BRANCH SUMMARY");
+    let summary = block_on(summarize_branch(&store, &id, &u1.id, &summarizer)).unwrap();
+    assert_eq!(summary, "BRANCH SUMMARY");
+    assert_eq!(
+        *summarizer.seen.lock().unwrap(),
+        vec![Message::assistant_text("r1"), Message::assistant_text("r2")]
+    );
+
+    // Ancestor is the leaf: no branch messages.
+    let summarizer = MockSummarizer::new("UNUSED");
+    match block_on(summarize_branch(&store, &id, &a1.id, &summarizer)) {
+        Err(LoomError::Session(msg)) => assert_eq!(msg, "no branch messages to summarize"),
+        other => panic!("expected empty branch error, got {other:?}"),
+    }
+    assert!(summarizer.seen.lock().unwrap().is_empty());
+
+    // Empty summary is rejected.
+    let empty = MockSummarizer::new("   ");
+    match block_on(summarize_branch(&store, &id, &u1.id, &empty)) {
+        Err(LoomError::Session(msg)) => assert_eq!(msg, "summarizer returned an empty summary"),
+        other => panic!("expected empty summary error, got {other:?}"),
+    }
+}
+
+#[test]
+fn append_branch_summary_verifies_from_leaf_and_appends() {
+    let tmp = TempDir::new();
+    let store = FileSessionStore::new(tmp.path().join("sessions"));
+    let session = store.create().unwrap();
+    let id = session.id;
+    let u1 = store
+        .append(
+            &id,
+            EntryKind::Message {
+                message: Message::user("q1"),
+            },
+        )
+        .unwrap();
+
+    let entry = append_branch_summary(&store, &id, "did work", Some(&u1.id)).unwrap();
+    assert_eq!(entry.parent_id.as_deref(), Some(u1.id.as_str()));
+    assert_eq!(
+        entry.kind,
+        EntryKind::BranchSummary {
+            summary: "did work".to_string(),
+            from_leaf: Some(u1.id.clone()),
+        }
+    );
+
+    let none = append_branch_summary(&store, &id, "no origin", None).unwrap();
+    assert_eq!(
+        none.kind,
+        EntryKind::BranchSummary {
+            summary: "no origin".to_string(),
+            from_leaf: None,
+        }
+    );
+    assert_eq!(none.parent_id.as_deref(), Some(entry.id.as_str()));
+
+    let before = store.load(&id).unwrap().entries.len();
+    match append_branch_summary(&store, &id, "bad", Some("ghost")) {
+        Err(LoomError::Session(msg)) => assert!(msg.contains("ghost"), "{msg}"),
+        other => panic!("expected session error, got {other:?}"),
+    }
+    assert_eq!(store.load(&id).unwrap().entries.len(), before);
+}

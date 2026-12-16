@@ -6,8 +6,11 @@ use loom_core::{
 };
 use serde_json::{Map, Value, json};
 
+use crate::images::{OPENAI_MAX_IMAGE_BYTES, validate_request_images};
 use crate::retry::{RetryConfig, SendOutcome, send_with_retry};
-use crate::shared::{NextOutcome, join_text_blocks, json_f32, next_stream_or_cancel};
+use crate::shared::{
+    NextOutcome, join_text_blocks, json_f32, next_stream_or_cancel, provider_error_from_message,
+};
 use crate::sse::SseDecoder;
 
 const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
@@ -67,16 +70,20 @@ impl ModelProvider for OpenAiProvider {
         let api_key = self.api_key.clone();
         let base_url = self.base_url.clone();
         let retry = self.retry.clone();
-        let ModelRequest {
-            model,
-            system,
-            messages,
-            tools,
-            params,
-            cancel,
-        } = request;
 
         Box::pin(async_stream::stream! {
+            if let Err(error) = validate_request_images(&request, OPENAI_MAX_IMAGE_BYTES) {
+                yield ModelEvent::Error(error);
+                return;
+            }
+            let ModelRequest {
+                model,
+                system,
+                messages,
+                tools,
+                params,
+                cancel,
+            } = request;
             let request = ModelRequest {
                 model,
                 system,
@@ -417,7 +424,7 @@ fn handle_openai_payload(payload: &str, state: &mut OpenAiState) -> Vec<ModelEve
             .map(str::to_string)
             .or_else(|| error.as_str().map(str::to_string))
             .unwrap_or_else(|| error.to_string());
-        return vec![ModelEvent::Error(LoomError::provider(format!(
+        return vec![ModelEvent::Error(provider_error_from_message(format!(
             "openai stream error: {message}"
         )))];
     }

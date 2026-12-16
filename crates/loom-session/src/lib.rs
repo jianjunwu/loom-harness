@@ -1,20 +1,27 @@
+pub mod branch;
 pub mod compaction;
 pub mod entry;
 pub mod interaction;
+pub mod microcompact;
 pub mod prompt;
 pub mod session;
 pub mod store;
+pub mod usage;
 
+pub use branch::{append_branch_summary, branch_since, summarize_branch};
 pub use compaction::{
-    CompactionConfig, CompactionPlan, Summarizer, compact_session, compact_session_forced,
-    compact_session_with, estimate_message_tokens, estimate_tokens, needs_compaction,
-    plan_compaction, plan_compaction_forced,
+    CompactionConfig, CompactionOptions, CompactionPlan, Summarizer, compact_session,
+    compact_session_forced, compact_session_with, compact_session_with_options,
+    estimate_message_tokens, estimate_tokens, needs_compaction, needs_compaction_with_usage,
+    plan_compaction, plan_compaction_forced, plan_partial_compaction,
 };
 pub use entry::{
     CURRENT_SCHEMA_VERSION, EntryId, EntryKind, LeafRecord, ParsedLine, SessionEntry,
     migrate_entry, parse_entry_line, parse_entry_line_at,
 };
 pub use interaction::{pending_interactions, resolve_interaction};
+pub use microcompact::{MicroCompactionConfig, microcompact_messages};
 pub use prompt::{PromptSnapshotRecord, latest_prompt_snapshot, record_prompt_snapshot};
 pub use session::{Session, project_messages};
 pub use store::{FileSessionStore, SessionStore, SessionSummary, validate_session_id};
+pub use usage::{latest_usage, record_usage};

@@ -1,0 +1,409 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use loom_resources::{
+    PromptTemplate, ResourceError, ResourceSet, ResourceSource, Skill, load_resources,
+};
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let path = std::env::temp_dir().join(format!(
+            "loom-resources-{}-{}-{}",
+            std::process::id(),
+            tag,
+            id
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn write(&self, relative: &str, content: &str) {
+        let path = self.path.join(relative);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, content).unwrap();
+    }
+
+    fn write_bytes(&self, relative: &str, content: &[u8]) {
+        let path = self.path.join(relative);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, content).unwrap();
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn skill_file(name: &str, description: &str, body: &str) -> String {
+    format!("---\nname: {name}\ndescription: {description}\n---\n{body}")
+}
+
+#[test]
+fn loads_skill_with_quoted_frontmatter_and_trimmed_body() {
+    let temp = TempDir::new("quoted");
+    temp.write(
+        "config/skills/alpha-dir/SKILL.md",
+        "---\nname: \"alpha\"\ndescription: 'Alpha description'\n# comment\n\n---\nBody first line\nBody second line\n\n",
+    );
+
+    let set = load_resources(&temp.path().join("ws"), &temp.path().join("config"), false);
+    assert!(set.errors.is_empty(), "unexpected errors: {:?}", set.errors);
+    assert_eq!(set.skills.len(), 1);
+    let skill = &set.skills[0];
+    assert_eq!(skill.name, "alpha");
+    assert_eq!(skill.description, "Alpha description");
+    assert_eq!(skill.body, "Body first line\nBody second line");
+    assert_eq!(skill.source, ResourceSource::User);
+    assert_eq!(
+        skill.path,
+        temp.path().join("config/skills/alpha-dir/SKILL.md")
+    );
+    assert_eq!(set.skill("alpha"), Some(skill));
+    assert_eq!(set.skill("missing"), None);
+    assert!(!set.is_empty());
+}
+
+#[test]
+fn malformed_skills_are_collected_while_valid_ones_load() {
+    let temp = TempDir::new("malformed");
+    temp.write(
+        "config/skills/good/SKILL.md",
+        &skill_file("good", "Good skill", "Good body"),
+    );
+    temp.write(
+        "config/skills/no-close/SKILL.md",
+        "---\nname: no-close\ndescription: Missing close\n",
+    );
+    temp.write(
+        "config/skills/no-description/SKILL.md",
+        "---\nname: no-description\n---\nbody",
+    );
+    temp.write(
+        "config/skills/no-name/SKILL.md",
+        "---\ndescription: Missing name\n---\nbody",
+    );
+    temp.write(
+        "config/skills/empty-description/SKILL.md",
+        "---\nname: empty-description\ndescription: \"\"\n---\nbody",
+    );
+    temp.write("config/skills/missing-file/.keep", "");
+    temp.write(
+        "config/skills/bad-name-space/SKILL.md",
+        &skill_file("has space", "Bad name", "body"),
+    );
+    temp.write(
+        "config/skills/bad-name-slash/SKILL.md",
+        &skill_file("a/b", "Bad name", "body"),
+    );
+    temp.write(
+        "config/skills/bad-name-backslash/SKILL.md",
+        &skill_file("a\\b", "Bad name", "body"),
+    );
+    temp.write(
+        "config/skills/malformed/SKILL.md",
+        "---\nnot a field\n---\nbody",
+    );
+    temp.write_bytes("config/skills/non-utf8/SKILL.md", &[0xff, 0xfe, 0x00]);
+    temp.write(
+        "config/skills/no-frontmatter/SKILL.md",
+        "# Just markdown\nbody",
+    );
+
+    let set = load_resources(&temp.path().join("ws"), &temp.path().join("config"), false);
+    let names: Vec<&str> = set.skills.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, vec!["good"]);
+    assert_eq!(set.errors.len(), 11, "errors: {:?}", set.errors);
+
+    let error_for = |suffix: &str| -> &ResourceError {
+        set.errors
+            .iter()
+            .find(|err| err.path.ends_with(suffix))
+            .unwrap_or_else(|| panic!("no error ending with {suffix}: {:?}", set.errors))
+    };
+    assert!(error_for("no-close/SKILL.md").message.contains("closing"));
+    assert!(
+        error_for("no-description/SKILL.md")
+            .message
+            .contains("description")
+    );
+    assert!(error_for("no-name/SKILL.md").message.contains("name"));
+    assert!(
+        error_for("empty-description/SKILL.md")
+            .message
+            .contains("empty")
+    );
+    assert!(
+        error_for("missing-file/SKILL.md")
+            .message
+            .contains("missing")
+    );
+    for dir in ["bad-name-space", "bad-name-slash", "bad-name-backslash"] {
+        let err = error_for(&format!("{dir}/SKILL.md"));
+        assert!(
+            err.message.contains("invalid skill name"),
+            "unexpected message for {dir}: {}",
+            err.message
+        );
+    }
+    assert!(
+        error_for("malformed/SKILL.md")
+            .message
+            .contains("malformed")
+    );
+    assert!(
+        error_for("non-utf8/SKILL.md")
+            .message
+            .contains("failed to read")
+    );
+    assert!(
+        error_for("no-frontmatter/SKILL.md")
+            .message
+            .contains("missing frontmatter")
+    );
+}
+
+#[test]
+fn user_and_project_resources_merge_with_project_precedence_and_sorting() {
+    let temp = TempDir::new("precedence");
+    temp.write(
+        "config/skills/zeta/SKILL.md",
+        &skill_file("zeta", "User zeta", "zeta body"),
+    );
+    temp.write(
+        "config/skills/shared/SKILL.md",
+        &skill_file("shared", "User shared", "user shared body"),
+    );
+    temp.write("config/prompts/prompt-b.md", "user prompt b {{value}}");
+    temp.write("config/prompts/common.md", "user common");
+
+    temp.write(
+        "ws/.loom/skills/alpha/SKILL.md",
+        &skill_file("alpha", "Project alpha", "alpha body"),
+    );
+    temp.write(
+        "ws/.loom/skills/shared/SKILL.md",
+        &skill_file("shared", "Project shared", "project shared body"),
+    );
+    temp.write(
+        "ws/.loom/prompts/prompt-a.md",
+        "---\ndescription: Project prompt a\n---\nproject prompt a",
+    );
+    temp.write("ws/.loom/prompts/common.md", "project common");
+
+    let set = load_resources(&temp.path().join("ws"), &temp.path().join("config"), true);
+    assert!(set.errors.is_empty(), "unexpected errors: {:?}", set.errors);
+
+    let names: Vec<&str> = set.skills.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, vec!["alpha", "shared", "zeta"]);
+
+    let shared = set.skill("shared").unwrap();
+    assert_eq!(shared.description, "Project shared");
+    assert_eq!(shared.body, "project shared body");
+    assert_eq!(shared.source, ResourceSource::Project);
+    assert_eq!(
+        shared.path,
+        temp.path().join("ws/.loom/skills/shared/SKILL.md")
+    );
+
+    let zeta = set.skill("zeta").unwrap();
+    assert_eq!(zeta.source, ResourceSource::User);
+    let alpha = set.skill("alpha").unwrap();
+    assert_eq!(alpha.source, ResourceSource::Project);
+
+    let template_names: Vec<&str> = set.templates.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(template_names, vec!["common", "prompt-a", "prompt-b"]);
+    let common = set.template("common").unwrap();
+    assert_eq!(common.body, "project common");
+    assert_eq!(common.source, ResourceSource::Project);
+    assert_eq!(common.description, None);
+    assert_eq!(
+        set.template("prompt-a").unwrap().description.as_deref(),
+        Some("Project prompt a")
+    );
+    assert_eq!(
+        set.template("prompt-b").unwrap().source,
+        ResourceSource::User
+    );
+    assert_eq!(set.template("missing"), None);
+}
+
+#[test]
+fn untrusted_project_resources_are_skipped_entirely() {
+    let temp = TempDir::new("untrusted");
+    temp.write(
+        "config/skills/user-skill/SKILL.md",
+        &skill_file("user-skill", "User skill", "body"),
+    );
+    temp.write(
+        "ws/.loom/skills/project-skill/SKILL.md",
+        &skill_file("project-skill", "Project skill", "body"),
+    );
+    temp.write("ws/.loom/skills/broken/SKILL.md", "---\nname: broken\n");
+    temp.write("ws/.loom/prompts/project-prompt.md", "project prompt");
+
+    let set = load_resources(&temp.path().join("ws"), &temp.path().join("config"), false);
+    assert!(set.errors.is_empty(), "unexpected errors: {:?}", set.errors);
+    let names: Vec<&str> = set.skills.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, vec!["user-skill"]);
+    assert!(set.templates.is_empty());
+    assert!(set.skill("project-skill").is_none());
+    assert!(set.template("project-prompt").is_none());
+}
+
+#[test]
+fn missing_directories_are_not_errors() {
+    let temp = TempDir::new("missing");
+    let set = load_resources(&temp.path().join("ws"), &temp.path().join("config"), true);
+    assert_eq!(set, ResourceSet::default());
+    assert!(set.errors.is_empty());
+    assert!(set.is_empty());
+    assert!(set.skills_metadata_body().is_none());
+    assert!(set.skill("anything").is_none());
+    assert!(set.template("anything").is_none());
+}
+
+#[test]
+fn templates_load_with_optional_frontmatter_and_render() {
+    let temp = TempDir::new("templates");
+    temp.write(
+        "config/prompts/greet.md",
+        "Hello, {{name}}! {{missing}} remains.",
+    );
+    temp.write(
+        "config/prompts/with-meta.md",
+        "---\ndescription: \"Used for reviews\"\n---\nReview {{target}} and {{target}}.\n",
+    );
+    temp.write("config/prompts/bad.md", "---\ndescription: broken\n");
+    temp.write("config/prompts/notes.txt", "not a template");
+    fs::create_dir_all(temp.path().join("config/prompts/dir.md")).unwrap();
+
+    let set = load_resources(&temp.path().join("ws"), &temp.path().join("config"), false);
+    let names: Vec<&str> = set.templates.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(names, vec!["greet", "with-meta"]);
+    assert_eq!(set.errors.len(), 1, "errors: {:?}", set.errors);
+    assert!(set.errors[0].path.ends_with("bad.md"));
+    assert!(set.errors[0].message.contains("closing"));
+
+    let greet = set.template("greet").unwrap();
+    assert_eq!(greet.description, None);
+    assert_eq!(greet.source, ResourceSource::User);
+    assert_eq!(greet.path, temp.path().join("config/prompts/greet.md"));
+
+    let mut values = BTreeMap::new();
+    values.insert("name".to_string(), "Ada".to_string());
+    values.insert("target".to_string(), "crate".to_string());
+    assert_eq!(greet.render(&values), "Hello, Ada! {{missing}} remains.");
+
+    let with_meta = set.template("with-meta").unwrap();
+    assert_eq!(with_meta.description.as_deref(), Some("Used for reviews"));
+    assert_eq!(with_meta.render(&values), "Review crate and crate.");
+    assert_eq!(with_meta.body, "Review {{target}} and {{target}}.");
+
+    let empty = BTreeMap::new();
+    assert_eq!(
+        greet.render(&empty),
+        "Hello, {{name}}! {{missing}} remains."
+    );
+}
+
+#[test]
+fn template_render_handles_unclosed_placeholder() {
+    let template = PromptTemplate {
+        name: "raw".to_string(),
+        description: None,
+        body: "start {{unclosed".to_string(),
+        source: ResourceSource::User,
+        path: PathBuf::from("raw.md"),
+    };
+    let values = BTreeMap::new();
+    assert_eq!(template.render(&values), "start {{unclosed");
+}
+
+#[test]
+fn skills_metadata_body_is_deterministic() {
+    let empty = ResourceSet::default();
+    assert_eq!(empty.skills_metadata_body(), None);
+
+    let set = ResourceSet {
+        skills: vec![
+            Skill {
+                name: "beta".to_string(),
+                description: "Beta desc".to_string(),
+                body: "beta".to_string(),
+                source: ResourceSource::Project,
+                path: PathBuf::from("beta/SKILL.md"),
+            },
+            Skill {
+                name: "alpha".to_string(),
+                description: "Alpha desc".to_string(),
+                body: "alpha".to_string(),
+                source: ResourceSource::User,
+                path: PathBuf::from("alpha/SKILL.md"),
+            },
+        ],
+        templates: Vec::new(),
+        errors: Vec::new(),
+    };
+    assert_eq!(
+        set.skills_metadata_body().as_deref(),
+        Some("- beta: Beta desc\n- alpha: Alpha desc")
+    );
+
+    let temp = TempDir::new("metadata");
+    temp.write(
+        "config/skills/a/SKILL.md",
+        &skill_file("alpha", "Alpha desc", "alpha"),
+    );
+    temp.write(
+        "config/skills/b/SKILL.md",
+        &skill_file("beta", "Beta desc", "beta"),
+    );
+    let loaded = load_resources(&temp.path().join("ws"), &temp.path().join("config"), false);
+    assert_eq!(
+        loaded.skills_metadata_body().as_deref(),
+        Some("- alpha: Alpha desc\n- beta: Beta desc")
+    );
+}
+
+#[test]
+fn resource_source_serde_round_trip() {
+    assert_eq!(
+        serde_json::to_string(&ResourceSource::User).unwrap(),
+        "\"user\""
+    );
+    assert_eq!(
+        serde_json::to_string(&ResourceSource::Project).unwrap(),
+        "\"project\""
+    );
+    let user: ResourceSource = serde_json::from_str("\"user\"").unwrap();
+    assert_eq!(user, ResourceSource::User);
+    let project: ResourceSource = serde_json::from_str("\"project\"").unwrap();
+    assert_eq!(project, ResourceSource::Project);
+}
+
+#[test]
+fn resource_error_display_formats_path_and_message() {
+    let error = ResourceError::new("a/b.md", "boom");
+    assert_eq!(error.path, PathBuf::from("a/b.md"));
+    assert_eq!(error.message(), "boom");
+    assert_eq!(error.to_string(), "a/b.md: boom");
+}

@@ -13,8 +13,10 @@ use crate::provider::{ModelRequest, ModelStream};
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Continuation passed to the next layer of the onion. Owned and `'static` so
-/// middleware can move it into the future they return.
-pub type ModelCallNext = Box<dyn FnOnce(ModelRequest) -> BoxFuture<'static, ModelStream> + Send>;
+/// middleware can move it into the future they return. Model calls are
+/// repeatable (`Fn` + `Clone` via `Arc`) so middleware can retry, e.g. after
+/// compacting the transcript on a context overflow.
+pub type ModelCallNext = Arc<dyn Fn(ModelRequest) -> BoxFuture<'static, ModelStream> + Send + Sync>;
 pub type ToolCallNext = Box<dyn FnOnce(ToolCallContext) -> BoxFuture<'static, ToolResult> + Send>;
 pub type CompactionNext =
     Box<dyn FnOnce(Vec<Message>) -> BoxFuture<'static, Result<String, LoomError>> + Send>;
@@ -78,12 +80,14 @@ impl MiddlewareRegistry {
     pub fn run_model_call(
         &self,
         request: ModelRequest,
-        terminal: impl FnOnce(ModelRequest) -> BoxFuture<'static, ModelStream> + Send + 'static,
+        terminal: impl Fn(ModelRequest) -> BoxFuture<'static, ModelStream> + Send + Sync + 'static,
     ) -> BoxFuture<'static, ModelStream> {
-        let mut next: ModelCallNext = Box::new(terminal);
+        let mut next: ModelCallNext = Arc::new(terminal);
         for middleware in self.middlewares.clone().into_iter().rev() {
             let prev = next;
-            next = Box::new(move |request| {
+            next = Arc::new(move |request| {
+                let prev = prev.clone();
+                let middleware = middleware.clone();
                 Box::pin(async move { middleware.model_call(request, prev).await })
             });
         }

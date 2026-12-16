@@ -133,14 +133,12 @@ async fn six_builtin_tools_end_to_end() {
         vec!["read", "write", "edit", "bash", "glob", "grep"]
     );
 
-    // The system prompt lists all six tools in the same order.
+    // The system prompt lists all six tools in the same order (plus the
+    // toolkit's tool_search meta tool).
     let prompt = loom_coding_agent::session::build_system_prompt(
         &workspace,
-        &session
-            .tools()
-            .iter()
-            .map(|tool| loom_core::ToolDefinition::from(&tool.spec()))
-            .collect::<Vec<_>>(),
+        &session.active_tool_definitions(),
+        session.resources(),
     );
     assert_eq!(session.project().unwrap().len(), 0);
     let mut last_index = 0;

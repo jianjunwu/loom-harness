@@ -89,7 +89,12 @@ async fn new_with_provider_creates_session_with_prompt_snapshot_and_model_change
     assert_eq!(session.provider_name(), "openai");
     assert_eq!(session.info().id, "test-model");
     assert_eq!(session.info().provider, "openai");
-    assert_eq!(session.info().context_window, FALLBACK_CONTEXT_WINDOW);
+    assert_eq!(session.info().id, "test-model");
+    assert_eq!(session.info().provider, "openai");
+    assert_eq!(
+        session.info().effective.context_window,
+        FALLBACK_CONTEXT_WINDOW
+    );
 
     let path = workspace
         .join(SESSIONS_SUBDIR)
@@ -137,9 +142,17 @@ async fn new_with_provider_creates_session_with_prompt_snapshot_and_model_change
             assert_eq!(prompt, &expected_prompt);
             assert_eq!(
                 tools.as_slice(),
-                ["read", "write", "edit", "bash", "glob", "grep"]
-                    .map(String::from)
-                    .as_slice()
+                [
+                    "read",
+                    "write",
+                    "edit",
+                    "bash",
+                    "glob",
+                    "grep",
+                    "tool_search"
+                ]
+                .map(String::from)
+                .as_slice()
             );
             assert_eq!(changed_sections, &None);
             assert!(!tools_changed);
@@ -479,7 +492,7 @@ async fn switch_model_updates_state_and_persists_model_change() {
     assert_eq!(session.model(), "gpt-4o");
     assert_eq!(session.provider_name(), "openai");
     assert_eq!(session.info().id, "gpt-4o");
-    assert_eq!(session.info().context_window, 128_000);
+    assert_eq!(session.info().effective.context_window, 128_000);
 }
 
 #[tokio::test]
@@ -672,8 +685,9 @@ fn system_prompt_is_deterministic_and_lists_tools() {
         description: "Read a file".to_string(),
         parameters: json!({}),
     }];
-    let a = build_system_prompt(Path::new("/tmp/ws"), &definitions);
-    let b = build_system_prompt(Path::new("/tmp/ws"), &definitions);
+    let resources = loom_resources::ResourceSet::default();
+    let a = build_system_prompt(Path::new("/tmp/ws"), &definitions, &resources);
+    let b = build_system_prompt(Path::new("/tmp/ws"), &definitions, &resources);
     assert_eq!(a, b);
     assert!(a.contains("# Role"));
     assert!(a.contains("loom"));

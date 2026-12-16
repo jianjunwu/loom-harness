@@ -107,6 +107,24 @@ fn validated_path<'a>(path: &[&'a SessionEntry]) -> Result<Vec<&'a SessionEntry>
     Ok(reversed)
 }
 
+/// Project a single entry into its transcript message, if it contributes one.
+/// System messages are skipped defensively; v2 assembles prompts request-time.
+pub(crate) fn project_entry(entry: &SessionEntry) -> Option<Message> {
+    match &entry.kind {
+        EntryKind::Message { message } => {
+            if message.role == Role::System {
+                None
+            } else {
+                Some(message.clone())
+            }
+        }
+        EntryKind::BranchSummary { summary, .. } => {
+            Some(Message::user(format!("[branch summary]\n{summary}")))
+        }
+        _ => None,
+    }
+}
+
 /// Effective projection messages paired with their backing entry id (if any).
 ///
 /// A synthetic compaction summary message has no backing entry id (`None`).
@@ -165,28 +183,8 @@ pub(crate) fn effective_messages(
         if keep_from.is_some_and(|start| idx < start) {
             continue;
         }
-        match &entry.kind {
-            // v2 assembles the system prompt at request time; legacy System
-            // messages are migrated on load, but skip them defensively.
-            EntryKind::Message { message } => {
-                if message.role == Role::System {
-                    continue;
-                }
-                out.push((Some(entry.id.clone()), message.clone()));
-            }
-            EntryKind::BranchSummary { summary, .. } => {
-                out.push((
-                    Some(entry.id.clone()),
-                    Message::user(format!("[branch summary]\n{summary}")),
-                ));
-            }
-            EntryKind::ModelChange { .. }
-            | EntryKind::Compaction { .. }
-            | EntryKind::Custom { .. }
-            | EntryKind::Usage { .. }
-            | EntryKind::PromptSnapshot { .. }
-            | EntryKind::PendingInteraction { .. }
-            | EntryKind::InteractionResolved { .. } => {}
+        if let Some(message) = project_entry(entry) {
+            out.push((Some(entry.id.clone()), message));
         }
     }
 

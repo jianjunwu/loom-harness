@@ -148,6 +148,7 @@ fn plan_compaction_summarizes_old_turns_and_keeps_recent() {
 
     let plan = plan_compaction(&session, &config).unwrap().unwrap();
     assert_eq!(plan.replaces_up_to, "a2");
+    assert_eq!(plan.first_kept_entry_id.as_deref(), Some("u3"));
     assert_eq!(
         plan.messages_to_summarize,
         vec![
@@ -212,6 +213,7 @@ fn plan_compaction_groups_leading_non_user_messages_into_first_turn() {
 
     let plan = plan_compaction(&s, &config).unwrap().unwrap();
     assert_eq!(plan.replaces_up_to, "a0");
+    assert_eq!(plan.first_kept_entry_id.as_deref(), Some("u1"));
     assert_eq!(
         plan.messages_to_summarize,
         vec![Message::assistant_text("a".repeat(400))]
@@ -246,6 +248,7 @@ fn plan_compaction_only_summary_falls_back_to_existing_boundary() {
 
     let plan = plan_compaction(&s, &config).unwrap().unwrap();
     assert_eq!(plan.replaces_up_to, "a1");
+    assert_eq!(plan.first_kept_entry_id, None);
     assert_eq!(
         plan.messages_to_summarize,
         vec![Message::user(format!(
@@ -403,7 +406,7 @@ fn compact_session_appends_compaction_entry_and_projection_updates() {
             assert_eq!(summary, "CANNED SUMMARY");
             assert_eq!(replaces_up_to, &a2_id);
             assert_eq!(*recorded, Some(tokens_before));
-            assert_eq!(*first_kept_entry_id, None);
+            assert_eq!(first_kept_entry_id.as_deref(), Some(entries[5].id.as_str()));
         }
         other => panic!("expected compaction entry, got {other:?}"),
     }
@@ -514,7 +517,7 @@ fn second_compaction_includes_synthetic_summary() {
             assert_eq!(summary, "SECOND");
             assert_eq!(replaces_up_to, &a2_id);
             assert!(tokens_before.is_some());
-            assert_eq!(*first_kept_entry_id, None);
+            assert_eq!(first_kept_entry_id.as_deref(), Some(entries[5].id.as_str()));
         }
         other => panic!("expected compaction entry, got {other:?}"),
     }

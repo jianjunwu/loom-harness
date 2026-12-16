@@ -2,7 +2,22 @@ use std::pin::Pin;
 
 use futures::future::Either;
 use futures::{Stream, StreamExt};
-use loom_core::{CancellationToken, ContentBlock};
+use loom_core::{CancellationToken, ContentBlock, LoomError};
+
+/// Classify provider error messages that describe an over-long request as
+/// `ContextOverflow` so callers can compact instead of surfacing a generic
+/// provider failure.
+pub(crate) fn provider_error_from_message(message: String) -> LoomError {
+    let error = LoomError::provider(message);
+    if error.is_context_overflow() {
+        match error {
+            LoomError::Provider(message) => LoomError::context_overflow(message),
+            other => other,
+        }
+    } else {
+        error
+    }
+}
 
 pub(crate) enum NextOutcome<T> {
     Item(T),
