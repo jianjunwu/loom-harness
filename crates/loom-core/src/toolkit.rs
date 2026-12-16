@@ -336,6 +336,16 @@ impl Tool for ToolSearchTool {
         ExecutionMode::Sequential
     }
 
+    fn is_read_only(&self) -> bool {
+        // Activation only changes what is visible to the model, not workspace
+        // or external state, so it should not require approval.
+        true
+    }
+
+    fn is_concurrency_safe(&self) -> bool {
+        false
+    }
+
     async fn execute(&self, args: Value, _ctx: ToolContext) -> ToolResult {
         let args: ToolSearchArgs = match parse_tool_args(args) {
             Ok(args) => args,

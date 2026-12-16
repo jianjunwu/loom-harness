@@ -309,3 +309,28 @@ fn content_block_hint_and_custom_entries_round_trip_projection() {
     let s = session(entries, Some("u1"));
     assert_eq!(s.project().unwrap().len(), 1);
 }
+
+#[test]
+fn project_messages_accepts_any_order_but_rejects_detached_entries() {
+    let entries = vec![
+        message_entry("u1", None, Message::user("a")),
+        message_entry("a1", Some("u1"), Message::assistant_text("b")),
+    ];
+    let reversed: Vec<&SessionEntry> = entries.iter().rev().collect();
+    assert_eq!(
+        project_messages(&reversed).unwrap(),
+        vec![Message::user("a"), Message::assistant_text("b")]
+    );
+
+    let mut detached = entries.clone();
+    detached.push(message_entry("x1", Some("missing"), Message::user("stray")));
+    let refs: Vec<&SessionEntry> = detached.iter().collect();
+    let err = project_messages(&refs).unwrap_err();
+    assert!(matches!(err, LoomError::Session(_)), "unexpected: {err:?}");
+
+    let mut two_chains = entries.clone();
+    two_chains.push(message_entry("z1", None, Message::user("other root")));
+    let refs: Vec<&SessionEntry> = two_chains.iter().collect();
+    let err = project_messages(&refs).unwrap_err();
+    assert!(matches!(err, LoomError::Session(_)), "unexpected: {err:?}");
+}

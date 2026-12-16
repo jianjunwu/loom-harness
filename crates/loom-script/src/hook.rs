@@ -784,6 +784,14 @@ impl Hook for LuaHook {
     }
 }
 
+/// Lua's `#` length operator reports zero for hash tables, so emptiness must
+/// be checked via key-value pairs; a non-empty map is not an empty content list.
+fn lua_table_is_empty(table: &mlua::Table) -> bool {
+    let table = table.clone();
+    let mut pairs = table.pairs::<Value, Value>();
+    pairs.next().is_none()
+}
+
 fn apply_tool_result_replacement(
     caller: &HookCaller<'_>,
     event: HookEvent,
@@ -837,7 +845,7 @@ fn apply_tool_result_replacement(
                 ToolResult::text(s.to_string_lossy())
             };
         }
-        Value::Table(content_table) if matches!(content_table.len(), Ok(0)) => {
+        Value::Table(content_table) if lua_table_is_empty(&content_table) => {
             let is_error = match field(table, "is_error") {
                 Value::Nil => false,
                 Value::Boolean(b) => b,

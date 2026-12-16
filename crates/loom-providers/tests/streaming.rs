@@ -404,7 +404,9 @@ data: [DONE]
             ],
             stop_reason: Some(StopReason::ToolUse),
             usage: Some(Usage {
-                input_tokens: 12,
+                // prompt_tokens (12) includes cached tokens (5); the adapter
+                // normalizes to Anthropic-style exclusive input tokens.
+                input_tokens: 7,
                 output_tokens: 34,
                 cache_read_input_tokens: Some(5),
                 cache_creation_input_tokens: None,

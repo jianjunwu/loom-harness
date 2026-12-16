@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::sync::{Mutex as StdMutex, MutexGuard};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -8,15 +7,21 @@ use tokio::sync::{Mutex as AsyncMutex, mpsc};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
+struct SchedulerState {
+    sender: Option<mpsc::UnboundedSender<TriggerEvent>>,
+    handles: HashMap<String, JoinHandle<()>>,
+}
+
 /// In-process scheduler backed by one tokio task per registered trigger.
 ///
 /// Intended for a single host process (CLI, example, tests); triggers do not
 /// survive restart. `shutdown` aborts the timer tasks and drops the sender so
 /// `next` resolves after the already-queued backlog is drained.
 pub struct InProcessScheduler {
-    sender: AsyncMutex<Option<mpsc::UnboundedSender<TriggerEvent>>>,
+    /// One lock guards sender and handles together so `register` and
+    /// `shutdown` cannot race into a leaked task or a lost handle entry.
+    state: AsyncMutex<SchedulerState>,
     receiver: AsyncMutex<Option<mpsc::UnboundedReceiver<TriggerEvent>>>,
-    handles: StdMutex<HashMap<String, JoinHandle<()>>>,
 }
 
 impl Default for InProcessScheduler {
@@ -25,19 +30,15 @@ impl Default for InProcessScheduler {
     }
 }
 
-fn lock_handles(
-    handles: &StdMutex<HashMap<String, JoinHandle<()>>>,
-) -> MutexGuard<'_, HashMap<String, JoinHandle<()>>> {
-    handles.lock().unwrap_or_else(|e| e.into_inner())
-}
-
 impl InProcessScheduler {
     pub fn new() -> Self {
         let (sender, receiver) = mpsc::unbounded_channel();
         Self {
-            sender: AsyncMutex::new(Some(sender)),
+            state: AsyncMutex::new(SchedulerState {
+                sender: Some(sender),
+                handles: HashMap::new(),
+            }),
             receiver: AsyncMutex::new(Some(receiver)),
-            handles: StdMutex::new(HashMap::new()),
         }
     }
 
@@ -48,10 +49,11 @@ impl InProcessScheduler {
     /// returns `None`. Aborted tasks are awaited so their sender clones are
     /// dropped before this returns, making that close deterministic.
     pub async fn shutdown(&self) {
-        let handles: Vec<JoinHandle<()>> = lock_handles(&self.handles)
-            .drain()
-            .map(|(_, handle)| handle)
-            .collect();
+        let handles: Vec<JoinHandle<()>> = {
+            let mut state = self.state.lock().await;
+            state.sender = None;
+            state.handles.drain().map(|(_, handle)| handle).collect()
+        };
         for handle in &handles {
             handle.abort();
         }
@@ -60,7 +62,6 @@ impl InProcessScheduler {
             // side effect (dropping their sender clone) matters.
             let _ = handle.await;
         }
-        self.sender.lock().await.take();
     }
 }
 
@@ -76,22 +77,19 @@ impl Scheduler for InProcessScheduler {
             ));
         }
 
-        let sender = {
-            let guard = self.sender.lock().await;
-            match guard.as_ref() {
-                Some(sender) => sender.clone(),
-                None => return Err(LoomError::tool("scheduler is shut down")),
-            }
-        };
-
         let trigger_id = Uuid::new_v4().simple().to_string();
         let event = TriggerEvent {
             trigger_id: trigger_id.clone(),
             name: trigger.name,
             payload: trigger.payload,
         };
+        let kind = trigger.kind;
 
-        let handle = match trigger.kind {
+        let mut state = self.state.lock().await;
+        let Some(sender) = state.sender.clone() else {
+            return Err(LoomError::tool("scheduler is shut down"));
+        };
+        let handle = match kind {
             TriggerKind::Interval { seconds } => {
                 let interval = Duration::from_secs(seconds);
                 tokio::spawn(async move {
@@ -111,13 +109,12 @@ impl Scheduler for InProcessScheduler {
                 })
             }
         };
-
-        lock_handles(&self.handles).insert(trigger_id.clone(), handle);
+        state.handles.insert(trigger_id.clone(), handle);
         Ok(trigger_id)
     }
 
     async fn cancel(&self, trigger_id: &str) -> Result<(), LoomError> {
-        let handle = lock_handles(&self.handles).remove(trigger_id);
+        let handle = self.state.lock().await.handles.remove(trigger_id);
         if let Some(handle) = handle {
             handle.abort();
         }
@@ -141,6 +138,7 @@ mod tests {
     use super::*;
     use loom_core::TriggerKind;
     use std::sync::Arc;
+    use std::sync::Mutex as StdMutex;
     use tokio::time::advance;
 
     /// Let timer and consumer tasks make progress under paused time.

@@ -100,45 +100,61 @@ impl SessionEntry {
     }
 }
 
+fn system_message_text(message: &Message) -> String {
+    message
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Upgrade an entry to the current schema in memory.
 ///
 /// Legacy v1 system prompts were stored as `Role::System` messages; v2 keeps
-/// the system prompt request-time and records only change-driven snapshots, so
-/// those messages become a single legacy `PromptSnapshot`.
-pub fn migrate_entry(mut entry: SessionEntry) -> SessionEntry {
-    if entry.schema_version >= CURRENT_SCHEMA_VERSION {
-        entry.schema_version = CURRENT_SCHEMA_VERSION;
-        return entry;
+/// the system prompt request-time and records only change-driven snapshots.
+/// Only a root System entry (no parent) becomes a legacy `PromptSnapshot`:
+/// mid-transcript System reminders must stay visible to the model and must not
+/// masquerade as the session's latest system prompt, so they are preserved as
+/// user-role reminder messages. Entries from a newer schema are rejected rather
+/// than silently reinterpreted.
+pub fn migrate_entry(mut entry: SessionEntry) -> Result<SessionEntry, LoomError> {
+    if entry.schema_version > CURRENT_SCHEMA_VERSION {
+        return Err(LoomError::session(format!(
+            "unsupported session schema version: {} (newest supported: {CURRENT_SCHEMA_VERSION})",
+            entry.schema_version
+        )));
     }
-    let legacy_prompt = match &entry.kind {
-        EntryKind::Message { message } if message.role == Role::System => Some(
-            message
-                .content
-                .iter()
-                .filter_map(|block| match block {
-                    ContentBlock::Text { text } => Some(text.as_str()),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-                .join("\n"),
-        ),
-        _ => None,
-    };
-    if let Some(prompt) = legacy_prompt {
-        entry.kind = EntryKind::PromptSnapshot {
-            sections: vec![PromptSection::new(
-                "legacy-system",
-                "System",
-                prompt.clone(),
-            )],
-            prompt,
-            tools: Vec::new(),
-            changed_sections: None,
-            tools_changed: false,
-        };
+    if entry.schema_version == CURRENT_SCHEMA_VERSION {
+        return Ok(entry);
+    }
+    if let EntryKind::Message { message } = &entry.kind
+        && message.role == Role::System
+    {
+        let prompt = system_message_text(message);
+        if entry.parent_id.is_none() {
+            entry.kind = EntryKind::PromptSnapshot {
+                sections: vec![PromptSection::new(
+                    "legacy-system",
+                    "System",
+                    prompt.clone(),
+                )],
+                prompt,
+                tools: Vec::new(),
+                changed_sections: None,
+                tools_changed: false,
+            };
+        } else {
+            entry.kind = EntryKind::Message {
+                message: Message::user(format!("[legacy system]\n{prompt}")),
+            };
+        }
     }
     entry.schema_version = CURRENT_SCHEMA_VERSION;
-    entry
+    Ok(entry)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -215,9 +231,9 @@ fn parse_trimmed_line(line: &str) -> Result<ParsedLine, String> {
             .map(ParsedLine::Leaf)
             .map_err(|err| err.to_string())
     } else {
-        serde_json::from_value::<SessionEntry>(value)
-            .map(|entry| ParsedLine::Entry(migrate_entry(entry)))
-            .map_err(|err| err.to_string())
+        let entry: SessionEntry = serde_json::from_value(value).map_err(|err| err.to_string())?;
+        let entry = migrate_entry(entry).map_err(|err| err.to_string())?;
+        Ok(ParsedLine::Entry(entry))
     }
 }
 

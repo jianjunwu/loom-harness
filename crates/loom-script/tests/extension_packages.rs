@@ -362,3 +362,35 @@ async fn reload_picks_up_manifest_and_package_file_changes() {
         vec!["added_tool".to_string(), "gated_tool".to_string()]
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn symlinked_entry_and_directory_loop_are_rejected() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let ext = ext_dir(dir.path());
+    let outside = dir.path().join("outside.lua");
+    write_file(&outside, &tool_source("escaped", "escaped"));
+    let pkg = ext.join("pkg");
+    write_file(&pkg.join("manifest.toml"), "entry = \"link.lua\"\n");
+    symlink(&outside, pkg.join("link.lua")).unwrap();
+    // A directory symlink loop must not hang fingerprinting or discovery.
+    symlink(&ext, ext.join("loop")).unwrap();
+    write_script(dir.path(), "top.lua", &tool_source("top", "top"));
+
+    let host = ExtensionHost::load(dir.path(), None);
+    let set = host.current();
+    let names: Vec<String> = set.tools().iter().map(|t| t.name().to_string()).collect();
+    assert!(names.contains(&"top".to_string()));
+    assert!(!names.contains(&"escaped".to_string()), "names: {names:?}");
+    assert!(
+        set.load_errors()
+            .iter()
+            .any(|e| e.message.contains("symbolic link")),
+        "load errors: {:?}",
+        set.load_errors()
+    );
+    // Reload/fingerprint must terminate despite the loop.
+    assert!(!host.reload_if_changed());
+}

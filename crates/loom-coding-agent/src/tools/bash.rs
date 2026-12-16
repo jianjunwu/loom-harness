@@ -50,6 +50,10 @@ impl Tool for BashTool {
         ExecutionMode::Sequential
     }
 
+    fn is_concurrency_safe(&self) -> bool {
+        false
+    }
+
     async fn execute(&self, args: serde_json::Value, ctx: ToolContext) -> ToolResult {
         let args = match parse_tool_args::<BashArgs>(args) {
             Ok(args) => args,

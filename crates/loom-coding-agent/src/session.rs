@@ -485,6 +485,13 @@ impl CodingSession {
             if !host.reload_if_changed() {
                 return false;
             }
+            // An extension-provided provider may have changed with the reload;
+            // only explicit overrides pin the provider across reloads.
+            if self.provider_override.is_none()
+                && let Ok(provider) = select_provider(&self.extensions, &self.resolved)
+            {
+                self.provider = provider;
+            }
             let set = host.current();
             let tools = assemble_tools(
                 &self.workspace,
@@ -595,7 +602,7 @@ impl CodingSession {
         if needs_compaction_with_usage(
             &projected,
             &compaction_config,
-            relevant_usage.map(|usage| usage.input_tokens),
+            relevant_usage.map(|usage| usage.prompt_tokens()),
         ) {
             // A usage-based trigger can fire while the local character estimate
             // is still under threshold, so compact forcefully once triggered.

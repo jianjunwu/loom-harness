@@ -213,3 +213,21 @@ fn pending_interaction_and_resolution_roundtrip_and_optional_fields() {
         json!({"type": "answered", "answer": "yes"})
     );
 }
+
+#[test]
+fn usage_prompt_tokens_includes_cache_tokens() {
+    let usage = loom_core::Usage {
+        input_tokens: 100,
+        output_tokens: 20,
+        cache_read_input_tokens: Some(30),
+        cache_creation_input_tokens: Some(5),
+    };
+    assert_eq!(usage.prompt_tokens(), 135);
+    let plain = loom_core::Usage {
+        input_tokens: 7,
+        output_tokens: 1,
+        cache_read_input_tokens: None,
+        cache_creation_input_tokens: None,
+    };
+    assert_eq!(plain.prompt_tokens(), 7);
+}

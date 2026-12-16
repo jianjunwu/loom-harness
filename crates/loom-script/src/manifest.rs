@@ -95,10 +95,32 @@ fn load_package(
     let entry = manifest.entry.unwrap_or_else(|| "main.lua".to_string());
     let entry_path = resolve_entry_path(package_dir, &entry)
         .map_err(|message| manifest_error(&manifest_path, message))?;
-    if !std::fs::metadata(&entry_path).is_ok_and(|meta| meta.is_file()) {
+    let meta = std::fs::symlink_metadata(&entry_path).map_err(|_| {
+        manifest_error(
+            &entry_path,
+            format!("missing entry script: {}", entry_path.display()),
+        )
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(manifest_error(
+            &manifest_path,
+            format!("invalid entry path: `{entry}` must not be a symbolic link"),
+        ));
+    }
+    if !meta.is_file() {
         return Err(manifest_error(
             &entry_path,
             format!("missing entry script: {}", entry_path.display()),
+        ));
+    }
+    let canonical_package = std::fs::canonicalize(package_dir)
+        .map_err(|e| manifest_error(&manifest_path, format!("invalid package dir: {e}")))?;
+    let canonical_entry = std::fs::canonicalize(&entry_path)
+        .map_err(|e| manifest_error(&entry_path, format!("failed to resolve entry path: {e}")))?;
+    if !canonical_entry.starts_with(&canonical_package) {
+        return Err(manifest_error(
+            &manifest_path,
+            format!("invalid entry path: `{entry}` escapes the package directory"),
         ));
     }
     Ok(entry_path)
@@ -120,9 +142,12 @@ pub(crate) fn discover(
         let mut packages = Vec::new();
         for entry in entries.flatten() {
             let path = entry.path();
-            let Ok(meta) = std::fs::metadata(&path) else {
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
                 continue;
             };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
             let name = path.file_name().and_then(|name| name.to_str());
             if meta.is_file() && name.is_some_and(|name| name.ends_with(".lua")) {
                 scripts.push(path);
@@ -145,17 +170,32 @@ pub(crate) fn discover(
     plan
 }
 
-fn collect_fingerprint_files(dir: &Path, out: &mut Vec<PathBuf>) {
+fn collect_fingerprint_files(
+    dir: &Path,
+    out: &mut Vec<PathBuf>,
+    visited: &mut std::collections::HashSet<PathBuf>,
+) {
+    let Ok(canonical) = std::fs::canonicalize(dir) else {
+        return;
+    };
+    if !visited.insert(canonical) {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        let Ok(meta) = std::fs::metadata(&path) else {
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
             continue;
         };
+        if meta.file_type().is_symlink() {
+            // Never follow links while walking; a directory link could escape
+            // the extension root or form a cycle.
+            continue;
+        }
         if meta.is_dir() {
-            collect_fingerprint_files(&path, out);
+            collect_fingerprint_files(&path, out, visited);
         } else if meta.is_file() {
             let name = path
                 .file_name()
@@ -174,7 +214,8 @@ pub(crate) fn fingerprint_files(workspace: &Path, config_dir: Option<&Path>) -> 
     let mut files = Vec::new();
     for dir in extension_dirs(workspace, config_dir) {
         let mut in_dir = Vec::new();
-        collect_fingerprint_files(&dir, &mut in_dir);
+        let mut visited = std::collections::HashSet::new();
+        collect_fingerprint_files(&dir, &mut in_dir, &mut visited);
         in_dir.sort();
         files.extend(in_dir);
     }

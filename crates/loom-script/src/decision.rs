@@ -43,15 +43,10 @@ fn parse_sections_json(json: JsonValue) -> Result<Vec<PromptSection>, String> {
     serde_json::from_value(json).map_err(|e| e.to_string())
 }
 
-fn decision_reason(
-    runtime: &LuaRuntime,
-    event: HookEvent,
-    table: &Table,
-    default: &str,
-) -> Option<String> {
+fn decision_reason(runtime: &LuaRuntime, event: HookEvent, table: &Table, default: &str) -> String {
     match field(table, "reason") {
-        Value::Nil => Some(default.to_string()),
-        Value::String(s) => Some(s.to_string_lossy()),
+        Value::Nil => default.to_string(),
+        Value::String(s) => s.to_string_lossy(),
         other => {
             record(
                 runtime,
@@ -61,7 +56,8 @@ fn decision_reason(
                     other.type_name()
                 ),
             );
-            None
+            // A malformed optional field must not weaken an explicit decision.
+            default.to_string()
         }
     }
 }
@@ -99,16 +95,18 @@ pub(crate) fn parse_decision(
     match name.as_str() {
         "continue" => Some(Decision::Continue),
         "modify" => Some(Decision::Modify),
-        "deny" => Some(
-            decision_reason(runtime, event, table, "denied by extension")
-                .map(Decision::Deny)
-                .unwrap_or(Decision::Continue),
-        ),
-        "ask" => Some(
-            decision_reason(runtime, event, table, "approval required by extension")
-                .map(Decision::Ask)
-                .unwrap_or(Decision::Continue),
-        ),
+        "deny" => Some(Decision::Deny(decision_reason(
+            runtime,
+            event,
+            table,
+            "denied by extension",
+        ))),
+        "ask" => Some(Decision::Ask(decision_reason(
+            runtime,
+            event,
+            table,
+            "approval required by extension",
+        ))),
         other => {
             record(
                 runtime,

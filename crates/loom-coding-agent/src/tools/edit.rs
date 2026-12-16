@@ -49,6 +49,10 @@ impl Tool for EditTool {
         ExecutionMode::Sequential
     }
 
+    fn is_concurrency_safe(&self) -> bool {
+        false
+    }
+
     async fn execute(&self, args: serde_json::Value, _ctx: ToolContext) -> ToolResult {
         let args = match parse_tool_args::<EditArgs>(args) {
             Ok(args) => args,

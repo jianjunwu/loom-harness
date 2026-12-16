@@ -139,6 +139,12 @@ impl HttpTransport {
                 ACCEPT,
                 HeaderValue::from_static("application/json, text/event-stream"),
             ),
+            // MCP streamable HTTP requires the negotiated protocol version on
+            // post-initialize requests; the client only speaks this revision.
+            (
+                HeaderName::from_static("mcp-protocol-version"),
+                HeaderValue::from_static("2025-06-18"),
+            ),
         ];
         if let Some(session_id) = self.session_id() {
             let value = HeaderValue::from_str(&session_id).map_err(|e| {

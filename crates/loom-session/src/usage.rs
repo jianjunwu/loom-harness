@@ -4,13 +4,20 @@ use crate::entry::{EntryKind, SessionEntry};
 use crate::session::Session;
 use crate::store::SessionStore;
 
-/// Latest `Usage` entry on the session's current path, if any.
+/// Latest `Usage` entry on the session's current path that still describes the
+/// current context window, if any.
+///
+/// A `Compaction` entry resets the accounting: usage recorded before the latest
+/// compaction reflects a larger, pre-compaction transcript and would otherwise
+/// trigger repeated compaction before the model sees the compacted context.
 pub fn latest_usage(session: &Session) -> Result<Option<Usage>, LoomError> {
     let path = session.current_path()?;
     let mut latest = None;
     for entry in path {
-        if let EntryKind::Usage { usage, .. } = &entry.kind {
-            latest = Some(*usage);
+        match &entry.kind {
+            EntryKind::Compaction { .. } => latest = None,
+            EntryKind::Usage { usage, .. } => latest = Some(*usage),
+            _ => {}
         }
     }
     Ok(latest)

@@ -487,3 +487,32 @@ fn builtin_tools_have_expected_names_modes_and_specs() {
     assert!(tools[6].is_read_only());
     assert!(!tools[7].is_read_only());
 }
+
+#[test]
+fn builtin_tools_declare_read_only_and_concurrency_safety() {
+    let plan = PlanModeState::new("/tmp/loom-workspace", "test-session");
+    let tools = builtin_tools("/tmp/loom-workspace", plan);
+    let by_name = |name: &str| {
+        tools
+            .iter()
+            .find(|tool| tool.name() == name)
+            .unwrap_or_else(|| panic!("missing tool {name}"))
+    };
+    for name in ["read", "glob", "grep"] {
+        assert!(by_name(name).is_read_only(), "{name} must be read-only");
+        assert!(
+            by_name(name).is_concurrency_safe(),
+            "{name} must be concurrency-safe"
+        );
+    }
+    for name in ["write", "edit", "bash"] {
+        assert!(
+            !by_name(name).is_read_only(),
+            "{name} must not be read-only"
+        );
+        assert!(
+            !by_name(name).is_concurrency_safe(),
+            "{name} must not be concurrency-safe"
+        );
+    }
+}

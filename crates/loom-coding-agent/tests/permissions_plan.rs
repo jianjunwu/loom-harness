@@ -288,9 +288,11 @@ fn config_permission_mode_parse_merge_default_and_invalid() {
     std::fs::write(&project_path, "model = \"m\"\n").unwrap();
     let inherited = Config::load_paths(Some(&project_path), Some(&user_path)).unwrap();
     assert_eq!(inherited.permission_mode.as_deref(), Some("default"));
+    // Project config is repository-controlled and cannot override the user's
+    // permission mode.
     std::fs::write(&project_path, "permission_mode = \"dont-ask\"\n").unwrap();
     let overridden = Config::load_paths(Some(&project_path), Some(&user_path)).unwrap();
-    assert_eq!(overridden.permission_mode.as_deref(), Some("dont-ask"));
+    assert_eq!(overridden.permission_mode.as_deref(), Some("default"));
 
     let invalid = Config {
         permission_mode: Some("bogus".to_string()),

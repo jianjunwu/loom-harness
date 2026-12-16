@@ -72,9 +72,9 @@ impl Session {
 
 /// Validate path linkage and return entries in root->leaf order.
 ///
-/// The slice is expected to be a path, but may arrive in any order; we walk
-/// parents from the last entry to reconstruct the chain and detect cycles and
-/// dangling parent ids.
+/// The slice is expected to be one contiguous path but may arrive in any order,
+/// so the walk starts at the unique unreferenced leaf and verifies every entry
+/// was visited; cycles, dangling parents, and detached entries are errors.
 fn validated_path<'a>(path: &[&'a SessionEntry]) -> Result<Vec<&'a SessionEntry>, LoomError> {
     if path.is_empty() {
         return Ok(Vec::new());
@@ -85,9 +85,22 @@ fn validated_path<'a>(path: &[&'a SessionEntry]) -> Result<Vec<&'a SessionEntry>
             return Err(LoomError::session("branch cycle detected"));
         }
     }
+    let parent_ids: HashSet<&str> = path
+        .iter()
+        .filter_map(|entry| entry.parent_id.as_deref())
+        .collect();
+    let mut leaves = path
+        .iter()
+        .filter(|entry| !parent_ids.contains(entry.id.as_str()));
+    let Some(leaf) = leaves.next().copied() else {
+        return Err(LoomError::session("branch cycle detected"));
+    };
+    if leaves.next().is_some() {
+        return Err(LoomError::session("path does not form a single chain"));
+    }
     let mut visited: HashSet<&str> = HashSet::with_capacity(path.len());
     let mut reversed = Vec::with_capacity(path.len());
-    let mut current = *path.last().expect("path is non-empty");
+    let mut current = leaf;
     loop {
         if !visited.insert(current.id.as_str()) {
             return Err(LoomError::session("branch cycle detected"));
@@ -102,6 +115,9 @@ fn validated_path<'a>(path: &[&'a SessionEntry]) -> Result<Vec<&'a SessionEntry>
                 }
             },
         }
+    }
+    if visited.len() != by_id.len() {
+        return Err(LoomError::session("path does not form a single chain"));
     }
     reversed.reverse();
     Ok(reversed)

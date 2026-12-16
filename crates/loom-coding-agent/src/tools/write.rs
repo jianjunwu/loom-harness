@@ -45,6 +45,10 @@ impl Tool for WriteTool {
         ExecutionMode::Sequential
     }
 
+    fn is_concurrency_safe(&self) -> bool {
+        false
+    }
+
     async fn execute(&self, args: serde_json::Value, _ctx: ToolContext) -> ToolResult {
         let args = match parse_tool_args::<WriteArgs>(args) {
             Ok(args) => args,

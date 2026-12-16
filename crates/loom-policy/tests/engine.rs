@@ -171,7 +171,7 @@ fn explicit_rules_override_fallback_and_first_match_wins() {
         )),
         PermissionDecision::deny("second rule")
     );
-    // Rules run before the dangerous-command heuristic, so an allow rule wins.
+    // A broad allow rule must not bypass the dangerous-command heuristic.
     assert_eq!(
         engine.evaluate(&request(
             "default",
@@ -179,7 +179,37 @@ fn explicit_rules_override_fallback_and_first_match_wins() {
             json!({ "command": "ls -la && rm -rf /" }),
             false
         )),
-        PermissionDecision::allow()
+        PermissionDecision::ask("dangerous command: recursive removal of root or home")
+    );
+    // In dont-ask mode the escalated dangerous command becomes a deny.
+    let dont_ask = PolicyEngine::with_rules(
+        PermissionMode::new(PermissionMode::DONT_ASK),
+        vec![
+            PermissionRule::new("bash", PermissionDecision::allow())
+                .with_argument_contains("ls -la"),
+        ],
+    );
+    assert_eq!(
+        dont_ask.evaluate(&request(
+            "dont-ask",
+            "bash",
+            json!({ "command": "ls -la && rm -rf /" }),
+            false
+        )),
+        PermissionDecision::deny("dangerous command: recursive removal of root or home")
+    );
+    // An explicit deny rule still wins over the heuristic.
+    let deny_rule = PolicyEngine::new(PermissionMode::new(PermissionMode::DEFAULT)).with_rule(
+        PermissionRule::new("bash", PermissionDecision::deny("blocked")),
+    );
+    assert_eq!(
+        deny_rule.evaluate(&request(
+            "default",
+            "bash",
+            json!({ "command": "rm -rf /" }),
+            false
+        )),
+        PermissionDecision::deny("blocked")
     );
 }
 

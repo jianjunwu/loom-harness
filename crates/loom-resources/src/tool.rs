@@ -62,6 +62,10 @@ impl Tool for SkillTool {
         self.parameters.clone()
     }
 
+    fn is_read_only(&self) -> bool {
+        true
+    }
+
     async fn execute(&self, args: Value, _ctx: ToolContext) -> ToolResult {
         let args: SkillArgs = match parse_tool_args(args) {
             Ok(args) => args,

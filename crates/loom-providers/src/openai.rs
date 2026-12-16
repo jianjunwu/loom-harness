@@ -430,18 +430,21 @@ fn handle_openai_payload(payload: &str, state: &mut OpenAiState) -> Vec<ModelEve
     }
 
     if let Some(usage) = value.get("usage").filter(|usage| usage.is_object()) {
-        if let Some(value) = usage.get("prompt_tokens").and_then(Value::as_u64) {
-            state.input_tokens = value;
+        let cached = usage
+            .get("prompt_tokens_details")
+            .and_then(|details| details.get("cached_tokens"))
+            .and_then(Value::as_u64);
+        if let Some(cached) = cached {
+            state.cache_read_input_tokens = Some(cached);
+        }
+        if let Some(prompt_tokens) = usage.get("prompt_tokens").and_then(Value::as_u64) {
+            // OpenAI's prompt_tokens includes cached tokens; normalize to the
+            // Anthropic-style exclusive convention so context and cost math add
+            // cache reads back without double counting.
+            state.input_tokens = prompt_tokens.saturating_sub(cached.unwrap_or(0));
         }
         if let Some(value) = usage.get("completion_tokens").and_then(Value::as_u64) {
             state.output_tokens = value;
-        }
-        if let Some(cached) = usage
-            .get("prompt_tokens_details")
-            .and_then(|details| details.get("cached_tokens"))
-            .and_then(Value::as_u64)
-        {
-            state.cache_read_input_tokens = Some(cached);
         }
     }
 

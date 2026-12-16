@@ -201,8 +201,8 @@ fn load_skills(
     errors: &mut Vec<ResourceError>,
 ) {
     for (_, entry_path) in sorted_entries(dir, errors) {
-        let is_dir = match fs::metadata(&entry_path) {
-            Ok(metadata) => metadata.is_dir(),
+        let metadata = match fs::symlink_metadata(&entry_path) {
+            Ok(metadata) => metadata,
             Err(err) => {
                 errors.push(ResourceError::new(
                     &entry_path,
@@ -211,11 +211,18 @@ fn load_skills(
                 continue;
             }
         };
-        if !is_dir {
+        if metadata.file_type().is_symlink() {
+            errors.push(ResourceError::new(
+                &entry_path,
+                "symbolic links are not allowed in resource directories",
+            ));
+            continue;
+        }
+        if !metadata.is_dir() {
             continue;
         }
         let path = entry_path.join("SKILL.md");
-        let metadata = match fs::metadata(&path) {
+        let metadata = match fs::symlink_metadata(&path) {
             Ok(metadata) => metadata,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 errors.push(ResourceError::new(&path, "missing SKILL.md"));
@@ -229,6 +236,13 @@ fn load_skills(
                 continue;
             }
         };
+        if metadata.file_type().is_symlink() {
+            errors.push(ResourceError::new(
+                &path,
+                "SKILL.md must not be a symbolic link",
+            ));
+            continue;
+        }
         if !metadata.is_file() {
             errors.push(ResourceError::new(&path, "SKILL.md is not a regular file"));
             continue;
@@ -318,8 +332,8 @@ fn load_templates(
         if path.extension().and_then(|ext| ext.to_str()) != Some("md") {
             continue;
         }
-        let is_file = match fs::metadata(&path) {
-            Ok(metadata) => metadata.is_file(),
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
             Err(err) => {
                 errors.push(ResourceError::new(
                     &path,
@@ -328,7 +342,14 @@ fn load_templates(
                 continue;
             }
         };
-        if !is_file {
+        if metadata.file_type().is_symlink() {
+            errors.push(ResourceError::new(
+                &path,
+                "symbolic links are not allowed in resource directories",
+            ));
+            continue;
+        }
+        if !metadata.is_file() {
             continue;
         }
         let Some(name) = path

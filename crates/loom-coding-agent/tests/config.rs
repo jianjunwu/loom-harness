@@ -535,7 +535,11 @@ output_budget_chars = 4096
         "trust_project = true\noutput_budget_chars = 100\n",
     )
     .unwrap();
-    std::fs::write(&project_path, "output_budget_chars = 200\n").unwrap();
+    std::fs::write(
+        &project_path,
+        "trust_project = true\noutput_budget_chars = 200\n",
+    )
+    .unwrap();
 
     let config = Config::load_paths(Some(&project_path), Some(&user_path)).unwrap();
     assert!(
@@ -619,14 +623,17 @@ fn permission_mode_parse_merge_default_and_invalid() {
         PermissionMode::new("default")
     );
 
-    // Project layer setting permission_mode overrides the user value.
+    // Project layer cannot grant trust or override permission_mode: both are
+    // repository-controlled input and must come from the user config layer.
     std::fs::write(&project_path, "permission_mode = \"dont-ask\"\n").unwrap();
     let project_wins = Config::load_paths(Some(&project_path), Some(&user_path)).unwrap();
-    assert_eq!(project_wins.permission_mode.as_deref(), Some("dont-ask"));
+    assert_eq!(project_wins.permission_mode.as_deref(), Some("default"));
     assert_eq!(
         resolved_permission_mode(&project_wins).unwrap(),
-        PermissionMode::new("dont-ask")
+        PermissionMode::new("default")
     );
+    let project_only = Config::load_paths(Some(&project_path), None).unwrap();
+    assert!(project_only.permission_mode.is_none());
 
     let invalid = Config {
         permission_mode: Some("yolo".to_string()),

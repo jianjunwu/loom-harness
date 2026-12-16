@@ -407,3 +407,62 @@ fn resource_error_display_formats_path_and_message() {
     assert_eq!(error.message(), "boom");
     assert_eq!(error.to_string(), "a/b.md: boom");
 }
+
+#[cfg(unix)]
+#[test]
+fn symlinks_in_resource_directories_are_rejected() {
+    use std::os::unix::fs::symlink;
+
+    let temp = TempDir::new("symlink");
+    temp.write(
+        "outside/SKILL.md",
+        &skill_file("outside", "Outside skill", "secret body"),
+    );
+    temp.write(
+        "outside/template.md",
+        "---\ndescription: Outside template\n---\nsecret template",
+    );
+    fs::create_dir_all(temp.path().join("config/skills")).unwrap();
+    symlink(
+        temp.path().join("outside"),
+        temp.path().join("config/skills/linked-dir"),
+    )
+    .unwrap();
+
+    temp.write(
+        "config/skills/direct/SKILL.md",
+        &skill_file("direct", "Direct skill", "ok body"),
+    );
+    // Replace SKILL.md with a symlink to an outside file.
+    fs::remove_file(temp.path().join("config/skills/direct/SKILL.md")).unwrap();
+    symlink(
+        temp.path().join("outside/SKILL.md"),
+        temp.path().join("config/skills/direct/SKILL.md"),
+    )
+    .unwrap();
+
+    fs::create_dir_all(temp.path().join("config/prompts")).unwrap();
+    symlink(
+        temp.path().join("outside/template.md"),
+        temp.path().join("config/prompts/linked.md"),
+    )
+    .unwrap();
+
+    let set = load_resources(&temp.path().join("ws"), &temp.path().join("config"), false);
+    assert!(set.skills.is_empty(), "skills: {:?}", set.skills);
+    assert!(set.templates.is_empty(), "templates: {:?}", set.templates);
+    assert!(
+        set.errors
+            .iter()
+            .any(|e| e.message.contains("symbolic links are not allowed")),
+        "errors: {:?}",
+        set.errors
+    );
+    assert!(
+        set.errors
+            .iter()
+            .any(|e| e.message.contains("SKILL.md must not be a symbolic link")),
+        "errors: {:?}",
+        set.errors
+    );
+}

@@ -132,6 +132,19 @@ pub struct Usage {
     pub cache_creation_input_tokens: Option<u64>,
 }
 
+impl Usage {
+    /// Effective prompt size across the whole context window.
+    ///
+    /// `input_tokens` is exclusive of cache tokens (Anthropic reports them
+    /// separately; the OpenAI adapter normalizes to the same convention), so
+    /// context-window checks must add cached tokens back in.
+    pub fn prompt_tokens(&self) -> u64 {
+        self.input_tokens
+            + self.cache_read_input_tokens.unwrap_or(0)
+            + self.cache_creation_input_tokens.unwrap_or(0)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StopReason {

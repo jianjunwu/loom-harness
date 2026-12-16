@@ -115,15 +115,12 @@ impl Config {
             params: merge_params(&self.params, &overlay.params),
             models,
             compaction,
-            // A plain bool cannot distinguish omitted from explicit false, so
-            // trust is monotonic across layers: once user config trusts project
-            // resources the project layer cannot silently revoke it.
-            trust_project: self.trust_project || overlay.trust_project,
+            // Trust and permission mode are repository-controlled inputs and
+            // must never be granted or weakened by the project layer; they come
+            // only from the user config layer.
+            trust_project: self.trust_project,
             output_budget_chars: overlay.output_budget_chars.or(self.output_budget_chars),
-            permission_mode: overlay
-                .permission_mode
-                .clone()
-                .or_else(|| self.permission_mode.clone()),
+            permission_mode: self.permission_mode.clone(),
         }
     }
 

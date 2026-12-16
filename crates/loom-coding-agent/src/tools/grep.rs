@@ -83,6 +83,14 @@ impl Tool for GrepTool {
         ExecutionMode::Parallel
     }
 
+    fn is_read_only(&self) -> bool {
+        true
+    }
+
+    fn is_concurrency_safe(&self) -> bool {
+        true
+    }
+
     async fn execute(&self, args: serde_json::Value, _ctx: ToolContext) -> ToolResult {
         let args = match parse_tool_args::<GrepArgs>(args) {
             Ok(args) => args,

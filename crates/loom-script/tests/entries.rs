@@ -398,3 +398,37 @@ loom.register_tool{
         ]
     );
 }
+
+#[tokio::test]
+async fn append_entry_at_load_time_is_not_rejected_as_stale() {
+    let sink = Arc::new(RecordingSink::default());
+    let sink_dyn: Arc<dyn EntrySink> = sink.clone();
+    let (_dir, host) = host_with_sink(
+        r#"
+local boot_id = loom.append_entry{ namespace = "boot", data = { ok = true } }
+loom.register_tool{
+  name = "boot_id",
+  execute = function() return boot_id end,
+}
+"#,
+        sink_dyn,
+    );
+    let set = host.current();
+    assert!(
+        set.load_errors().is_empty(),
+        "unexpected load errors: {:?}",
+        set.load_errors()
+    );
+    let tool = set
+        .tools()
+        .into_iter()
+        .find(|t| t.name() == "boot_id")
+        .expect("tool registered after load-time append_entry");
+    let result = tool.execute(json!({}), tool_ctx("boot_id")).await;
+    assert!(!result.is_error);
+    assert_eq!(text_of(&result), "entry-1");
+    assert_eq!(
+        sink.entries(),
+        vec![("boot".to_string(), json!({"ok": true}))]
+    );
+}

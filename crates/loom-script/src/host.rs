@@ -367,6 +367,10 @@ impl ExtensionHost {
         fingerprint: Fingerprint,
     ) -> Arc<ExtensionSet> {
         let generation = state.current.generation() + 1;
+        // Publish the in-progress generation before executing scripts so
+        // load-time `loom.append_entry` calls pass the stale-generation guard
+        // while older generations are rejected during the rebuild.
+        current_generation.store(generation, Ordering::SeqCst);
         let set = Arc::new(build_set(
             workspace,
             config_dir,
@@ -375,7 +379,6 @@ impl ExtensionHost {
             current_generation,
             &plan,
         ));
-        current_generation.store(generation, Ordering::SeqCst);
         state.current = Arc::clone(&set);
         state.fingerprint = fingerprint;
         set

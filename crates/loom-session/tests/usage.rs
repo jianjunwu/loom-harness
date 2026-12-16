@@ -100,6 +100,37 @@ fn latest_usage_reads_last_usage_on_current_path_only() {
 }
 
 #[test]
+fn latest_usage_resets_at_latest_compaction() {
+    let entries = vec![
+        usage_entry("g1", None, usage(100, 10)),
+        SessionEntry::new(
+            "c1",
+            Some("g1".to_string()),
+            EntryKind::Compaction {
+                summary: "summary".to_string(),
+                replaces_up_to: "g1".to_string(),
+                tokens_before: Some(100),
+                first_kept_entry_id: None,
+            },
+        ),
+        usage_entry("g2", Some("c1"), usage(20, 2)),
+    ];
+    let session = Session {
+        id: "s".to_string(),
+        entries,
+        leaf: Some("g2".to_string()),
+    };
+    assert_eq!(latest_usage(&session).unwrap(), Some(usage(20, 2)));
+
+    let stale = Session {
+        id: "s".to_string(),
+        entries: session.entries[..2].to_vec(),
+        leaf: Some("c1".to_string()),
+    };
+    assert_eq!(latest_usage(&stale).unwrap(), None);
+}
+
+#[test]
 fn record_usage_appends_entry_with_model_and_updates_leaf() {
     let tmp = TempDir::new();
     let store = FileSessionStore::new(tmp.path().join("sessions"));

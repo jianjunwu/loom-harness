@@ -220,11 +220,8 @@ impl Agent {
         provider: Arc<dyn ModelProvider>,
         tools: Vec<Arc<dyn Tool>>,
         hooks: HookRegistry,
-        mut config: AgentConfig,
+        config: AgentConfig,
     ) -> Self {
-        config.permission_mode = PermissionMode::default();
-        config.permission_policy = None;
-        config.permission_broker = None;
         Self {
             provider,
             tools,

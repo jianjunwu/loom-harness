@@ -121,6 +121,21 @@ impl PermissionPolicy for PolicyEngine {
             .find(|rule| rule.matches(request))
             .map(|rule| rule.decision.clone())
             .unwrap_or_else(|| self.fallback(request));
+        // A broad allow rule must not wave through a dangerous command: the
+        // heuristic escalates any remaining Allow/Ask unless a rule explicitly
+        // denies. Bypass mode deliberately skips the heuristic.
+        let decision = if self.mode.as_str() != PermissionMode::BYPASS
+            && let Some(reason) = dangerous_command_reason(&request.arguments)
+        {
+            match decision {
+                PermissionDecision::Allow => {
+                    PermissionDecision::ask(format!("dangerous command: {reason}"))
+                }
+                other => other,
+            }
+        } else {
+            decision
+        };
         self.apply_mode(decision)
     }
 }

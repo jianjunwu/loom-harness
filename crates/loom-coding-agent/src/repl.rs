@@ -364,8 +364,14 @@ pub async fn run_repl_with_lines_mode<W: Write>(
                 tokio::select! {
                     result = &mut turn_fut => break result,
                     Some(approval) = approval_rx.recv() => {
-                        writeln_out(&out, &approval_prompt(&approval));
-                        pending_approvals.push_back(approval);
+                        if lines_open {
+                            writeln_out(&out, &approval_prompt(&approval));
+                            pending_approvals.push_back(approval);
+                        } else {
+                            let _ = approval
+                                .respond_to
+                                .send(PermissionDecision::deny("no input available for approval"));
+                        }
                     }
                     maybe_line = lines.next(), if lines_open && (steer_during_turn || !pending_approvals.is_empty()) => {
                         match maybe_line {

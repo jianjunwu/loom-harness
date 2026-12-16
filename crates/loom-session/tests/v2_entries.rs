@@ -1,10 +1,12 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use loom_core::{InteractionResolution, Message, PendingInteraction, PromptSection, Usage};
+use loom_core::{
+    InteractionResolution, LoomError, Message, PendingInteraction, PromptSection, Usage,
+};
 use loom_session::{
-    CURRENT_SCHEMA_VERSION, EntryKind, FileSessionStore, ParsedLine, SessionEntry, SessionStore,
-    migrate_entry, parse_entry_line, parse_entry_line_at,
+    CURRENT_SCHEMA_VERSION, EntryKind, FileSessionStore, ParsedLine, Session, SessionEntry,
+    SessionStore, migrate_entry, parse_entry_line, parse_entry_line_at,
 };
 use serde_json::json;
 
@@ -285,7 +287,7 @@ fn custom_namespace_and_compaction_first_kept_wire_format() {
 
 #[test]
 fn v1_system_message_migrates_to_prompt_snapshot() {
-    let line = r#"{"id":"s0","parentId":"r0","type":"message","message":{"role":"system","content":[{"type":"text","text":"line one"},{"type":"text","text":"line two"}]}}"#;
+    let line = r#"{"id":"s0","type":"message","message":{"role":"system","content":[{"type":"text","text":"line one"},{"type":"text","text":"line two"}]}}"#;
     let expected_kind = EntryKind::PromptSnapshot {
         prompt: "line one\nline two".to_string(),
         sections: vec![PromptSection::new(
@@ -302,7 +304,7 @@ fn v1_system_message_migrates_to_prompt_snapshot() {
     assert_eq!(entry.schema_version, CURRENT_SCHEMA_VERSION);
     assert_eq!(entry.schema_version, 2);
     assert_eq!(entry.id, "s0");
-    assert_eq!(entry.parent_id.as_deref(), Some("r0"));
+    assert_eq!(entry.parent_id, None);
     assert_eq!(entry.kind, expected_kind);
 
     match parse_entry_line_at(line, 3).unwrap() {
@@ -368,34 +370,35 @@ fn migrate_entry_unit_behavior() {
             message: Message::user("hello"),
         },
     );
-    assert_eq!(migrate_entry(current.clone()), current);
+    assert_eq!(migrate_entry(current.clone()).unwrap(), current);
 
+    // Entries from a newer schema are rejected rather than misinterpreted.
     let mut future = current.clone();
     future.schema_version = CURRENT_SCHEMA_VERSION + 5;
-    let migrated = migrate_entry(future);
-    assert_eq!(migrated.schema_version, CURRENT_SCHEMA_VERSION);
-    assert_eq!(migrated.kind, current.kind);
-    assert_eq!(migrated.id, current.id);
+    let err = migrate_entry(future).unwrap_err();
+    assert!(
+        matches!(err, LoomError::Session(ref msg) if msg.contains("unsupported session schema version")),
+        "unexpected error: {err:?}"
+    );
 
     // A v1 non-system message keeps its kind and gains v2.
     let mut v1_user = current.clone();
     v1_user.schema_version = 1;
-    let migrated = migrate_entry(v1_user);
+    let migrated = migrate_entry(v1_user).unwrap();
     assert_eq!(migrated.schema_version, 2);
     assert_eq!(migrated.kind, current.kind);
 
-    // A v1 system message becomes a legacy prompt snapshot.
+    // A root v1 system message becomes a legacy prompt snapshot.
     let mut v1_system = SessionEntry::new(
         "s1",
-        Some("root".to_string()),
+        None,
         EntryKind::Message {
             message: Message::system("sys prompt"),
         },
     );
     v1_system.schema_version = 1;
-    let migrated = migrate_entry(v1_system);
+    let migrated = migrate_entry(v1_system).unwrap();
     assert_eq!(migrated.id, "s1");
-    assert_eq!(migrated.parent_id.as_deref(), Some("root"));
     assert_eq!(migrated.schema_version, 2);
     assert_eq!(
         migrated.kind,
@@ -406,6 +409,73 @@ fn migrate_entry_unit_behavior() {
             changed_sections: None,
             tools_changed: false,
         }
+    );
+
+    // A mid-transcript v1 system reminder stays model-visible and must not
+    // become the session's latest prompt snapshot.
+    let mut v1_reminder = SessionEntry::new(
+        "s2",
+        Some("u1".to_string()),
+        EntryKind::Message {
+            message: Message::system("reminder"),
+        },
+    );
+    v1_reminder.schema_version = 1;
+    let migrated = migrate_entry(v1_reminder).unwrap();
+    assert_eq!(migrated.schema_version, 2);
+    assert_eq!(
+        migrated.kind,
+        EntryKind::Message {
+            message: Message::user("[legacy system]\nreminder"),
+        }
+    );
+}
+
+#[test]
+fn migration_preserves_mid_transcript_reminders_without_masking_prompt() {
+    let root = parse_entry(
+        r#"{"id":"s0","type":"message","message":{"role":"system","content":[{"type":"text","text":"root prompt"}]}}"#,
+    );
+    let user = parse_entry(
+        r#"{"id":"u1","parentId":"s0","type":"message","message":{"role":"user","content":[{"type":"text","text":"hi"}]}}"#,
+    );
+    let reminder = parse_entry(
+        r#"{"id":"s1","parentId":"u1","type":"message","message":{"role":"system","content":[{"type":"text","text":"reminder"}]}}"#,
+    );
+    let assistant = parse_entry(
+        r#"{"id":"a1","parentId":"s1","type":"message","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}"#,
+    );
+    let session = Session {
+        id: "s".to_string(),
+        entries: vec![root, user, reminder, assistant],
+        leaf: Some("a1".to_string()),
+    };
+    assert!(matches!(
+        session.entries[0].kind,
+        EntryKind::PromptSnapshot { .. }
+    ));
+    let snapshot = loom_session::latest_prompt_snapshot(&session)
+        .unwrap()
+        .expect("root prompt snapshot");
+    assert_eq!(snapshot.prompt, "root prompt");
+    let projected = session.project().unwrap();
+    assert_eq!(
+        projected,
+        vec![
+            Message::user("hi"),
+            Message::user("[legacy system]\nreminder"),
+            Message::assistant_text("ok"),
+        ]
+    );
+}
+
+#[test]
+fn parse_rejects_newer_schema_version() {
+    let line = r#"{"id":"e1","v":999,"type":"message","message":{"role":"user","content":[{"type":"text","text":"hi"}]}}"#;
+    let err = parse_entry_line(line).unwrap_err();
+    assert!(
+        matches!(err, LoomError::Session(ref msg) if msg.contains("unsupported session schema version")),
+        "unexpected error: {err:?}"
     );
 }
 

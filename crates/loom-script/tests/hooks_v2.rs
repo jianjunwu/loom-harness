@@ -721,3 +721,59 @@ end)
         assert_eq!(errors[0].source, "hook:after_tool_call");
     }
 }
+
+#[tokio::test]
+async fn malformed_decision_reason_keeps_deny_and_ask_fail_closed() {
+    let (_dir, host) = host_with_script(
+        r#"
+loom.on("before_tool_call", function(ev)
+  return { decision = "deny", reason = 42 }
+end)
+loom.on("before_model_call", function(ev)
+  return { decision = "ask", reason = { code = "policy" } }
+end)
+"#,
+    );
+    let set = host.current();
+    let hook = hook_of(&set);
+
+    let mut call = call_ctx("bash", json!({}));
+    assert_eq!(
+        hook.before_tool_call(&mut call).await.unwrap(),
+        HookDecision::Deny("denied by extension".to_string())
+    );
+
+    let mut req = request("m1", None);
+    assert_eq!(
+        hook.before_model_call(&mut req).await.unwrap(),
+        HookDecision::Ask("approval required by extension".to_string())
+    );
+
+    let errors = set.take_runtime_errors();
+    assert_eq!(errors.len(), 2, "errors: {errors:?}");
+    assert!(
+        errors
+            .iter()
+            .all(|e| e.message.contains("invalid `reason` value"))
+    );
+}
+
+#[tokio::test]
+async fn after_tool_call_hash_table_content_is_not_treated_as_empty() {
+    let (_dir, host) = host_with_script(
+        r#"
+loom.on("after_tool_call", function(ev)
+  return { content = { foo = "bar" }, is_error = false }
+end)
+"#,
+    );
+    let set = host.current();
+    let hook = hook_of(&set);
+    let call = call_ctx("bash", json!({}));
+    let mut result = ToolResult::text("keep");
+    hook.after_tool_call(&call, &mut result).await.unwrap();
+    assert_eq!(result, ToolResult::text("keep"));
+    let errors = set.take_runtime_errors();
+    assert_eq!(errors.len(), 1, "errors: {errors:?}");
+    assert!(errors[0].message.contains("invalid ToolResult"));
+}

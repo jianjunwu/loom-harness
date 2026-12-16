@@ -225,7 +225,7 @@ impl CompactionHandler for CodingCompactionHandler {
                 if !needs_compaction_with_usage(
                     &projected,
                     &self.config,
-                    usage.map(|usage| usage.input_tokens),
+                    usage.map(|usage| usage.prompt_tokens()),
                 ) {
                     return Ok(None);
                 }
