@@ -37,8 +37,22 @@ a subsystem record of the
   non-matching ids, and returns the matching response; otherwise it parses the
   JSON body.
 - JSON-RPC errors surface as `mcp error {code}: {message}` with optional data
-  truncated to 200 characters; transport/protocol failures are
-  `LoomError::Tool`.
+  truncated to 200 characters and classify as a non-retryable tool-kind
+  `LoomError` (`ErrorKind::ToolError`, `provider_code` = server code, details
+  with code/data). Transport and HTTP failures classify structurally: HTTP
+  401/403 auth, 404 not found, 408/429 timeout/rate limit (with
+  `retry_after_ms`), other 4xx invalid request, 5xx upstream retryable; stdio
+  pipe/read failures are network retryable, malformed framing is internal.
+- Every request is wrapped in a configurable timeout (default
+  `DEFAULT_REQUEST_TIMEOUT_MS = 120_000`, `with_request_timeout` on the client
+  and `StdioConfig`/`HttpConfig`); a timeout is a retryable timeout-kind
+  `LoomError`. `McpToolAdapter::timeout()` exposes the configured duration to
+  the agent loop.
+- Progress: `Transport::request_with_progress(method, params, Option<ProgressSink>)`
+  forwards matching `notifications/progress` messages; `McpToolAdapter`
+  attaches a progress token when the `ToolContext` has an update sender and
+  emits `{"kind": "progress", "data": params}` updates as
+  `AgentEvent::ToolExecutionUpdate`.
 - `HttpConfig { url, oauth, headers }` supports `with_oauth` and
   `with_header`; `StdioConfig { command, args, env }` supports `env`.
 

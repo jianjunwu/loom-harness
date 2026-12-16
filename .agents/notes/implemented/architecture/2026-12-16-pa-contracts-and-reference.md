@@ -49,7 +49,8 @@ coding-agent-specific. This note is a subsystem record of the
   token substring matches on text/kind, sorts by score then newest line index,
   applies the query limit or default 5, returns `MemoryItem`s with `mem-{index}`
   ids and kind tags; `proactive` recalls with limit 3; malformed lines and I/O
-  errors map to `LoomError::Tool` with the memory-store error prefix.
+  errors map to a tool-kind structured `LoomError` with the memory-store error
+  prefix.
 - `MemoryMiddleware`: implements `Middleware::model_call`; takes the most
   recent user message's `Text` and `Hint` blocks as the query, recalls
   best-effort (errors/empty ignored), renders a `# Memory` section, and appends
@@ -66,8 +67,8 @@ coding-agent-specific. This note is a subsystem record of the
   context, returns the last non-empty assistant text, appends the user input
   and assistant messages to context, and observes a `conversation` memory
   event on completion; model errors leave context/memory untouched, agent
-  cancellation maps to `LoomError::Cancel`, and an error end maps to a provider
-  error. `handle_trigger` prefixes input with `[scheduled:{name}] `, deriving
+  cancellation maps to `LoomError::cancel()` (cancelled kind), and an error
+  end maps to a provider error. `handle_trigger` prefixes input with `[scheduled:{name}] `, deriving
   input from a bare string payload, a `prompt` or `input` object field, or
   the trigger name. `schedule` and `next_scheduled` delegate to the scheduler.
 

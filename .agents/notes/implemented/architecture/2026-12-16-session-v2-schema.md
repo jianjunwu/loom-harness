@@ -26,7 +26,8 @@ in `crates/loom-session/src/entry.rs`, projection and ordering in
   `v` deserialize as version 1. `CURRENT_SCHEMA_VERSION` is 2 and new entries
   stamp it.
 - `parse_entry_line` / `parse_entry_line_at` parse and migrate each entry,
-  reporting errors as `LoomError::Session` with a line number.
+  reporting errors as a session-kind `LoomError` (`LoomError::session`) with a
+  line number.
 - `migrate_entry` upgrades a root (no `parentId`) v1 `Message` with role
   `System` into a `PromptSnapshot`: prompt is the joined text blocks, one
   `PromptSection::new("legacy-system", "System", prompt)`, empty tool list,
@@ -35,8 +36,8 @@ in `crates/loom-session/src/entry.rs`, projection and ordering in
   never masquerade as the session's latest prompt snapshot. All other v1
   entries are stamped version 2 unchanged.
 - Entries from a schema newer than `CURRENT_SCHEMA_VERSION` are rejected with
-  `LoomError::Session` (`unsupported session schema version`) instead of being
-  reinterpreted; `migrate_entry` returns `Result<SessionEntry, LoomError>`.
+  a session-kind `LoomError` (`unsupported session schema version`) instead of
+  being reinterpreted; `migrate_entry` returns `Result<SessionEntry, LoomError>`.
 - `LeafRecord` (`{"type":"leaf","leafId":...}`) is still parsed alongside
   entries through `ParsedLine`.
 
@@ -94,8 +95,8 @@ in `crates/loom-session/src/entry.rs`, projection and ordering in
   `PendingInteraction` entries, and removes them when a matching
   `InteractionResolved` appears.
 - `resolve_interaction(store, session_id, interaction_id, resolution)` requires
-  the interaction to be currently pending (otherwise `LoomError::Session` with
-  `interaction is not pending`) and appends `InteractionResolved`.
+  the interaction to be currently pending (otherwise a session-kind `LoomError`
+  with `interaction is not pending`) and appends `InteractionResolved`.
 - `latest_usage(session)` returns the latest `Usage` entry on the current path
   that still describes the current context window: a `Compaction` entry resets
   it to `None`, so callers pairing it with `needs_compaction_with_usage` do not

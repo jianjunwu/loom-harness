@@ -18,16 +18,21 @@ subsystem record of the
 
 `crates/loom-core/src/compaction.rs` owns loop-level compaction control:
 
-- `CompactionTrigger` is `Threshold { estimated_tokens }` or
-  `Overflow { attempt }`. `CompactionHandler` asynchronously returns
-  `Result<Option<Vec<Message>>, LoomError>` for a trigger; `None` means no
-  compaction was available.
+- `CompactionTrigger` is `Threshold { estimated_tokens }`,
+  `Overflow { attempt }`, or `Manual`. `CompactionHandler` asynchronously
+  returns `Result<Option<Vec<Message>>, LoomError>` for a trigger; `None`
+  means no compaction was available.
 - `estimate_request_tokens(&ModelRequest)` estimates chars/4 over the system
-  prompt, message text/thinking/tool calls/tool results/hints/custom blocks
-  (images count as zero).
+  prompt, message text/thinking/tool calls/tool results/hints/custom blocks;
+  media blocks contribute flat per-kind token estimates (`Image` 1200,
+  `Audio` 2000, `Video` 4000, `File` 1000; see
+  [Multimodal media contract](2026-12-16-multimodal-media-contract.md)).
 - `CompactionMiddleware` wraps `model_call`. Defaults are one overflow retry
   and proactive checks enabled, configurable with
-  `with_max_overflow_retries` / `with_check_before_call`.
+  `with_max_overflow_retries` / `with_check_before_call`. Every handler
+  invocation emits `ModelEvent::CompactionStart` before and
+  `ModelEvent::CompactionEnd { outcome: Compacted | Skipped | Failed, error? }`
+  after, which the agent loop maps to `AgentEvent::CompactionStart/End`.
   - Before calling the model it invokes the handler with `Threshold`; if the
     handler returns messages they replace the request messages; an error or
     `None` leaves the request unchanged.
@@ -39,11 +44,12 @@ subsystem record of the
   - Once any non-error first event is yielded, the remainder of the stream is
     forwarded without retrying so a partial assistant response is never
     replayed.
-- Overflow classification lives in `error.rs`: the explicit
-  `LoomError::ContextOverflow` variant plus `is_context_overflow()`, which
-  also recognizes provider error messages containing indicators such as
-  `context_length_exceeded`, maximum context length phrases, `too many
-  tokens`, `prompt is too long`, and `request too large`.
+- Overflow classification lives in `error.rs`: `ErrorKind::ContextOverflow`
+  plus `is_context_overflow()`, which also recognizes provider error messages
+  containing indicators such as `context_length_exceeded`, maximum context
+  length phrases, `too many tokens`, `prompt is too long`, and
+  `request too large` (see
+  [Error taxonomy and retry](2026-12-16-error-taxonomy-and-retry.md)).
 
 ### Session compaction v2
 
@@ -70,7 +76,8 @@ session data transform:
   `first_kept_entry_id`; empty summaries are rejected with a session error.
 - `microcompact_messages` deterministically truncates oversized tool results
   in older turns in memory (protecting the last `keep_turns` turns and
-  preserving the newest results) without writing a session entry.
+  preserving the newest results) without writing a session entry; truncation
+  shortens text but keeps nested `Media` blocks.
 - Branch helpers: `append_branch_summary`,
   `branch_since` (messages after an ancestor under projection/compaction
   rules), and `summarize_branch`.
@@ -94,25 +101,29 @@ core middleware:
   before a turn and force-compacts when triggered.
 - The agent builder always installs `CompactionMiddleware` with this handler.
 
-### Output budget and artifact store
+### Output budget and blob store
 
 `crates/loom-core/src/output.rs` defines `OutputBudgetConfig { max_output_chars }`,
 `Artifact { tool_call_id, tool_name, content }`, `ArtifactRef { id, location,
-bytes }`, and async `ArtifactStore::store`. `apply_output_budget`:
+bytes, sha256: Option<String> }`, and async `BlobStore { put(bytes) -> ArtifactRef,
+read(ref, offset, limit) -> Vec<u8> }`. `apply_output_budget` takes
+`Option<&dyn BlobStore>`:
 
 - keeps a result unchanged when its budgeted blocks total at most the cap;
 - otherwise truncates `Text` and `Hint` blocks head-first on character
   boundaries while preserving non-text blocks (`Custom` consumes budget;
-  images, thinking, and tool calls count zero);
-- stores the original result through the configured store (or records the
-  store error as note text) and appends a truncation note naming shown/total
-  chars and the artifact id, location, and size; without a store the note
-  omits artifact details.
+  media, thinking, and tool calls count zero);
+- stores the serialized `Artifact` JSON through the configured store (or
+  records the store error as note text) and appends a truncation note naming
+  shown/total chars and the artifact id, location, and size; without a store
+  the note omits artifact details.
 
-`crates/loom-coding-agent/src/artifacts.rs` implements `FileArtifactStore`:
-lazily creates its root directory, serializes each artifact as JSON to
-`{id}.json`, and returns an `ArtifactRef`. The coding agent enables it under
-`.loom/artifacts` only when `output_budget_chars` is configured and positive.
+`crates/loom-coding-agent/src/artifacts.rs` implements `FileBlobStore`:
+content-addressed files under workspace `.loom/blobs/<sha256>` written
+atomically (temp file + rename) with dedupe, returning an `ArtifactRef` with
+id/location/bytes/sha256; reads accept offset/limit. The coding agent always
+provides it to the agent as `blob_store` and enables output budget truncation
+when `output_budget_chars` is configured and positive.
 
 ### Toolkit, tool groups, and `tool_search`
 
@@ -124,7 +135,7 @@ lazily creates its root directory, serializes each artifact as JSON to
   was supplied.
 - `Toolkit` reports `groups`, `active_tools`, `active_definitions`,
   `is_tool_active`, `active_groups`, group metadata, and activation methods;
-  unknown group names return `LoomError::Config`.
+  unknown group names return a config-kind `LoomError` (`LoomError::config`).
 - `ToolSearchTool` uses `ExecutionMode::Sequential` because it mutates shared
   activation state. It matches the lowercase query as a substring against
   group name/description and tool name/description, activates matching groups,
@@ -163,9 +174,10 @@ lazily creates its root directory, serializes each artifact as JSON to
 ## Verification
 
 - Core: `crates/loom-core/tests/compaction_middleware.rs`,
+  `compaction_events.rs`, `media_input.rs`, `tool_streaming.rs`,
   `output_budget.rs`, and `toolkit.rs`.
 - Session: `crates/loom-session/tests/compaction_v2.rs`, `microcompact.rs`,
-  and `branch_summary.rs`.
+  `media.rs`, and `branch_summary.rs`.
 - Resources: `crates/loom-resources/tests/resources.rs` and `skill_tool.rs`.
 - Coding agent: session and integration tests exercise compaction wiring,
   toolkit groups, artifacts, and skills. All fixtures are offline.
@@ -182,7 +194,7 @@ avoids session bloat and keeps prompt state out of the model-visible chain.
 
 **Implement output truncation in the app.** Rejected: truncation and
 artifact-reference formatting are part of the tool-result contract consumed by
-the loop; only the `ArtifactStore` I/O stays app-provided.
+the loop; only the `BlobStore` I/O stays app-provided.
 
 **Keep all tools always visible, or expose only a static allowlist.** Rejected:
 grouped on-demand activation with `tool_search` keeps the prompt small while
@@ -200,8 +212,8 @@ needed; project resources stay trust-gated.
 - Two proactive triggers exist (middleware threshold check and coding-agent
   pre-turn usage check); both are idempotent and guard against re-summarizing
   a freshly compacted transcript.
-- Large tool outputs survive as files on disk when the app configures a budget
-  and artifact store, instead of being lost to truncation.
+- Large tool outputs survive as content-addressed blobs on disk when the app
+  configures a budget and blob store, instead of being lost to truncation.
 - On-demand tool activation is visible one turn later by design; tools that
   mutate group state must be sequential, and mutating workspace tools still
   declare sequential execution explicitly.
