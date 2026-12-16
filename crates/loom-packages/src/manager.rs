@@ -1,0 +1,610 @@
+//! Package manager: install, update, remove, list, and registry search.
+//!
+//! All mutations are scoped to a caller-supplied user or project layout.
+//! Installs stage into a sibling directory on the same filesystem and swap it
+//! into `<root>/<name>/<version>` atomically after validation, trust checks,
+//! host capability checks, and update-consent checks have all passed.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
+
+use loom_ext::HostCapabilities;
+
+use crate::error::{PackageResult, config_error, invalid_request, io_error, not_found};
+use crate::fsutil::{StagingDir, remove_path, remove_path_best_effort, unique_sibling};
+use crate::lockfile::{LockedPackage, Lockfile};
+use crate::package::validate_package;
+use crate::policy::{Consent, check_consent, ensure_scope_trusted, granted_capabilities};
+use crate::registry::{RegistryIndex, RegistryPackage, RegistrySource};
+use crate::scope::PackageScope;
+use crate::source::{SourceSpec, materialize};
+
+/// Layout and policy for a [`PackageManager`].
+#[derive(Debug, Clone)]
+pub struct PackageConfig {
+    pub user_root: PathBuf,
+    pub user_lockfile: PathBuf,
+    pub project_root: PathBuf,
+    pub project_lockfile: PathBuf,
+    pub project_trusted: bool,
+    pub host_capabilities: HostCapabilities,
+    pub registry: Option<RegistrySource>,
+}
+
+impl PackageConfig {
+    /// Standard layout: `<config_dir>/packages` and
+    /// `<config_dir>/packages.lock` for the user scope,
+    /// `<workspace>/.loom/packages` and `<workspace>/.loom/packages.lock`
+    /// for the project scope. Project scope is untrusted by default.
+    pub fn new(config_dir: impl Into<PathBuf>, workspace: impl Into<PathBuf>) -> Self {
+        let config_dir = config_dir.into();
+        let workspace = workspace.into();
+        Self {
+            user_root: config_dir.join("packages"),
+            user_lockfile: config_dir.join("packages.lock"),
+            project_root: workspace.join(".loom").join("packages"),
+            project_lockfile: workspace.join(".loom").join("packages.lock"),
+            project_trusted: false,
+            host_capabilities: HostCapabilities::new(),
+            registry: None,
+        }
+    }
+
+    pub fn with_user_paths(
+        mut self,
+        root: impl Into<PathBuf>,
+        lockfile: impl Into<PathBuf>,
+    ) -> Self {
+        self.user_root = root.into();
+        self.user_lockfile = lockfile.into();
+        self
+    }
+
+    pub fn with_project_paths(
+        mut self,
+        root: impl Into<PathBuf>,
+        lockfile: impl Into<PathBuf>,
+    ) -> Self {
+        self.project_root = root.into();
+        self.project_lockfile = lockfile.into();
+        self
+    }
+
+    pub fn with_project_trusted(mut self, trusted: bool) -> Self {
+        self.project_trusted = trusted;
+        self
+    }
+
+    pub fn with_host_capabilities(mut self, host: HostCapabilities) -> Self {
+        self.host_capabilities = host;
+        self
+    }
+
+    pub fn with_registry(mut self, registry: RegistrySource) -> Self {
+        self.registry = Some(registry);
+        self
+    }
+
+    pub fn with_registry_url(mut self, url: impl Into<String>) -> Self {
+        self.registry = Some(RegistrySource::Url(url.into()));
+        self
+    }
+
+    pub fn with_registry_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.registry = Some(RegistrySource::Path(path.into()));
+        self
+    }
+}
+
+/// Options for [`PackageManager::install`].
+#[derive(Debug, Clone, Default)]
+pub struct InstallOptions {
+    consent: Consent,
+    archive_sha256: Option<String>,
+}
+
+impl InstallOptions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_consent(mut self, consent: Consent) -> Self {
+        self.consent = consent;
+        self
+    }
+
+    /// Approves specific newly added capability tokens. Other added tokens
+    /// still fail closed with [`PackageError::ConsentRequired`].
+    pub fn approve_added_capabilities<I, S>(mut self, tokens: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        self.consent = self.consent.approve(tokens);
+        self
+    }
+
+    /// Expected archive SHA-256 for direct http(s) sources. Conflicts with a
+    /// `#sha256=` fragment in the source spec.
+    pub fn with_archive_sha256(mut self, sha256: impl Into<String>) -> Self {
+        self.archive_sha256 = Some(sha256.into());
+        self
+    }
+
+    pub fn consent(&self) -> &Consent {
+        &self.consent
+    }
+}
+
+struct ResolvedTarget {
+    spec: SourceSpec,
+    expected_name: Option<String>,
+    expected_version: Option<String>,
+    archive_sha256: Option<String>,
+}
+
+struct RegistryReference {
+    name: String,
+    version: Option<String>,
+}
+
+/// Library entry point for managing extension packages.
+pub struct PackageManager {
+    config: PackageConfig,
+    cached_registry: Mutex<Option<RegistryIndex>>,
+}
+
+impl PackageManager {
+    pub fn new(config: PackageConfig) -> Self {
+        Self {
+            config,
+            cached_registry: Mutex::new(None),
+        }
+    }
+
+    pub fn config(&self) -> &PackageConfig {
+        &self.config
+    }
+
+    /// Root directory for user-scope installed packages.
+    pub fn user_package_dir(&self) -> &Path {
+        &self.config.user_root
+    }
+
+    /// Root directory for project-scope installed packages; fails closed when
+    /// the project is not trusted.
+    pub fn project_package_dir(&self) -> PackageResult<&Path> {
+        ensure_scope_trusted(PackageScope::Project, self.config.project_trusted)?;
+        Ok(&self.config.project_root)
+    }
+
+    /// Root directory for `scope`; project scope requires trust.
+    pub fn package_dir(&self, scope: PackageScope) -> PackageResult<&Path> {
+        self.ensure_scope(scope)?;
+        Ok(self.root_path(scope))
+    }
+
+    /// Absolute install directories (`<root>/<name>/<version>`) recorded in
+    /// the lockfile for `scope`.
+    pub fn installed_dirs(&self, scope: PackageScope) -> PackageResult<Vec<PathBuf>> {
+        self.ensure_scope(scope)?;
+        let root = self.root_path(scope).to_path_buf();
+        let lockfile = Lockfile::load(self.lockfile_path(scope))?;
+        Ok(lockfile
+            .packages()
+            .iter()
+            .map(|package| package.installed_dir(&root))
+            .collect())
+    }
+
+    /// Entries from the user lockfile plus the project lockfile when the
+    /// project is trusted. Use [`Self::list_scope`] for a fail-closed project
+    /// read.
+    pub fn list(&self) -> PackageResult<Vec<LockedPackage>> {
+        let mut packages = self.list_scope(PackageScope::User)?;
+        if self.config.project_trusted {
+            packages.extend(self.list_scope(PackageScope::Project)?);
+        }
+        Ok(packages)
+    }
+
+    /// Entries from the lockfile for one scope. Project scope fails closed
+    /// without trust.
+    pub fn list_scope(&self, scope: PackageScope) -> PackageResult<Vec<LockedPackage>> {
+        self.ensure_scope(scope)?;
+        let lockfile = Lockfile::load(self.lockfile_path(scope))?;
+        Ok(lockfile.packages().to_vec())
+    }
+
+    /// Fetches the configured registry index and replaces the cached copy.
+    pub async fn refresh_index(&self) -> PackageResult<RegistryIndex> {
+        let source = self.registry_source()?;
+        let index = RegistryIndex::load(source).await?;
+        *self.registry_cache_guard() = Some(index.clone());
+        Ok(index)
+    }
+
+    /// Alias for [`Self::refresh_index`].
+    pub async fn fetch_registry(&self) -> PackageResult<RegistryIndex> {
+        self.refresh_index().await
+    }
+
+    /// Searches the configured registry (fetching the index on first use).
+    pub async fn search(&self, query: &str) -> PackageResult<Vec<RegistryPackage>> {
+        let index = self.registry_index().await?;
+        Ok(index.search(query))
+    }
+
+    /// Installs from a direct source spec (`local:...`, plain path,
+    /// `git+...`, `http(s)://...`) or a registry reference (`name[@version]`
+    /// or `registry:name[@version]`).
+    pub async fn install(
+        &self,
+        scope: PackageScope,
+        source: &str,
+        options: &InstallOptions,
+    ) -> PackageResult<LockedPackage> {
+        self.ensure_scope(scope)?;
+        // Surface a malformed lockfile before touching the filesystem.
+        let _ = Lockfile::load(self.lockfile_path(scope))?;
+        let target = self.resolve_target(source, options).await?;
+        self.perform_install(scope, target, &options.consent).await
+    }
+
+    /// Removes a package directory and its lockfile entry.
+    pub fn remove(&self, scope: PackageScope, name: &str) -> PackageResult<LockedPackage> {
+        self.ensure_scope(scope)?;
+        let root = self.root_path(scope).to_path_buf();
+        let lockfile_path = self.lockfile_path(scope).to_path_buf();
+        let mut lockfile = Lockfile::load(&lockfile_path)?;
+        if lockfile.get(name).is_none() {
+            return Err(not_found(format!(
+                "package `{name}` is not installed in the {} scope",
+                scope.as_str()
+            )));
+        }
+        remove_path(&root.join(name))?;
+        let removed = lockfile.remove(name).expect("lockfile entry checked above");
+        lockfile.save(&lockfile_path)?;
+        Ok(removed)
+    }
+
+    /// Updates one named package or every package in `scope`. Registry
+    /// packages re-resolve to the highest index version when a registry is
+    /// configured and lists the package; otherwise the locked source spec is
+    /// re-resolved (for git this fetches the latest ref/HEAD commit).
+    pub async fn update(
+        &self,
+        scope: PackageScope,
+        name: Option<&str>,
+        consent: &Consent,
+    ) -> PackageResult<Vec<LockedPackage>> {
+        self.ensure_scope(scope)?;
+        let lockfile = Lockfile::load(self.lockfile_path(scope))?;
+        let targets: Vec<LockedPackage> = match name {
+            Some(name) => vec![lockfile.get(name).cloned().ok_or_else(|| {
+                not_found(format!(
+                    "package `{name}` is not installed in the {} scope",
+                    scope.as_str()
+                ))
+            })?],
+            None => lockfile.packages().to_vec(),
+        };
+        let mut updated = Vec::with_capacity(targets.len());
+        for entry in targets {
+            let target = self.update_target(&entry).await?;
+            updated.push(self.perform_install(scope, target, consent).await?);
+        }
+        Ok(updated)
+    }
+
+    fn ensure_scope(&self, scope: PackageScope) -> PackageResult<()> {
+        ensure_scope_trusted(scope, self.config.project_trusted)
+    }
+
+    fn root_path(&self, scope: PackageScope) -> &Path {
+        match scope {
+            PackageScope::User => &self.config.user_root,
+            PackageScope::Project => &self.config.project_root,
+        }
+    }
+
+    fn lockfile_path(&self, scope: PackageScope) -> &Path {
+        match scope {
+            PackageScope::User => &self.config.user_lockfile,
+            PackageScope::Project => &self.config.project_lockfile,
+        }
+    }
+
+    fn registry_source(&self) -> PackageResult<&RegistrySource> {
+        self.config
+            .registry
+            .as_ref()
+            .ok_or_else(|| config_error("no package registry is configured"))
+    }
+
+    fn registry_cache_guard(&self) -> MutexGuard<'_, Option<RegistryIndex>> {
+        self.cached_registry
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
+    async fn registry_index(&self) -> PackageResult<RegistryIndex> {
+        let cached = self.registry_cache_guard().clone();
+        if let Some(index) = cached {
+            return Ok(index);
+        }
+        self.refresh_index().await
+    }
+
+    async fn resolve_target(
+        &self,
+        input: &str,
+        options: &InstallOptions,
+    ) -> PackageResult<ResolvedTarget> {
+        let trimmed = input.trim();
+        if trimmed.is_empty() {
+            return Err(invalid_request("package source must not be empty"));
+        }
+        if let Some(rest) = trimmed.strip_prefix("registry:") {
+            let reference = parse_registry_reference(rest)?;
+            return self.resolve_registry_target(reference).await;
+        }
+        let has_source_prefix = trimmed.starts_with("local:")
+            || trimmed.starts_with("git+")
+            || trimmed.starts_with("http://")
+            || trimmed.starts_with("https://");
+        if !has_source_prefix
+            && !looks_like_path(trimmed)
+            && let Ok(reference) = parse_registry_reference(trimmed)
+        {
+            return self.resolve_registry_target(reference).await;
+        }
+        let spec = SourceSpec::parse(trimmed)?;
+        let archive_sha256 = match &spec {
+            SourceSpec::Http { .. } => options.archive_sha256.clone(),
+            _ => None,
+        };
+        Ok(ResolvedTarget {
+            spec,
+            expected_name: None,
+            expected_version: None,
+            archive_sha256,
+        })
+    }
+
+    async fn resolve_registry_target(
+        &self,
+        reference: RegistryReference,
+    ) -> PackageResult<ResolvedTarget> {
+        let _ = self.registry_source()?;
+        let index = self.registry_index().await?;
+        let resolved = index.resolve(&reference.name, reference.version.as_deref())?;
+        let spec = SourceSpec::parse(&resolved.source)?;
+        let archive_sha256 = match &spec {
+            SourceSpec::Http { sha256, .. } => {
+                let effective = resolved
+                    .sha256
+                    .clone()
+                    .or_else(|| sha256.clone())
+                    .ok_or_else(|| {
+                        invalid_request(format!(
+                            "registry entry `{}@{}` uses an http source without an archive sha256",
+                            reference.name, resolved.version
+                        ))
+                    })?;
+                Some(effective)
+            }
+            _ => None,
+        };
+        Ok(ResolvedTarget {
+            spec,
+            expected_name: Some(reference.name),
+            expected_version: Some(resolved.version),
+            archive_sha256,
+        })
+    }
+
+    async fn update_target(&self, entry: &LockedPackage) -> PackageResult<ResolvedTarget> {
+        if self.config.registry.is_some() {
+            let index = self.registry_index().await?;
+            if index
+                .packages
+                .iter()
+                .any(|package| package.name == entry.name)
+            {
+                return self
+                    .resolve_registry_target(RegistryReference {
+                        name: entry.name.clone(),
+                        version: None,
+                    })
+                    .await;
+            }
+        }
+        let spec = SourceSpec::parse(&entry.source)?;
+        let archive_sha256 = match &spec {
+            SourceSpec::Http { .. } => {
+                Some(entry.resolved.archive_sha256.clone().ok_or_else(|| {
+                    invalid_request(format!(
+                        "locked package `{}` has an http source without a resolved archive sha256",
+                        entry.name
+                    ))
+                })?)
+            }
+            _ => None,
+        };
+        Ok(ResolvedTarget {
+            spec,
+            expected_name: Some(entry.name.clone()),
+            expected_version: None,
+            archive_sha256,
+        })
+    }
+
+    async fn perform_install(
+        &self,
+        scope: PackageScope,
+        target: ResolvedTarget,
+        consent: &Consent,
+    ) -> PackageResult<LockedPackage> {
+        self.ensure_scope(scope)?;
+        let root = self.root_path(scope).to_path_buf();
+        let lockfile_path = self.lockfile_path(scope).to_path_buf();
+        let mut lockfile = Lockfile::load(&lockfile_path)?;
+
+        fs::create_dir_all(&root).map_err(|error| io_error("create package root", &root, error))?;
+        let staging = StagingDir::new_in(&root)?;
+        let materialized = materialize(
+            &target.spec,
+            staging.path(),
+            target.archive_sha256.as_deref(),
+        )
+        .await?;
+        let validated = validate_package(staging.path(), &self.config.host_capabilities)?;
+        let manifest = validated.manifest;
+        if let Some(expected_name) = &target.expected_name
+            && expected_name != &manifest.name
+        {
+            return Err(invalid_request(format!(
+                "expected package `{expected_name}`, source contains `{}`",
+                manifest.name
+            )));
+        }
+        if let Some(expected_version) = &target.expected_version
+            && expected_version != &manifest.version
+        {
+            return Err(invalid_request(format!(
+                "expected version `{expected_version}` for package `{}`, manifest declares `{}`",
+                manifest.name, manifest.version
+            )));
+        }
+        let new_capabilities = granted_capabilities(&validated.grant);
+        let previous = lockfile.get(&manifest.name).cloned();
+        check_consent(
+            previous.as_ref().map(|entry| entry.capabilities.as_slice()),
+            &new_capabilities,
+            consent,
+        )?;
+
+        let name = manifest.name.clone();
+        let version = manifest.version.clone();
+        let name_dir = root.join(&name);
+        match fs::symlink_metadata(&name_dir) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                return Err(invalid_request(format!(
+                    "package directory `{}` is not a plain directory",
+                    name_dir.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir(&name_dir)
+                    .map_err(|error| io_error("create package directory", &name_dir, error))?;
+            }
+            Err(error) => return Err(io_error("inspect package directory", &name_dir, error)),
+        }
+
+        let target_dir = name_dir.join(&version);
+        let mut backup: Option<PathBuf> = None;
+        if fs::symlink_metadata(&target_dir).is_ok() {
+            let backup_path = unique_sibling(&name_dir, "backup")?;
+            fs::rename(&target_dir, &backup_path).map_err(|error| {
+                io_error("move existing package version aside", &target_dir, error)
+            })?;
+            backup = Some(backup_path);
+        }
+        let staged_path = staging.keep();
+        if let Err(error) = fs::rename(&staged_path, &target_dir) {
+            if let Some(backup_path) = backup.take() {
+                let _ = fs::rename(&backup_path, &target_dir);
+            }
+            let _ = remove_path(&staged_path);
+            return Err(io_error("install package version", &target_dir, error));
+        }
+
+        let locked = LockedPackage {
+            name: name.clone(),
+            version: version.clone(),
+            source: materialized.source,
+            resolved: materialized.resolved,
+            capabilities: new_capabilities,
+            installed_path: Some(format!("{name}/{version}")),
+        };
+        lockfile.upsert(locked.clone());
+        if let Err(error) = lockfile.save(&lockfile_path) {
+            // Roll back the directory swap so disk and lockfile stay consistent.
+            let _ = remove_path(&target_dir);
+            if let Some(backup_path) = backup.take() {
+                let _ = fs::rename(&backup_path, &target_dir);
+            }
+            return Err(error);
+        }
+        if let Some(backup_path) = backup {
+            remove_path_best_effort(&backup_path);
+        }
+        if let Some(previous) = previous
+            && previous.version != version
+        {
+            let old_dir = root.join(&previous.name).join(&previous.version);
+            if old_dir != target_dir {
+                remove_path_best_effort(&old_dir);
+            }
+        }
+        Ok(locked)
+    }
+}
+
+fn looks_like_path(spec: &str) -> bool {
+    spec.contains('/') || spec.contains('\\') || spec.starts_with('.') || Path::new(spec).exists()
+}
+
+fn parse_registry_reference(input: &str) -> PackageResult<RegistryReference> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err(invalid_request(
+            "registry package reference must not be empty",
+        ));
+    }
+    let (name, version) = match trimmed.split_once('@') {
+        Some((name, version)) => {
+            if version.is_empty() || version.contains('@') {
+                return Err(invalid_request(format!(
+                    "invalid registry reference `{trimmed}`: expected `name` or `name@version`"
+                )));
+            }
+            (name, Some(version.to_string()))
+        }
+        None => (trimmed, None),
+    };
+    if !valid_package_name(name) {
+        return Err(invalid_request(format!(
+            "invalid registry package name `{name}`"
+        )));
+    }
+    if let Some(version) = &version
+        && !valid_version_token(version)
+    {
+        return Err(invalid_request(format!(
+            "invalid registry package version `{version}`"
+        )));
+    }
+    Ok(RegistryReference {
+        name: name.to_string(),
+        version,
+    })
+}
+
+fn valid_package_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+fn valid_version_token(version: &str) -> bool {
+    !version.is_empty()
+        && version
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '+' | '-' | '_'))
+}

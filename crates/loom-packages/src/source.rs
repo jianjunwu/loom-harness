@@ -1,0 +1,478 @@
+//! Package source specs and materialization into a staging directory.
+//!
+//! Supported sources:
+//! - `local:/path` or a plain path: copies a local package directory.
+//! - `git+<url>[#ref]`: clones a git repository at a branch, tag, or commit
+//!   (default `HEAD`) and records the resolved commit SHA.
+//! - `http://...` / `https://...`: downloads a `.tar.gz` archive and verifies
+//!   its SHA-256 before extracting it. Only gzip-compressed tar archives are
+//!   supported; other archive or file formats are rejected.
+
+use std::fs;
+use std::io::Cursor;
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Output};
+
+use flate2::read::GzDecoder;
+use loom_core::{ErrorKind, LoomError};
+use serde::{Deserialize, Serialize};
+
+use crate::error::{
+    PackageResult, config_error, internal_error, invalid_request, io_error, not_found,
+};
+use crate::fsutil::{absolute_path, normalize_sha256, sha256_hex};
+use crate::http;
+
+/// Where a package is materialized from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SourceSpec {
+    Local {
+        path: PathBuf,
+    },
+    Git {
+        url: String,
+        reference: Option<String>,
+    },
+    Http {
+        url: String,
+        sha256: Option<String>,
+    },
+}
+
+impl SourceSpec {
+    /// Parses a source spec string. Plain strings without a scheme are
+    /// treated as local paths; registry references are recognized by the
+    /// package manager before calling this.
+    pub fn parse(input: &str) -> PackageResult<Self> {
+        let spec = input.trim();
+        if spec.is_empty() {
+            return Err(invalid_request("package source must not be empty"));
+        }
+        if let Some(rest) = spec.strip_prefix("local:") {
+            if rest.is_empty() {
+                return Err(invalid_request(
+                    "local package source path must not be empty",
+                ));
+            }
+            return Ok(Self::Local {
+                path: absolute_path(Path::new(rest)),
+            });
+        }
+        if let Some(rest) = spec.strip_prefix("git+") {
+            if rest.is_empty() {
+                return Err(invalid_request("git package source URL must not be empty"));
+            }
+            let (url, reference) = match rest.rsplit_once('#') {
+                Some((url, reference)) => {
+                    if url.is_empty() {
+                        return Err(invalid_request("git package source URL must not be empty"));
+                    }
+                    if reference.is_empty() {
+                        return Err(invalid_request("git package source ref must not be empty"));
+                    }
+                    validate_git_ref(reference)?;
+                    (url.to_string(), Some(reference.to_string()))
+                }
+                None => (rest.to_string(), None),
+            };
+            return Ok(Self::Git { url, reference });
+        }
+        if spec.starts_with("http://") || spec.starts_with("https://") {
+            let (url, sha256) = parse_http_spec(spec)?;
+            return Ok(Self::Http { url, sha256 });
+        }
+        Ok(Self::Local {
+            path: absolute_path(Path::new(spec)),
+        })
+    }
+
+    /// Canonical source string recorded in the lockfile so updates can
+    /// re-resolve the same source. Local paths are absolute; http sources omit
+    /// any `#sha256=` fragment because the verified digest is recorded in
+    /// `resolved.archive_sha256`.
+    pub fn canonical_string(&self) -> String {
+        match self {
+            Self::Local { path } => format!("local:{}", path.display()),
+            Self::Git { url, reference } => match reference {
+                Some(reference) => format!("git+{url}#{reference}"),
+                None => format!("git+{url}"),
+            },
+            Self::Http { url, .. } => url.clone(),
+        }
+    }
+}
+
+fn parse_http_spec(spec: &str) -> PackageResult<(String, Option<String>)> {
+    if let Some((url, fragment)) = spec.split_once('#') {
+        if let Some(sha) = fragment.strip_prefix("sha256=") {
+            if url.is_empty() {
+                return Err(invalid_request("http package source URL must not be empty"));
+            }
+            let sha = normalize_sha256(sha, "http source sha256")?;
+            return Ok((url.to_string(), Some(sha)));
+        }
+        return Err(invalid_request(format!(
+            "unsupported fragment in http package source `{spec}`; only `#sha256=<hex>` is supported"
+        )));
+    }
+    Ok((spec.to_string(), None))
+}
+
+fn validate_git_ref(reference: &str) -> PackageResult<()> {
+    if reference.starts_with('-')
+        || reference
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(invalid_request(format!(
+            "invalid git ref `{reference}`: refs must not start with `-` or contain whitespace"
+        )));
+    }
+    Ok(())
+}
+
+/// Resolution evidence recorded in the lockfile.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedSource {
+    /// Commit SHA checked out for a git source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_commit: Option<String>,
+    /// Verified SHA-256 of an http archive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_sha256: Option<String>,
+}
+
+impl ResolvedSource {
+    pub fn is_empty(&self) -> bool {
+        self.git_commit.is_none() && self.archive_sha256.is_none()
+    }
+}
+
+/// Result of materializing a source into a staging directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MaterializedSource {
+    /// Canonical source string for the lockfile.
+    pub source: String,
+    /// Git commit and/or archive digest.
+    pub resolved: ResolvedSource,
+}
+
+/// Materializes `spec` into `staging`, which must be an empty directory on
+/// the same filesystem as the eventual install location. `archive_sha256`
+/// overrides or supplies the expected digest for http archives.
+pub async fn materialize(
+    spec: &SourceSpec,
+    staging: &Path,
+    archive_sha256: Option<&str>,
+) -> PackageResult<MaterializedSource> {
+    match spec {
+        SourceSpec::Local { path } => {
+            copy_local_package(path, staging)?;
+            Ok(MaterializedSource {
+                source: spec.canonical_string(),
+                resolved: ResolvedSource::default(),
+            })
+        }
+        SourceSpec::Git { url, reference } => {
+            let commit = clone_git(url, reference.as_deref(), staging)?;
+            Ok(MaterializedSource {
+                source: spec.canonical_string(),
+                resolved: ResolvedSource {
+                    git_commit: Some(commit),
+                    archive_sha256: None,
+                },
+            })
+        }
+        SourceSpec::Http { url, sha256 } => {
+            let expected = resolve_archive_sha256(sha256.as_deref(), archive_sha256)?;
+            let bytes = http::get_bytes(url).await?;
+            let actual = sha256_hex(&bytes);
+            if actual != expected {
+                return Err(invalid_request(format!(
+                    "archive sha256 mismatch for `{url}`: expected {expected}, got {actual}"
+                )));
+            }
+            extract_tar_gz(&bytes, staging)?;
+            Ok(MaterializedSource {
+                source: spec.canonical_string(),
+                resolved: ResolvedSource {
+                    git_commit: None,
+                    archive_sha256: Some(actual),
+                },
+            })
+        }
+    }
+}
+
+fn resolve_archive_sha256(
+    spec_sha: Option<&str>,
+    override_sha: Option<&str>,
+) -> PackageResult<String> {
+    match (spec_sha, override_sha) {
+        (Some(spec), Some(override_sha)) => {
+            let spec = normalize_sha256(spec, "http source sha256")?;
+            let override_sha = normalize_sha256(override_sha, "expected archive sha256")?;
+            if spec != override_sha {
+                return Err(invalid_request(format!(
+                    "conflicting archive sha256 values: source declares {spec}, caller supplied {override_sha}"
+                )));
+            }
+            Ok(spec)
+        }
+        (Some(spec), None) => normalize_sha256(spec, "http source sha256"),
+        (None, Some(override_sha)) => normalize_sha256(override_sha, "expected archive sha256"),
+        (None, None) => Err(invalid_request(
+            "http package sources require an expected archive sha256 from the registry index or install options",
+        )),
+    }
+}
+
+fn copy_local_package(source: &Path, staging: &Path) -> PackageResult<()> {
+    let meta = fs::symlink_metadata(source).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            not_found(format!(
+                "local package source `{}` does not exist",
+                source.display()
+            ))
+        } else {
+            io_error("inspect local package source", source, error)
+        }
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(invalid_request(format!(
+            "local package source `{}` must not be a symlink",
+            source.display()
+        )));
+    }
+    if !meta.is_dir() {
+        return Err(not_found(format!(
+            "local package source `{}` is not a directory",
+            source.display()
+        )));
+    }
+    let manifest = source.join("manifest.toml");
+    match fs::symlink_metadata(&manifest) {
+        Ok(manifest_meta) if manifest_meta.is_file() && !manifest_meta.file_type().is_symlink() => {
+        }
+        Ok(_) => {
+            return Err(invalid_request(format!(
+                "package `{}` has a non-regular manifest.toml at its root",
+                source.display()
+            )));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(not_found(format!(
+                "package `{}` is missing manifest.toml at its root",
+                source.display()
+            )));
+        }
+        Err(error) => return Err(io_error("inspect manifest.toml", &manifest, error)),
+    }
+    copy_tree(source, staging, source)
+}
+
+fn copy_tree(from: &Path, to: &Path, root: &Path) -> PackageResult<()> {
+    let entries =
+        fs::read_dir(from).map_err(|error| io_error("read package directory", from, error))?;
+    for entry in entries {
+        let entry = entry.map_err(|error| io_error("read package directory entry", from, error))?;
+        let name = entry.file_name();
+        let source = entry.path();
+        let relative = source.strip_prefix(root).unwrap_or(&source);
+        let meta = fs::symlink_metadata(&source)
+            .map_err(|error| io_error("inspect package entry", &source, error))?;
+        if meta.file_type().is_symlink() {
+            return Err(invalid_request(format!(
+                "package `{}` contains a symlink at `{}`",
+                root.display(),
+                relative.display()
+            )));
+        }
+        let destination = to.join(&name);
+        if meta.is_dir() {
+            fs::create_dir(&destination)
+                .map_err(|error| io_error("create package directory", &destination, error))?;
+            copy_tree(&source, &destination, root)?;
+        } else if meta.is_file() {
+            fs::copy(&source, &destination)
+                .map_err(|error| io_error("copy package file", &source, error))?;
+        } else {
+            return Err(invalid_request(format!(
+                "package `{}` contains an unsupported file type at `{}`",
+                root.display(),
+                relative.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn clone_git(url: &str, reference: Option<&str>, staging: &Path) -> PackageResult<String> {
+    let mut clone = Command::new("git");
+    clone
+        .arg("clone")
+        .arg("--quiet")
+        .arg(url)
+        .arg(staging.as_os_str());
+    git_stdout(clone, &format!("git clone of `{url}`"), ErrorKind::Upstream)?;
+    if let Some(reference) = reference {
+        let mut checkout = Command::new("git");
+        checkout
+            .arg("-C")
+            .arg(staging.as_os_str())
+            .arg("checkout")
+            .arg("--quiet")
+            .arg("--detach")
+            .arg(reference);
+        git_stdout(
+            checkout,
+            &format!("git checkout of ref `{reference}` in `{url}`"),
+            ErrorKind::NotFound,
+        )?;
+    }
+    let mut rev_parse = Command::new("git");
+    rev_parse
+        .arg("-C")
+        .arg(staging.as_os_str())
+        .arg("rev-parse")
+        .arg("HEAD");
+    let commit = git_stdout(rev_parse, "git rev-parse HEAD", ErrorKind::Internal)?;
+    let commit = commit.trim().to_string();
+    if commit.len() < 7 || !commit.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(internal_error(format!(
+            "git rev-parse HEAD returned an invalid commit id `{commit}`"
+        )));
+    }
+    let dot_git = staging.join(".git");
+    match fs::symlink_metadata(&dot_git) {
+        Ok(meta) => {
+            if meta.is_dir() {
+                fs::remove_dir_all(&dot_git)
+                    .map_err(|error| io_error("remove git metadata", &dot_git, error))?;
+            } else {
+                fs::remove_file(&dot_git)
+                    .map_err(|error| io_error("remove git metadata", &dot_git, error))?;
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(io_error("inspect git metadata", &dot_git, error)),
+    }
+    Ok(commit)
+}
+
+fn git_stdout(
+    mut command: Command,
+    context: &str,
+    failure_kind: ErrorKind,
+) -> PackageResult<String> {
+    command.env("GIT_TERMINAL_PROMPT", "0");
+    let output = run_git_command(command)?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let message = if stderr.is_empty() {
+            format!("{context} failed with status {}", output.status)
+        } else {
+            format!("{context} failed: {stderr}")
+        };
+        return Err(LoomError::new(failure_kind, message).into());
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn run_git_command(mut command: Command) -> PackageResult<Output> {
+    command.output().map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            config_error("git executable not found; git is required for git package sources")
+        } else {
+            internal_error(format!("failed to run git: {error}"))
+        }
+    })
+}
+
+fn extract_tar_gz(bytes: &[u8], destination: &Path) -> PackageResult<()> {
+    let decoder = GzDecoder::new(Cursor::new(bytes));
+    let mut archive = tar::Archive::new(decoder);
+    let entries = archive
+        .entries()
+        .map_err(|error| invalid_request(format!("failed to read tar.gz archive: {error}")))?;
+    for entry in entries {
+        let mut entry = entry.map_err(|error| {
+            invalid_request(format!("failed to read tar.gz archive entry: {error}"))
+        })?;
+        let path = entry
+            .path()
+            .map_err(|error| invalid_request(format!("invalid archive entry path: {error}")))?;
+        let entry_type = entry.header().entry_type();
+        let relative = validate_archive_path(&path)?;
+        let Some(relative) = relative else {
+            if entry_type.is_dir() {
+                continue;
+            }
+            return Err(invalid_request(format!(
+                "unsafe archive entry `{}`: path does not name a file",
+                path.display()
+            )));
+        };
+        if entry_type.is_symlink() {
+            return Err(invalid_request(format!(
+                "unsafe archive entry `{}`: symlinks are not allowed",
+                path.display()
+            )));
+        }
+        if entry_type.is_hard_link() {
+            return Err(invalid_request(format!(
+                "unsafe archive entry `{}`: hardlinks are not allowed",
+                path.display()
+            )));
+        }
+        let out_path = destination.join(&relative);
+        if entry_type.is_dir() {
+            fs::create_dir_all(&out_path)
+                .map_err(|error| io_error("create archive directory", &out_path, error))?;
+        } else if entry_type.is_file() {
+            if let Some(parent) = out_path.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|error| io_error("create archive directory", parent, error))?;
+            }
+            let mut file = fs::File::create(&out_path)
+                .map_err(|error| io_error("create extracted file", &out_path, error))?;
+            std::io::copy(&mut entry, &mut file)
+                .map_err(|error| io_error("extract archive entry", &out_path, error))?;
+        } else {
+            return Err(invalid_request(format!(
+                "unsafe archive entry `{}`: unsupported entry type",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Rejects absolute paths, `..`, and Windows prefixes; returns `None` for a
+/// `.`-only directory entry.
+fn validate_archive_path(path: &Path) -> PackageResult<Option<PathBuf>> {
+    let mut clean = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::Normal(part) => clean.push(part),
+            Component::ParentDir => {
+                return Err(invalid_request(format!(
+                    "unsafe archive entry `{}`: `..` is not allowed",
+                    path.display()
+                )));
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(invalid_request(format!(
+                    "unsafe archive entry `{}`: absolute paths are not allowed",
+                    path.display()
+                )));
+            }
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(clean))
+    }
+}
