@@ -1,0 +1,20 @@
+name = "tool call flow"
+prompt = "Echo hi using the echo tool, then summarize."
+max_turns = 4
+
+[[responses]]
+text = "Calling echo."
+
+[[responses.tool_calls]]
+name = "echo"
+arguments = { text = "hi" }
+
+[[responses]]
+text = "Tool said hi"
+
+[expect]
+end_reason = "completed"
+final_text_equals = "Tool said hi"
+tool_calls = ["echo"]
+tool_error_count = 0
+request_count = 2

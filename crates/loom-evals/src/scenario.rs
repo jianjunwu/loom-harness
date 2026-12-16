@@ -1,0 +1,180 @@
+use std::path::Path;
+
+use loom_core::event::{AgentEndReason, ModelEvent};
+use loom_core::message::{ContentBlock, Message, StopReason};
+use serde::Deserialize;
+use serde_json::Value;
+
+use crate::error::EvalError;
+
+/// One eval scenario loaded from a TOML file.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Scenario {
+    pub name: String,
+    pub prompt: String,
+    #[serde(default)]
+    pub system_prompt: Option<String>,
+    #[serde(default)]
+    pub max_turns: Option<usize>,
+    pub responses: Vec<ResponseSpec>,
+    #[serde(default)]
+    pub expect: Expect,
+}
+
+/// One scripted model response: optional assistant text plus tool calls.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResponseSpec {
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub tool_calls: Vec<ToolCallSpec>,
+}
+
+/// One tool call emitted by a scripted response.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolCallSpec {
+    pub name: String,
+    /// Explicit call id; omitted ids become deterministic `call_1`, `call_2`, ...
+    #[serde(default)]
+    pub id: Option<String>,
+    /// Inline TOML table converted to a JSON object; defaults to `{}`.
+    #[serde(default)]
+    pub arguments: Option<Value>,
+}
+
+/// Assertions checked against the observed agent run.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Expect {
+    #[serde(default)]
+    pub end_reason: Option<AgentEndReason>,
+    #[serde(default)]
+    pub final_text_equals: Option<String>,
+    #[serde(default)]
+    pub final_text_contains: Option<Vec<String>>,
+    /// Expected tool-call name sequence, in invocation order.
+    #[serde(default)]
+    pub tool_calls: Option<Vec<String>>,
+    #[serde(default)]
+    pub tool_error_count: Option<usize>,
+    #[serde(default)]
+    pub request_count: Option<usize>,
+}
+
+/// Load and validate a scenario from a TOML file.
+pub fn load_scenario(path: &Path) -> Result<Scenario, EvalError> {
+    let source = std::fs::read_to_string(path).map_err(|source| EvalError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    parse_with_path(&source, Some(path))
+}
+
+/// Parse and validate a scenario from TOML source.
+pub fn parse_scenario(source: &str) -> Result<Scenario, EvalError> {
+    parse_with_path(source, None)
+}
+
+fn parse_with_path(source: &str, path: Option<&Path>) -> Result<Scenario, EvalError> {
+    let scenario: Scenario = toml::from_str(source).map_err(|error| EvalError::Parse {
+        path: path.map(Path::to_path_buf),
+        message: error.to_string(),
+    })?;
+    scenario.validate().map_err(|message| EvalError::Invalid {
+        path: path.map(Path::to_path_buf),
+        message,
+    })?;
+    Ok(scenario)
+}
+
+impl Scenario {
+    /// Check structural constraints the TOML shape alone cannot express.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.name.trim().is_empty() {
+            return Err("scenario name must not be empty".to_string());
+        }
+        if self.responses.is_empty() {
+            return Err("scenario must define at least one [[responses]] entry".to_string());
+        }
+        for (index, response) in self.responses.iter().enumerate() {
+            let position = index + 1;
+            if response.text.is_none() && response.tool_calls.is_empty() {
+                return Err(format!(
+                    "response {position} must define text or tool_calls"
+                ));
+            }
+            for (call_index, call) in response.tool_calls.iter().enumerate() {
+                let call_position = call_index + 1;
+                if call.name.trim().is_empty() {
+                    return Err(format!(
+                        "response {position} tool call {call_position} must have a non-empty name"
+                    ));
+                }
+                if let Some(id) = &call.id
+                    && id.trim().is_empty()
+                {
+                    return Err(format!(
+                        "response {position} tool call {call_position} id must not be empty"
+                    ));
+                }
+                if let Some(arguments) = &call.arguments
+                    && !arguments.is_object()
+                {
+                    return Err(format!(
+                        "response {position} tool call {call_position} arguments must be a table"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Convert scripted responses into the event batches `ScriptedProvider` consumes.
+    pub(crate) fn to_scripted_responses(&self) -> Result<Vec<Vec<ModelEvent>>, EvalError> {
+        self.validate().map_err(|message| EvalError::Invalid {
+            path: None,
+            message,
+        })?;
+
+        let mut generated_id = 1usize;
+        let mut responses = Vec::with_capacity(self.responses.len());
+        for response in &self.responses {
+            let mut events = Vec::new();
+            let mut content = Vec::new();
+            if let Some(text) = &response.text {
+                events.push(ModelEvent::TextDelta {
+                    index: 0,
+                    delta: text.clone(),
+                });
+                content.push(ContentBlock::text(text.clone()));
+            }
+            for call in &response.tool_calls {
+                let id = match &call.id {
+                    Some(id) => id.clone(),
+                    None => {
+                        let id = format!("call_{generated_id}");
+                        generated_id += 1;
+                        id
+                    }
+                };
+                let arguments = call
+                    .arguments
+                    .clone()
+                    .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+                content.push(ContentBlock::tool_call(id, call.name.clone(), arguments));
+            }
+            let mut message = Message::assistant(content);
+            message.stop_reason = Some(if response.tool_calls.is_empty() {
+                StopReason::EndTurn
+            } else {
+                StopReason::ToolUse
+            });
+            events.push(ModelEvent::Message(message));
+            responses.push(events);
+        }
+        Ok(responses)
+    }
+}

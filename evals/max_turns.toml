@@ -1,0 +1,16 @@
+name = "max turns exceeded"
+prompt = "Keep calling echo forever."
+max_turns = 1
+
+[[responses]]
+text = "Calling echo."
+
+[[responses.tool_calls]]
+name = "echo"
+arguments = { text = "again" }
+
+[expect]
+end_reason = "max_turns"
+tool_calls = ["echo"]
+tool_error_count = 0
+request_count = 1

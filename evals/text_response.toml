@@ -1,0 +1,15 @@
+name = "text response"
+prompt = "Say hello"
+system_prompt = "You are a test agent."
+max_turns = 3
+
+[[responses]]
+text = "Hello!"
+
+[expect]
+end_reason = "completed"
+final_text_equals = "Hello!"
+final_text_contains = ["Hello"]
+tool_calls = []
+tool_error_count = 0
+request_count = 1

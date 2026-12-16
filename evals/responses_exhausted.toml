@@ -1,0 +1,16 @@
+name = "scripted responses exhausted"
+prompt = "Call echo without a follow-up response scripted."
+max_turns = 4
+
+[[responses]]
+text = "Calling echo."
+
+[[responses.tool_calls]]
+name = "echo"
+arguments = { text = "hi" }
+
+[expect]
+end_reason = "error"
+tool_calls = ["echo"]
+tool_error_count = 0
+request_count = 2
