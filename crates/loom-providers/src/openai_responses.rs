@@ -213,6 +213,19 @@ pub fn build_responses_request(request: &ModelRequest) -> Result<Value, LoomErro
     {
         body.insert("reasoning".into(), json!({"effort": REASONING_EFFORT}));
     }
+    if let Some(schema) = &request.params.response_schema {
+        // Strict mode is left off so schemas with optional fields stay valid.
+        body.insert(
+            "text".into(),
+            json!({
+                "format": {
+                    "type": "json_schema",
+                    "name": "response",
+                    "schema": schema,
+                }
+            }),
+        );
+    }
 
     let mut input = Vec::new();
     for message in &request.messages {

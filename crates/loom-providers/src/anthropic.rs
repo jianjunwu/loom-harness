@@ -216,6 +216,10 @@ pub fn build_anthropic_request(request: &ModelRequest) -> Result<Value, LoomErro
 /// system prompt (as a single text block array) and the last content block of
 /// the last mapped message. Non-cached requests keep the plain string system
 /// field and unchanged message objects.
+///
+/// `ModelParams::response_schema` is intentionally ignored: the Messages API
+/// has no native schema-constrained output mode, so structured output relies
+/// on the schema-carrying fallback tool provided by `Agent::run_structured`.
 pub fn build_anthropic_request_with_cache(
     request: &ModelRequest,
     prompt_cache: bool,

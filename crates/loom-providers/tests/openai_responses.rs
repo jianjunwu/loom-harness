@@ -600,3 +600,39 @@ async fn pre_cancelled_responses_request_yields_no_events() {
             .is_empty()
     );
 }
+
+#[test]
+fn responses_request_maps_response_schema_to_text_format() {
+    let schema = json!({
+        "type": "object",
+        "properties": {"answer": {"type": "integer"}},
+        "required": ["answer"]
+    });
+    let body = build_responses_request(&request_with_system(
+        None,
+        vec![Message::user("hello")],
+        vec![],
+        ModelParams {
+            response_schema: Some(schema.clone()),
+            ..ModelParams::default()
+        },
+    ))
+    .unwrap();
+    assert_eq!(
+        body["text"],
+        json!({
+            "format": {
+                "type": "json_schema",
+                "name": "response",
+                "schema": schema
+            }
+        })
+    );
+    assert!(body["text"]["format"].get("strict").is_none());
+}
+
+#[test]
+fn responses_request_without_response_schema_has_no_text_format() {
+    let body = build_responses_request(&request(vec![Message::user("hello")])).unwrap();
+    assert!(body.get("text").is_none());
+}

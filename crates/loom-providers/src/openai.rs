@@ -209,6 +209,19 @@ pub fn build_openai_request(request: &ModelRequest) -> Result<Value, LoomError> 
     if let Some(temperature) = request.params.temperature {
         body.insert("temperature".into(), json_f32(temperature));
     }
+    if let Some(schema) = &request.params.response_schema {
+        // Strict mode is left off so schemas with optional fields stay valid.
+        body.insert(
+            "response_format".into(),
+            json!({
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "response",
+                    "schema": schema,
+                }
+            }),
+        );
+    }
 
     let mut messages: Vec<Value> = Vec::new();
     // v2 carries the canonical system prompt in `ModelRequest::system`; it is

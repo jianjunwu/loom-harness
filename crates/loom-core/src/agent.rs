@@ -239,6 +239,35 @@ impl Agent {
         self.steering.push(input);
     }
 
+    /// Runs the agent and deserializes the final answer into `T`. The schema is
+    /// sent natively when the provider supports it, and a `final_answer` tool
+    /// carries the schema as a fallback for providers that do not.
+    pub async fn run_structured<T>(
+        &self,
+        context: Vec<Message>,
+        input: impl Into<AgentInput>,
+        cancel: CancellationToken,
+    ) -> Result<T, LoomError>
+    where
+        T: serde::de::DeserializeOwned + schemars::JsonSchema,
+    {
+        crate::structured::run_structured(self, context, input.into(), cancel).await
+    }
+
+    pub(crate) fn with_structured_output(
+        &self,
+        tool: Arc<dyn Tool>,
+        schema: serde_json::Value,
+    ) -> Agent {
+        let mut derived = self.clone();
+        derived.config.params.response_schema = Some(schema);
+        match &mut derived.toolkit {
+            Some(toolkit) => derived.toolkit = Some(toolkit.with_tool(tool)),
+            None => derived.tools.push(tool),
+        }
+        derived
+    }
+
     /// Lazily runs the loop; the returned stream drives execution when polled.
     pub fn run(
         &self,

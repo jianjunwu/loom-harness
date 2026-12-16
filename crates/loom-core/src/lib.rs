@@ -21,6 +21,7 @@ pub mod prompt;
 pub mod provider;
 pub mod retry;
 pub mod scheduler;
+mod structured;
 pub mod subagent;
 pub mod testing;
 pub mod tool;

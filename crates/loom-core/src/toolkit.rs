@@ -54,7 +54,9 @@ struct GroupEntry {
 struct GroupRuntime {
     entries: Vec<GroupEntry>,
     grouped_tools: HashSet<String>,
-    active: Mutex<HashSet<String>>,
+    /// Shared with toolkits derived through [`Toolkit::with_tool`] so tool
+    /// search activation stays visible across both views.
+    active: Arc<Mutex<HashSet<String>>>,
 }
 
 impl GroupRuntime {
@@ -143,37 +145,7 @@ pub struct Toolkit {
 
 impl Toolkit {
     pub fn new(tools: Vec<Arc<dyn Tool>>, groups: Vec<ToolGroup>) -> Self {
-        let descriptions: Vec<(String, String)> = tools
-            .iter()
-            .map(|t| (t.name().to_string(), t.description().to_string()))
-            .collect();
-        let entries: Vec<GroupEntry> = groups
-            .iter()
-            .map(|group| {
-                let mut seen = HashSet::new();
-                let group_tools = group
-                    .tools
-                    .iter()
-                    .filter_map(|name| {
-                        if !seen.insert(name.as_str()) {
-                            return None;
-                        }
-                        descriptions
-                            .iter()
-                            .find(|(tool_name, _)| tool_name == name)
-                            .map(|(_, description)| (name.clone(), description.clone()))
-                    })
-                    .collect();
-                GroupEntry {
-                    group: group.clone(),
-                    tools: group_tools,
-                }
-            })
-            .collect();
-        let grouped_tools: HashSet<String> = groups
-            .iter()
-            .flat_map(|group| group.tools.iter().cloned())
-            .collect();
+        let (entries, grouped_tools) = runtime_parts(&tools, &groups);
         let mut active = HashSet::new();
         for group in &groups {
             if group.default_active {
@@ -183,7 +155,7 @@ impl Toolkit {
         let runtime = Arc::new(GroupRuntime {
             entries,
             grouped_tools,
-            active: Mutex::new(active),
+            active: Arc::new(Mutex::new(active)),
         });
 
         let mut tools = tools;
@@ -201,6 +173,26 @@ impl Toolkit {
 
     pub fn groups(&self) -> &[ToolGroup] {
         &self.groups
+    }
+
+    /// Returns a derived toolkit with an extra ungrouped tool appended. The
+    /// derived runtime resolves group metadata from the combined tool list and
+    /// shares activation state with this toolkit, so dynamically activated
+    /// groups and any existing `tool_search` tool keep working.
+    pub fn with_tool(&self, tool: Arc<dyn Tool>) -> Toolkit {
+        let mut tools = self.tools.clone();
+        tools.push(tool);
+        let (entries, grouped_tools) = runtime_parts(&tools, &self.groups);
+        let runtime = Arc::new(GroupRuntime {
+            entries,
+            grouped_tools,
+            active: self.runtime.active.clone(),
+        });
+        Self {
+            tools,
+            groups: self.groups.clone(),
+            runtime,
+        }
     }
 
     pub fn all_tools(&self) -> Vec<Arc<dyn Tool>> {
@@ -283,6 +275,44 @@ impl Toolkit {
     pub fn search_and_activate(&self, query: &str) -> SearchOutcome {
         self.runtime.search_and_activate(query)
     }
+}
+
+fn runtime_parts(
+    tools: &[Arc<dyn Tool>],
+    groups: &[ToolGroup],
+) -> (Vec<GroupEntry>, HashSet<String>) {
+    let descriptions: Vec<(String, String)> = tools
+        .iter()
+        .map(|t| (t.name().to_string(), t.description().to_string()))
+        .collect();
+    let entries: Vec<GroupEntry> = groups
+        .iter()
+        .map(|group| {
+            let mut seen = HashSet::new();
+            let group_tools = group
+                .tools
+                .iter()
+                .filter_map(|name| {
+                    if !seen.insert(name.as_str()) {
+                        return None;
+                    }
+                    descriptions
+                        .iter()
+                        .find(|(tool_name, _)| tool_name == name)
+                        .map(|(_, description)| (name.clone(), description.clone()))
+                })
+                .collect();
+            GroupEntry {
+                group: group.clone(),
+                tools: group_tools,
+            }
+        })
+        .collect();
+    let grouped_tools: HashSet<String> = groups
+        .iter()
+        .flat_map(|group| group.tools.iter().cloned())
+        .collect();
+    (entries, grouped_tools)
 }
 
 pub struct ToolSearchTool {

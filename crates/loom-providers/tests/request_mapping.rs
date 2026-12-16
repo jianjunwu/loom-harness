@@ -607,3 +607,67 @@ fn openai_system_prepended_legacy_system_ignored_hint_text_and_custom_skipped() 
         json!([{"role": "user", "content": "hello"}])
     );
 }
+
+#[test]
+fn openai_request_maps_response_schema_to_response_format() {
+    let schema = json!({
+        "type": "object",
+        "properties": {"answer": {"type": "integer"}},
+        "required": ["answer"]
+    });
+    let body = build_openai_request(&request(
+        vec![Message::user("hello")],
+        vec![],
+        ModelParams {
+            response_schema: Some(schema.clone()),
+            ..ModelParams::default()
+        },
+    ))
+    .unwrap();
+    assert_eq!(
+        body["response_format"],
+        json!({
+            "type": "json_schema",
+            "json_schema": {"name": "response", "schema": schema}
+        })
+    );
+    assert!(
+        body["response_format"]["json_schema"]
+            .get("strict")
+            .is_none()
+    );
+}
+
+#[test]
+fn openai_request_without_response_schema_has_no_response_format() {
+    let body = build_openai_request(&request(
+        vec![Message::user("hello")],
+        vec![],
+        ModelParams::default(),
+    ))
+    .unwrap();
+    assert!(body.get("response_format").is_none());
+}
+
+#[test]
+fn anthropic_request_ignores_response_schema() {
+    let schema = json!({"type": "object", "properties": {"answer": {"type": "integer"}}});
+    let base = build_anthropic_request(&request(
+        vec![Message::user("hello")],
+        vec![],
+        ModelParams::default(),
+    ))
+    .unwrap();
+    let with_schema = build_anthropic_request(&request(
+        vec![Message::user("hello")],
+        vec![],
+        ModelParams {
+            response_schema: Some(schema),
+            ..ModelParams::default()
+        },
+    ))
+    .unwrap();
+    assert_eq!(with_schema, base);
+    assert!(with_schema.get("response_format").is_none());
+    assert!(with_schema.get("text").is_none());
+}

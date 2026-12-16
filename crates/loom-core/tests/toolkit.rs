@@ -479,3 +479,33 @@ fn toolkit_takes_precedence_over_plain_tools() {
         .collect();
     assert_eq!(tools_for, vec!["fetch"]);
 }
+
+#[test]
+fn with_tool_adds_ungrouped_tool_and_preserves_active_groups() {
+    let toolkit = Toolkit::new(
+        vec![
+            Arc::new(TestTool::new("always", "always on")),
+            Arc::new(TestTool::new("gated", "gated tool")),
+        ],
+        vec![
+            ToolGroup::new("files", "file access", ["gated", "late"], false),
+            ToolGroup::new("idle", "never on", ["late"], false),
+        ],
+    );
+    assert_eq!(toolkit.activate_group("files"), Ok(true));
+    let late = Arc::new(TestTool::new("late", "late arriving tool"));
+    let derived = toolkit.with_tool(late);
+
+    assert_eq!(
+        names(&derived.all_tools()),
+        vec!["always", "gated", "tool_search", "late"]
+    );
+    assert_eq!(
+        names(&derived.active_tools()),
+        vec!["always", "gated", "tool_search", "late"]
+    );
+    assert_eq!(derived.active_groups(), vec!["files"]);
+    assert_eq!(derived.groups(), toolkit.groups());
+    assert!(derived.is_tool_active("late"));
+    assert!(derived.is_tool_active("gated"));
+}
