@@ -8,6 +8,7 @@ pub mod interaction;
 pub mod message;
 pub mod middleware;
 pub mod output;
+pub mod permission;
 pub mod prompt;
 pub mod provider;
 pub mod testing;
@@ -29,6 +30,9 @@ pub use middleware::{
     ToolCallNext,
 };
 pub use output::{Artifact, ArtifactRef, ArtifactStore, OutputBudgetConfig, apply_output_budget};
+pub use permission::{
+    PermissionBroker, PermissionDecision, PermissionMode, PermissionPolicy, PermissionRequest,
+};
 pub use prompt::{PromptDiff, PromptSection, SystemPrompt};
 pub use provider::{ModelParams, ModelProvider, ModelRequest, ModelStream, ThinkingConfig};
 pub use testing::ScriptedProvider;

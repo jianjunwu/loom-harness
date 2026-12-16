@@ -1,0 +1,744 @@
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use futures::StreamExt;
+use futures::executor::block_on;
+use serde_json::{Value, json};
+
+use loom_core::{
+    Agent, AgentEndReason, AgentEvent, CancellationToken, ContentBlock, Hook, HookDecision,
+    LoomError, Message, ModelEvent, ModelRequest, PermissionBroker, PermissionDecision,
+    PermissionMode, PermissionPolicy, PermissionRequest, ScriptedProvider, Tool, ToolCallContext,
+    ToolContext, ToolResult,
+};
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn result_text(result: &ToolResult) -> String {
+    result
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("")
+}
+
+fn provider_with_call(call_id: &str, tool_name: &str, arguments: Value) -> Arc<ScriptedProvider> {
+    Arc::new(ScriptedProvider::new(vec![
+        vec![ModelEvent::Message(Message::assistant(vec![
+            ContentBlock::tool_call(call_id, tool_name, arguments),
+        ]))],
+        vec![ModelEvent::Message(Message::assistant_text("done"))],
+    ]))
+}
+
+fn run_all(agent: &Agent, input: &str) -> Vec<AgentEvent> {
+    let cancel = CancellationToken::new();
+    block_on(agent.run(vec![], input, cancel).collect::<Vec<_>>())
+}
+
+fn tool_result(events: &[AgentEvent], call_id: &str) -> ToolResult {
+    events
+        .iter()
+        .find_map(|event| match event {
+            AgentEvent::ToolExecutionEnd {
+                tool_call_id,
+                result,
+                ..
+            } if tool_call_id == call_id => Some(result.clone()),
+            _ => None,
+        })
+        .expect("tool execution end event")
+}
+
+fn assert_completed(events: &[AgentEvent]) {
+    assert_eq!(
+        events.last(),
+        Some(&AgentEvent::AgentEnd {
+            reason: AgentEndReason::Completed
+        })
+    );
+}
+
+struct TestTool {
+    name: &'static str,
+    read_only: bool,
+    executed: Arc<AtomicBool>,
+    received: Arc<Mutex<Vec<Value>>>,
+}
+
+struct TestToolHandle {
+    executed: Arc<AtomicBool>,
+    received: Arc<Mutex<Vec<Value>>>,
+}
+
+impl TestToolHandle {
+    fn was_executed(&self) -> bool {
+        self.executed.load(Ordering::SeqCst)
+    }
+
+    fn received(&self) -> Vec<Value> {
+        self.received.lock().unwrap().clone()
+    }
+}
+
+fn test_tool(name: &'static str, read_only: bool) -> (Arc<TestTool>, TestToolHandle) {
+    let executed = Arc::new(AtomicBool::new(false));
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let tool = Arc::new(TestTool {
+        name,
+        read_only,
+        executed: executed.clone(),
+        received: received.clone(),
+    });
+    let handle = TestToolHandle { executed, received };
+    (tool, handle)
+}
+
+#[async_trait]
+impl Tool for TestTool {
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn description(&self) -> &str {
+        "test tool"
+    }
+
+    fn parameters(&self) -> Value {
+        json!({"type": "object"})
+    }
+
+    fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    async fn execute(&self, args: Value, _ctx: ToolContext) -> ToolResult {
+        self.executed.store(true, Ordering::SeqCst);
+        self.received.lock().unwrap().push(args);
+        ToolResult::text(format!("executed {}", self.name))
+    }
+}
+
+/// Tool relying on the trait's default capability flags.
+struct PlainTool;
+
+#[async_trait]
+impl Tool for PlainTool {
+    fn name(&self) -> &str {
+        "plain"
+    }
+
+    fn description(&self) -> &str {
+        "plain tool"
+    }
+
+    fn parameters(&self) -> Value {
+        json!({"type": "object"})
+    }
+
+    async fn execute(&self, _args: Value, _ctx: ToolContext) -> ToolResult {
+        ToolResult::text("plain result")
+    }
+}
+
+struct StaticPolicy {
+    decision: PermissionDecision,
+    requests: Mutex<Vec<PermissionRequest>>,
+}
+
+impl StaticPolicy {
+    fn new(decision: PermissionDecision) -> Arc<Self> {
+        Arc::new(Self {
+            decision,
+            requests: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn requests(&self) -> Vec<PermissionRequest> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+impl PermissionPolicy for StaticPolicy {
+    fn evaluate(&self, request: &PermissionRequest) -> PermissionDecision {
+        self.requests.lock().unwrap().push(request.clone());
+        self.decision.clone()
+    }
+}
+
+struct StaticBroker {
+    decision: PermissionDecision,
+    requests: Mutex<Vec<PermissionRequest>>,
+}
+
+impl StaticBroker {
+    fn new(decision: PermissionDecision) -> Arc<Self> {
+        Arc::new(Self {
+            decision,
+            requests: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn requests(&self) -> Vec<PermissionRequest> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl PermissionBroker for StaticBroker {
+    async fn request_approval(&self, request: &PermissionRequest) -> PermissionDecision {
+        self.requests.lock().unwrap().push(request.clone());
+        self.decision.clone()
+    }
+}
+
+struct PendingBroker;
+
+#[async_trait]
+impl PermissionBroker for PendingBroker {
+    async fn request_approval(&self, _request: &PermissionRequest) -> PermissionDecision {
+        futures::future::pending::<()>().await;
+        unreachable!()
+    }
+}
+
+struct FixedToolHook {
+    decision: HookDecision,
+    rewrite: Option<(String, Value)>,
+}
+
+#[async_trait]
+impl Hook for FixedToolHook {
+    async fn before_tool_call(
+        &self,
+        call: &mut ToolCallContext,
+    ) -> Result<HookDecision, LoomError> {
+        if let Some((name, arguments)) = &self.rewrite {
+            call.tool_name = name.clone();
+            call.arguments = arguments.clone();
+        }
+        Ok(self.decision.clone())
+    }
+}
+
+struct FixedModelHook {
+    decision: HookDecision,
+}
+
+#[async_trait]
+impl Hook for FixedModelHook {
+    async fn before_model_call(
+        &self,
+        _request: &mut ModelRequest,
+    ) -> Result<HookDecision, LoomError> {
+        Ok(self.decision.clone())
+    }
+}
+
+struct CountingAfterHook {
+    calls: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl Hook for CountingAfterHook {
+    async fn after_tool_call(
+        &self,
+        _call: &ToolCallContext,
+        _result: &mut ToolResult,
+    ) -> Result<(), LoomError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Value types and serde
+// ---------------------------------------------------------------------------
+
+#[test]
+fn permission_mode_serde_default_and_conversions() {
+    assert_eq!(PermissionMode::DEFAULT, "default");
+    assert_eq!(PermissionMode::ACCEPT_EDITS, "accept-edits");
+    assert_eq!(PermissionMode::BYPASS, "bypass");
+    assert_eq!(PermissionMode::DONT_ASK, "dont-ask");
+    assert_eq!(
+        PermissionMode::BUILTIN_MODES,
+        ["default", "accept-edits", "bypass", "dont-ask"]
+    );
+
+    let default = PermissionMode::default();
+    assert_eq!(default, PermissionMode::new("default"));
+    assert_eq!(default.as_str(), "default");
+    assert_eq!(default.to_string(), "default");
+
+    assert_eq!(
+        PermissionMode::from("accept-edits").as_str(),
+        "accept-edits"
+    );
+    assert_eq!(
+        PermissionMode::from("bypass".to_string()).as_str(),
+        "bypass"
+    );
+    assert_eq!(PermissionMode::from("custom-mode").as_str(), "custom-mode");
+
+    // Transparent newtype: serializes as a bare JSON string.
+    let value = serde_json::to_value(PermissionMode::new("dont-ask")).unwrap();
+    assert_eq!(value, json!("dont-ask"));
+    let back: PermissionMode = serde_json::from_value(json!("custom-mode")).unwrap();
+    assert_eq!(back, PermissionMode::new("custom-mode"));
+}
+
+#[test]
+fn permission_decision_and_request_serde() {
+    assert_eq!(PermissionDecision::allow(), PermissionDecision::Allow);
+    assert_eq!(
+        PermissionDecision::ask("confirm"),
+        PermissionDecision::Ask {
+            reason: "confirm".into()
+        }
+    );
+    assert_eq!(
+        PermissionDecision::deny("blocked"),
+        PermissionDecision::Deny {
+            reason: "blocked".into()
+        }
+    );
+
+    let allow = serde_json::to_value(PermissionDecision::allow()).unwrap();
+    assert_eq!(allow, json!({"type": "allow"}));
+    let ask = serde_json::to_value(PermissionDecision::ask("confirm")).unwrap();
+    assert_eq!(ask, json!({"type": "ask", "reason": "confirm"}));
+    let deny = serde_json::to_value(PermissionDecision::deny("blocked")).unwrap();
+    assert_eq!(deny, json!({"type": "deny", "reason": "blocked"}));
+
+    for decision in [
+        PermissionDecision::allow(),
+        PermissionDecision::ask("confirm"),
+        PermissionDecision::deny("blocked"),
+    ] {
+        let encoded = serde_json::to_value(&decision).unwrap();
+        let decoded: PermissionDecision = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, decision);
+    }
+
+    let request = PermissionRequest::new(
+        "call-1",
+        "bash",
+        json!({"cmd": "ls"}),
+        PermissionMode::from("default"),
+        false,
+    );
+    assert_eq!(request.call_id, "call-1");
+    assert_eq!(request.tool_name, "bash");
+    assert_eq!(request.arguments, json!({"cmd": "ls"}));
+    assert_eq!(request.mode, PermissionMode::default());
+    assert!(!request.is_read_only);
+
+    let encoded = serde_json::to_value(&request).unwrap();
+    let decoded: PermissionRequest = serde_json::from_value(encoded).unwrap();
+    assert_eq!(decoded, request);
+
+    // is_read_only defaults to false when absent.
+    let minimal: PermissionRequest = serde_json::from_value(json!({
+        "call_id": "c",
+        "tool_name": "read",
+        "arguments": {},
+        "mode": "default"
+    }))
+    .unwrap();
+    assert!(!minimal.is_read_only);
+}
+
+#[test]
+fn tool_capability_defaults_and_overrides() {
+    let plain = PlainTool;
+    assert!(!plain.is_read_only());
+    assert!(plain.is_concurrency_safe());
+    let (read_only, _) = test_tool("reader", true);
+    assert!(read_only.is_read_only());
+}
+
+// ---------------------------------------------------------------------------
+// Policy gating
+// ---------------------------------------------------------------------------
+
+#[test]
+fn policy_allow_executes_tool() {
+    let provider = provider_with_call("call-1", "echo", json!({"x": 1}));
+    let (tool, handle) = test_tool("echo", false);
+    let policy = StaticPolicy::new(PermissionDecision::allow());
+    let agent = Agent::builder(provider, "m")
+        .tool(tool)
+        .permission_mode(PermissionMode::from("accept-edits"))
+        .permission_policy(policy.clone())
+        .build();
+
+    let events = run_all(&agent, "go");
+
+    assert!(handle.was_executed());
+    assert_eq!(handle.received(), vec![json!({"x": 1})]);
+    let result = tool_result(&events, "call-1");
+    assert!(!result.is_error);
+    assert_eq!(result_text(&result), "executed echo");
+    assert_completed(&events);
+
+    let requests = policy.requests();
+    assert_eq!(
+        requests,
+        vec![PermissionRequest::new(
+            "call-1",
+            "echo",
+            json!({"x": 1}),
+            PermissionMode::from("accept-edits"),
+            false,
+        )]
+    );
+}
+
+#[test]
+fn policy_deny_skips_tool_and_returns_denied_result() {
+    let provider = provider_with_call("call-1", "echo", json!({"x": 1}));
+    let (tool, handle) = test_tool("echo", false);
+    let policy = StaticPolicy::new(PermissionDecision::deny("nope"));
+    let after_calls = Arc::new(AtomicUsize::new(0));
+    let agent = Agent::builder(provider, "m")
+        .tool(tool)
+        .permission_policy(policy)
+        .hook(Arc::new(CountingAfterHook {
+            calls: after_calls.clone(),
+        }))
+        .build();
+
+    let events = run_all(&agent, "go");
+
+    assert!(!handle.was_executed());
+    let result = tool_result(&events, "call-1");
+    assert!(result.is_error);
+    assert_eq!(result_text(&result), "tool call denied: nope");
+    assert_eq!(after_calls.load(Ordering::SeqCst), 0);
+    assert_completed(&events);
+}
+
+#[test]
+fn policy_ask_with_broker_allow_executes_and_broker_sees_request() {
+    let provider = provider_with_call("call-1", "echo", json!({"x": 2}));
+    let (tool, handle) = test_tool("echo", true);
+    let policy = StaticPolicy::new(PermissionDecision::ask("needs approval"));
+    let broker = StaticBroker::new(PermissionDecision::allow());
+    let agent = Agent::builder(provider, "m")
+        .tool(tool)
+        .permission_mode(PermissionMode::from("default"))
+        .permission_policy(policy.clone())
+        .permission_broker(broker.clone())
+        .build();
+
+    let events = run_all(&agent, "go");
+
+    assert!(handle.was_executed());
+    let result = tool_result(&events, "call-1");
+    assert!(!result.is_error);
+    assert_eq!(result_text(&result), "executed echo");
+    assert_completed(&events);
+
+    let expected = PermissionRequest::new(
+        "call-1",
+        "echo",
+        json!({"x": 2}),
+        PermissionMode::from("default"),
+        true,
+    );
+    assert_eq!(policy.requests(), vec![expected.clone()]);
+    assert_eq!(broker.requests(), vec![expected]);
+}
+
+#[test]
+fn policy_ask_with_broker_deny_denies() {
+    let provider = provider_with_call("call-1", "echo", json!({}));
+    let (tool, handle) = test_tool("echo", false);
+    let policy = StaticPolicy::new(PermissionDecision::ask("needs approval"));
+    let broker = StaticBroker::new(PermissionDecision::deny("broker said no"));
+    let agent = Agent::builder(provider, "m")
+        .tool(tool)
+        .permission_policy(policy)
+        .permission_broker(broker.clone())
+        .build();
+
+    let events = run_all(&agent, "go");
+
+    assert!(!handle.was_executed());
+    let result = tool_result(&events, "call-1");
+    assert!(result.is_error);
+    assert_eq!(result_text(&result), "tool call denied: broker said no");
+    assert_eq!(broker.requests().len(), 1);
+    assert_completed(&events);
+}
+
+#[test]
+fn policy_ask_without_broker_fails_closed() {
+    let provider = provider_with_call("call-1", "echo", json!({}));
+    let (tool, handle) = test_tool("echo", false);
+    let policy = StaticPolicy::new(PermissionDecision::ask("needs approval"));
+    let agent = Agent::builder(provider, "m")
+        .tool(tool)
+        .permission_policy(policy)
+        .build();
+
+    let events = run_all(&agent, "go");
+
+    assert!(!handle.was_executed());
+    let result = tool_result(&events, "call-1");
+    assert!(result.is_error);
+    assert_eq!(
+        result_text(&result),
+        "tool call denied: approval required: needs approval"
+    );
+    assert_completed(&events);
+}
+
+#[test]
+fn broker_returning_ask_is_fail_closed_deny() {
+    let provider = provider_with_call("call-1", "echo", json!({}));
+    let (tool, handle) = test_tool("echo", false);
+    let policy = StaticPolicy::new(PermissionDecision::ask("needs approval"));
+    let broker = StaticBroker::new(PermissionDecision::ask("still unsure"));
+    let agent = Agent::builder(provider, "m")
+        .tool(tool)
+        .permission_policy(policy)
+        .permission_broker(broker)
+        .build();
+
+    let events = run_all(&agent, "go");
+
+    assert!(!handle.was_executed());
+    let result = tool_result(&events, "call-1");
+    assert!(result.is_error);
+    assert_eq!(
+        result_text(&result),
+        "tool call denied: approval required: still unsure"
+    );
+    assert_completed(&events);
+}
+
+#[test]
+fn policy_sees_post_hook_rewritten_call_and_read_only_override() {
+    let provider = provider_with_call("call-1", "alias", json!({"old": true}));
+    let (tool, handle) = test_tool("reader", true);
+    let policy = StaticPolicy::new(PermissionDecision::allow());
+    let hook = FixedToolHook {
+        decision: HookDecision::Continue,
+        rewrite: Some(("reader".into(), json!({"path": "rewritten"}))),
+    };
+    let agent = Agent::builder(provider, "m")
+        .tool(tool)
+        .permission_policy(policy.clone())
+        .hook(Arc::new(hook))
+        .build();
+
+    let events = run_all(&agent, "go");
+
+    assert!(handle.was_executed());
+    assert_eq!(handle.received(), vec![json!({"path": "rewritten"})]);
+    let result = tool_result(&events, "call-1");
+    assert!(!result.is_error);
+    assert_completed(&events);
+
+    let requests = policy.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].tool_name, "reader");
+    assert_eq!(requests[0].arguments, json!({"path": "rewritten"}));
+    assert!(requests[0].is_read_only);
+}
+
+// ---------------------------------------------------------------------------
+// Hook Ask and model hooks
+// ---------------------------------------------------------------------------
+
+#[test]
+fn hook_tool_ask_with_broker_allow_executes() {
+    let provider = provider_with_call("call-1", "echo", json!({"x": 3}));
+    let (tool, handle) = test_tool("echo", true);
+    let broker = StaticBroker::new(PermissionDecision::allow());
+    let hook = FixedToolHook {
+        decision: HookDecision::Ask("hook asks".into()),
+        rewrite: Some(("echo".into(), json!({"x": 4}))),
+    };
+    let agent = Agent::builder(provider, "m")
+        .tool(tool)
+        .permission_mode(PermissionMode::from("bypass"))
+        .permission_broker(broker.clone())
+        .hook(Arc::new(hook))
+        .build();
+
+    let events = run_all(&agent, "go");
+
+    assert!(handle.was_executed());
+    assert_eq!(handle.received(), vec![json!({"x": 4})]);
+    let result = tool_result(&events, "call-1");
+    assert!(!result.is_error);
+    assert_completed(&events);
+
+    assert_eq!(
+        broker.requests(),
+        vec![PermissionRequest::new(
+            "call-1",
+            "echo",
+            json!({"x": 4}),
+            PermissionMode::from("bypass"),
+            true,
+        )]
+    );
+}
+
+#[test]
+fn hook_tool_ask_with_broker_deny_or_ask_or_missing_denies() {
+    let cases = [
+        (
+            Some(PermissionDecision::deny("broker no")),
+            "tool call denied: broker no",
+        ),
+        (
+            Some(PermissionDecision::ask("broker unsure")),
+            "tool call denied: approval required: broker unsure",
+        ),
+        (None, "tool call denied: approval required: hook asks"),
+    ];
+    for (broker_decision, expected) in cases {
+        let provider = provider_with_call("call-1", "echo", json!({}));
+        let (tool, handle) = test_tool("echo", false);
+        let mut builder = Agent::builder(provider, "m")
+            .tool(tool)
+            .hook(Arc::new(FixedToolHook {
+                decision: HookDecision::Ask("hook asks".into()),
+                rewrite: None,
+            }));
+        if let Some(decision) = broker_decision {
+            builder = builder.permission_broker(StaticBroker::new(decision));
+        }
+        let events = run_all(&builder.build(), "go");
+
+        assert!(!handle.was_executed(), "expected deny for {expected}");
+        let result = tool_result(&events, "call-1");
+        assert!(result.is_error);
+        assert_eq!(result_text(&result), expected);
+        assert_completed(&events);
+    }
+}
+
+#[test]
+fn hook_tool_ask_with_broker_allow_still_applies_policy() {
+    let provider = provider_with_call("call-1", "echo", json!({}));
+    let (tool, handle) = test_tool("echo", false);
+    let policy = StaticPolicy::new(PermissionDecision::deny("policy no"));
+    let broker = StaticBroker::new(PermissionDecision::allow());
+    let agent = Agent::builder(provider, "m")
+        .tool(tool)
+        .permission_policy(policy)
+        .permission_broker(broker)
+        .hook(Arc::new(FixedToolHook {
+            decision: HookDecision::Ask("hook asks".into()),
+            rewrite: None,
+        }))
+        .build();
+
+    let events = run_all(&agent, "go");
+
+    assert!(!handle.was_executed());
+    let result = tool_result(&events, "call-1");
+    assert!(result.is_error);
+    assert_eq!(result_text(&result), "tool call denied: policy no");
+    assert_completed(&events);
+}
+
+#[test]
+fn hook_model_ask_fails_closed() {
+    let provider = Arc::new(ScriptedProvider::new(vec![vec![ModelEvent::Message(
+        Message::assistant_text("unused"),
+    )]]));
+    let agent = Agent::builder(provider.clone(), "m")
+        .hook(Arc::new(FixedModelHook {
+            decision: HookDecision::Ask("model approval".into()),
+        }))
+        .build();
+
+    let events = run_all(&agent, "hi");
+
+    assert_eq!(
+        events,
+        vec![
+            AgentEvent::AgentStart,
+            AgentEvent::Error {
+                error: LoomError::provider("model call denied: model approval"),
+            },
+            AgentEvent::AgentEnd {
+                reason: AgentEndReason::Error,
+            },
+        ]
+    );
+    assert!(provider.requests().is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Cancellation and default behavior
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cancellation_while_waiting_for_broker_ends_cancelled() {
+    let provider = provider_with_call("call-1", "echo", json!({}));
+    let (tool, handle) = test_tool("echo", false);
+    let policy = StaticPolicy::new(PermissionDecision::ask("needs approval"));
+    let agent = Agent::builder(provider, "m")
+        .tool(tool)
+        .permission_policy(policy)
+        .permission_broker(Arc::new(PendingBroker))
+        .build();
+
+    let cancel = CancellationToken::new();
+    let mut run = agent.run(vec![], "go", cancel.clone());
+    loop {
+        match block_on(run.next()) {
+            Some(AgentEvent::ToolExecutionStart { .. }) => {
+                cancel.cancel();
+                break;
+            }
+            Some(AgentEvent::AgentEnd { .. }) => panic!("run ended before tool started"),
+            Some(_) => {}
+            None => panic!("run ended prematurely"),
+        }
+    }
+
+    let rest: Vec<AgentEvent> = block_on(run.collect());
+    assert_eq!(
+        rest,
+        vec![AgentEvent::AgentEnd {
+            reason: AgentEndReason::Cancelled
+        }]
+    );
+    assert!(!handle.was_executed());
+    assert!(
+        !rest
+            .iter()
+            .any(|event| matches!(event, AgentEvent::ToolExecutionEnd { .. }))
+    );
+}
+
+#[test]
+fn no_policy_preserves_existing_tool_execution_behavior() {
+    let provider = provider_with_call("call-1", "plain", json!({"k": "v"}));
+    let agent = Agent::builder(provider, "m")
+        .tool(Arc::new(PlainTool))
+        .build();
+
+    let events = run_all(&agent, "go");
+
+    let result = tool_result(&events, "call-1");
+    assert!(!result.is_error);
+    assert_eq!(result_text(&result), "plain result");
+    assert_completed(&events);
+}

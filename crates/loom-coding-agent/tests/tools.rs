@@ -1,6 +1,7 @@
 use std::fs;
 use std::time::{Duration, Instant};
 
+use loom_coding_agent::permission::PlanModeState;
 use loom_coding_agent::tools::{
     BashTool, EditTool, GlobTool, GrepTool, ReadTool, WriteTool, builtin_tools,
 };
@@ -424,10 +425,23 @@ async fn grep_skips_git_target_and_node_modules() {
 
 #[test]
 fn builtin_tools_have_expected_names_modes_and_specs() {
-    let tools = builtin_tools("/tmp/loom-workspace");
-    assert_eq!(tools.len(), 6);
+    let plan = PlanModeState::new("/tmp/loom-workspace", "test-session");
+    let tools = builtin_tools("/tmp/loom-workspace", plan);
+    assert_eq!(tools.len(), 8);
     let names: Vec<&str> = tools.iter().map(|tool| tool.name()).collect();
-    assert_eq!(names, ["read", "write", "edit", "bash", "glob", "grep"]);
+    assert_eq!(
+        names,
+        [
+            "read",
+            "write",
+            "edit",
+            "bash",
+            "glob",
+            "grep",
+            "enter_plan_mode",
+            "exit_plan_mode"
+        ]
+    );
     let expected_modes = [
         ExecutionMode::Parallel,
         ExecutionMode::Sequential,
@@ -435,6 +449,8 @@ fn builtin_tools_have_expected_names_modes_and_specs() {
         ExecutionMode::Sequential,
         ExecutionMode::Parallel,
         ExecutionMode::Parallel,
+        ExecutionMode::Sequential,
+        ExecutionMode::Sequential,
     ];
     let expected_required = [
         json!(["path"]),
@@ -443,6 +459,8 @@ fn builtin_tools_have_expected_names_modes_and_specs() {
         json!(["command"]),
         json!(["pattern"]),
         json!(["pattern"]),
+        serde_json::Value::Null,
+        json!(["plan"]),
     ];
     for ((tool, mode), required) in tools.iter().zip(expected_modes).zip(expected_required) {
         let spec = tool.spec();
@@ -457,11 +475,15 @@ fn builtin_tools_have_expected_names_modes_and_specs() {
             "tool {}",
             tool.name()
         );
-        assert_eq!(
-            spec.parameters["required"],
-            required,
-            "tool {}",
-            tool.name()
-        );
+        if !required.is_null() {
+            assert_eq!(
+                spec.parameters["required"],
+                required,
+                "tool {}",
+                tool.name()
+            );
+        }
     }
+    assert!(tools[6].is_read_only());
+    assert!(!tools[7].is_read_only());
 }

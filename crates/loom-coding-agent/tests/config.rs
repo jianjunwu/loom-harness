@@ -3,9 +3,9 @@ use std::collections::BTreeMap;
 use loom_coding_agent::config::{
     Config, DEFAULT_MODEL, FALLBACK_CONTEXT_WINDOW, FALLBACK_MAX_OUTPUT_TOKENS, ModelOverride,
     build_catalog, build_provider, compaction_config, infer_provider_from_id,
-    resolve_model_with_env,
+    resolve_model_with_env, resolved_permission_mode,
 };
-use loom_core::{LoomError, ModelParams, ThinkingConfig};
+use loom_core::{LoomError, ModelParams, PermissionMode, ThinkingConfig};
 use loom_providers::{Modality, ModelCapabilities, ModelCatalog, ModelInfo};
 
 const FULL_TOML: &str = r#"
@@ -576,4 +576,63 @@ fn effective_capabilities_override_feeds_compaction_config() {
     assert_eq!(resolved.info.effective.max_output_tokens, 2_048);
     let compaction = compaction_config(&resolved, &config);
     assert_eq!(compaction.context_window, 32_000);
+}
+
+#[test]
+fn permission_mode_parse_merge_default_and_invalid() {
+    let default = Config::default();
+    assert!(default.permission_mode.is_none());
+    assert_eq!(
+        resolved_permission_mode(&default).unwrap(),
+        PermissionMode::new("bypass")
+    );
+
+    let parsed = test_config("permission_mode = \"default\"\n");
+    assert_eq!(parsed.permission_mode.as_deref(), Some("default"));
+    let trimmed = test_config("permission_mode = \"  accept-edits  \"\n");
+    assert_eq!(
+        resolved_permission_mode(&trimmed).unwrap(),
+        PermissionMode::new("accept-edits")
+    );
+    for mode in PermissionMode::BUILTIN_MODES {
+        let config = Config {
+            permission_mode: Some(mode.to_string()),
+            ..Config::default()
+        };
+        assert_eq!(
+            resolved_permission_mode(&config).unwrap(),
+            PermissionMode::new(mode)
+        );
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let user_path = dir.path().join("user.toml");
+    let project_path = dir.path().join("project.toml");
+    std::fs::write(&user_path, "permission_mode = \"default\"\n").unwrap();
+    std::fs::write(&project_path, "model = \"m\"\n").unwrap();
+
+    // Project layer omitting permission_mode keeps the user value.
+    let user_wins = Config::load_paths(Some(&project_path), Some(&user_path)).unwrap();
+    assert_eq!(user_wins.permission_mode.as_deref(), Some("default"));
+    assert_eq!(
+        resolved_permission_mode(&user_wins).unwrap(),
+        PermissionMode::new("default")
+    );
+
+    // Project layer setting permission_mode overrides the user value.
+    std::fs::write(&project_path, "permission_mode = \"dont-ask\"\n").unwrap();
+    let project_wins = Config::load_paths(Some(&project_path), Some(&user_path)).unwrap();
+    assert_eq!(project_wins.permission_mode.as_deref(), Some("dont-ask"));
+    assert_eq!(
+        resolved_permission_mode(&project_wins).unwrap(),
+        PermissionMode::new("dont-ask")
+    );
+
+    let invalid = Config {
+        permission_mode: Some("yolo".to_string()),
+        ..Config::default()
+    };
+    let error = resolved_permission_mode(&invalid).unwrap_err();
+    assert!(matches!(error, LoomError::Config(_)), "{error:?}");
+    assert!(error.to_string().contains("unknown permission mode: yolo"));
 }

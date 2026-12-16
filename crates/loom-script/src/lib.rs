@@ -101,8 +101,10 @@
 //! [`ExtensionSet::take_runtime_errors`].
 
 mod convert;
+mod decision;
 mod hook;
 mod host;
+mod manifest;
 mod provider;
 mod registrations;
 mod runtime;
@@ -111,7 +113,10 @@ mod tool;
 
 use serde::Serialize;
 
-pub use host::{ExtensionHost, default_config_dir, extension_dirs};
+pub use host::{
+    EntrySink, ExtensionCapabilities, ExtensionHost, ExtensionOptions, default_config_dir,
+    extension_dirs,
+};
 pub use set::ExtensionSet;
 
 /// A contained script error, attributed to a script file or extension callback.

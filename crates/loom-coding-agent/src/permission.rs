@@ -1,0 +1,325 @@
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use loom_core::{PermissionDecision, PermissionPolicy, PermissionRequest};
+use loom_policy::PolicyEngine;
+
+const PLAN_WRITE_DENIED: &str =
+    "plan mode is read-only; only files under .loom/plans may be modified";
+
+fn absolutize(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    }
+}
+
+/// Lexical normalization only: paths may not exist yet, and resolving symlinks
+/// could make a path under the plan directory point outside it.
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => out.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let can_pop = matches!(out.components().next_back(), Some(Component::Normal(_)));
+                if can_pop {
+                    out.pop();
+                } else if !out.has_root() {
+                    out.push("..");
+                }
+            }
+            Component::Normal(part) => out.push(part),
+        }
+    }
+    out
+}
+
+/// Per-session plan file and planning-mode flag. The state is shared with the
+/// plan tools and the permission policy so a tool toggle is observed by the
+/// policy without rebuilding the agent on entry.
+#[derive(Clone)]
+pub struct PlanModeState {
+    active: Arc<AtomicBool>,
+    workspace: PathBuf,
+    plan_dir: PathBuf,
+    plan_path: PathBuf,
+}
+
+impl PlanModeState {
+    pub fn new(workspace: impl AsRef<Path>, session_id: &str) -> Self {
+        let workspace = normalize_lexical(&absolutize(workspace.as_ref()));
+        let plan_dir = workspace.join(".loom").join("plans");
+        let plan_path = plan_dir.join(format!("{session_id}.md"));
+        Self {
+            active: Arc::new(AtomicBool::new(false)),
+            workspace,
+            plan_dir,
+            plan_path,
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active.load(Ordering::SeqCst)
+    }
+
+    pub fn set_active(&self, active: bool) {
+        self.active.store(active, Ordering::SeqCst);
+    }
+
+    pub fn plan_path(&self) -> &Path {
+        &self.plan_path
+    }
+
+    pub fn plan_dir(&self) -> &Path {
+        &self.plan_dir
+    }
+
+    /// Non-empty plan file contents, or `None` when no plan has been written.
+    pub fn plan_contents(&self) -> Option<String> {
+        let contents = std::fs::read_to_string(&self.plan_path).ok()?;
+        if contents.trim().is_empty() {
+            None
+        } else {
+            Some(contents)
+        }
+    }
+}
+
+fn resolve_argument_path(workspace: &Path, raw: &str) -> PathBuf {
+    let candidate = Path::new(raw);
+    let joined = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        workspace.join(candidate)
+    };
+    normalize_lexical(&joined)
+}
+
+/// Coding-agent policy: plan mode overrides the configured base policy, and
+/// `exit_plan_mode` always needs user approval while plan mode is active so
+/// leaving read-only planning is an explicit user decision.
+pub struct CodingPermissionPolicy {
+    base: PolicyEngine,
+    plan: PlanModeState,
+}
+
+impl CodingPermissionPolicy {
+    pub fn new(base: PolicyEngine, plan: PlanModeState) -> Self {
+        Self { base, plan }
+    }
+}
+
+impl PermissionPolicy for CodingPermissionPolicy {
+    fn evaluate(&self, request: &PermissionRequest) -> PermissionDecision {
+        if request.tool_name == "exit_plan_mode" {
+            if self.plan.is_active() {
+                return PermissionDecision::ask("approve plan before leaving plan mode");
+            }
+            return PermissionDecision::allow();
+        }
+        if self.plan.is_active() {
+            if request.is_read_only {
+                return PermissionDecision::allow();
+            }
+            if matches!(
+                request.tool_name.as_str(),
+                "enter_plan_mode" | "skill" | "tool_search"
+            ) {
+                return PermissionDecision::allow();
+            }
+            if matches!(request.tool_name.as_str(), "write" | "edit") {
+                let Some(raw_path) = request
+                    .arguments
+                    .get("path")
+                    .and_then(|value| value.as_str())
+                else {
+                    return PermissionDecision::deny(PLAN_WRITE_DENIED);
+                };
+                let resolved = resolve_argument_path(&self.plan.workspace, raw_path);
+                if resolved.starts_with(self.plan.plan_dir()) {
+                    return PermissionDecision::allow();
+                }
+                return PermissionDecision::deny(PLAN_WRITE_DENIED);
+            }
+            return PermissionDecision::deny(format!(
+                "plan mode is read-only; tool `{}` is unavailable until the plan is approved",
+                request.tool_name
+            ));
+        }
+        self.base.evaluate(request)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use loom_core::PermissionMode;
+    use loom_policy::PermissionRule;
+    use serde_json::json;
+
+    fn plan_state() -> PlanModeState {
+        PlanModeState::new("/tmp/loom-plan-ws", "sess1")
+    }
+
+    fn policy_with_base(mode: &str, plan: &PlanModeState) -> CodingPermissionPolicy {
+        CodingPermissionPolicy::new(PolicyEngine::new(PermissionMode::new(mode)), plan.clone())
+    }
+
+    fn request(
+        tool_name: &str,
+        arguments: serde_json::Value,
+        is_read_only: bool,
+    ) -> PermissionRequest {
+        PermissionRequest::new(
+            "call-1",
+            tool_name,
+            arguments,
+            PermissionMode::new("default"),
+            is_read_only,
+        )
+    }
+
+    #[test]
+    fn plan_paths_are_lexical_and_workspace_bound() {
+        let plan = plan_state();
+        assert_eq!(plan.plan_dir(), Path::new("/tmp/loom-plan-ws/.loom/plans"));
+        assert_eq!(
+            plan.plan_path(),
+            Path::new("/tmp/loom-plan-ws/.loom/plans/sess1.md")
+        );
+        assert!(!plan.is_active());
+        plan.set_active(true);
+        assert!(plan.is_active());
+        plan.set_active(false);
+        assert!(!plan.is_active());
+    }
+
+    #[test]
+    fn exit_plan_mode_asks_only_while_active() {
+        let plan = plan_state();
+        let policy = policy_with_base("bypass", &plan);
+        let exit = request("exit_plan_mode", json!({"plan": "p"}), false);
+        assert_eq!(policy.evaluate(&exit), PermissionDecision::allow());
+
+        plan.set_active(true);
+        assert_eq!(
+            policy.evaluate(&exit),
+            PermissionDecision::ask("approve plan before leaving plan mode")
+        );
+    }
+
+    #[test]
+    fn active_plan_allows_read_only_and_meta_tools() {
+        let plan = plan_state();
+        plan.set_active(true);
+        let policy = policy_with_base("default", &plan);
+        assert_eq!(
+            policy.evaluate(&request("read", json!({"path": "any.txt"}), true)),
+            PermissionDecision::allow()
+        );
+        assert_eq!(
+            policy.evaluate(&request("glob", json!({"pattern": "*"}), true)),
+            PermissionDecision::allow()
+        );
+        for tool in ["enter_plan_mode", "skill", "tool_search"] {
+            assert_eq!(
+                policy.evaluate(&request(tool, json!({}), false)),
+                PermissionDecision::allow(),
+                "{tool}"
+            );
+        }
+    }
+
+    #[test]
+    fn active_plan_allows_write_edit_only_inside_plan_dir() {
+        let plan = plan_state();
+        plan.set_active(true);
+        let policy = policy_with_base("bypass", &plan);
+
+        for tool in ["write", "edit"] {
+            for allowed in [
+                ".loom/plans/sess1.md",
+                "./.loom/plans/sess1.md",
+                ".loom/plans/sub/../sess1.md",
+                "/tmp/loom-plan-ws/.loom/plans/sess1.md",
+            ] {
+                assert_eq!(
+                    policy.evaluate(&request(tool, json!({"path": allowed}), false)),
+                    PermissionDecision::allow(),
+                    "{tool} {allowed}"
+                );
+            }
+            for denied in [
+                "notes.txt",
+                "src/.loom/plans/sess1.md",
+                "../outside.md",
+                ".loom/plans/../../notes.txt",
+                "/tmp/other/sess1.md",
+                "/etc/passwd",
+            ] {
+                assert_eq!(
+                    policy.evaluate(&request(tool, json!({"path": denied}), false)),
+                    PermissionDecision::deny(PLAN_WRITE_DENIED),
+                    "{tool} {denied}"
+                );
+            }
+            assert_eq!(
+                policy.evaluate(&request(tool, json!({}), false)),
+                PermissionDecision::deny(PLAN_WRITE_DENIED),
+                "{tool} missing path"
+            );
+        }
+    }
+
+    #[test]
+    fn active_plan_denies_other_mutating_tools() {
+        let plan = plan_state();
+        plan.set_active(true);
+        let policy = policy_with_base("bypass", &plan);
+        assert_eq!(
+            policy.evaluate(&request("bash", json!({"command": "echo hi"}), false)),
+            PermissionDecision::deny(
+                "plan mode is read-only; tool `bash` is unavailable until the plan is approved"
+            )
+        );
+    }
+
+    #[test]
+    fn inactive_plan_delegates_to_base_policy() {
+        let plan = plan_state();
+        let policy = policy_with_base("default", &plan);
+        assert_eq!(
+            policy.evaluate(&request("read", json!({"path": "x"}), true)),
+            PermissionDecision::allow()
+        );
+        assert_eq!(
+            policy.evaluate(&request("write", json!({"path": "x"}), false)),
+            PermissionDecision::ask("tool `write` requires approval")
+        );
+
+        // Bypass allows everything except an explicit deny rule.
+        let plan = plan_state();
+        let base = PolicyEngine::with_rules(
+            PermissionMode::new("bypass"),
+            vec![PermissionRule::new(
+                "bash",
+                PermissionDecision::deny("blocked"),
+            )],
+        );
+        let policy = CodingPermissionPolicy::new(base, plan);
+        assert_eq!(
+            policy.evaluate(&request("bash", json!({"command": "echo hi"}), false)),
+            PermissionDecision::deny("blocked")
+        );
+        assert_eq!(
+            policy.evaluate(&request("write", json!({"path": "x"}), false)),
+            PermissionDecision::allow()
+        );
+    }
+}

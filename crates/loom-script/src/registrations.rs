@@ -1,12 +1,13 @@
 //! Load-time registration metadata and the `loom` global table.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use mlua::{Function, Lua, Result as LuaResult, Table, Value};
 use serde_json::json;
 
 use crate::convert::{field, lua_to_json};
+use crate::host::EntrySink;
 use crate::runtime::CALLBACKS_KEY;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -17,6 +18,17 @@ pub(crate) enum HookEvent {
     AfterToolCall,
     TransformContext,
     TransformInput,
+    OnSystemPrompt,
+    AgentStart,
+    TurnStart,
+    TurnEnd,
+    AgentEnd,
+    ModelCallStart,
+    ModelCallEnd,
+    ToolCallStart,
+    ToolCallEnd,
+    SystemPromptAssembled,
+    Custom,
 }
 
 impl HookEvent {
@@ -28,6 +40,17 @@ impl HookEvent {
             "after_tool_call" => Some(Self::AfterToolCall),
             "transform_context" => Some(Self::TransformContext),
             "transform_input" => Some(Self::TransformInput),
+            "on_system_prompt" => Some(Self::OnSystemPrompt),
+            "agent_start" => Some(Self::AgentStart),
+            "turn_start" => Some(Self::TurnStart),
+            "turn_end" => Some(Self::TurnEnd),
+            "agent_end" => Some(Self::AgentEnd),
+            "model_call_start" => Some(Self::ModelCallStart),
+            "model_call_end" => Some(Self::ModelCallEnd),
+            "tool_call_start" => Some(Self::ToolCallStart),
+            "tool_call_end" => Some(Self::ToolCallEnd),
+            "system_prompt_assembled" => Some(Self::SystemPromptAssembled),
+            "custom" => Some(Self::Custom),
             _ => None,
         }
     }
@@ -40,6 +63,17 @@ impl HookEvent {
             Self::AfterToolCall => "after_tool_call",
             Self::TransformContext => "transform_context",
             Self::TransformInput => "transform_input",
+            Self::OnSystemPrompt => "on_system_prompt",
+            Self::AgentStart => "agent_start",
+            Self::TurnStart => "turn_start",
+            Self::TurnEnd => "turn_end",
+            Self::AgentEnd => "agent_end",
+            Self::ModelCallStart => "model_call_start",
+            Self::ModelCallEnd => "model_call_end",
+            Self::ToolCallStart => "tool_call_start",
+            Self::ToolCallEnd => "tool_call_end",
+            Self::SystemPromptAssembled => "system_prompt_assembled",
+            Self::Custom => "custom",
         }
     }
 
@@ -162,6 +196,9 @@ pub(crate) fn setup_lua(
     lua: &Lua,
     registrations: &Arc<Mutex<Registrations>>,
     accepting: &Arc<AtomicBool>,
+    entry_sink: Option<Arc<dyn EntrySink>>,
+    generation: u64,
+    current_generation: &Arc<AtomicU64>,
 ) -> LuaResult<()> {
     let callbacks = lua.create_table()?;
     lua.set_named_registry_value(CALLBACKS_KEY, callbacks)?;
@@ -227,7 +264,7 @@ pub(crate) fn setup_lua(
             };
             let Some(event) = HookEvent::parse(&event_name) else {
                 return Err(reg_err(format!(
-                    "loom.on: unknown hook event `{event_name}` (expected before_model_call, after_model_call, before_tool_call, after_tool_call, transform_context, or transform_input)"
+                    "loom.on: unknown hook event `{event_name}` (expected a hook point, life cycle event, or on_system_prompt)"
                 )));
             };
             let callback = match callback {
@@ -317,6 +354,48 @@ pub(crate) fn setup_lua(
         Ok(())
     })?;
     loom.set("register_provider", register_provider)?;
+
+    let sink = entry_sink;
+    let current_generation = Arc::clone(current_generation);
+    let append_entry = lua.create_function(move |_, arg: Value| -> LuaResult<String> {
+        let options = expect_table(arg, "loom.append_entry")?;
+        let namespace = match field(&options, "namespace") {
+            Value::Nil => "extension".to_string(),
+            Value::String(s) => {
+                let namespace = s.to_string_lossy();
+                if namespace.is_empty() {
+                    return Err(reg_err("loom.append_entry: `namespace` must not be empty"));
+                }
+                namespace
+            }
+            other => {
+                return Err(reg_err(format!(
+                    "loom.append_entry: `namespace` must be a string, got {}",
+                    other.type_name()
+                )));
+            }
+        };
+        let data = field(&options, "data");
+        if matches!(data, Value::Nil) {
+            return Err(reg_err("loom.append_entry: `data` is required"));
+        }
+        let data = lua_to_json(data)
+            .map_err(|e| reg_err(format!("loom.append_entry: invalid `data`: {e}")))?;
+        let current = current_generation.load(Ordering::SeqCst);
+        if generation != current {
+            return Err(reg_err(format!(
+                "stale extension generation {generation} (current {current})"
+            )));
+        }
+        let Some(sink) = sink.as_ref() else {
+            return Err(reg_err(
+                "append_entry is not available (no entry sink configured)",
+            ));
+        };
+        sink.append_entry(&namespace, data)
+            .map_err(|e| reg_err(format!("loom.append_entry failed: {e}")))
+    })?;
+    loom.set("append_entry", append_entry)?;
 
     lua.globals().set("loom", loom)?;
     Ok(())

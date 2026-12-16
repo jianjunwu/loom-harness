@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use loom_core::{LoomError, ModelParams, ModelProvider, ThinkingConfig};
+use loom_core::{LoomError, ModelParams, ModelProvider, PermissionMode, ThinkingConfig};
 use loom_providers::{
     AnthropicProvider, Modality, ModelCapabilities, ModelCatalog, ModelInfo, OpenAiProvider,
 };
@@ -28,6 +28,10 @@ pub struct Config {
     pub trust_project: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_budget_chars: Option<usize>,
+    /// Permission mode name; `None` resolves to `bypass` (see
+    /// [`resolved_permission_mode`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -116,6 +120,10 @@ impl Config {
             // resources the project layer cannot silently revoke it.
             trust_project: self.trust_project || overlay.trust_project,
             output_budget_chars: overlay.output_budget_chars.or(self.output_budget_chars),
+            permission_mode: overlay
+                .permission_mode
+                .clone()
+                .or_else(|| self.permission_mode.clone()),
         }
     }
 
@@ -134,6 +142,26 @@ impl Config {
 
     pub fn project_config_path(cwd: &Path) -> PathBuf {
         cwd.join(".loom").join("config.toml")
+    }
+}
+
+/// Effective permission mode for a config. An omitted mode stays `bypass` so
+/// existing configs keep their pre-permission behavior until a host or user
+/// opts into prompting explicitly; any configured value must name a builtin
+/// mode so typos fail at startup instead of silently allowing/denying calls.
+pub fn resolved_permission_mode(config: &Config) -> Result<PermissionMode, LoomError> {
+    match &config.permission_mode {
+        None => Ok(PermissionMode::new(PermissionMode::BYPASS)),
+        Some(value) => {
+            let trimmed = value.trim();
+            if PermissionMode::BUILTIN_MODES.contains(&trimmed) {
+                Ok(PermissionMode::new(trimmed))
+            } else {
+                Err(LoomError::config(format!(
+                    "unknown permission mode: {trimmed}"
+                )))
+            }
+        }
     }
 }
 

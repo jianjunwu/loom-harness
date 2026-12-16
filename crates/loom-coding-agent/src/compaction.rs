@@ -1,7 +1,12 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use loom_core::{CompactionHandler, CompactionTrigger, LoomError, Message, Role, Usage};
+use futures::StreamExt;
+use loom_core::CancellationToken;
+use loom_core::{
+    CompactionHandler, CompactionTrigger, ContentBlock, LoomError, Message, ModelEvent,
+    ModelParams, ModelProvider, ModelRequest, Role, Usage,
+};
 use loom_session::{
     CompactionConfig, CompactionOptions, EntryKind, Session, SessionStore, Summarizer,
     compact_session_with_options, needs_compaction_with_usage,
@@ -85,6 +90,124 @@ impl CodingCompactionHandler {
         }
         let session = self.store.load(&self.session_id)?;
         Ok(Some(session.project()?))
+    }
+}
+
+const SUMMARIZER_SYSTEM_PROMPT: &str = "You summarize conversations for context compaction. Keep decisions, files changed, commands run, and open tasks; reply with the summary text only.";
+
+pub struct ProviderSummarizer {
+    provider: Arc<dyn ModelProvider>,
+    model: String,
+    params: ModelParams,
+}
+
+impl ProviderSummarizer {
+    pub fn new(
+        provider: Arc<dyn ModelProvider>,
+        model: impl Into<String>,
+        params: ModelParams,
+    ) -> Self {
+        Self {
+            provider,
+            model: model.into(),
+            params,
+        }
+    }
+}
+
+#[async_trait]
+impl Summarizer for ProviderSummarizer {
+    async fn summarize(&self, messages: &[Message]) -> Result<String, LoomError> {
+        let request = ModelRequest {
+            model: self.model.clone(),
+            system: Some(SUMMARIZER_SYSTEM_PROMPT.to_string()),
+            messages: vec![Message::user(render_transcript(messages))],
+            tools: Vec::new(),
+            params: self.params.clone(),
+            cancel: CancellationToken::new(),
+        };
+        let mut stream = self.provider.stream(request);
+        while let Some(event) = stream.next().await {
+            match event {
+                ModelEvent::Message(message) => {
+                    let text: String = message
+                        .content
+                        .iter()
+                        .filter_map(|block| match block {
+                            ContentBlock::Text { text } => Some(text.as_str()),
+                            _ => None,
+                        })
+                        .collect();
+                    if text.trim().is_empty() {
+                        return Err(LoomError::provider("summarizer returned no text"));
+                    }
+                    return Ok(text);
+                }
+                ModelEvent::Error(error) => return Err(error),
+                _ => {}
+            }
+        }
+        Err(LoomError::provider(
+            "summarizer stream ended without a message",
+        ))
+    }
+}
+
+/// Plain-text transcript for summarizing.
+pub fn render_transcript(messages: &[Message]) -> String {
+    messages
+        .iter()
+        .map(render_message)
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+fn render_message(message: &Message) -> String {
+    let role = match message.role {
+        Role::System => "system",
+        Role::User => "user",
+        Role::Assistant => "assistant",
+        Role::Tool => "tool",
+    };
+    let mut lines = vec![format!("[{role}]")];
+    for block in &message.content {
+        lines.push(render_block(block));
+    }
+    lines.join("\n")
+}
+
+fn render_block(block: &ContentBlock) -> String {
+    match block {
+        ContentBlock::Text { text } => text.clone(),
+        ContentBlock::Thinking { thinking, .. } => format!("[thinking] {thinking}"),
+        ContentBlock::ToolCall {
+            id,
+            name,
+            arguments,
+        } => {
+            let args = serde_json::to_string(arguments).unwrap_or_else(|_| arguments.to_string());
+            format!("tool_call {name}({id}): {args}")
+        }
+        ContentBlock::ToolResult {
+            tool_call_id,
+            content,
+            is_error,
+            ..
+        } => {
+            let text = content
+                .iter()
+                .filter_map(|inner| match inner {
+                    ContentBlock::Text { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let marker = if *is_error { " [error]" } else { "" };
+            format!("tool_result {tool_call_id}{marker}: {text}")
+        }
+        ContentBlock::Image { .. } => "[image]".to_string(),
+        ContentBlock::Hint { hint } => format!("[hint] {hint}"),
+        ContentBlock::Custom { kind, .. } => format!("[custom {kind}]"),
     }
 }
 

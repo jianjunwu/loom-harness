@@ -97,6 +97,7 @@ fn system_prompt_sections_render_v1_equivalent_text() {
         "- Use tools to inspect and modify files in the workspace.\n\
          - Prefer read and edit over bash for file edits.\n\
          - Paths are resolved relative to the workspace.\n\
+         - For non-trivial tasks, use enter_plan_mode to plan and exit_plan_mode to submit the plan for approval.\n\
          - Keep answers concise.\n\
          - Report what changed."
     );
@@ -144,6 +145,8 @@ async fn new_session_records_prompt_snapshot_and_v2_entries() {
             "bash",
             "glob",
             "grep",
+            "enter_plan_mode",
+            "exit_plan_mode",
             "tool_search"
         ]
     );

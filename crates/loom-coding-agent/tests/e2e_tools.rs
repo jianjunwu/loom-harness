@@ -122,7 +122,7 @@ async fn six_builtin_tools_end_to_end() {
     let mut session =
         CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
 
-    // The exactly-six builtin tools, in order.
+    // Every builtin tool, in order.
     let tool_names: Vec<String> = session
         .tools()
         .iter()
@@ -130,10 +130,19 @@ async fn six_builtin_tools_end_to_end() {
         .collect();
     assert_eq!(
         tool_names,
-        vec!["read", "write", "edit", "bash", "glob", "grep"]
+        vec![
+            "read",
+            "write",
+            "edit",
+            "bash",
+            "glob",
+            "grep",
+            "enter_plan_mode",
+            "exit_plan_mode"
+        ]
     );
 
-    // The system prompt lists all six tools in the same order (plus the
+    // The system prompt lists all builtin tools in the same order (plus the
     // toolkit's tool_search meta tool).
     let prompt = loom_coding_agent::session::build_system_prompt(
         &workspace,

@@ -3,9 +3,10 @@ use std::io::{BufRead, IsTerminal, Write};
 use std::rc::Rc;
 
 use futures::StreamExt;
-use loom_core::{CancellationToken, LoomError};
+use loom_core::{CancellationToken, LoomError, PermissionDecision, PermissionMode};
 use loom_session::EntryKind;
 
+use crate::approval::ApprovalRequest;
 use crate::render::Renderer;
 use crate::session::CodingSession;
 
@@ -82,6 +83,8 @@ pub fn usage() -> String {
     text.push_str("    /sessions        List sessions\n");
     text.push_str("    /fork <entry-id> Fork the session at an entry\n");
     text.push_str("    /compact         Compact the session history\n");
+    text.push_str("    /mode [name]     Show or set the permission mode\n");
+    text.push_str("    /plan            Show the current plan\n");
     text.push_str("    /quit            Exit the REPL\n\n");
     text.push_str("CONFIG:\n");
     text.push_str("    .loom/config.toml\n");
@@ -172,12 +175,37 @@ pub async fn handle_command(
             }
             None => CommandAction::Output("nothing to compact".to_string()),
         },
+        "mode" => {
+            if arg.is_empty() {
+                let suffix = if session.is_plan_mode() {
+                    " (plan mode active)"
+                } else {
+                    ""
+                };
+                CommandAction::Output(format!(
+                    "permission mode: {}{suffix}",
+                    session.permission_mode()
+                ))
+            } else {
+                session.set_permission_mode(PermissionMode::new(arg))?;
+                CommandAction::Output(format!("permission mode set to {arg}"))
+            }
+        }
+        "plan" => match session.plan_contents() {
+            Some(contents) => CommandAction::Output(format!(
+                "plan ({}):\n{contents}",
+                session.plan_path().display()
+            )),
+            None => {
+                CommandAction::Output(format!("no plan yet ({})", session.plan_path().display()))
+            }
+        },
         other => {
             if let Some(output) = session.run_extension_command(other, arg).await? {
                 CommandAction::Output(output)
             } else {
                 CommandAction::Output(format!(
-                    "unknown command: /{other}; commands: /model /new /sessions /fork /compact /quit"
+                    "unknown command: /{other}; commands: /model /new /sessions /fork /compact /mode /plan /quit"
                 ))
             }
         }
@@ -209,6 +237,34 @@ fn writeln_out<W: Write>(out: &Rc<RefCell<W>>, text: &str) {
     let _ = guard.write_all(text.as_bytes());
     let _ = guard.write_all(b"\n");
     let _ = guard.flush();
+}
+
+fn approval_prompt(approval: &ApprovalRequest) -> String {
+    let arguments = serde_json::to_string(&approval.request.arguments)
+        .unwrap_or_else(|_| approval.request.arguments.to_string());
+    let arguments = if arguments.chars().count() > 200 {
+        let preview: String = arguments.chars().take(197).collect();
+        format!("{preview}...")
+    } else {
+        arguments
+    };
+    format!(
+        "approve tool {} {}? [y/N]",
+        approval.request.tool_name, arguments
+    )
+}
+
+fn answer_approval(out: &Rc<RefCell<impl Write>>, approval: ApprovalRequest, answer: &str) {
+    let normalized = answer.trim().to_ascii_lowercase();
+    if normalized.starts_with('y') {
+        let _ = approval.respond_to.send(PermissionDecision::allow());
+        writeln_out(out, "(approved)");
+    } else {
+        let _ = approval
+            .respond_to
+            .send(PermissionDecision::deny("denied by user"));
+        writeln_out(out, "(denied)");
+    }
 }
 
 /// Interactive line REPL reading from stdin.
@@ -255,6 +311,7 @@ pub async fn run_repl_with_lines_mode<W: Write>(
 ) -> Result<(), LoomError> {
     let mut lines = std::pin::pin!(lines);
     let out = Rc::new(RefCell::new(out));
+    let mut approval_rx = session.install_interactive_broker();
 
     writeln_out(
         &out,
@@ -301,23 +358,39 @@ pub async fn run_repl_with_lines_mode<W: Write>(
             let turn_fut = session.run_turn(input, cancel.clone(), &mut on_event);
             futures::pin_mut!(turn_fut);
             let mut lines_open = true;
+            let mut pending_approvals: std::collections::VecDeque<ApprovalRequest> =
+                std::collections::VecDeque::new();
             loop {
                 tokio::select! {
                     result = &mut turn_fut => break result,
-                    maybe_line = lines.next(), if steer_during_turn && lines_open => {
+                    Some(approval) = approval_rx.recv() => {
+                        writeln_out(&out, &approval_prompt(&approval));
+                        pending_approvals.push_back(approval);
+                    }
+                    maybe_line = lines.next(), if lines_open && (steer_during_turn || !pending_approvals.is_empty()) => {
                         match maybe_line {
                             Some(line) => {
-                                let trimmed = line.trim();
-                                if trimmed == "/quit" {
-                                    cancel.cancel();
-                                } else if !trimmed.is_empty() {
-                                    if let Some(steer) = &steer {
-                                        steer.steer(trimmed);
+                                if let Some(approval) = pending_approvals.pop_front() {
+                                    answer_approval(&out, approval, &line);
+                                } else {
+                                    let trimmed = line.trim();
+                                    if trimmed == "/quit" {
+                                        cancel.cancel();
+                                    } else if !trimmed.is_empty() {
+                                        if let Some(steer) = &steer {
+                                            steer.steer(trimmed);
+                                        }
+                                        writeln_out(&out, "(queued steering input)");
                                     }
-                                    writeln_out(&out, "(queued steering input)");
                                 }
                             }
                             None => {
+                                // No client input can answer a pending approval: fail closed.
+                                while let Some(approval) = pending_approvals.pop_front() {
+                                    let _ = approval
+                                        .respond_to
+                                        .send(PermissionDecision::deny("no input available for approval"));
+                                }
                                 lines_open = false;
                             }
                         }

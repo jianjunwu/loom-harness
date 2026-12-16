@@ -5,10 +5,13 @@ use std::sync::Arc;
 
 use loom_core::Tool;
 
+use crate::permission::PlanModeState;
+
 pub mod bash;
 pub mod edit;
 pub mod glob_tool;
 pub mod grep;
+pub mod plan;
 pub mod read;
 pub mod write;
 
@@ -16,12 +19,13 @@ pub use bash::BashTool;
 pub use edit::EditTool;
 pub use glob_tool::GlobTool;
 pub use grep::GrepTool;
+pub use plan::{EnterPlanModeTool, ExitPlanModeTool};
 pub use read::ReadTool;
 pub use write::WriteTool;
 
-/// All six built-in tools bound to a workspace root, in order: read, write,
-/// edit, bash, glob, grep.
-pub fn builtin_tools(root: impl Into<PathBuf>) -> Vec<Arc<dyn Tool>> {
+/// All built-in tools bound to a workspace root, in order: read, write, edit,
+/// bash, glob, grep, enter_plan_mode, exit_plan_mode.
+pub fn builtin_tools(root: impl Into<PathBuf>, plan: PlanModeState) -> Vec<Arc<dyn Tool>> {
     let root = root.into();
     vec![
         Arc::new(ReadTool::new(root.clone())),
@@ -30,6 +34,8 @@ pub fn builtin_tools(root: impl Into<PathBuf>) -> Vec<Arc<dyn Tool>> {
         Arc::new(BashTool::new(root.clone())),
         Arc::new(GlobTool::new(root.clone())),
         Arc::new(GrepTool::new(root)),
+        Arc::new(EnterPlanModeTool::new(plan.clone())),
+        Arc::new(ExitPlanModeTool::new(plan)),
     ]
 }
 

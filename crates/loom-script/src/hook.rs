@@ -4,12 +4,17 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use loom_core::{
-    Hook, HookDecision, LoomError, Message, ModelParams, ModelRequest, ToolCallContext, ToolResult,
+    Hook, HookDecision, HookEvent as CoreHookEvent, LoomError, Message, ModelParams, ModelRequest,
+    PromptSection, ToolCallContext, ToolResult,
 };
 use mlua::{Lua, Value};
 use serde_json::{Value as JsonValue, json};
 
 use crate::convert::{field, json_to_lua, lua_to_json};
+use crate::decision::{
+    Decision, apply_modify_before_model, apply_sections_value, has_key, parse_decision,
+    parse_messages_json, unsupported_decision,
+};
 use crate::registrations::{HookEvent, HookRegistration};
 use crate::runtime::{LuaRuntime, callback};
 
@@ -67,14 +72,19 @@ fn serialize<T: serde::Serialize>(value: &T) -> Result<JsonValue, String> {
     serde_json::to_value(value).map_err(|e| e.to_string())
 }
 
-fn parse_messages_json(json: JsonValue) -> Result<Vec<Message>, String> {
-    // An empty Lua table is the only way a script can spell an empty list here.
-    if let JsonValue::Object(map) = &json
-        && map.is_empty()
-    {
-        return Ok(Vec::new());
+fn core_event_name(event: &CoreHookEvent) -> &'static str {
+    match event {
+        CoreHookEvent::AgentStart => "agent_start",
+        CoreHookEvent::TurnStart { .. } => "turn_start",
+        CoreHookEvent::TurnEnd { .. } => "turn_end",
+        CoreHookEvent::AgentEnd { .. } => "agent_end",
+        CoreHookEvent::ModelCallStart { .. } => "model_call_start",
+        CoreHookEvent::ModelCallEnd { .. } => "model_call_end",
+        CoreHookEvent::ToolCallStart { .. } => "tool_call_start",
+        CoreHookEvent::ToolCallEnd { .. } => "tool_call_end",
+        CoreHookEvent::SystemPromptAssembled { .. } => "system_prompt_assembled",
+        CoreHookEvent::Custom { .. } => "custom",
     }
-    serde_json::from_value(json).map_err(|e| e.to_string())
 }
 
 fn is_pass(value: &Value) -> bool {
@@ -110,6 +120,30 @@ impl Hook for LuaHook {
             match result {
                 Value::Nil | Value::Boolean(false) => {}
                 Value::String(s) => *input = s.to_string_lossy(),
+                Value::Table(table) => match parse_decision(caller.runtime, EVENT, &table) {
+                    Some(decision) => match unsupported_decision(caller.runtime, EVENT, decision) {
+                        Decision::Continue => {}
+                        Decision::Modify => {
+                            if has_key(&table, "input") {
+                                match field(&table, "input") {
+                                    Value::String(s) => *input = s.to_string_lossy(),
+                                    other => caller.record(
+                                        EVENT,
+                                        format!(
+                                            "invalid `input` value: expected string, got {}",
+                                            other.type_name()
+                                        ),
+                                    ),
+                                }
+                            }
+                        }
+                        Decision::Deny(_) | Decision::Ask(_) => unreachable!(),
+                    },
+                    None => caller.record(
+                        EVENT,
+                        invalid_return(EVENT, &Value::Table(table), "string, table, or nil"),
+                    ),
+                },
                 other => caller.record(EVENT, invalid_return(EVENT, &other, "string or nil")),
             }
         }
@@ -142,14 +176,45 @@ impl Hook for LuaHook {
             if is_pass(&result) {
                 continue;
             }
-            if !matches!(result, Value::Table(_)) {
+            let Value::Table(table) = result else {
                 caller.record(EVENT, invalid_return(EVENT, &result, "table or nil"));
                 continue;
-            }
-            let parsed = lua_to_json(result).and_then(parse_messages_json);
-            match parsed {
-                Ok(new_messages) => *messages = new_messages,
-                Err(e) => caller.record(EVENT, format!("invalid messages returned: {e}")),
+            };
+            match parse_decision(caller.runtime, EVENT, &table) {
+                Some(decision) => match unsupported_decision(caller.runtime, EVENT, decision) {
+                    Decision::Continue => {}
+                    Decision::Modify => {
+                        if has_key(&table, "messages") {
+                            let value = field(&table, "messages");
+                            match value {
+                                Value::Table(_) => {
+                                    match lua_to_json(value).and_then(parse_messages_json) {
+                                        Ok(new_messages) => *messages = new_messages,
+                                        Err(e) => caller.record(
+                                            EVENT,
+                                            format!("invalid `messages` value: {e}"),
+                                        ),
+                                    }
+                                }
+                                other => caller.record(
+                                    EVENT,
+                                    format!(
+                                        "invalid `messages` value: expected table, got {}",
+                                        other.type_name()
+                                    ),
+                                ),
+                            }
+                        }
+                    }
+                    Decision::Deny(_) | Decision::Ask(_) => unreachable!(),
+                },
+                None => {
+                    let parsed = lua_to_json(Value::Table(table)).and_then(parse_messages_json);
+                    match parsed {
+                        Ok(new_messages) => *messages = new_messages,
+                        Err(e) => caller.record(EVENT, format!("invalid messages returned: {e}")),
+                    }
+                }
             }
         }
         Ok(())
@@ -214,6 +279,17 @@ impl Hook for LuaHook {
                 );
                 continue;
             };
+
+            match parse_decision(caller.runtime, EVENT, &table) {
+                Some(Decision::Continue) => continue,
+                Some(Decision::Deny(reason)) => return Ok(HookDecision::Deny(reason)),
+                Some(Decision::Ask(reason)) => return Ok(HookDecision::Ask(reason)),
+                Some(Decision::Modify) => {
+                    apply_modify_before_model(caller.runtime, EVENT, &table, request);
+                    continue;
+                }
+                None => {}
+            }
 
             match field(&table, "deny") {
                 Value::Nil | Value::Boolean(false) => {}
@@ -323,16 +399,49 @@ impl Hook for LuaHook {
             if is_pass(&result) {
                 continue;
             }
-            if !matches!(result, Value::Table(_)) {
+            let Value::Table(table) = result else {
                 caller.record(EVENT, invalid_return(EVENT, &result, "table or nil"));
                 continue;
-            }
-            let parsed = lua_to_json(result).and_then(|json| {
-                serde_json::from_value::<Message>(json).map_err(|e| e.to_string())
-            });
-            match parsed {
-                Ok(new_message) => *message = new_message,
-                Err(e) => caller.record(EVENT, format!("invalid message returned: {e}")),
+            };
+            match parse_decision(caller.runtime, EVENT, &table) {
+                Some(decision) => match unsupported_decision(caller.runtime, EVENT, decision) {
+                    Decision::Continue => {}
+                    Decision::Modify => {
+                        if has_key(&table, "message") {
+                            match field(&table, "message") {
+                                Value::Table(_) => {
+                                    let value = field(&table, "message");
+                                    let parsed = lua_to_json(value).and_then(|json| {
+                                        serde_json::from_value::<Message>(json)
+                                            .map_err(|e| e.to_string())
+                                    });
+                                    match parsed {
+                                        Ok(new_message) => *message = new_message,
+                                        Err(e) => caller
+                                            .record(EVENT, format!("invalid `message` value: {e}")),
+                                    }
+                                }
+                                other => caller.record(
+                                    EVENT,
+                                    format!(
+                                        "invalid `message` value: expected table, got {}",
+                                        other.type_name()
+                                    ),
+                                ),
+                            }
+                        }
+                    }
+                    Decision::Deny(_) | Decision::Ask(_) => unreachable!(),
+                },
+                None => {
+                    let parsed = lua_to_json(Value::Table(table)).and_then(|json| {
+                        serde_json::from_value::<Message>(json).map_err(|e| e.to_string())
+                    });
+                    match parsed {
+                        Ok(new_message) => *message = new_message,
+                        Err(e) => caller.record(EVENT, format!("invalid message returned: {e}")),
+                    }
+                }
             }
         }
         Ok(())
@@ -372,6 +481,37 @@ impl Hook for LuaHook {
                 );
                 continue;
             };
+
+            match parse_decision(caller.runtime, EVENT, &table) {
+                Some(Decision::Continue) => continue,
+                Some(Decision::Deny(reason)) => return Ok(HookDecision::Deny(reason)),
+                Some(Decision::Ask(reason)) => return Ok(HookDecision::Ask(reason)),
+                Some(Decision::Modify) => {
+                    if has_key(&table, "arguments") {
+                        let arguments = field(&table, "arguments");
+                        match lua_to_json(arguments) {
+                            Ok(json) => call.arguments = json,
+                            Err(e) => {
+                                caller.record(EVENT, format!("invalid `arguments` value: {e}"))
+                            }
+                        }
+                    }
+                    if has_key(&table, "tool_name") {
+                        match field(&table, "tool_name") {
+                            Value::String(s) => call.tool_name = s.to_string_lossy(),
+                            other => caller.record(
+                                EVENT,
+                                format!(
+                                    "invalid `tool_name` value: expected string, got {}",
+                                    other.type_name()
+                                ),
+                            ),
+                        }
+                    }
+                    continue;
+                }
+                None => {}
+            }
 
             let deny = field(&table, "deny");
             let has_deny = !matches!(deny, Value::Nil);
@@ -465,7 +605,180 @@ impl Hook for LuaHook {
                 caller.record(EVENT, invalid_return(EVENT, &raw, "table, nil, or false"));
                 continue;
             };
-            apply_tool_result_replacement(&caller, EVENT, &table, result);
+            match parse_decision(caller.runtime, EVENT, &table) {
+                Some(decision) => match unsupported_decision(caller.runtime, EVENT, decision) {
+                    Decision::Continue => {}
+                    Decision::Modify => {
+                        if has_key(&table, "result") {
+                            match field(&table, "result") {
+                                Value::Table(_) => {
+                                    let value = field(&table, "result");
+                                    let parsed = lua_to_json(value).and_then(|json| {
+                                        serde_json::from_value::<ToolResult>(json)
+                                            .map_err(|e| e.to_string())
+                                    });
+                                    match parsed {
+                                        Ok(new_result) => *result = new_result,
+                                        Err(e) => caller
+                                            .record(EVENT, format!("invalid `result` value: {e}")),
+                                    }
+                                }
+                                other => caller.record(
+                                    EVENT,
+                                    format!(
+                                        "invalid `result` value: expected table, got {}",
+                                        other.type_name()
+                                    ),
+                                ),
+                            }
+                        }
+                    }
+                    Decision::Deny(_) | Decision::Ask(_) => unreachable!(),
+                },
+                None => apply_tool_result_replacement(&caller, EVENT, &table, result),
+            }
+        }
+        Ok(())
+    }
+
+    async fn on_system_prompt(&self, sections: &mut Vec<PromptSection>) -> Result<(), LoomError> {
+        const EVENT: HookEvent = HookEvent::OnSystemPrompt;
+        if !self.hooks.iter().any(|reg| reg.event == EVENT) {
+            return Ok(());
+        }
+        let guard = self.runtime.lua.lock().await;
+        let caller = HookCaller {
+            runtime: &self.runtime,
+            lua: &guard,
+            hooks: &self.hooks,
+        };
+        for reg in caller.hooks_for(EVENT) {
+            let sections_json = match serialize(&*sections) {
+                Ok(value) => value,
+                Err(e) => {
+                    caller.record(EVENT, format!("failed to serialize sections: {e}"));
+                    continue;
+                }
+            };
+            let event_json = json!({
+                "type": "on_system_prompt",
+                "sections": sections_json,
+            });
+            let Some(event) = caller.event(EVENT, &event_json) else {
+                continue;
+            };
+            let Some(result) = caller.call(EVENT, reg, event).await else {
+                continue;
+            };
+            if is_pass(&result) {
+                continue;
+            }
+            let Value::Table(table) = result else {
+                caller.record(EVENT, invalid_return(EVENT, &result, "table or nil"));
+                continue;
+            };
+            let decision = field(&table, "decision");
+            if !matches!(decision, Value::Nil) {
+                match decision {
+                    Value::String(s) => match s.to_string_lossy().as_str() {
+                        "continue" => {}
+                        "modify" => {
+                            if has_key(&table, "sections") {
+                                apply_sections_value(
+                                    caller.runtime,
+                                    EVENT,
+                                    field(&table, "sections"),
+                                    sections,
+                                    "`sections` value",
+                                );
+                            } else {
+                                caller.record(
+                                    EVENT,
+                                    "invalid on_system_prompt return: `decision = \"modify\"` requires `sections`",
+                                );
+                            }
+                        }
+                        "deny" => {
+                            let message = match field(&table, "reason") {
+                                Value::Nil => "prompt assembly cannot be denied".to_string(),
+                                Value::String(reason) => format!(
+                                    "prompt assembly cannot be denied: {}",
+                                    reason.to_string_lossy()
+                                ),
+                                other => format!(
+                                    "prompt assembly cannot be denied (invalid reason type {})",
+                                    other.type_name()
+                                ),
+                            };
+                            caller.record(EVENT, message);
+                        }
+                        "ask" => caller.record(
+                            EVENT,
+                            "prompt assembly cannot be denied: `ask` decision is not supported",
+                        ),
+                        other => caller.record(
+                            EVENT,
+                            format!("unknown decision `{other}` from on_system_prompt hook"),
+                        ),
+                    },
+                    other => caller.record(
+                        EVENT,
+                        format!(
+                            "invalid `decision` value: expected string, got {}",
+                            other.type_name()
+                        ),
+                    ),
+                }
+            } else if has_key(&table, "sections") {
+                apply_sections_value(
+                    caller.runtime,
+                    EVENT,
+                    field(&table, "sections"),
+                    sections,
+                    "`sections` value",
+                );
+            } else {
+                apply_sections_value(
+                    caller.runtime,
+                    EVENT,
+                    Value::Table(table),
+                    sections,
+                    "sections returned",
+                );
+            }
+        }
+        Ok(())
+    }
+
+    async fn on_event(&self, event: &CoreHookEvent) -> Result<(), LoomError> {
+        let event_name = core_event_name(event);
+        let Some(reg_event) = HookEvent::parse(event_name) else {
+            return Ok(());
+        };
+        if !self.hooks.iter().any(|reg| reg.event == reg_event) {
+            return Ok(());
+        }
+        let event_json = match serde_json::to_value(event) {
+            Ok(value) => value,
+            Err(e) => {
+                self.runtime.record_error(
+                    reg_event.error_source(),
+                    format!("failed to serialize hook event: {e}"),
+                );
+                return Ok(());
+            }
+        };
+        let guard = self.runtime.lua.lock().await;
+        let caller = HookCaller {
+            runtime: &self.runtime,
+            lua: &guard,
+            hooks: &self.hooks,
+        };
+        for reg in caller.hooks_for(reg_event) {
+            let Some(value) = caller.event(reg_event, &event_json) else {
+                continue;
+            };
+            let _ = caller.call(reg_event, reg, value).await;
         }
         Ok(())
     }

@@ -700,6 +700,7 @@ dependencies = [
  "futures-timer",
  "glob",
  "loom-core",
+ "loom-policy",
  "loom-providers",
  "loom-resources",
  "loom-script",
@@ -727,6 +728,17 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+]
+
+[[package]]
+name = "loom-policy"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "futures",
+ "loom-core",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -769,6 +781,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "toml",
 ]
 
 [[package]]

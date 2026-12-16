@@ -72,6 +72,18 @@ pub trait Tool: Send + Sync {
         ExecutionMode::Parallel
     }
 
+    /// Whether the tool only observes state. Permission policies use this to
+    /// distinguish read-only calls from mutating ones.
+    fn is_read_only(&self) -> bool {
+        false
+    }
+
+    /// Whether concurrent calls to this tool are safe. Tools with shared
+    /// mutable state must opt out.
+    fn is_concurrency_safe(&self) -> bool {
+        true
+    }
+
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: self.name().to_string(),

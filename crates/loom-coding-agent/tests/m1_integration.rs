@@ -274,6 +274,11 @@ async fn toolkit_exposes_builtin_groups_and_tool_search() {
                 vec!["glob".to_string(), "grep".to_string()]
             ),
             ("shell".to_string(), true, vec!["bash".to_string()]),
+            (
+                "planning".to_string(),
+                true,
+                vec!["enter_plan_mode".to_string(), "exit_plan_mode".to_string()]
+            ),
         ]
     );
     assert_eq!(
@@ -285,6 +290,7 @@ async fn toolkit_exposes_builtin_groups_and_tool_search() {
             "Read, write, and edit files in the workspace.",
             "Find files and search file contents.",
             "Run shell commands in the workspace.",
+            "Enter or exit read-only planning mode.",
         ]
     );
 
@@ -302,6 +308,8 @@ async fn toolkit_exposes_builtin_groups_and_tool_search() {
             "bash",
             "glob",
             "grep",
+            "enter_plan_mode",
+            "exit_plan_mode",
             "tool_search"
         ]
     );
@@ -323,6 +331,8 @@ async fn toolkit_exposes_builtin_groups_and_tool_search() {
             "bash",
             "glob",
             "grep",
+            "enter_plan_mode",
+            "exit_plan_mode",
             "tool_search"
         ]
     );
@@ -346,6 +356,8 @@ async fn toolkit_exposes_builtin_groups_and_tool_search() {
             "bash",
             "glob",
             "grep",
+            "enter_plan_mode",
+            "exit_plan_mode",
             "tool_search"
         ]
         .map(String::from)

@@ -13,6 +13,7 @@ scripting = ["dep:loom-script"]
 
 [dependencies]
 loom-core = { path = "../loom-core" }
+loom-policy = { path = "../loom-policy" }
 loom-providers = { path = "../loom-providers" }
 loom-resources = { path = "../loom-resources" }
 loom-session = { path = "../loom-session" }
@@ -36,4 +37,9 @@ tempfile = "3"
 [[test]]
 name = "scripting"
 path = "tests/scripting.rs"
+required-features = ["scripting"]
+
+[[test]]
+name = "scripting_entries"
+path = "tests/scripting_entries.rs"
 required-features = ["scripting"]

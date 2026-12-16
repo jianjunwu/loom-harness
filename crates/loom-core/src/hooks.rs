@@ -15,6 +15,10 @@ use crate::provider::ModelRequest;
 pub enum HookDecision {
     Continue,
     Deny(String),
+    /// Approval request. `before_tool_call` may resolve it via a
+    /// [`PermissionBroker`](crate::permission::PermissionBroker);
+    /// `before_model_call` fails closed because there is no approval path.
+    Ask(String),
 }
 
 #[derive(Debug, Clone)]
@@ -156,8 +160,9 @@ impl HookRegistry {
         request: &mut ModelRequest,
     ) -> Result<HookDecision, LoomError> {
         for hook in &self.hooks {
-            if let HookDecision::Deny(reason) = hook.before_model_call(request).await? {
-                return Ok(HookDecision::Deny(reason));
+            match hook.before_model_call(request).await? {
+                HookDecision::Continue => {}
+                decision => return Ok(decision),
             }
         }
         Ok(HookDecision::Continue)
@@ -175,8 +180,9 @@ impl HookRegistry {
         call: &mut ToolCallContext,
     ) -> Result<HookDecision, LoomError> {
         for hook in &self.hooks {
-            if let HookDecision::Deny(reason) = hook.before_tool_call(call).await? {
-                return Ok(HookDecision::Deny(reason));
+            match hook.before_tool_call(call).await? {
+                HookDecision::Continue => {}
+                decision => return Ok(decision),
             }
         }
         Ok(HookDecision::Continue)

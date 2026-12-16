@@ -1,0 +1,109 @@
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use loom_core::{
+    InteractionResolution, PendingInteraction, PermissionBroker, PermissionDecision,
+    PermissionRequest,
+};
+use loom_session::{EntryKind, SessionStore, resolve_interaction};
+use tokio::sync::{mpsc, oneshot};
+use uuid::Uuid;
+
+/// One approval prompt delivered from the broker to an interactive client.
+pub struct ApprovalRequest {
+    pub request: PermissionRequest,
+    pub interaction_id: String,
+    pub respond_to: oneshot::Sender<PermissionDecision>,
+}
+
+/// Permission broker that persists the pending interaction, forwards the
+/// request to a UI channel, and persists the resolution. Every failure path
+/// resolves as `Deny` (fail-closed).
+pub struct ChannelPermissionBroker {
+    store: Arc<dyn SessionStore>,
+    session_id: Arc<Mutex<String>>,
+    tx: mpsc::UnboundedSender<ApprovalRequest>,
+}
+
+impl ChannelPermissionBroker {
+    pub fn new(
+        store: Arc<dyn SessionStore>,
+        session_id: Arc<Mutex<String>>,
+    ) -> (Self, mpsc::UnboundedReceiver<ApprovalRequest>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        (
+            Self {
+                store,
+                session_id,
+                tx,
+            },
+            rx,
+        )
+    }
+}
+
+#[async_trait]
+impl PermissionBroker for ChannelPermissionBroker {
+    async fn request_approval(&self, request: &PermissionRequest) -> PermissionDecision {
+        let interaction_id = Uuid::new_v4().simple().to_string();
+        let session_id = self
+            .session_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let interaction = PendingInteraction::tool_approval(
+            interaction_id.clone(),
+            request.call_id.clone(),
+            request.tool_name.clone(),
+            request.arguments.clone(),
+            None,
+        );
+        if let Err(error) = self
+            .store
+            .append(&session_id, EntryKind::PendingInteraction { interaction })
+        {
+            return PermissionDecision::deny(format!(
+                "failed to record pending interaction: {error}"
+            ));
+        }
+
+        let (respond_to, response) = oneshot::channel();
+        let approval = ApprovalRequest {
+            request: request.clone(),
+            interaction_id: interaction_id.clone(),
+            respond_to,
+        };
+        let decision = if self.tx.send(approval).is_err() {
+            PermissionDecision::deny("no approval client available")
+        } else {
+            match response.await {
+                Ok(PermissionDecision::Allow) => PermissionDecision::Allow,
+                // A broker cannot bounce an Ask back to the caller; fail closed.
+                Ok(PermissionDecision::Ask { reason }) => PermissionDecision::deny(reason),
+                Ok(decision @ PermissionDecision::Deny { .. }) => decision,
+                Err(_) => PermissionDecision::deny("approval client disconnected"),
+            }
+        };
+
+        let resolution = match &decision {
+            PermissionDecision::Allow => InteractionResolution::approved(),
+            PermissionDecision::Deny { reason } => {
+                InteractionResolution::denied(Some(reason.clone()))
+            }
+            PermissionDecision::Ask { reason } => {
+                InteractionResolution::denied(Some(reason.clone()))
+            }
+        };
+        if let Err(error) = resolve_interaction(
+            self.store.as_ref(),
+            &session_id,
+            &interaction_id,
+            resolution,
+        ) {
+            return PermissionDecision::deny(format!(
+                "failed to record interaction resolution: {error}"
+            ));
+        }
+        decision
+    }
+}

@@ -11,6 +11,9 @@ use crate::hooks::{Hook, HookDecision, HookEvent, HookRegistry, ToolCallContext}
 use crate::message::{ContentBlock, Message, ToolResult};
 use crate::middleware::{Middleware, MiddlewareRegistry};
 use crate::output::{ArtifactStore, OutputBudgetConfig, apply_output_budget};
+use crate::permission::{
+    PermissionBroker, PermissionDecision, PermissionMode, PermissionPolicy, PermissionRequest,
+};
 use crate::prompt::SystemPrompt;
 use crate::provider::{ModelParams, ModelProvider, ModelRequest, ModelStream};
 use crate::tool::{ExecutionMode, Tool, ToolContext, ToolDefinition};
@@ -29,6 +32,9 @@ pub struct AgentConfig {
     pub system_prompt: SystemPrompt,
     pub artifact_store: Option<Arc<dyn ArtifactStore>>,
     pub output_budget: Option<OutputBudgetConfig>,
+    pub permission_mode: PermissionMode,
+    pub permission_policy: Option<Arc<dyn PermissionPolicy>>,
+    pub permission_broker: Option<Arc<dyn PermissionBroker>>,
 }
 
 /// Queue of user messages injected between turns (pi-style steering).
@@ -84,6 +90,9 @@ pub struct AgentBuilder {
     system_prompt: SystemPrompt,
     artifact_store: Option<Arc<dyn ArtifactStore>>,
     output_budget: Option<OutputBudgetConfig>,
+    permission_mode: PermissionMode,
+    permission_policy: Option<Arc<dyn PermissionPolicy>>,
+    permission_broker: Option<Arc<dyn PermissionBroker>>,
 }
 
 impl AgentBuilder {
@@ -111,6 +120,21 @@ impl AgentBuilder {
 
     pub fn output_budget(mut self, budget: OutputBudgetConfig) -> Self {
         self.output_budget = Some(budget);
+        self
+    }
+
+    pub fn permission_mode(mut self, mode: PermissionMode) -> Self {
+        self.permission_mode = mode;
+        self
+    }
+
+    pub fn permission_policy(mut self, policy: Arc<dyn PermissionPolicy>) -> Self {
+        self.permission_policy = Some(policy);
+        self
+    }
+
+    pub fn permission_broker(mut self, broker: Arc<dyn PermissionBroker>) -> Self {
+        self.permission_broker = Some(broker);
         self
     }
 
@@ -163,6 +187,9 @@ impl AgentBuilder {
                 system_prompt: self.system_prompt,
                 artifact_store: self.artifact_store,
                 output_budget: self.output_budget,
+                permission_mode: self.permission_mode,
+                permission_policy: self.permission_policy,
+                permission_broker: self.permission_broker,
             },
             steering: SteeringQueue::new(),
         }
@@ -183,6 +210,9 @@ impl Agent {
             system_prompt: SystemPrompt::default(),
             artifact_store: None,
             output_budget: None,
+            permission_mode: PermissionMode::default(),
+            permission_policy: None,
+            permission_broker: None,
         }
     }
 
@@ -190,8 +220,11 @@ impl Agent {
         provider: Arc<dyn ModelProvider>,
         tools: Vec<Arc<dyn Tool>>,
         hooks: HookRegistry,
-        config: AgentConfig,
+        mut config: AgentConfig,
     ) -> Self {
+        config.permission_mode = PermissionMode::default();
+        config.permission_policy = None;
+        config.permission_broker = None;
         Self {
             provider,
             tools,
@@ -312,6 +345,13 @@ impl Agent {
                 match hooks.before_model_call(&mut request).await {
                     Ok(HookDecision::Continue) => {}
                     Ok(HookDecision::Deny(reason)) => {
+                        yield AgentEvent::Error {
+                            error: LoomError::provider(format!("model call denied: {reason}")),
+                        };
+                        break 'run AgentEndReason::Error;
+                    }
+                    // Model calls have no approval channel; fail closed.
+                    Ok(HookDecision::Ask(reason)) => {
                         yield AgentEvent::Error {
                             error: LoomError::provider(format!("model call denied: {reason}")),
                         };
@@ -651,6 +691,136 @@ struct ToolExec<'a> {
     cancel: &'a CancellationToken,
 }
 
+enum GateOutcome {
+    Execute(Arc<dyn Tool>),
+    Result(ToolResult),
+    Cancelled,
+}
+
+enum BrokerOutcome {
+    Allow,
+    Deny(String),
+    Ask(String),
+    Cancelled,
+}
+
+fn permission_request(
+    ctx: &ToolCallContext,
+    config: &AgentConfig,
+    is_read_only: bool,
+) -> PermissionRequest {
+    PermissionRequest::new(
+        ctx.call_id.clone(),
+        ctx.tool_name.clone(),
+        ctx.arguments.clone(),
+        config.permission_mode.clone(),
+        is_read_only,
+    )
+}
+
+async fn await_broker(
+    broker: &dyn PermissionBroker,
+    request: &PermissionRequest,
+    cancel: &CancellationToken,
+) -> BrokerOutcome {
+    let approval = broker.request_approval(request);
+    futures::pin_mut!(approval);
+    let cancel_fut = cancel.cancelled();
+    futures::pin_mut!(cancel_fut);
+    match futures::future::select(approval, cancel_fut).await {
+        Either::Left((decision, _)) => match decision {
+            PermissionDecision::Allow => BrokerOutcome::Allow,
+            PermissionDecision::Deny { reason } => BrokerOutcome::Deny(reason),
+            PermissionDecision::Ask { reason } => BrokerOutcome::Ask(reason),
+        },
+        Either::Right((_, _)) => BrokerOutcome::Cancelled,
+    }
+}
+
+async fn gate_tool_call(
+    exec: ToolExec<'_>,
+    ctx: &mut ToolCallContext,
+    tool_cancel: &CancellationToken,
+) -> GateOutcome {
+    let ToolExec {
+        tools,
+        hooks,
+        config,
+        ..
+    } = exec;
+    match hooks.before_tool_call(ctx).await {
+        Err(e) => {
+            return GateOutcome::Result(ToolResult::error(format!("tool hook error: {e}")));
+        }
+        Ok(HookDecision::Deny(reason)) => {
+            return GateOutcome::Result(ToolResult::error(format!("tool call denied: {reason}")));
+        }
+        Ok(HookDecision::Ask(reason)) => {
+            // The tool may not exist, but the broker still gets a request;
+            // the unknown-tool error wins only if approval is granted.
+            let is_read_only = tools
+                .iter()
+                .find(|t| t.name() == ctx.tool_name)
+                .is_some_and(|t| t.is_read_only());
+            let request = permission_request(ctx, config, is_read_only);
+            let Some(broker) = &config.permission_broker else {
+                return GateOutcome::Result(ToolResult::error(format!(
+                    "tool call denied: approval required: {reason}"
+                )));
+            };
+            match await_broker(broker.as_ref(), &request, tool_cancel).await {
+                BrokerOutcome::Allow => {}
+                BrokerOutcome::Deny(reason) => {
+                    return GateOutcome::Result(ToolResult::error(format!(
+                        "tool call denied: {reason}"
+                    )));
+                }
+                BrokerOutcome::Ask(reason) => {
+                    return GateOutcome::Result(ToolResult::error(format!(
+                        "tool call denied: approval required: {reason}"
+                    )));
+                }
+                BrokerOutcome::Cancelled => return GateOutcome::Cancelled,
+            }
+        }
+        Ok(HookDecision::Continue) => {}
+    }
+
+    let Some(tool) = tools.iter().find(|t| t.name() == ctx.tool_name) else {
+        return GateOutcome::Result(ToolResult::error(format!(
+            "unknown tool: {}",
+            ctx.tool_name
+        )));
+    };
+    let tool = tool.clone();
+    let request = permission_request(ctx, config, tool.is_read_only());
+    let decision = match &config.permission_policy {
+        Some(policy) => policy.evaluate(&request),
+        None => PermissionDecision::Allow,
+    };
+    match decision {
+        PermissionDecision::Allow => GateOutcome::Execute(tool),
+        PermissionDecision::Deny { reason } => {
+            GateOutcome::Result(ToolResult::error(format!("tool call denied: {reason}")))
+        }
+        PermissionDecision::Ask { reason } => match &config.permission_broker {
+            None => GateOutcome::Result(ToolResult::error(format!(
+                "tool call denied: approval required: {reason}"
+            ))),
+            Some(broker) => match await_broker(broker.as_ref(), &request, tool_cancel).await {
+                BrokerOutcome::Allow => GateOutcome::Execute(tool),
+                BrokerOutcome::Deny(reason) => {
+                    GateOutcome::Result(ToolResult::error(format!("tool call denied: {reason}")))
+                }
+                BrokerOutcome::Ask(reason) => GateOutcome::Result(ToolResult::error(format!(
+                    "tool call denied: approval required: {reason}"
+                ))),
+                BrokerOutcome::Cancelled => GateOutcome::Cancelled,
+            },
+        },
+    }
+}
+
 async fn run_tool_call(
     exec: ToolExec<'_>,
     call_id: String,
@@ -658,11 +828,11 @@ async fn run_tool_call(
     arguments: serde_json::Value,
 ) -> ToolOutcome {
     let ToolExec {
-        tools,
         hooks,
         middlewares,
         config,
         cancel,
+        ..
     } = exec;
     let tool_cancel = cancel.child_token();
     let mut ctx = ToolCallContext {
@@ -675,79 +845,72 @@ async fn run_tool_call(
     let mut result;
     let mut finished = false;
 
-    match hooks.before_tool_call(&mut ctx).await {
-        Err(e) => {
-            result = ToolResult::error(format!("tool hook error: {e}"));
+    match gate_tool_call(exec, &mut ctx, &tool_cancel).await {
+        GateOutcome::Cancelled => {
+            tool_cancel.cancel();
+            return ToolOutcome::Cancelled;
         }
-        Ok(HookDecision::Deny(reason)) => {
-            result = ToolResult::error(format!("tool call denied: {reason}"));
+        GateOutcome::Result(gated) => {
+            result = gated;
         }
-        Ok(HookDecision::Continue) => {
-            if let Some(tool) = tools.iter().find(|t| t.name() == ctx.tool_name) {
-                let timeout = tool.timeout();
-                let tool = tool.clone();
-                let call = ToolCallContext {
-                    call_id: ctx.call_id.clone(),
-                    tool_name: ctx.tool_name.clone(),
-                    arguments: ctx.arguments.clone(),
-                    cancel: tool_cancel.clone(),
-                };
-                // Timeout and cancellation race the whole middleware onion,
-                // not just the inner tool call.
-                let exec = middlewares.run_tool_call(call, move |call| {
-                    Box::pin(async move {
-                        let tool_ctx = ToolContext {
-                            call_id: call.call_id,
-                            tool_name: call.tool_name,
-                            cancel: call.cancel,
-                        };
-                        tool.execute(call.arguments, tool_ctx).await
-                    })
-                });
-                futures::pin_mut!(exec);
-                let cancel_fut = cancel.cancelled();
-                futures::pin_mut!(cancel_fut);
+        GateOutcome::Execute(tool) => {
+            let timeout = tool.timeout();
+            let call = ToolCallContext {
+                call_id: ctx.call_id.clone(),
+                tool_name: ctx.tool_name.clone(),
+                arguments: ctx.arguments.clone(),
+                cancel: tool_cancel.clone(),
+            };
+            // Timeout and cancellation race the whole middleware onion,
+            // not just the inner tool call.
+            let exec = middlewares.run_tool_call(call, move |call| {
+                Box::pin(async move {
+                    let tool_ctx = ToolContext {
+                        call_id: call.call_id,
+                        tool_name: call.tool_name,
+                        cancel: call.cancel,
+                    };
+                    tool.execute(call.arguments, tool_ctx).await
+                })
+            });
+            futures::pin_mut!(exec);
+            let cancel_fut = cancel.cancelled();
+            futures::pin_mut!(cancel_fut);
 
-                match timeout {
-                    Some(d) => {
-                        let delay = futures_timer::Delay::new(d);
-                        futures::pin_mut!(delay);
-                        match futures::future::select(
-                            futures::future::select(exec, delay),
-                            cancel_fut,
-                        )
+            match timeout {
+                Some(d) => {
+                    let delay = futures_timer::Delay::new(d);
+                    futures::pin_mut!(delay);
+                    match futures::future::select(futures::future::select(exec, delay), cancel_fut)
                         .await
-                        {
-                            Either::Right(_) => {
-                                tool_cancel.cancel();
-                                return ToolOutcome::Cancelled;
-                            }
-                            Either::Left((Either::Left((res, _)), _)) => {
-                                result = res;
-                                finished = true;
-                            }
-                            Either::Left((Either::Right((_, _)), _)) => {
-                                tool_cancel.cancel();
-                                result = ToolResult::error(format!(
-                                    "tool timed out after {}s",
-                                    d.as_secs_f64()
-                                ));
-                            }
-                        }
-                    }
-                    None => match futures::future::select(exec, cancel_fut).await {
+                    {
                         Either::Right(_) => {
                             tool_cancel.cancel();
                             return ToolOutcome::Cancelled;
                         }
-                        Either::Left((res, _)) => {
+                        Either::Left((Either::Left((res, _)), _)) => {
                             result = res;
                             finished = true;
                         }
-                    },
+                        Either::Left((Either::Right((_, _)), _)) => {
+                            tool_cancel.cancel();
+                            result = ToolResult::error(format!(
+                                "tool timed out after {}s",
+                                d.as_secs_f64()
+                            ));
+                        }
+                    }
                 }
-            } else {
-                result = ToolResult::error(format!("unknown tool: {}", ctx.tool_name));
+                None => match futures::future::select(exec, cancel_fut).await {
+                    Either::Right(_) => {
+                        tool_cancel.cancel();
+                        return ToolOutcome::Cancelled;
+                    }
+                    Either::Left((res, _)) => {
+                        result = res;
+                        finished = true;
+                    }
+                },
             }
         }
     }
