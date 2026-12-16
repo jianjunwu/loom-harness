@@ -1,11 +1,12 @@
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use futures::future::Either;
 use tracing::Instrument;
 
 use crate::agent::AgentConfig;
 use crate::cancellation::CancellationToken;
-use crate::error::ErrorKind;
+use crate::error::{ErrorKind, LoomError};
 use crate::guard::{guard_hook, guarded};
 use crate::hooks::{HookDecision, HookRegistry, ToolCallContext};
 use crate::message::ToolResult;
@@ -39,6 +40,12 @@ pub(crate) enum PreflightOutcome {
     Result {
         result: ToolResult,
     },
+    Cancelled,
+}
+
+enum AfterHookOutcome {
+    Done(Result<(), LoomError>),
+    TimedOut,
     Cancelled,
 }
 
@@ -331,6 +338,7 @@ async fn execute_tool_call_inner(
     let mut child_cancelled_by_executor = false;
 
     let timeout = tool.timeout();
+    let deadline = timeout.map(|d| Instant::now() + d);
     let call = ToolCallContext {
         call_id: ctx.call_id.clone(),
         tool_name: ctx.tool_name.clone(),
@@ -456,13 +464,58 @@ async fn execute_tool_call_inner(
 
     if finished && body_ran {
         // Hooks observe the context the body executed with, including any
-        // middleware rewrite, and never run for short-circuited calls.
+        // middleware rewrite, and never run for short-circuited calls. The
+        // post-hook stays inside the same timeout/cancellation budget as the
+        // body so a hanging hook cannot strand the call.
         let after_call = executed_call.as_ref().unwrap_or(&ctx);
-        match guard_hook(hooks.after_tool_call(after_call, &mut result)).await {
-            Ok(()) => {}
-            Err(e) => {
+        let hook_outcome = {
+            let hook = Box::pin(guard_hook(hooks.after_tool_call(after_call, &mut result)));
+            match deadline {
+                Some(deadline) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    let delay = futures_timer::Delay::new(remaining);
+                    futures::pin_mut!(delay);
+                    match futures::future::select(
+                        futures::future::select(hook, delay),
+                        cancel.cancelled(),
+                    )
+                    .await
+                    {
+                        Either::Right(_) => AfterHookOutcome::Cancelled,
+                        Either::Left((Either::Right(_), _)) => AfterHookOutcome::TimedOut,
+                        Either::Left((Either::Left((outcome, _)), _)) => {
+                            AfterHookOutcome::Done(outcome)
+                        }
+                    }
+                }
+                None => match futures::future::select(hook, cancel.cancelled()).await {
+                    Either::Right(_) => AfterHookOutcome::Cancelled,
+                    Either::Left((outcome, _)) => AfterHookOutcome::Done(outcome),
+                },
+            }
+        };
+        match hook_outcome {
+            AfterHookOutcome::Done(Ok(())) => {}
+            AfterHookOutcome::Done(Err(e)) => {
                 result = ToolResult::with_error(e.clone(), format!("tool hook error: {e}"));
             }
+            AfterHookOutcome::Cancelled => {
+                tool_cancel.cancel();
+                return ToolOutcome::Cancelled;
+            }
+            AfterHookOutcome::TimedOut => {
+                tool_cancel.cancel();
+                let d = timeout.unwrap_or_default();
+                return ToolOutcome::Done {
+                    result: ToolResult::error_kind(
+                        ErrorKind::ToolTimeout,
+                        format!("tool timed out after {}s", d.as_secs_f64()),
+                    ),
+                };
+            }
+        }
+        if cancel.is_cancelled() || tool_cancel.is_cancelled() {
+            return ToolOutcome::Cancelled;
         }
     }
 

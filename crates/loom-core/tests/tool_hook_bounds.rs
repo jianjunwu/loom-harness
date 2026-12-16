@@ -1,0 +1,145 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use futures::StreamExt;
+use futures::executor::block_on;
+use futures::future::Either;
+use serde_json::{Value, json};
+
+use loom_core::{
+    Agent, AgentEndReason, AgentEvent, CancellationToken, ContentBlock, ErrorKind, Hook,
+    LoomError, Message, ModelEvent, Tool, ToolCallContext, ToolContext, ToolResult,
+};
+use loom_testing::ScriptedProvider;
+
+struct EchoTool {
+    timeout: Option<Duration>,
+}
+
+#[async_trait]
+impl Tool for EchoTool {
+    fn name(&self) -> &str {
+        "echo"
+    }
+
+    fn description(&self) -> &str {
+        "echo tool"
+    }
+
+    fn parameters(&self) -> Value {
+        json!({"type": "object"})
+    }
+
+    fn timeout(&self) -> Option<Duration> {
+        self.timeout
+    }
+
+    async fn execute(&self, _args: Value, _ctx: ToolContext) -> ToolResult {
+        ToolResult::text("ok")
+    }
+}
+
+struct HangingAfterHook;
+
+#[async_trait]
+impl Hook for HangingAfterHook {
+    async fn after_tool_call(
+        &self,
+        _call: &ToolCallContext,
+        _result: &mut ToolResult,
+    ) -> Result<(), LoomError> {
+        futures::future::pending::<()>().await;
+        Ok(())
+    }
+}
+
+fn echo_provider() -> Arc<ScriptedProvider> {
+    Arc::new(ScriptedProvider::new(vec![
+        vec![ModelEvent::Message(Message::assistant(vec![
+            ContentBlock::tool_call("c1", "echo", json!({})),
+        ]))],
+        vec![ModelEvent::Message(Message::assistant_text("done"))],
+    ]))
+}
+
+fn run_bounded(agent: &Agent, cancel: CancellationToken) -> Vec<AgentEvent> {
+    let run = agent.run(vec![], "go", cancel).collect::<Vec<_>>();
+    let guard = futures_timer::Delay::new(Duration::from_millis(500));
+    futures::pin_mut!(run, guard);
+    match block_on(futures::future::select(run, guard)) {
+        Either::Left((events, _)) => events,
+        Either::Right(_) => {
+            panic!("tool call hung while after_tool_call was pending")
+        }
+    }
+}
+
+fn tool_end(events: &[AgentEvent]) -> ToolResult {
+    events
+        .iter()
+        .find_map(|event| match event {
+            AgentEvent::ToolExecutionEnd { result, .. } => Some(result.clone()),
+            _ => None,
+        })
+        .expect("tool execution end event")
+}
+
+#[test]
+fn after_tool_call_is_bounded_by_tool_timeout() {
+    let timeout = Duration::from_millis(30);
+    let agent = Agent::builder(echo_provider(), "m")
+        .tool(Arc::new(EchoTool {
+            timeout: Some(timeout),
+        }))
+        .hook(Arc::new(HangingAfterHook))
+        .build();
+
+    let events = run_bounded(&agent, CancellationToken::new());
+
+    let result = tool_end(&events);
+    assert!(result.is_error);
+    assert_eq!(result.error_kind_of(), Some(ErrorKind::ToolTimeout));
+    assert_eq!(
+        events.last(),
+        Some(&AgentEvent::AgentEnd {
+            reason: AgentEndReason::Completed
+        })
+    );
+}
+
+#[test]
+fn after_tool_call_is_bounded_by_cancellation() {
+    let agent = Agent::builder(echo_provider(), "m")
+        .tool(Arc::new(EchoTool { timeout: None }))
+        .hook(Arc::new(HangingAfterHook))
+        .build();
+    let cancel = CancellationToken::new();
+    let cancel_later = cancel.clone();
+    let run = agent.run(vec![], "go", cancel).collect::<Vec<_>>();
+    let canceller = async move {
+        futures_timer::Delay::new(Duration::from_millis(20)).await;
+        cancel_later.cancel();
+    };
+    let combined = async {
+        let (events, ()) = futures::future::join(run, canceller).await;
+        events
+    };
+    let guard = futures_timer::Delay::new(Duration::from_millis(500));
+    futures::pin_mut!(combined, guard);
+    let events = match block_on(futures::future::select(combined, guard)) {
+        Either::Left((events, _)) => events,
+        Either::Right(_) => panic!("tool call ignored cancellation while after_tool_call was pending"),
+    };
+
+    assert_eq!(
+        tool_end(&events).error_kind_of(),
+        Some(ErrorKind::Cancelled)
+    );
+    assert_eq!(
+        events.last(),
+        Some(&AgentEvent::AgentEnd {
+            reason: AgentEndReason::Cancelled
+        })
+    );
+}
