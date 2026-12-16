@@ -1,7 +1,10 @@
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use loom_core::LoomError;
-use loom_mcp::{HttpConfig, HttpTransport, McpClient, OAuthToken, OAuthTokenStore, Transport};
+use loom_core::{ErrorKind, ErrorPhase, LoomError};
+use loom_mcp::{
+    HttpConfig, HttpTransport, McpClient, OAuthToken, OAuthTokenStore, ProgressSink, Transport,
+};
 use serde_json::{Value, json};
 use wiremock::matchers::{body_partial_json, header, method, path};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
@@ -198,10 +201,10 @@ async fn http_sse_stream_without_matching_response_errors() {
         .request("tools/list", json!({}))
         .await
         .unwrap_err();
-    assert_eq!(
-        err,
-        LoomError::Tool("mcp http stream ended without response".into())
-    );
+    assert_eq!(err.kind, ErrorKind::Internal);
+    assert!(!err.retryable);
+    assert_eq!(err.message, "mcp http stream ended without response");
+    assert_eq!(err.phase, Some(ErrorPhase::Protocol));
 }
 
 #[tokio::test]
@@ -284,35 +287,180 @@ async fn http_non_2xx_errors_include_status_and_body() {
         .request("tools/list", json!({}))
         .await
         .unwrap_err();
-    let LoomError::Tool(message) = err else {
-        panic!("expected tool error");
-    };
-    assert!(message.contains("HTTP 500"), "{message}");
-    assert!(message.contains("upstream exploded"), "{message}");
+    assert_eq!(err.kind, ErrorKind::Upstream);
+    assert!(err.retryable);
+    assert_eq!(err.http_status, Some(500));
+    assert_eq!(err.phase, Some(ErrorPhase::Transport));
+    assert!(err.message.contains("HTTP 500"), "{}", err.message);
+    assert!(err.message.contains("upstream exploded"), "{}", err.message);
 
     let err = transport
         .notify("notifications/initialized", None)
         .await
         .unwrap_err();
-    let LoomError::Tool(message) = err else {
-        panic!("expected tool error");
-    };
-    assert!(message.contains("HTTP 503"), "{message}");
-    assert!(message.contains("try later"), "{message}");
+    assert_eq!(err.kind, ErrorKind::Upstream);
+    assert!(err.retryable);
+    assert_eq!(err.http_status, Some(503));
+    assert!(err.message.contains("HTTP 503"), "{}", err.message);
+    assert!(err.message.contains("try later"), "{}", err.message);
 
     let err = transport
         .request("tools/call", json!({}))
         .await
         .unwrap_err();
-    let LoomError::Tool(message) = err else {
-        panic!("expected tool error");
-    };
-    assert!(message.contains("HTTP 400"), "{message}");
+    assert_eq!(err.kind, ErrorKind::InvalidRequest);
+    assert!(!err.retryable);
+    assert_eq!(err.http_status, Some(400));
+    assert!(err.message.contains("HTTP 400"), "{}", err.message);
     assert!(
-        message.ends_with("..."),
-        "body should be truncated: {message}"
+        err.message.ends_with("..."),
+        "body should be truncated: {}",
+        err.message
     );
-    assert!(message.len() < 700, "body should be bounded: {message}");
+    assert!(
+        err.message.len() < 700,
+        "body should be bounded: {}",
+        err.message
+    );
+}
+
+#[tokio::test]
+async fn http_status_classification_maps_kinds_and_retry_after() {
+    let server = MockServer::start().await;
+    let cases: &[(&str, u16, Option<&str>)] = &[
+        ("auth/401", 401, None),
+        ("auth/403", 403, None),
+        ("missing", 404, None),
+        ("invalid", 422, None),
+        ("timeout", 408, None),
+        ("limited", 429, Some("3")),
+        ("limited-plain", 429, None),
+    ];
+    for (method_name, status, retry_after) in cases {
+        let mut template = ResponseTemplate::new(*status).set_body_string("nope");
+        if let Some(value) = retry_after {
+            template = template.insert_header("Retry-After", *value);
+        }
+        Mock::given(method("POST"))
+            .and(body_partial_json(json!({ "method": method_name })))
+            .respond_with(template)
+            .mount(&server)
+            .await;
+    }
+    let transport = HttpTransport::new(HttpConfig::new(format!("{}/mcp", server.uri())));
+
+    let err = transport.request("auth/401", json!({})).await.unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Auth);
+    assert!(!err.retryable);
+    assert_eq!(err.http_status, Some(401));
+
+    let err = transport.request("auth/403", json!({})).await.unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Auth);
+    assert!(!err.retryable);
+    assert_eq!(err.http_status, Some(403));
+
+    let err = transport.request("missing", json!({})).await.unwrap_err();
+    assert_eq!(err.kind, ErrorKind::NotFound);
+    assert!(!err.retryable);
+    assert_eq!(err.http_status, Some(404));
+
+    let err = transport.request("invalid", json!({})).await.unwrap_err();
+    assert_eq!(err.kind, ErrorKind::InvalidRequest);
+    assert!(!err.retryable);
+    assert_eq!(err.http_status, Some(422));
+
+    let err = transport.request("timeout", json!({})).await.unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Timeout);
+    assert!(err.retryable);
+    assert_eq!(err.http_status, Some(408));
+
+    let err = transport.request("limited", json!({})).await.unwrap_err();
+    assert_eq!(err.kind, ErrorKind::RateLimit);
+    assert!(err.retryable);
+    assert_eq!(err.http_status, Some(429));
+    assert_eq!(err.retry_after_ms, Some(3000));
+
+    let err = transport
+        .request("limited-plain", json!({}))
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::RateLimit);
+    assert!(err.retryable);
+    assert_eq!(err.retry_after_ms, None);
+}
+
+#[tokio::test]
+async fn http_request_timeout_returns_timeout_error() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(2)))
+        .mount(&server)
+        .await;
+    let config = HttpConfig::new(format!("{}/mcp", server.uri()))
+        .with_request_timeout(Duration::from_millis(50));
+    let transport = HttpTransport::new(config);
+    let started = Instant::now();
+    let err = transport
+        .request("tools/list", json!({}))
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Timeout);
+    assert!(err.retryable);
+    assert_eq!(err.phase, Some(ErrorPhase::Transport));
+    assert!(
+        err.message.contains("mcp http request failed"),
+        "{}",
+        err.message
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "timeout should fire promptly, took {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn http_sse_forwards_matching_progress_to_sink() {
+    let server = MockServer::start().await;
+    let sse_body = concat!(
+        "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progressToken\":\"tok-1\",\"progress\":1,\"total\":2}}\n",
+        "\n",
+        "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progressToken\":\"other\",\"progress\":9}}\n",
+        "\n",
+        "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progressToken\":\"tok-1\",\"progress\":2,\"total\":2}}\n",
+        "\n",
+        "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"isError\":false}}\n",
+        "\n",
+    );
+    Mock::given(method("POST"))
+        .and(body_partial_json(json!({"method": "tools/call"})))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(sse_body, "text/event-stream"))
+        .mount(&server)
+        .await;
+
+    let transport = HttpTransport::new(HttpConfig::new(format!("{}/mcp", server.uri())));
+    let seen: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink: ProgressSink = {
+        let seen = seen.clone();
+        Arc::new(move |params| seen.lock().unwrap().push(params))
+    };
+    let result = transport
+        .request_with_progress(
+            "tools/call",
+            json!({"name": "x", "arguments": {}, "_meta": {"progressToken": "tok-1"}}),
+            Some(sink),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result["content"][0]["text"], "ok");
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(
+        seen,
+        vec![
+            json!({"progressToken": "tok-1", "progress": 1, "total": 2}),
+            json!({"progressToken": "tok-1", "progress": 2, "total": 2}),
+        ]
+    );
 }
 
 #[tokio::test]
@@ -346,10 +494,11 @@ async fn http_without_session_header_omits_it_and_maps_rpc_errors() {
     let config = HttpConfig::new(format!("{}/mcp", server.uri())).with_header("x-custom", "yes");
     let client = McpClient::connect_http(config).await.unwrap();
     let err = client.list_tools().await.unwrap_err();
-    assert_eq!(
-        err,
-        LoomError::Tool("mcp error -32601: tools disabled".into())
-    );
+    assert_eq!(err.kind, ErrorKind::ToolError);
+    assert!(!err.retryable);
+    assert_eq!(err.message, "mcp error -32601: tools disabled");
+    assert_eq!(err.provider_code.as_deref(), Some("-32601"));
+    assert_eq!(err.phase, Some(ErrorPhase::Protocol));
 
     let received = server.received_requests().await.unwrap();
     assert_eq!(received.len(), 3);

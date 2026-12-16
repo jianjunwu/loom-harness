@@ -1,11 +1,12 @@
 mod common;
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use common::{MockTransport, initialize_result};
-use loom_core::{ContentBlock, LoomError};
+use loom_core::{ContentBlock, ErrorKind, ErrorPhase, LoomError, MediaKind, MediaSource};
 use loom_mcp::transport::parse_response;
-use loom_mcp::{McpClient, McpServerInfo, McpTool, transport};
+use loom_mcp::{McpClient, McpServerInfo, McpTool, Transport, transport};
 use serde_json::{Value, json};
 
 #[tokio::test]
@@ -20,6 +21,10 @@ async fn initialize_handshake_order_and_params() {
 
     assert_eq!(client.server_info().name, "demo-server");
     assert_eq!(client.server_info().version.as_deref(), Some("1.2.3"));
+    assert_eq!(
+        client.request_timeout(),
+        Duration::from_millis(loom_mcp::DEFAULT_REQUEST_TIMEOUT_MS)
+    );
 
     let requests = transport.requests();
     assert_eq!(requests.len(), 1);
@@ -47,13 +52,15 @@ async fn initialize_tolerates_missing_server_info_and_propagates_errors() {
     assert_eq!(client.server_info().version, None);
 
     let failing = Arc::new(MockTransport::new(|_, _| {
-        Err(LoomError::Tool("mcp error -32601: method not found".into()))
+        Err(LoomError::tool("mcp error -32601: method not found"))
     }));
     let err = McpClient::from_transport(failing)
         .await
         .err()
         .expect("initialize error must fail connect");
-    assert!(matches!(err, LoomError::Tool(ref m) if m == "mcp error -32601: method not found"));
+    assert_eq!(err.kind, ErrorKind::ToolError);
+    assert!(!err.retryable);
+    assert_eq!(err.message, "mcp error -32601: method not found");
 }
 
 #[tokio::test]
@@ -113,6 +120,16 @@ async fn list_tools_stops_on_repeated_cursor() {
     assert_eq!(transport.requests().len(), 3); // initialize + 2 list pages
 }
 
+fn media(kind: MediaKind, media_type: &str, data: &str) -> ContentBlock {
+    ContentBlock::media(
+        kind,
+        media_type,
+        MediaSource::Base64 {
+            data: data.to_string(),
+        },
+    )
+}
+
 #[tokio::test]
 async fn call_tool_maps_content_blocks() {
     let transport = Arc::new(MockTransport::new(|method, params| {
@@ -125,6 +142,7 @@ async fn call_tool_maps_content_blocks() {
                 "content": [
                     {"type": "text", "text": "hello"},
                     {"type": "image", "data": "aGVsbG8=", "mimeType": "image/png"},
+                    {"type": "audio", "data": "aGk=", "mimeType": "audio/wav"},
                     {"type": "resource", "uri": "file:///x", "text": "raw"}
                 ],
                 "isError": true
@@ -132,7 +150,8 @@ async fn call_tool_maps_content_blocks() {
             Some("empty") => Ok(json!({})),
             Some("bad") => Ok(json!({"content": "not-an-array"})),
             Some("bad-error-flag") => Ok(json!({"content": [], "isError": "yes"})),
-            Some("remote-error") => Err(LoomError::Tool("mcp error -32000: boom".into())),
+            Some("bad-image") => Ok(json!({"content": [{"type": "image", "data": "aGk="}]})),
+            Some("remote-error") => Err(LoomError::tool("mcp error -32000: boom")),
             other => panic!("unexpected tool {other:?}"),
         }
     }));
@@ -144,10 +163,8 @@ async fn call_tool_maps_content_blocks() {
         mixed.content,
         vec![
             ContentBlock::text("hello"),
-            ContentBlock::Image {
-                media_type: "image/png".to_string(),
-                data: "aGVsbG8=".to_string(),
-            },
+            media(MediaKind::Image, "image/png", "aGVsbG8="),
+            media(MediaKind::Audio, "audio/wav", "aGk="),
             ContentBlock::text(r#"{"text":"raw","type":"resource","uri":"file:///x"}"#),
         ]
     );
@@ -157,19 +174,30 @@ async fn call_tool_maps_content_blocks() {
     assert!(empty.content.is_empty());
 
     let err = client.call_tool("bad", json!({})).await.unwrap_err();
-    assert!(matches!(err, LoomError::Tool(ref m) if m.contains("invalid tools/call result")));
+    assert_eq!(err.kind, ErrorKind::Internal);
+    assert!(err.message.contains("invalid tools/call result"));
 
     let err = client
         .call_tool("bad-error-flag", json!({}))
         .await
         .unwrap_err();
-    assert!(matches!(err, LoomError::Tool(ref m) if m.contains("isError must be a boolean")));
+    assert_eq!(err.kind, ErrorKind::Internal);
+    assert!(err.message.contains("isError must be a boolean"));
+
+    let err = client.call_tool("bad-image", json!({})).await.unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Internal);
+    assert!(
+        err.message
+            .contains("image content missing string mimeType")
+    );
 
     let err = client
         .call_tool("remote-error", json!({}))
         .await
         .unwrap_err();
-    assert!(matches!(err, LoomError::Tool(ref m) if m == "mcp error -32000: boom"));
+    assert_eq!(err.kind, ErrorKind::ToolError);
+    assert!(!err.retryable);
+    assert_eq!(err.message, "mcp error -32000: boom");
 }
 
 #[test]
@@ -202,9 +230,17 @@ fn json_rpc_helpers_and_error_rendering() {
         }),
     )
     .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::ToolError);
+    assert!(!err.retryable);
     assert_eq!(
-        err,
-        LoomError::Tool(r#"mcp error -32601: method not found (data: {"method":"x"})"#.into())
+        err.message,
+        r#"mcp error -32601: method not found (data: {"method":"x"})"#
+    );
+    assert_eq!(err.provider_code.as_deref(), Some("-32601"));
+    assert_eq!(err.phase, Some(ErrorPhase::Protocol));
+    assert_eq!(
+        err.details,
+        Some(json!({"code": -32601, "data": {"method": "x"}}))
     );
 
     let err = parse_response(
@@ -212,13 +248,79 @@ fn json_rpc_helpers_and_error_rendering() {
         json!({"jsonrpc": "2.0", "id": 7, "error": {"code": -32000, "message": "plain"}}),
     )
     .unwrap_err();
-    assert_eq!(err, LoomError::Tool("mcp error -32000: plain".into()));
+    assert_eq!(err.kind, ErrorKind::ToolError);
+    assert_eq!(err.message, "mcp error -32000: plain");
+    assert_eq!(err.provider_code.as_deref(), Some("-32000"));
+    assert_eq!(err.details, Some(json!({"code": -32000})));
 
     let err = parse_response(7, json!({"jsonrpc": "2.0", "id": 8, "result": {}})).unwrap_err();
-    assert!(matches!(err, LoomError::Tool(ref m) if m.contains("id mismatch")));
+    assert_eq!(err.kind, ErrorKind::Internal);
+    assert!(!err.retryable);
+    assert!(err.message.contains("id mismatch"));
 
     let err = parse_response(7, json!({"jsonrpc": "2.0", "id": 7})).unwrap_err();
-    assert!(matches!(err, LoomError::Tool(ref m) if m.contains("missing result")));
+    assert_eq!(err.kind, ErrorKind::Internal);
+    assert!(err.message.contains("missing result"));
+
+    let err = parse_response(7, json!("not an object")).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Internal);
+    assert!(err.message.contains("expected an object"));
+}
+
+/// Transport that answers the handshake instantly but stalls on `tools/call`,
+/// so client-level request timeouts can be exercised without real delays.
+struct SlowCallTransport;
+
+#[async_trait::async_trait]
+impl Transport for SlowCallTransport {
+    async fn request(&self, method: &str, _params: Value) -> Result<Value, LoomError> {
+        if method == "tools/call" {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            return Ok(json!({"content": []}));
+        }
+        if method == "initialize" {
+            return Ok(initialize_result("slow", "1.0"));
+        }
+        Ok(json!({}))
+    }
+
+    async fn notify(&self, _method: &str, _params: Option<Value>) -> Result<(), LoomError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn request_timeout_returns_retryable_timeout_error() {
+    let client = McpClient::from_transport_with_timeout(
+        Arc::new(SlowCallTransport),
+        Duration::from_millis(30),
+    )
+    .await
+    .unwrap();
+    let started = Instant::now();
+    let err = client.call_tool("slow", json!({})).await.unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Timeout);
+    assert!(err.retryable);
+    assert_eq!(err.phase, Some(ErrorPhase::Transport));
+    assert!(err.message.contains("tools/call"), "{}", err.message);
+    assert!(err.message.contains("timed out"), "{}", err.message);
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "timeout must fire promptly, took {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn with_request_timeout_overrides_default() {
+    let transport = Arc::new(SlowCallTransport);
+    let client = McpClient::from_transport(transport)
+        .await
+        .unwrap()
+        .with_request_timeout(Duration::from_millis(25));
+    assert_eq!(client.request_timeout(), Duration::from_millis(25));
+    let err = client.call_tool("slow", json!({})).await.unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Timeout);
 }
 
 #[test]

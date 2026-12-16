@@ -1,12 +1,16 @@
 mod common;
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use common::{MockTransport, initialize_result};
 use loom_core::{
-    CancellationToken, ContentBlock, ExecutionMode, LoomError, Tool, ToolContext, ToolResult,
+    CancellationToken, ContentBlock, ErrorKind, ExecutionMode, LoomError, Tool, ToolContext,
+    ToolResult, ToolUpdateSender,
 };
-use loom_mcp::{McpClient, McpTool, McpToolAdapter, adapt_tools, select_tools};
+use loom_mcp::{
+    DEFAULT_REQUEST_TIMEOUT_MS, McpClient, McpTool, McpToolAdapter, adapt_tools, select_tools,
+};
 use serde_json::{Value, json};
 
 fn tool(name: &str, description: Option<&str>, schema: Value) -> McpTool {
@@ -26,7 +30,12 @@ async fn mock_client(calls: Arc<Mutex<Vec<(String, Value)>>>) -> Arc<McpClient> 
                 params["arguments"].clone(),
             ));
             if params["name"] == "fails" {
-                Err(LoomError::Tool("mcp error -32000: failure".into()))
+                Err(LoomError::tool("mcp error -32000: failure"))
+            } else if params["name"] == "reports-error" {
+                Ok(json!({
+                    "content": [{"type": "text", "text": "remote boom"}],
+                    "isError": true
+                }))
             } else {
                 Ok(json!({
                     "content": [{"type": "text", "text": "result from server"}],
@@ -44,6 +53,7 @@ fn ctx() -> ToolContext {
         call_id: "call-1".into(),
         tool_name: "adapter".into(),
         cancel: CancellationToken::new(),
+        updates: None,
     }
 }
 
@@ -61,6 +71,10 @@ async fn metadata_forwarding_and_prefix() {
     assert_eq!(adapter.description(), "Search docs");
     assert_eq!(adapter.parameters(), schema);
     assert_eq!(adapter.execution_mode(), ExecutionMode::Sequential);
+    assert_eq!(
+        adapter.timeout(),
+        Some(Duration::from_millis(DEFAULT_REQUEST_TIMEOUT_MS))
+    );
 
     let prefixed = McpToolAdapter::new(
         client.clone(),
@@ -76,6 +90,20 @@ async fn metadata_forwarding_and_prefix() {
 }
 
 #[tokio::test]
+async fn adapter_timeout_tracks_client_request_timeout() {
+    let transport = Arc::new(MockTransport::new(|method, _params| match method {
+        "initialize" => Ok(initialize_result("mock", "0.1.0")),
+        _ => Ok(json!({})),
+    }));
+    let client = McpClient::from_transport(transport)
+        .await
+        .unwrap()
+        .with_request_timeout(Duration::from_millis(1500));
+    let adapter = McpToolAdapter::new(Arc::new(client), tool("slow", None, json!({})));
+    assert_eq!(adapter.timeout(), Some(Duration::from_millis(1500)));
+}
+
+#[tokio::test]
 async fn execute_forwards_remote_name_and_maps_results() {
     let calls = Arc::new(Mutex::new(Vec::new()));
     let client = mock_client(calls.clone()).await;
@@ -88,6 +116,7 @@ async fn execute_forwards_remote_name_and_maps_results() {
         ToolResult {
             content: vec![ContentBlock::text("result from server")],
             is_error: false,
+            error: None,
         }
     );
     // Prefix applies to the exposed name only; the remote name is unprefixed.
@@ -96,15 +125,102 @@ async fn execute_forwards_remote_name_and_maps_results() {
         &[("echo".to_string(), json!({"text": "hi"}))]
     );
 
-    let failing = McpToolAdapter::new(client, tool("fails", None, json!({})));
+    let failing = McpToolAdapter::new(client.clone(), tool("fails", None, json!({})));
     let result = failing.execute(json!({}), ctx()).await;
     assert!(result.is_error);
     assert_eq!(
         result.content,
         vec![ContentBlock::text(
-            "mcp tool error: tool error: mcp error -32000: failure"
+            "mcp tool error: mcp error -32000: failure"
         )]
     );
+    let error = result.error.expect("structured error preserved");
+    assert_eq!(error.kind, ErrorKind::ToolError);
+    assert!(!error.retryable);
+    assert_eq!(error.message, "mcp error -32000: failure");
+
+    // A remote `isError: true` result keeps its content and gains a
+    // structured non-retryable tool error so protocol consumers can branch.
+    let remote_error = McpToolAdapter::new(client, tool("reports-error", None, json!({})));
+    let result = remote_error.execute(json!({}), ctx()).await;
+    assert!(result.is_error);
+    assert_eq!(result.content, vec![ContentBlock::text("remote boom")]);
+    let error = result.error.expect("structured error preserved");
+    assert_eq!(error.kind, ErrorKind::ToolError);
+    assert!(!error.retryable);
+    assert_eq!(error.message, "remote boom");
+}
+
+#[tokio::test]
+async fn execute_omits_progress_token_without_update_sink() {
+    let transport = Arc::new(MockTransport::new(|method, _params| match method {
+        "initialize" => Ok(initialize_result("mock", "0.1.0")),
+        "tools/call" => Ok(json!({"content": [], "isError": false})),
+        other => panic!("unexpected method {other}"),
+    }));
+    let client = Arc::new(McpClient::from_transport(transport.clone()).await.unwrap());
+    let adapter = McpToolAdapter::new(client, tool("quiet", None, json!({})));
+    let result = adapter.execute(json!({"q": 1}), ctx()).await;
+    assert!(!result.is_error);
+    let call = transport
+        .requests()
+        .into_iter()
+        .find(|(method, _)| method == "tools/call")
+        .expect("tools/call was sent");
+    assert_eq!(call.1, json!({"name": "quiet", "arguments": {"q": 1}}));
+    assert!(call.1.get("_meta").is_none());
+}
+
+#[tokio::test]
+async fn execute_forwards_progress_notifications_as_updates() {
+    let transport = Arc::new(
+        MockTransport::new(|method, _params| match method {
+            "initialize" => Ok(initialize_result("mock", "0.1.0")),
+            "tools/call" => Ok(json!({
+                "content": [{"type": "text", "text": "done"}],
+                "isError": false
+            })),
+            other => panic!("unexpected method {other}"),
+        })
+        .progress_events(vec![
+            json!({"progress": 1, "total": 2, "message": "half"}),
+            json!({"progress": 2, "total": 2}),
+        ]),
+    );
+    let client = Arc::new(McpClient::from_transport(transport.clone()).await.unwrap());
+    let adapter = McpToolAdapter::new(client, tool("slow", None, json!({})));
+
+    let (tx, mut rx) = futures::channel::mpsc::unbounded::<Value>();
+    let ctx = ToolContext {
+        call_id: "call-1".into(),
+        tool_name: "adapter".into(),
+        cancel: CancellationToken::new(),
+        updates: Some(ToolUpdateSender::new(tx)),
+    };
+    let result = adapter.execute(json!({"q": "x"}), ctx).await;
+    assert!(!result.is_error);
+    assert_eq!(result.content, vec![ContentBlock::text("done")]);
+
+    let mut updates = Vec::new();
+    while let Ok(update) = rx.try_recv() {
+        updates.push(update);
+    }
+    assert_eq!(updates.len(), 2, "updates: {updates:?}");
+    assert_eq!(updates[0]["kind"], "progress");
+    assert_eq!(updates[0]["data"]["progress"], 1);
+    assert_eq!(updates[0]["data"]["total"], 2);
+    assert_eq!(updates[0]["data"]["message"], "half");
+    assert_eq!(updates[1]["data"]["progress"], 2);
+
+    let token = updates[0]["data"]["progressToken"]
+        .as_str()
+        .expect("server echoed the request token");
+    let call = transport
+        .requests()
+        .into_iter()
+        .find(|(method, _)| method == "tools/call")
+        .expect("tools/call was sent");
+    assert_eq!(call.1["_meta"]["progressToken"], token);
 }
 
 #[tokio::test]
@@ -130,4 +246,8 @@ async fn adapt_and_select_tools() {
     assert_eq!(adapted[0].description(), "A");
     assert_eq!(adapted[0].parameters(), json!({}));
     assert_eq!(adapted[0].execution_mode(), ExecutionMode::Sequential);
+    assert_eq!(
+        adapted[0].timeout(),
+        Some(Duration::from_millis(DEFAULT_REQUEST_TIMEOUT_MS))
+    );
 }

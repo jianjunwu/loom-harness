@@ -1,6 +1,7 @@
 //! MCP wire types shared by the client and the core tool adapter.
 
-use loom_core::{ContentBlock, LoomError};
+use loom_core::error::{ErrorKind, ErrorPhase};
+use loom_core::{ContentBlock, LoomError, MediaKind, MediaSource};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -10,6 +11,10 @@ fn default_input_schema() -> Value {
 
 fn default_server_name() -> String {
     "unknown".to_string()
+}
+
+fn protocol_error(message: impl Into<String>) -> LoomError {
+    LoomError::new(ErrorKind::Internal, message).with_phase(ErrorPhase::Protocol)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -60,18 +65,19 @@ pub struct McpCallResult {
 
 /// Map an MCP `tools/call` result onto loom content blocks.
 ///
-/// Text and image blocks map natively; any other content type is preserved
-/// as compact JSON text so the model still sees it.
+/// Text, image, and audio blocks map natively (media becomes a base64
+/// [`ContentBlock::Media`]); any other content type is preserved as compact
+/// JSON text so the model still sees it.
 pub(crate) fn parse_call_result(result: Value) -> Result<McpCallResult, LoomError> {
     let obj = result
         .as_object()
-        .ok_or_else(|| LoomError::Tool("invalid tools/call result: expected an object".into()))?;
+        .ok_or_else(|| protocol_error("invalid tools/call result: expected an object"))?;
 
     let is_error = match obj.get("isError") {
         None | Some(Value::Null) => false,
         Some(Value::Bool(flag)) => *flag,
         Some(other) => {
-            return Err(LoomError::Tool(format!(
+            return Err(protocol_error(format!(
                 "invalid tools/call result: isError must be a boolean, got {other}"
             )));
         }
@@ -84,13 +90,36 @@ pub(crate) fn parse_call_result(result: Value) -> Result<McpCallResult, LoomErro
             .map(map_content_item)
             .collect::<Result<Vec<_>, _>>()?,
         Some(other) => {
-            return Err(LoomError::Tool(format!(
+            return Err(protocol_error(format!(
                 "invalid tools/call result: content must be an array, got {other}"
             )));
         }
     };
 
     Ok(McpCallResult { content, is_error })
+}
+
+fn media_block(kind: MediaKind, item: &Value, label: &str) -> Result<ContentBlock, LoomError> {
+    let data = item.get("data").and_then(Value::as_str).ok_or_else(|| {
+        protocol_error(format!(
+            "invalid tools/call result: {label} content missing string data: {item}"
+        ))
+    })?;
+    let media_type = item
+        .get("mimeType")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            protocol_error(format!(
+                "invalid tools/call result: {label} content missing string mimeType: {item}"
+            ))
+        })?;
+    Ok(ContentBlock::media(
+        kind,
+        media_type,
+        MediaSource::Base64 {
+            data: data.to_string(),
+        },
+    ))
 }
 
 fn map_content_item(item: &Value) -> Result<ContentBlock, LoomError> {
@@ -100,28 +129,14 @@ fn map_content_item(item: &Value) -> Result<ContentBlock, LoomError> {
     match obj.get("type").and_then(Value::as_str) {
         Some("text") => {
             let text = obj.get("text").and_then(Value::as_str).ok_or_else(|| {
-                LoomError::Tool(format!(
+                protocol_error(format!(
                     "invalid tools/call result: text content missing string text: {item}"
                 ))
             })?;
             Ok(ContentBlock::text(text))
         }
-        Some("image") => {
-            let data = obj.get("data").and_then(Value::as_str).ok_or_else(|| {
-                LoomError::Tool(format!(
-                    "invalid tools/call result: image content missing string data: {item}"
-                ))
-            })?;
-            let media_type = obj.get("mimeType").and_then(Value::as_str).ok_or_else(|| {
-                LoomError::Tool(format!(
-                    "invalid tools/call result: image content missing string mimeType: {item}"
-                ))
-            })?;
-            Ok(ContentBlock::Image {
-                media_type: media_type.to_string(),
-                data: data.to_string(),
-            })
-        }
+        Some("image") => media_block(MediaKind::Image, item, "image"),
+        Some("audio") => media_block(MediaKind::Audio, item, "audio"),
         _ => Ok(ContentBlock::text(compact(item))),
     }
 }

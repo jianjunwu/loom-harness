@@ -1,12 +1,15 @@
 //! Adapter from MCP tools to `loom_core::Tool`.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
-use loom_core::{ExecutionMode, Tool, ToolContext, ToolResult};
-use serde_json::Value;
+use loom_core::error::{ErrorKind, ErrorPhase};
+use loom_core::{ContentBlock, ExecutionMode, LoomError, Tool, ToolContext, ToolResult};
+use serde_json::{Value, json};
 
 use crate::client::McpClient;
+use crate::transport::ProgressSink;
 use crate::types::McpTool;
 
 pub struct McpToolAdapter {
@@ -36,6 +39,18 @@ impl McpToolAdapter {
     }
 }
 
+fn error_summary(content: &[ContentBlock]) -> String {
+    content
+        .iter()
+        .find_map(|block| match block {
+            ContentBlock::Text { text } if !text.trim().is_empty() => {
+                Some(text.chars().take(200).collect::<String>())
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| "mcp tool reported an error".to_string())
+}
+
 #[async_trait]
 impl Tool for McpToolAdapter {
     fn name(&self) -> &str {
@@ -50,19 +65,42 @@ impl Tool for McpToolAdapter {
         self.parameters.clone()
     }
 
+    /// The client's request timeout doubles as the tool timeout so the agent
+    /// loop and the transport agree on when a call is abandoned.
+    fn timeout(&self) -> Option<Duration> {
+        Some(self.client.request_timeout())
+    }
+
     /// Remote MCP tools may mutate arbitrary server-side state, so they opt
     /// out of parallel batches unless a loadout decides otherwise.
     fn execution_mode(&self) -> ExecutionMode {
         ExecutionMode::Sequential
     }
 
-    async fn execute(&self, args: Value, _ctx: ToolContext) -> ToolResult {
-        match self.client.call_tool(&self.remote_name, args).await {
-            Ok(result) => ToolResult {
-                content: result.content,
-                is_error: result.is_error,
-            },
-            Err(error) => ToolResult::error(format!("mcp tool error: {error}")),
+    async fn execute(&self, args: Value, ctx: ToolContext) -> ToolResult {
+        let sink: Option<ProgressSink> = ctx.updates.as_ref().map(|updates| {
+            let updates = updates.clone();
+            Arc::new(move |params: Value| {
+                updates.send(json!({"kind": "progress", "data": params}));
+            }) as ProgressSink
+        });
+        match self
+            .client
+            .call_tool_with_progress(&self.remote_name, args, sink)
+            .await
+        {
+            Ok(result) => {
+                let error = result.is_error.then(|| {
+                    LoomError::new(ErrorKind::ToolError, error_summary(&result.content))
+                        .with_phase(ErrorPhase::Tool)
+                });
+                ToolResult {
+                    content: result.content,
+                    is_error: result.is_error,
+                    error,
+                }
+            }
+            Err(error) => ToolResult::with_error(error.clone(), format!("mcp tool error: {error}")),
         }
     }
 }

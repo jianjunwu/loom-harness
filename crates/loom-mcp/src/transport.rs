@@ -1,16 +1,40 @@
 //! JSON-RPC 2.0 helpers and the transport trait shared by stdio and HTTP.
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use loom_core::LoomError;
+use loom_core::error::{ErrorKind, ErrorPhase};
 use serde_json::{Map, Value, json};
 
 pub use crate::http::{HttpConfig, HttpTransport, OAuthConfig, OAuthToken, OAuthTokenStore};
 pub use crate::stdio::{StdioConfig, StdioTransport};
 
+/// Default timeout for one MCP request, shared by stdio and HTTP transports
+/// and surfaced through [`loom_core::Tool::timeout`] by the tool adapter.
+pub const DEFAULT_REQUEST_TIMEOUT_MS: u64 = 120_000;
+
+/// Callback invoked with the `params` object of each `notifications/progress`
+/// message whose `progressToken` matches the outstanding request.
+pub type ProgressSink = Arc<dyn Fn(Value) + Send + Sync>;
+
 #[async_trait]
 pub trait Transport: Send + Sync {
     /// Send a JSON-RPC request and wait for the response matching its id.
     async fn request(&self, method: &str, params: Value) -> Result<Value, LoomError>;
+
+    /// Send a JSON-RPC request while forwarding matching
+    /// `notifications/progress` messages to `sink`. The caller is expected to
+    /// have placed `_meta.progressToken` in `params`; transports that cannot
+    /// stream progress ignore the sink and delegate to [`Self::request`].
+    async fn request_with_progress(
+        &self,
+        method: &str,
+        params: Value,
+        _sink: Option<ProgressSink>,
+    ) -> Result<Value, LoomError> {
+        self.request(method, params).await
+    }
 
     /// Send a JSON-RPC notification (no id, no response expected).
     async fn notify(&self, method: &str, params: Option<Value>) -> Result<(), LoomError>;
@@ -35,6 +59,38 @@ pub fn rpc_notification(method: &str, params: Option<Value>) -> Value {
     Value::Object(obj)
 }
 
+/// The `_meta.progressToken` value a request carries, if any.
+pub(crate) fn progress_token(params: &Value) -> Option<Value> {
+    params
+        .get("_meta")
+        .and_then(|meta| meta.get("progressToken"))
+        .filter(|token| !token.is_null())
+        .cloned()
+}
+
+/// If `value` is a progress notification for `expected`, hand its params to
+/// `sink` and return true. Notifications for other requests are dropped.
+pub(crate) fn dispatch_progress(
+    value: &Value,
+    expected: Option<&Value>,
+    sink: Option<&ProgressSink>,
+) -> bool {
+    if value.get("method").and_then(Value::as_str) != Some("notifications/progress") {
+        return false;
+    }
+    let Some(params) = value.get("params") else {
+        return false;
+    };
+    let matches = expected.is_some_and(|expected| params.get("progressToken") == Some(expected));
+    if !matches {
+        return false;
+    }
+    if let Some(sink) = sink {
+        sink(params.clone());
+    }
+    true
+}
+
 /// True when the JSON value is a JSON-RPC response carrying the given id.
 pub(crate) fn response_matches(value: &Value, id: u64) -> bool {
     value.get("id").and_then(Value::as_u64) == Some(id)
@@ -42,23 +98,30 @@ pub(crate) fn response_matches(value: &Value, id: u64) -> bool {
 
 /// Parse a JSON-RPC response for `expected_id` into its result value.
 ///
-/// JSON-RPC errors become [`LoomError::Tool`] rendered as
-/// `mcp error {code}: {message}`.
+/// JSON-RPC errors become non-retryable [`ErrorKind::ToolError`] errors
+/// rendered as `mcp error {code}: {message}` with the code and data kept in
+/// structured fields.
 pub fn parse_response(expected_id: u64, value: Value) -> Result<Value, LoomError> {
     let Some(obj) = value.as_object() else {
-        return Err(LoomError::Tool(format!(
-            "invalid JSON-RPC response: expected an object, got {}",
-            truncate(&value.to_string(), 200)
-        )));
+        return Err(LoomError::new(
+            ErrorKind::Internal,
+            format!(
+                "invalid JSON-RPC response: expected an object, got {}",
+                truncate(&value.to_string(), 200)
+            ),
+        )
+        .with_phase(ErrorPhase::Protocol));
     };
 
     if let Some(response_id) = obj.get("id")
         && !response_id.is_null()
         && response_id.as_u64() != Some(expected_id)
     {
-        return Err(LoomError::Tool(format!(
-            "mcp response id mismatch: expected {expected_id}, got {response_id}"
-        )));
+        return Err(LoomError::new(
+            ErrorKind::Internal,
+            format!("mcp response id mismatch: expected {expected_id}, got {response_id}"),
+        )
+        .with_phase(ErrorPhase::Protocol));
     }
 
     if let Some(error) = obj.get("error").filter(|err| !err.is_null()) {
@@ -67,20 +130,30 @@ pub fn parse_response(expected_id: u64, value: Value) -> Result<Value, LoomError
             .get("message")
             .and_then(Value::as_str)
             .unwrap_or("unknown error");
+        let mut details = json!({ "code": code });
         let mut rendered = format!("mcp error {code}: {message}");
         if let Some(data) = error.get("data").filter(|data| !data.is_null()) {
             let data = serde_json::to_string(data).unwrap_or_else(|_| data.to_string());
             rendered.push_str(&format!(" (data: {})", truncate(&data, 200)));
+            details["data"] = error["data"].clone();
         }
-        return Err(LoomError::Tool(rendered));
+        return Err(LoomError::new(ErrorKind::ToolError, rendered)
+            .with_retryable(false)
+            .with_provider_code(code.to_string())
+            .with_phase(ErrorPhase::Protocol)
+            .with_details(details));
     }
 
     match obj.get("result") {
         Some(result) => Ok(result.clone()),
-        None => Err(LoomError::Tool(format!(
-            "invalid JSON-RPC response: missing result ({})",
-            truncate(&value.to_string(), 200)
-        ))),
+        None => Err(LoomError::new(
+            ErrorKind::Internal,
+            format!(
+                "invalid JSON-RPC response: missing result ({})",
+                truncate(&value.to_string(), 200)
+            ),
+        )
+        .with_phase(ErrorPhase::Protocol)),
     }
 }
 

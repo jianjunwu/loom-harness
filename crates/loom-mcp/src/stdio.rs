@@ -2,16 +2,19 @@
 
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use loom_core::LoomError;
+use loom_core::error::{ErrorKind, ErrorPhase};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
 
 use crate::transport::{
-    Transport, parse_response, response_matches, rpc_notification, rpc_request,
+    DEFAULT_REQUEST_TIMEOUT_MS, ProgressSink, Transport, dispatch_progress, parse_response,
+    progress_token, response_matches, rpc_notification, rpc_request,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,6 +23,8 @@ pub struct StdioConfig {
     pub args: Vec<String>,
     /// Extra environment variables merged into the child's inherited env.
     pub env: Vec<(String, String)>,
+    /// Per-request timeout applied by the client built from this config.
+    pub request_timeout: Duration,
 }
 
 impl StdioConfig {
@@ -31,6 +36,7 @@ impl StdioConfig {
             command: command.into(),
             args: args.into_iter().map(Into::into).collect(),
             env: Vec::new(),
+            request_timeout: Duration::from_millis(DEFAULT_REQUEST_TIMEOUT_MS),
         }
     }
 
@@ -38,6 +44,15 @@ impl StdioConfig {
         self.env.push((key.into(), value.into()));
         self
     }
+
+    pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
+        self.request_timeout = timeout;
+        self
+    }
+}
+
+fn transport_error(message: impl Into<String>) -> LoomError {
+    LoomError::new(ErrorKind::Network, message).with_phase(ErrorPhase::Transport)
 }
 
 struct Inner {
@@ -49,17 +64,22 @@ struct Inner {
 
 impl Inner {
     async fn write_message(&mut self, value: &Value) -> Result<(), LoomError> {
-        let mut line = serde_json::to_string(value)
-            .map_err(|e| LoomError::Tool(format!("failed to serialize mcp message: {e}")))?;
+        let mut line = serde_json::to_string(value).map_err(|e| {
+            LoomError::new(
+                ErrorKind::Internal,
+                format!("failed to serialize mcp message: {e}"),
+            )
+            .with_phase(ErrorPhase::Protocol)
+        })?;
         line.push('\n');
         self.stdin
             .write_all(line.as_bytes())
             .await
-            .map_err(|e| LoomError::Tool(format!("mcp stdio write failed: {e}")))?;
+            .map_err(|e| transport_error(format!("mcp stdio write failed: {e}")))?;
         self.stdin
             .flush()
             .await
-            .map_err(|e| LoomError::Tool(format!("mcp stdio flush failed: {e}")))
+            .map_err(|e| transport_error(format!("mcp stdio flush failed: {e}")))
     }
 }
 
@@ -80,7 +100,7 @@ impl StdioTransport {
             .stderr(Stdio::null())
             .kill_on_drop(true);
         let mut child = command.spawn().map_err(|e| {
-            LoomError::Tool(format!(
+            transport_error(format!(
                 "failed to spawn mcp stdio server `{}`: {e}",
                 config.command
             ))
@@ -88,11 +108,11 @@ impl StdioTransport {
         let stdin = child
             .stdin
             .take()
-            .ok_or_else(|| LoomError::Tool("mcp stdio server has no stdin pipe".into()))?;
+            .ok_or_else(|| transport_error("mcp stdio server has no stdin pipe"))?;
         let stdout = child
             .stdout
             .take()
-            .ok_or_else(|| LoomError::Tool("mcp stdio server has no stdout pipe".into()))?;
+            .ok_or_else(|| transport_error("mcp stdio server has no stdout pipe"))?;
         Ok(Self {
             inner: Mutex::new(Inner {
                 _child: child,
@@ -107,7 +127,17 @@ impl StdioTransport {
 #[async_trait]
 impl Transport for StdioTransport {
     async fn request(&self, method: &str, params: Value) -> Result<Value, LoomError> {
+        self.request_with_progress(method, params, None).await
+    }
+
+    async fn request_with_progress(
+        &self,
+        method: &str,
+        params: Value,
+        sink: Option<ProgressSink>,
+    ) -> Result<Value, LoomError> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let token = progress_token(&params);
         let message = rpc_request(id, method, params);
         let mut inner = self.inner.lock().await;
         inner.write_message(&message).await?;
@@ -117,21 +147,27 @@ impl Transport for StdioTransport {
                 .stdout
                 .read_line(&mut line)
                 .await
-                .map_err(|e| LoomError::Tool(format!("mcp stdio read failed: {e}")))?;
+                .map_err(|e| transport_error(format!("mcp stdio read failed: {e}")))?;
             if read == 0 {
-                return Err(LoomError::Tool("mcp stdio server closed stdout".into()));
+                return Err(transport_error("mcp stdio server closed stdout"));
             }
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
             }
-            let value: Value = serde_json::from_str(trimmed)
-                .map_err(|e| LoomError::Tool(format!("invalid JSON from mcp stdio server: {e}")))?;
+            let value: Value = serde_json::from_str(trimmed).map_err(|e| {
+                LoomError::new(
+                    ErrorKind::Internal,
+                    format!("invalid JSON from mcp stdio server: {e}"),
+                )
+                .with_phase(ErrorPhase::Transport)
+            })?;
             if response_matches(&value, id) {
                 return parse_response(id, value);
             }
-            // Notifications and responses to other ids are ignored while
-            // waiting for this request's reply.
+            // Progress for this request is forwarded; other notifications and
+            // responses to other ids are ignored while waiting for the reply.
+            dispatch_progress(&value, token.as_ref(), sink.as_ref());
         }
     }
 

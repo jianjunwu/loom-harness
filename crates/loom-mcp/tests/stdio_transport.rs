@@ -1,12 +1,15 @@
 use std::fs;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use loom_core::{ContentBlock, LoomError};
-use loom_mcp::{McpClient, StdioConfig, StdioTransport, Transport};
-use serde_json::json;
+use loom_core::{ContentBlock, ErrorKind, ErrorPhase, MediaKind, MediaSource};
+use loom_mcp::{McpClient, ProgressSink, StdioConfig, StdioTransport, Transport};
+use serde_json::{Value, json};
 
 const PY_SERVER: &str = r#"
 import json
 import sys
+import time
 
 for raw in sys.stdin:
     line = raw.strip()
@@ -45,6 +48,17 @@ for raw in sys.stdin:
             result = {"content": [{"type": "text", "text": "boom"}], "isError": True}
         elif name == "late":
             result = {"content": [{"type": "image", "data": "aGk=", "mimeType": "image/png"}]}
+        elif name == "progress":
+            token = ((msg.get("params") or {}).get("_meta") or {}).get("progressToken")
+            # A notification for another token must be ignored by the client.
+            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/progress", "params": {"progressToken": "wrong-token", "progress": 99}}) + "\n")
+            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/progress", "params": {"progressToken": token, "progress": 1, "total": 2, "message": "half"}}) + "\n")
+            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/progress", "params": {"progressToken": token, "progress": 2, "total": 2}}) + "\n")
+            sys.stdout.flush()
+            result = {"content": [{"type": "text", "text": "done"}], "isError": False}
+        elif name == "sleepy":
+            time.sleep(5)
+            result = {"content": [{"type": "text", "text": "finally"}], "isError": False}
         else:
             sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": "unknown tool"}}) + "\n")
             sys.stdout.flush()
@@ -57,13 +71,20 @@ for raw in sys.stdin:
     sys.stdout.flush()
 "#;
 
+fn write_server(dir: &tempfile::TempDir) -> StdioConfig {
+    let script = dir.path().join("mcp_server.py");
+    fs::write(&script, PY_SERVER).unwrap();
+    StdioConfig::new("python3", vec![script.to_string_lossy().into_owned()])
+}
+
 #[tokio::test]
 async fn stdio_roundtrip_initialize_list_and_call() {
     let dir = tempfile::tempdir().unwrap();
-    let script = dir.path().join("mcp_server.py");
-    fs::write(&script, PY_SERVER).unwrap();
-
-    let config = StdioConfig::new("python3", vec![script.to_string_lossy().into_owned()]);
+    let config = write_server(&dir);
+    assert_eq!(
+        config.request_timeout,
+        Duration::from_millis(loom_mcp::DEFAULT_REQUEST_TIMEOUT_MS)
+    );
     let client = McpClient::connect_stdio(config).await.unwrap();
     assert_eq!(client.server_info().name, "py-mcp");
     assert_eq!(client.server_info().version.as_deref(), Some("0.1.0"));
@@ -90,17 +111,21 @@ async fn stdio_roundtrip_initialize_list_and_call() {
     let late = client.call_tool("late", json!({})).await.unwrap();
     assert_eq!(
         late.content,
-        vec![ContentBlock::Image {
-            media_type: "image/png".into(),
-            data: "aGk=".into(),
-        }]
+        vec![ContentBlock::media(
+            MediaKind::Image,
+            "image/png",
+            MediaSource::Base64 {
+                data: "aGk=".into()
+            }
+        )]
     );
 
     let err = client.call_tool("missing", json!({})).await.unwrap_err();
-    assert_eq!(
-        err,
-        LoomError::Tool("mcp error -32602: unknown tool".into())
-    );
+    assert_eq!(err.kind, ErrorKind::ToolError);
+    assert!(!err.retryable);
+    assert_eq!(err.message, "mcp error -32602: unknown tool");
+    assert_eq!(err.provider_code.as_deref(), Some("-32602"));
+    assert_eq!(err.phase, Some(ErrorPhase::Protocol));
 
     drop(client);
     // The temp dir owns the script; dropping the client triggers kill_on_drop.
@@ -108,32 +133,81 @@ async fn stdio_roundtrip_initialize_list_and_call() {
 }
 
 #[tokio::test]
-async fn stdio_closed_stdout_reports_error() {
+async fn stdio_progress_notifications_forwarded_to_sink() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_server(&dir);
+    let client = McpClient::connect_stdio(config).await.unwrap();
+    let seen: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink: ProgressSink = {
+        let seen = seen.clone();
+        Arc::new(move |params| seen.lock().unwrap().push(params))
+    };
+    let result = client
+        .call_tool_with_progress("progress", json!({}), Some(sink))
+        .await
+        .unwrap();
+    assert_eq!(result.content, vec![ContentBlock::text("done")]);
+
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(
+        seen.len(),
+        2,
+        "only matching progress notifications: {seen:?}"
+    );
+    assert_eq!(seen[0]["progress"], 1);
+    assert_eq!(seen[0]["total"], 2);
+    assert_eq!(seen[0]["message"], "half");
+    assert_eq!(seen[1]["progress"], 2);
+    assert!(seen[0]["progressToken"].is_string());
+    assert_ne!(seen[0]["progressToken"], "wrong-token");
+}
+
+#[tokio::test]
+async fn stdio_request_timeout_returns_timeout_without_hanging() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_server(&dir).with_request_timeout(Duration::from_millis(200));
+    assert_eq!(config.request_timeout, Duration::from_millis(200));
+    let client = McpClient::connect_stdio(config).await.unwrap();
+    let started = Instant::now();
+    let err = client.call_tool("sleepy", json!({})).await.unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Timeout);
+    assert!(err.retryable);
+    assert_eq!(err.phase, Some(ErrorPhase::Transport));
+    assert!(err.message.contains("timed out"), "{}", err.message);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "timeout should fire promptly, took {:?}",
+        started.elapsed()
+    );
+    drop(client);
+    drop(dir);
+}
+
+#[tokio::test]
+async fn stdio_closed_stdout_reports_network_error() {
     let config = StdioConfig::new("python3", vec!["-c".to_string(), "pass".to_string()]);
     let transport = StdioTransport::connect(config).await.unwrap();
     let err = transport
         .request("initialize", json!({}))
         .await
         .unwrap_err();
-    assert_eq!(
-        err,
-        LoomError::Tool("mcp stdio server closed stdout".into())
-    );
+    assert_eq!(err.kind, ErrorKind::Network);
+    assert!(err.retryable);
+    assert_eq!(err.phase, Some(ErrorPhase::Transport));
+    assert_eq!(err.message, "mcp stdio server closed stdout");
 }
 
 #[tokio::test]
 async fn stdio_propagates_json_rpc_errors() {
     let dir = tempfile::tempdir().unwrap();
-    let script = dir.path().join("mcp_server.py");
-    fs::write(&script, PY_SERVER).unwrap();
-    let config = StdioConfig::new("python3", vec![script.to_string_lossy().into_owned()]);
+    let config = write_server(&dir);
     let transport = StdioTransport::connect(config).await.unwrap();
     let result = transport.request("resources/list", json!({})).await;
     let err = result.unwrap_err();
-    assert_eq!(
-        err,
-        LoomError::Tool("mcp error -32601: method not found".into())
-    );
+    assert_eq!(err.kind, ErrorKind::ToolError);
+    assert!(!err.retryable);
+    assert_eq!(err.message, "mcp error -32601: method not found");
+    assert_eq!(err.provider_code.as_deref(), Some("-32601"));
 }
 
 #[tokio::test]
@@ -151,8 +225,10 @@ async fn stdio_reports_non_json_stdout_as_error() {
         .request("initialize", json!({}))
         .await
         .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Internal);
+    assert!(!err.retryable);
     assert!(
-        matches!(err, LoomError::Tool(ref m) if m.contains("invalid JSON from mcp stdio server")),
+        err.message.contains("invalid JSON from mcp stdio server"),
         "unexpected error: {err}"
     );
 }
