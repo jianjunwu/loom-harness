@@ -353,6 +353,131 @@ fn cancel_during_retry_backoff_ends_agent_cancelled_without_error_event() {
 }
 
 #[test]
+fn zero_delay_retry_does_not_retry_after_cancel() {
+    let middleware = RetryMiddleware::new(
+        RetryConfig::new(3, Duration::ZERO, Duration::ZERO).with_jitter(false),
+    );
+    let (next, calls) = make_next(vec![
+        vec![ModelEvent::Error(LoomError::provider("transient"))],
+        vec![ModelEvent::Message(Message::assistant_text("should not run"))],
+    ]);
+    let cancel = CancellationToken::new();
+    let mut req = request();
+    req.cancel = cancel.clone();
+    let mut stream = block_on(middleware.model_call(req, next));
+    let first = block_on(stream.next()).unwrap();
+    assert!(matches!(first, ModelEvent::RetryStart { attempt: 1, .. }));
+    cancel.cancel();
+    // Give the zero-length timer thread time to mark the delay ready so the
+    // old left-biased select sees both futures ready.
+    block_on(futures_timer::Delay::new(Duration::from_millis(25)));
+    let rest: Vec<ModelEvent> = block_on(stream.collect());
+
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "a cancelled retry must not start another attempt"
+    );
+    assert_eq!(
+        rest[0],
+        ModelEvent::RetryEnd {
+            attempt: 1,
+            outcome: RetryOutcome::Cancelled,
+        }
+    );
+    assert!(matches!(
+        &rest[1],
+        ModelEvent::Error(err) if err.kind == ErrorKind::Cancelled
+    ));
+}
+
+#[test]
+fn cancel_during_inflight_error_reports_cancelled() {
+    let middleware = RetryMiddleware::new(fast_config(3));
+    let cancel = CancellationToken::new();
+    let cancel_for_stream = cancel.clone();
+    let next: ModelCallNext = Arc::new(move |_req: ModelRequest| {
+        let cancel = cancel_for_stream.clone();
+        Box::pin(async move {
+            futures::stream::once(async move {
+                cancel.cancelled().await;
+                ModelEvent::Error(LoomError::provider("interrupted"))
+            })
+            .boxed()
+        })
+    });
+    let mut req = request();
+    req.cancel = cancel.clone();
+    let mut stream = block_on(middleware.model_call(req, next));
+    let cancel_now = cancel.clone();
+    let events = block_on(async {
+        let collect = stream.collect::<Vec<_>>();
+        let canceller = async move {
+            futures_timer::Delay::new(Duration::from_millis(5)).await;
+            cancel_now.cancel();
+        };
+        let (events, ()) = futures::future::join(collect, canceller).await;
+        events
+    });
+
+    assert_eq!(events, vec![ModelEvent::Error(LoomError::cancel())]);
+}
+
+#[test]
+fn cancel_during_retry_attempt_error_emits_retry_end_cancelled() {
+    let middleware = RetryMiddleware::new(fast_config(3));
+    let cancel = CancellationToken::new();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_for_next = calls.clone();
+    let cancel_for_stream = cancel.clone();
+    let (started_tx, started_rx) = futures::channel::oneshot::channel::<()>();
+    let started_tx = Arc::new(Mutex::new(Some(started_tx)));
+    let next: ModelCallNext = Arc::new(move |_req: ModelRequest| {
+        let attempt = calls_for_next.fetch_add(1, Ordering::SeqCst);
+        let cancel = cancel_for_stream.clone();
+        let started_tx = started_tx.clone();
+        Box::pin(async move {
+            if attempt == 0 {
+                futures::stream::iter(vec![ModelEvent::Error(LoomError::provider("transient"))])
+                    .boxed()
+            } else {
+                let tx = started_tx.lock().unwrap().take();
+                futures::stream::once(async move {
+                    if let Some(tx) = tx {
+                        let _ = tx.send(());
+                    }
+                    cancel.cancelled().await;
+                    ModelEvent::Error(LoomError::provider("interrupted"))
+                })
+                .boxed()
+            }
+        })
+    });
+    let mut req = request();
+    req.cancel = cancel.clone();
+    let mut stream = block_on(middleware.model_call(req, next));
+    let first = block_on(stream.next()).unwrap();
+    assert!(matches!(first, ModelEvent::RetryStart { attempt: 1, .. }));
+    let cancel_after_started = async move {
+        started_rx.await.unwrap();
+        cancel.cancel();
+    };
+    let collect = stream.collect::<Vec<_>>();
+    let (events, ()) = block_on(async { futures::future::join(collect, cancel_after_started).await });
+
+    assert_eq!(
+        events,
+        vec![
+            ModelEvent::RetryEnd {
+                attempt: 1,
+                outcome: RetryOutcome::Cancelled,
+            },
+            ModelEvent::Error(LoomError::cancel()),
+        ]
+    );
+}
+
+#[test]
 fn backoff_delay_exponential_clamping_and_retry_after() {
     let config =
         RetryConfig::new(3, Duration::from_millis(500), Duration::from_secs(30)).with_jitter(false);

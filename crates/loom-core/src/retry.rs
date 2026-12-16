@@ -158,9 +158,19 @@ impl Middleware for RetryMiddleware {
                     };
                     match first {
                         ModelEvent::Error(err) => {
-                            let can_retry = err.retryable
-                                && attempt < max_retries
-                                && !cancel.is_cancelled();
+                            // A cancellation that arrived while the stream was
+                            // in flight wins over the error it interrupted.
+                            if cancel.is_cancelled() {
+                                if attempt > 0 {
+                                    yield ModelEvent::RetryEnd {
+                                        attempt,
+                                        outcome: RetryOutcome::Cancelled,
+                                    };
+                                }
+                                yield ModelEvent::Error(LoomError::cancel());
+                                break;
+                            }
+                            let can_retry = err.retryable && attempt < max_retries;
                             if can_retry {
                                 attempt += 1;
                                 let retry_after =
@@ -172,12 +182,14 @@ impl Middleware for RetryMiddleware {
                                     delay_ms,
                                     reason: err.clone(),
                                 };
-                                let sleep = futures_timer::Delay::new(delay);
-                                futures::pin_mut!(sleep);
+                                // Poll cancellation first: an expired zero
+                                // delay must not win over a cancelled token.
                                 let cancel_fut = cancel.cancelled();
                                 futures::pin_mut!(cancel_fut);
-                                match futures::future::select(sleep, cancel_fut).await {
-                                    Either::Right(_) => {
+                                let sleep = futures_timer::Delay::new(delay);
+                                futures::pin_mut!(sleep);
+                                match futures::future::select(cancel_fut, sleep).await {
+                                    Either::Left(_) => {
                                         yield ModelEvent::RetryEnd {
                                             attempt,
                                             outcome: RetryOutcome::Cancelled,
@@ -185,7 +197,7 @@ impl Middleware for RetryMiddleware {
                                         yield ModelEvent::Error(LoomError::cancel());
                                         break;
                                     }
-                                    Either::Left(_) => continue,
+                                    Either::Right(_) => continue,
                                 }
                             }
                             for event in leading {
