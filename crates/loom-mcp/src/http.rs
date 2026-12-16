@@ -158,6 +158,21 @@ impl HttpConfig {
     }
 }
 
+fn set_header(
+    headers: &mut Vec<(HeaderName, HeaderValue)>,
+    name: HeaderName,
+    value: HeaderValue,
+) {
+    if let Some(existing) = headers
+        .iter_mut()
+        .find(|(existing, _)| existing.as_str().eq_ignore_ascii_case(name.as_str()))
+    {
+        *existing = (name, value);
+    } else {
+        headers.push((name, value));
+    }
+}
+
 fn config_error(message: impl Into<String>) -> LoomError {
     LoomError::new(ErrorKind::Config, message).with_phase(ErrorPhase::Setup)
 }
@@ -315,30 +330,31 @@ impl HttpTransport {
             .unwrap_or_else(|| PROTOCOL_VERSION.to_string());
         let protocol_value = HeaderValue::from_str(&protocol_version)
             .map_err(|e| config_error(format!("invalid mcp protocol version header value: {e}")))?;
-        let mut headers = vec![
-            (CONTENT_TYPE, HeaderValue::from_static("application/json")),
-            (
-                ACCEPT,
-                HeaderValue::from_static("application/json, text/event-stream"),
-            ),
-            // MCP streamable HTTP requires the negotiated protocol version on
-            // post-initialize requests, falling back to the client revision.
-            (
-                HeaderName::from_static("mcp-protocol-version"),
-                protocol_value,
-            ),
-        ];
+        // Later entries replace earlier ones by case-insensitive name, so
+        // custom headers win over defaults, session, and OAuth values instead
+        // of producing duplicate header values.
+        let mut headers = Vec::new();
+        set_header(
+            &mut headers,
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        set_header(
+            &mut headers,
+            ACCEPT,
+            HeaderValue::from_static("application/json, text/event-stream"),
+        );
+        // MCP streamable HTTP requires the negotiated protocol version on
+        // post-initialize requests, falling back to the client revision.
+        set_header(
+            &mut headers,
+            HeaderName::from_static("mcp-protocol-version"),
+            protocol_value,
+        );
         if let Some(session_id) = self.session_id() {
             let value = HeaderValue::from_str(&session_id)
                 .map_err(|e| config_error(format!("invalid mcp session id header value: {e}")))?;
-            headers.push((HeaderName::from_static(SESSION_HEADER), value));
-        }
-        for (key, value) in &self.headers {
-            let name = HeaderName::from_bytes(key.as_bytes())
-                .map_err(|e| config_error(format!("invalid mcp header name `{key}`: {e}")))?;
-            let value = HeaderValue::from_str(value)
-                .map_err(|e| config_error(format!("invalid mcp header value for `{key}`: {e}")))?;
-            headers.push((name, value));
+            set_header(&mut headers, HeaderName::from_static(SESSION_HEADER), value);
         }
         if let Some(authorization) = self
             .oauth
@@ -347,7 +363,14 @@ impl HttpTransport {
         {
             let value = HeaderValue::from_str(&authorization)
                 .map_err(|e| config_error(format!("invalid mcp OAuth token header value: {e}")))?;
-            headers.push((AUTHORIZATION, value));
+            set_header(&mut headers, AUTHORIZATION, value);
+        }
+        for (key, value) in &self.headers {
+            let name = HeaderName::from_bytes(key.as_bytes())
+                .map_err(|e| config_error(format!("invalid mcp header name `{key}`: {e}")))?;
+            let value = HeaderValue::from_str(value)
+                .map_err(|e| config_error(format!("invalid mcp header value for `{key}`: {e}")))?;
+            set_header(&mut headers, name, value);
         }
         Ok(headers)
     }

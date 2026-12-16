@@ -798,3 +798,68 @@ async fn http_sends_cancelled_notification_when_request_times_out() {
         cancelled["params"]["requestId"].is_u64() || cancelled["params"]["requestId"].is_string()
     );
 }
+
+#[tokio::test]
+async fn custom_headers_replace_defaults_session_and_oauth_headers() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/mcp"))
+        .and(body_partial_json(json!({"method": "initialize"})))
+        .respond_with(
+            json_response(1, initialize_result()).insert_header("Mcp-Session-Id", "server-sess"),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/mcp"))
+        .and(body_partial_json(
+            json!({"method": "notifications/initialized"}),
+        ))
+        .respond_with(ResponseTemplate::new(202))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/mcp"))
+        .and(body_partial_json(json!({"method": "tools/list"})))
+        .respond_with(json_response(2, json!({"tools": []})))
+        .mount(&server)
+        .await;
+
+    let store = Arc::new(MemTokenStore::default());
+    *store.token.lock().unwrap() = Some(OAuthToken {
+        access_token: "oauth-token".into(),
+        refresh_token: None,
+        expires_at: None,
+        token_type: None,
+    });
+    let config = HttpConfig::new(format!("{}/mcp", server.uri()))
+        .with_oauth(store, "server")
+        .with_header("authorization", "Bearer custom")
+        .with_header("content-type", "application/json; charset=utf-8")
+        .with_header("accept", "application/json")
+        .with_header("mcp-protocol-version", "2025-03-26")
+        .with_header("mcp-session-id", "custom-sess");
+    let client = McpClient::connect_http(config).await.unwrap();
+    client.list_tools().await.unwrap();
+
+    let received = server.received_requests().await.unwrap();
+    let list = received
+        .iter()
+        .find(|request| body_json(request)["method"] == "tools/list")
+        .expect("tools/list request");
+    let single = |name: &str| -> String {
+        let values: Vec<&str> = list
+            .headers
+            .get_all(name)
+            .iter()
+            .map(|value| value.to_str().unwrap())
+            .collect();
+        assert_eq!(values.len(), 1, "expected one `{name}` header, got {values:?}");
+        values[0].to_string()
+    };
+    assert_eq!(single("authorization"), "Bearer custom");
+    assert_eq!(single("content-type"), "application/json; charset=utf-8");
+    assert_eq!(single("accept"), "application/json");
+    assert_eq!(single("mcp-protocol-version"), "2025-03-26");
+    assert_eq!(single("mcp-session-id"), "custom-sess");
+}
