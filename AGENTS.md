@@ -38,7 +38,7 @@ Do not destroy work outside your own changes.
 - Never commit or push unless the user asks.
 - Only commit files YOU changed in THIS session. Stage explicit paths (`git add <path1> <path2>`); never `git add -A` or `git add .`. Run `git status` before committing and verify only your files are staged.
 - Commit message format: `{feat,fix,docs,refactor,test}[(<scope>)]: <subject>`, optionally followed by body lines. Scope is the crate or area touched (for example `loom-core`, `loom-providers`, `coding-agent`); omit it for cross-crate changes. Subject is concise imperative English, no emoji. Do not list Claude as collaborator or co-author.
-- Before committing, run the checks that match the changed surface (see Commands), including `cargo fmt --all -- --check` and clippy for Rust changes.
+- Before committing, run `python tools/check_changes.py` for the checks that match the changed files, or `--all` for every CI gate. Fix every failure before committing.
 - When a commit closes an issue, include `fixes #<number>` or `closes #<number>` in the message, repeating the keyword per issue (`closes #1, closes #2` closes only the first).
 - Never run `git reset --hard`, `git checkout .`, `git clean -fd`, `git stash`, `git commit --no-verify`; never force push.
 - On rebase conflicts, resolve only files you modified; if a conflict is in a file you did not modify, abort and ask the user.
@@ -46,7 +46,9 @@ Do not destroy work outside your own changes.
 ## Reviews
 
 - When reviewers (subagents or other sessions) report while others are still reviewing, do not summarize or relay their findings piecemeal. Wait until every report is in, then give one report that covers all of them.
+- Before reporting a change as done, re-read the final diff (or every changed file) top to bottom as a stranger would. Passing tests and checks are necessary, not sufficient.
 - Do not run `gh pr checkout`, `git switch`, or otherwise move the worktree to a PR branch unless the user explicitly asks. Use `gh pr view`, `gh pr diff`, `gh api`, and `git show <ref>:<path>` to read a PR without changing branches.
+- Prompt templates for issue analysis, PR review, and wrap-up live in `.agents/commands/` (`/issue-analyze`, `/pr-review`, `/wrap-up`).
 
 ## Repository layout
 
@@ -109,6 +111,8 @@ cargo run -p loom-evals -- evals/
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 
+python tools/check_changes.py          # checks matching changed files vs origin/main
+python tools/check_changes.py --all    # every CI gate across the workspace
 python tools/check_file_size.py        # 1000-line Rust file ratchet
 python tools/check_file_size.py --report   # per-file production/test counts
 python -m unittest discover -s tools/tests -p 'test_*.py'
@@ -118,10 +122,14 @@ python tools/new_agent_note.py proposed architecture my-topic
 python tools/verify_agent_notes.py --seal-archive
 ```
 
-Run only the checks that match the surface you changed. Before finishing Rust
-changes, run `cargo fmt --all -- --check` and `cargo clippy --workspace
---all-targets --all-features -- -D warnings`; run focused tests while iterating
-and `cargo test --workspace --all-features` when the change crosses crates.
+Run only the checks that match the surface you changed: `python
+tools/check_changes.py` selects them from files changed against `origin/main`
+(rustfmt on changed `.rs`, clippy and tests for affected crates, file size,
+agent notes, tool tests) and `--all` runs every CI gate. Before finishing Rust
+changes, the full equivalents are `cargo fmt --all -- --check` and `cargo
+clippy --workspace --all-targets --all-features -- -D warnings`; run focused
+tests while iterating and `cargo test --workspace --all-features` when the
+change crosses crates.
 
 ## CI gates
 
@@ -201,10 +209,14 @@ contract set, configuration surface, and pitfalls are in
 - Tests are deterministic and offline. `loom_testing::ScriptedProvider` scripts
   `Vec<ModelEvent>` responses and records received `ModelRequest`s; use
   wiremock and tempfile for transport/filesystem tests.
+- Every fix ships a regression test that fails without it. When the fix is for
+  a GitHub issue, put the issue number in a comment next to the test.
 - Prefer the focused test over the full suite while iterating. If you create
-  or modify a test file, run it and iterate until it passes. A test that passes
-  alone but fails in the full run usually points at shared state leaked by an
-  earlier test in the same process.
+  or modify a test file, run it and iterate until it passes. Test files in one
+  crate share the process: restore env vars, cwd, global registries,
+  subscriptions, and temp files they touch so a file leaves nothing behind for
+  later tests. A test that passes alone but fails in the full run points at
+  leaked shared state; find and fix the leak rather than changing test order.
 - `crates/loom-core/tests/`: `agent_loop`, `context_pipeline`,
   `preflight_and_hooks`, `tool_validate`, `streaming_json`, `contract`,
   `v2_contract`, `middleware`, `toolkit`, `permission`, `error_taxonomy`,

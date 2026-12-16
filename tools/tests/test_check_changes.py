@@ -1,0 +1,90 @@
+"""Self-tests for tools/check_changes.py.
+
+Run with:
+    python -m unittest discover -s tools/tests -p 'test_*.py'
+"""
+
+from __future__ import annotations
+
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import check_changes as checks  # noqa: E402
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def names(steps: list[checks.Step]) -> list[str]:
+    return [step.name for step in steps]
+
+
+def command_for(steps: list[checks.Step], name: str) -> list[str]:
+    return next(step.command for step in steps if step.name == name)
+
+
+class PlanTests(unittest.TestCase):
+    def test_rust_file_selects_its_crate(self):
+        steps = checks.plan_steps(["crates/loom-core/src/lib.rs"], ROOT)
+        self.assertEqual(names(steps), ["rustfmt", "cargo clippy", "cargo test", "file size"])
+        self.assertIn("-p", command_for(steps, "cargo clippy"))
+        self.assertIn("loom-core", command_for(steps, "cargo clippy"))
+        self.assertIn("loom-core", command_for(steps, "cargo test"))
+        self.assertNotIn("--workspace", command_for(steps, "cargo clippy"))
+        self.assertIn("crates/loom-core/src/lib.rs", command_for(steps, "rustfmt"))
+
+    def test_multiple_crates_share_one_cargo_command(self):
+        steps = checks.plan_steps(
+            [
+                "crates/loom-core/src/lib.rs",
+                "crates/loom-mcp/tests/http_sse_streaming.rs",
+            ],
+            ROOT,
+        )
+        clippy = command_for(steps, "cargo clippy")
+        self.assertEqual(clippy.count("-p"), 2)
+        self.assertIn("loom-core", clippy)
+        self.assertIn("loom-mcp", clippy)
+
+    def test_crate_manifest_change_runs_that_crate_without_rustfmt(self):
+        steps = checks.plan_steps(["crates/loom-mcp/Cargo.toml"], ROOT)
+        self.assertEqual(names(steps), ["cargo clippy", "cargo test"])
+        self.assertIn("loom-mcp", command_for(steps, "cargo clippy"))
+
+    def test_workspace_manifest_change_runs_workspace_wide(self):
+        steps = checks.plan_steps(["Cargo.lock"], ROOT)
+        self.assertEqual(names(steps), ["cargo clippy", "cargo test"])
+        self.assertIn("--workspace", command_for(steps, "cargo clippy"))
+        self.assertIn("--workspace", command_for(steps, "cargo test"))
+
+    def test_rust_file_outside_crates_runs_workspace_wide(self):
+        steps = checks.plan_steps(["tools/example.rs"], ROOT)
+        self.assertIn("--workspace", command_for(steps, "cargo clippy"))
+        self.assertIn("tools/example.rs", command_for(steps, "rustfmt"))
+
+    def test_docs_only_change_runs_nothing(self):
+        self.assertEqual(checks.plan_steps(["docs/architecture.md"], ROOT), [])
+
+    def test_agent_note_change_runs_notes_gate(self):
+        steps = checks.plan_steps([".agents/notes/2026-01-01-x.md"], ROOT)
+        self.assertEqual(names(steps), ["agent notes"])
+
+    def test_tools_change_runs_tool_tests(self):
+        steps = checks.plan_steps(["tools/verify_agent_notes.py"], ROOT)
+        self.assertIn("tool tests", names(steps))
+        self.assertIn("agent notes", names(steps))
+
+    def test_full_plan_matches_ci_gates(self):
+        steps = checks.full_plan()
+        self.assertEqual(
+            names(steps),
+            ["cargo fmt", "cargo clippy", "cargo test", "agent notes", "file size", "tool tests"],
+        )
+        self.assertIn("--workspace", command_for(steps, "cargo clippy"))
+        self.assertIn("--all-features", command_for(steps, "cargo test"))
+
+
+if __name__ == "__main__":
+    unittest.main()
