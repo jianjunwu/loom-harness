@@ -29,6 +29,17 @@ pub struct McpTool {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct McpResource {
+    pub uri: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, rename = "mimeType", skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct McpServerInfo {
     #[serde(default = "default_server_name")]
     pub name: String,
@@ -138,6 +149,96 @@ fn map_content_item(item: &Value) -> Result<ContentBlock, LoomError> {
         Some("image") => media_block(MediaKind::Image, item, "image"),
         Some("audio") => media_block(MediaKind::Audio, item, "audio"),
         _ => Ok(ContentBlock::text(compact(item))),
+    }
+}
+
+/// Map an MCP `resources/read` result onto loom content blocks.
+///
+/// Each `contents` entry carries either `text` or a base64 `blob` with a
+/// `mimeType`; blobs become [`ContentBlock::Media`] with the kind selected
+/// from the MIME type prefix (`image/`, `audio/`, `video/`, otherwise file).
+/// An entry with both `text` and `blob` is rejected rather than silently
+/// choosing one, as is a blob without a MIME type or an entry with neither.
+pub fn parse_resource_read_result(result: Value) -> Result<Vec<ContentBlock>, LoomError> {
+    let obj = result
+        .as_object()
+        .ok_or_else(|| protocol_error("invalid resources/read result: expected an object"))?;
+
+    let contents = match obj.get("contents") {
+        None | Some(Value::Null) => {
+            return Err(protocol_error(
+                "invalid resources/read result: missing contents array",
+            ));
+        }
+        Some(Value::Array(items)) => items,
+        Some(other) => {
+            return Err(protocol_error(format!(
+                "invalid resources/read result: contents must be an array, got {other}"
+            )));
+        }
+    };
+
+    contents
+        .iter()
+        .map(map_resource_content)
+        .collect::<Result<Vec<_>, _>>()
+}
+
+fn mime_kind(mime_type: &str) -> MediaKind {
+    match mime_type
+        .split_once('/')
+        .map(|(prefix, _)| prefix.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("image") => MediaKind::Image,
+        Some("audio") => MediaKind::Audio,
+        Some("video") => MediaKind::Video,
+        _ => MediaKind::File,
+    }
+}
+
+fn map_resource_content(entry: &Value) -> Result<ContentBlock, LoomError> {
+    let Some(obj) = entry.as_object() else {
+        return Err(protocol_error(format!(
+            "invalid resources/read result: content entry must be an object: {entry}"
+        )));
+    };
+    let text = obj.get("text").filter(|value| !value.is_null());
+    let blob = obj.get("blob").filter(|value| !value.is_null());
+    match (text, blob) {
+        (Some(_), Some(_)) => Err(protocol_error(
+            "invalid resources/read result: resource content has both text and blob",
+        )),
+        (Some(text), None) => {
+            let text = text.as_str().ok_or_else(|| {
+                protocol_error(format!(
+                    "invalid resources/read result: text content must be a string: {entry}"
+                ))
+            })?;
+            Ok(ContentBlock::text(text))
+        }
+        (None, Some(blob)) => {
+            let data = blob.as_str().ok_or_else(|| {
+                protocol_error(format!(
+                    "invalid resources/read result: blob content must be a string: {entry}"
+                ))
+            })?;
+            let mime_type = obj.get("mimeType").and_then(Value::as_str).ok_or_else(|| {
+                protocol_error(format!(
+                    "invalid resources/read result: blob content missing string mimeType: {entry}"
+                ))
+            })?;
+            Ok(ContentBlock::media(
+                mime_kind(mime_type),
+                mime_type,
+                MediaSource::Base64 {
+                    data: data.to_string(),
+                },
+            ))
+        }
+        (None, None) => Err(protocol_error(
+            "invalid resources/read result: resource content missing text or blob",
+        )),
     }
 }
 

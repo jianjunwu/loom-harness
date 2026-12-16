@@ -1,10 +1,12 @@
-//! MCP client: initialize handshake, tool discovery, and tool calls.
+//! MCP client: initialize handshake, tool and resource discovery, resource
+//! reads, and tool calls.
 
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use loom_core::ContentBlock;
 use loom_core::LoomError;
 use loom_core::error::{ErrorKind, ErrorPhase};
 use serde::Deserialize;
@@ -13,7 +15,10 @@ use serde_json::{Value, json};
 use crate::http::{HttpConfig, HttpTransport};
 use crate::stdio::{StdioConfig, StdioTransport};
 use crate::transport::{DEFAULT_REQUEST_TIMEOUT_MS, ProgressSink, Transport};
-use crate::types::{McpCallResult, McpServerInfo, McpTool, parse_call_result};
+use crate::types::{
+    McpCallResult, McpResource, McpServerInfo, McpTool, parse_call_result,
+    parse_resource_read_result,
+};
 
 const PROTOCOL_VERSION: &str = "2025-06-18";
 
@@ -28,6 +33,14 @@ pub struct McpClient {
 struct ToolsListResult {
     #[serde(default)]
     tools: Vec<McpTool>,
+    #[serde(default, rename = "nextCursor")]
+    next_cursor: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ResourcesListResult {
+    #[serde(default)]
+    resources: Vec<McpResource>,
     #[serde(default, rename = "nextCursor")]
     next_cursor: Option<String>,
 }
@@ -160,8 +173,15 @@ impl McpClient {
         .await
     }
 
-    pub async fn list_tools(&self) -> Result<Vec<McpTool>, LoomError> {
-        let mut tools = Vec::new();
+    /// Fetch every page of a list method, following `nextCursor` until the
+    /// server stops returning one. `extract` maps each result page onto its
+    /// items and optional next cursor.
+    async fn list_pages<T>(
+        &self,
+        method: &str,
+        mut extract: impl FnMut(Value) -> Result<(Vec<T>, Option<String>), LoomError>,
+    ) -> Result<Vec<T>, LoomError> {
+        let mut items = Vec::new();
         let mut cursor: Option<String> = None;
         let mut seen: HashSet<String> = HashSet::new();
         loop {
@@ -169,16 +189,10 @@ impl McpClient {
                 Some(cursor) => json!({ "cursor": cursor }),
                 None => json!({}),
             };
-            let result = self.request("tools/list", params, None).await?;
-            let page: ToolsListResult = serde_json::from_value(result).map_err(|e| {
-                LoomError::new(
-                    ErrorKind::Internal,
-                    format!("invalid tools/list result: {e}"),
-                )
-                .with_phase(ErrorPhase::Protocol)
-            })?;
-            tools.extend(page.tools);
-            match page.next_cursor {
+            let result = self.request(method, params, None).await?;
+            let (mut page_items, next_cursor) = extract(result)?;
+            items.append(&mut page_items);
+            match next_cursor {
                 // A repeated cursor would loop forever against a buggy server.
                 Some(next) if !next.is_empty() && seen.insert(next.clone()) => {
                     cursor = Some(next);
@@ -186,7 +200,42 @@ impl McpClient {
                 _ => break,
             }
         }
-        Ok(tools)
+        Ok(items)
+    }
+
+    pub async fn list_tools(&self) -> Result<Vec<McpTool>, LoomError> {
+        self.list_pages("tools/list", |result| {
+            let page: ToolsListResult = serde_json::from_value(result).map_err(|e| {
+                LoomError::new(
+                    ErrorKind::Internal,
+                    format!("invalid tools/list result: {e}"),
+                )
+                .with_phase(ErrorPhase::Protocol)
+            })?;
+            Ok((page.tools, page.next_cursor))
+        })
+        .await
+    }
+
+    pub async fn list_resources(&self) -> Result<Vec<McpResource>, LoomError> {
+        self.list_pages("resources/list", |result| {
+            let page: ResourcesListResult = serde_json::from_value(result).map_err(|e| {
+                LoomError::new(
+                    ErrorKind::Internal,
+                    format!("invalid resources/list result: {e}"),
+                )
+                .with_phase(ErrorPhase::Protocol)
+            })?;
+            Ok((page.resources, page.next_cursor))
+        })
+        .await
+    }
+
+    pub async fn read_resource(&self, uri: &str) -> Result<Vec<ContentBlock>, LoomError> {
+        let result = self
+            .request("resources/read", json!({ "uri": uri }), None)
+            .await?;
+        parse_resource_read_result(result)
     }
 
     pub async fn call_tool(

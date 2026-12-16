@@ -4,6 +4,9 @@
 //! including session ids, SSE responses, and OAuth bearer token lookup through
 //! an app-owned [`OAuthTokenStore`]. [`McpToolAdapter`] wraps discovered MCP
 //! tools as [`loom_core::Tool`] values running sequentially by default.
+//! Resource discovery and reads (`list_resources`, `read_resource`) expose
+//! MCP resources as [`McpResource`] entries and [`loom_core::ContentBlock`]
+//! values, mapping text content to text blocks and base64 blobs to media.
 
 pub mod client;
 pub mod http;
@@ -17,4 +20,4 @@ pub use http::{HttpConfig, HttpTransport, OAuthConfig, OAuthToken, OAuthTokenSto
 pub use stdio::{StdioConfig, StdioTransport};
 pub use tool::{McpToolAdapter, adapt_tools, select_tools};
 pub use transport::{DEFAULT_REQUEST_TIMEOUT_MS, ProgressSink, Transport};
-pub use types::{McpCallResult, McpServerInfo, McpTool};
+pub use types::{McpCallResult, McpResource, McpServerInfo, McpTool, parse_resource_read_result};
