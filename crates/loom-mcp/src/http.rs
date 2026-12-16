@@ -244,6 +244,9 @@ pub struct HttpTransport {
     reconnect: ReconnectConfig,
     initialized: AtomicBool,
     in_flight: Mutex<Vec<(u64, String)>>,
+    /// Serializes re-initialization handshakes so a failing concurrent
+    /// attempt cannot restore stale state over another attempt's new session.
+    reinit_lock: tokio::sync::Mutex<()>,
 }
 
 /// Removes an in-flight request id even when the request future is dropped,
@@ -314,6 +317,7 @@ impl HttpTransport {
             reconnect: config.reconnect,
             initialized: AtomicBool::new(false),
             in_flight: Mutex::new(Vec::new()),
+            reinit_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -535,6 +539,7 @@ impl HttpTransport {
     }
 
     async fn reinitialize_once(&self) -> Result<(), LoomError> {
+        let _reinit_guard = self.reinit_lock.lock().await;
         // The old session is gone; drop its header and negotiated protocol
         // version so initialize starts a fresh handshake. A failed handshake
         // restores the stale state so a later 404 can still trigger recovery.
@@ -798,5 +803,76 @@ fn dispatch_sse_event(
         Ok(SseStep::Progress)
     } else {
         Ok(SseStep::Continue)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+    struct InitHandler {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl Respond for InitHandler {
+        fn respond(&self, request: &Request) -> ResponseTemplate {
+            let body: Value = serde_json::from_slice(&request.body).unwrap();
+            match body["method"].as_str().unwrap_or("") {
+                "initialize" => {
+                    let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    if call == 1 {
+                        ResponseTemplate::new(200)
+                            .set_body_json(json!({
+                                "jsonrpc": "2.0",
+                                "id": body["id"],
+                                "result": {
+                                    "protocolVersion": PROTOCOL_VERSION,
+                                    "capabilities": {},
+                                    "serverInfo": {"name": "s", "version": "1"},
+                                }
+                            }))
+                            .insert_header("Mcp-Session-Id", "sess-2")
+                            .set_delay(Duration::from_millis(80))
+                    } else {
+                        ResponseTemplate::new(500)
+                            .set_body_string("still down")
+                            .set_delay(Duration::from_millis(160))
+                    }
+                }
+                "notifications/initialized" => ResponseTemplate::new(202),
+                _ => ResponseTemplate::new(400),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_reinitialize_failure_keeps_new_session() {
+        let server = MockServer::start().await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        Mock::given(method("POST"))
+            .and(path("/mcp"))
+            .respond_with(InitHandler { calls })
+            .mount(&server)
+            .await;
+        let transport = Arc::new(HttpTransport::new(HttpConfig::new(format!(
+            "{}/mcp",
+            server.uri()
+        ))));
+        let first = {
+            let transport = transport.clone();
+            tokio::spawn(async move { transport.reinitialize_once().await })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let second = {
+            let transport = transport.clone();
+            tokio::spawn(async move { transport.reinitialize_once().await })
+        };
+        assert!(first.await.unwrap().is_ok());
+        assert!(second.await.unwrap().is_err());
+        assert_eq!(transport.session_id().as_deref(), Some("sess-2"));
     }
 }
