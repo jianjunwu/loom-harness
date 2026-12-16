@@ -46,6 +46,12 @@ pub trait SessionStore: Send + Sync {
     ) -> Result<SessionEntry, LoomError> {
         let before = self.load(id)?;
         let previous_leaf = before.leaf.clone();
+        // With no previous leaf there is nothing `set_leaf` could restore on
+        // failure, so append directly from the target parent instead of
+        // moving the leaf first; `append_from` only moves it on success.
+        if previous_leaf.is_none() {
+            return self.append_from(id, entry_id, kind);
+        }
         self.fork(id, entry_id)?;
         match self.append(id, kind) {
             Ok(entry) => Ok(entry),
