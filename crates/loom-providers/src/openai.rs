@@ -32,6 +32,10 @@ pub struct OpenAiProvider {
 
 impl OpenAiProvider {
     pub fn new(api_key: impl Into<String>) -> Self {
+        Self::from_api_key(api_key)
+    }
+
+    pub fn from_api_key(api_key: impl Into<String>) -> Self {
         Self {
             client: reqwest::Client::new(),
             api_key: api_key.into(),
@@ -41,7 +45,7 @@ impl OpenAiProvider {
 
     pub fn from_env() -> Result<Self, LoomError> {
         match std::env::var("OPENAI_API_KEY") {
-            Ok(api_key) if !api_key.trim().is_empty() => Ok(Self::new(api_key)),
+            Ok(api_key) if !api_key.trim().is_empty() => Ok(Self::from_api_key(api_key)),
             _ => Err(LoomError::config("OPENAI_API_KEY is not set or is empty")),
         }
     }

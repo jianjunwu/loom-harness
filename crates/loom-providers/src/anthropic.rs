@@ -29,20 +29,26 @@ pub struct AnthropicProvider {
     client: reqwest::Client,
     api_key: String,
     base_url: String,
+    prompt_cache: bool,
 }
 
 impl AnthropicProvider {
     pub fn new(api_key: impl Into<String>) -> Self {
+        Self::from_api_key(api_key)
+    }
+
+    pub fn from_api_key(api_key: impl Into<String>) -> Self {
         Self {
             client: reqwest::Client::new(),
             api_key: api_key.into(),
             base_url: DEFAULT_BASE_URL.to_string(),
+            prompt_cache: false,
         }
     }
 
     pub fn from_env() -> Result<Self, LoomError> {
         match std::env::var("ANTHROPIC_API_KEY") {
-            Ok(api_key) if !api_key.trim().is_empty() => Ok(Self::new(api_key)),
+            Ok(api_key) if !api_key.trim().is_empty() => Ok(Self::from_api_key(api_key)),
             _ => Err(LoomError::config(
                 "ANTHROPIC_API_KEY is not set or is empty",
             )),
@@ -56,6 +62,14 @@ impl AnthropicProvider {
 
     pub fn with_client(mut self, client: reqwest::Client) -> Self {
         self.client = client;
+        self
+    }
+
+    /// Opt into ephemeral prompt caching breakpoints on the system prompt and
+    /// the last message content block. Defaults to off so request bodies stay
+    /// byte-for-byte stable unless a caller explicitly enables caching.
+    pub fn with_prompt_cache(mut self, prompt_cache: bool) -> Self {
+        self.prompt_cache = prompt_cache;
         self
     }
 
@@ -73,6 +87,7 @@ impl ModelProvider for AnthropicProvider {
         let client = self.client.clone();
         let api_key = self.api_key.clone();
         let base_url = self.base_url.clone();
+        let prompt_cache = self.prompt_cache;
 
         Box::pin(async_stream::stream! {
             // Debug-level span: libraries only emit spans; the host installs
@@ -87,7 +102,7 @@ impl ModelProvider for AnthropicProvider {
                 yield ModelEvent::Error(error);
                 return;
             }
-            let body = match build_anthropic_request(&request) {
+            let body = match build_anthropic_request_with_cache(&request, prompt_cache) {
                 Ok(body) => body,
                 Err(error) => {
                     yield ModelEvent::Error(error);
@@ -193,6 +208,18 @@ impl ModelProvider for AnthropicProvider {
 }
 
 pub fn build_anthropic_request(request: &ModelRequest) -> Result<Value, LoomError> {
+    build_anthropic_request_with_cache(request, false)
+}
+
+/// Build an Anthropic Messages request, optionally adding ephemeral prompt
+/// cache breakpoints. Caching uses at most two breakpoints: the rendered
+/// system prompt (as a single text block array) and the last content block of
+/// the last mapped message. Non-cached requests keep the plain string system
+/// field and unchanged message objects.
+pub fn build_anthropic_request_with_cache(
+    request: &ModelRequest,
+    prompt_cache: bool,
+) -> Result<Value, LoomError> {
     let mut body = Map::new();
     body.insert("model".into(), json!(request.model));
     body.insert(
@@ -274,13 +301,27 @@ pub fn build_anthropic_request(request: &ModelRequest) -> Result<Value, LoomErro
     if let Some(system) = &request.system
         && !system.is_empty()
     {
-        body.insert("system".into(), Value::String(system.clone()));
+        if prompt_cache {
+            body.insert(
+                "system".into(),
+                json!([{
+                    "type": "text",
+                    "text": system,
+                    "cache_control": {"type": "ephemeral"},
+                }]),
+            );
+        } else {
+            body.insert("system".into(), Value::String(system.clone()));
+        }
     }
 
-    let messages: Vec<Value> = mapped_messages
+    let mut messages: Vec<Value> = mapped_messages
         .into_iter()
         .map(|(role, content)| json!({"role": role, "content": content}))
         .collect();
+    if prompt_cache {
+        add_last_message_cache_breakpoint(&mut messages);
+    }
     body.insert("messages".into(), Value::Array(messages));
 
     if !request.tools.is_empty() {
@@ -299,6 +340,33 @@ pub fn build_anthropic_request(request: &ModelRequest) -> Result<Value, LoomErro
     }
 
     Ok(Value::Object(body))
+}
+
+fn add_last_message_cache_breakpoint(messages: &mut [Value]) {
+    let Some(last_message) = messages.last_mut() else {
+        return;
+    };
+    let Some(content) = last_message
+        .get_mut("content")
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+    let Some(last_block) = content.last_mut() else {
+        return;
+    };
+    let Some(block) = last_block.as_object_mut() else {
+        return;
+    };
+    let is_empty_text = block.get("type").and_then(Value::as_str) == Some("text")
+        && block
+            .get("text")
+            .and_then(Value::as_str)
+            .is_some_and(str::is_empty);
+    if is_empty_text || block.contains_key("cache_control") {
+        return;
+    }
+    block.insert("cache_control".into(), json!({"type": "ephemeral"}));
 }
 
 fn push_mapped_message(messages: &mut Vec<(String, Vec<Value>)>, role: &str, content: Vec<Value>) {
