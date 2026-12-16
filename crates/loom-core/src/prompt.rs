@@ -86,10 +86,24 @@ impl SystemPrompt {
             .filter(|id| self.section(id).is_some())
             .collect();
         if self_common != other_common {
+            // A section's relative order changed when it participates in an
+            // inversion against another shared section, not merely when its
+            // index differs; a moved section can land back on its old index.
+            let other_positions: Vec<usize> = self_common
+                .iter()
+                .map(|id| other_common.iter().position(|cand| cand == id).unwrap_or(0))
+                .collect();
+            let mut moved = vec![false; self_common.len()];
+            for i in 0..self_common.len() {
+                for j in (i + 1)..self_common.len() {
+                    if other_positions[i] > other_positions[j] {
+                        moved[i] = true;
+                        moved[j] = true;
+                    }
+                }
+            }
             for (index, id) in self_common.iter().enumerate() {
-                if other_common.get(index) != Some(id)
-                    && !changed_sections.iter().any(|existing| existing == id)
-                {
+                if moved[index] && !changed_sections.iter().any(|existing| existing == id) {
                     changed_sections.push((*id).to_string());
                 }
             }

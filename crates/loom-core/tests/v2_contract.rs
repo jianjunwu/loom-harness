@@ -118,6 +118,29 @@ fn prompt_diff_detects_order_only_reorder() {
 }
 
 #[test]
+fn prompt_diff_detects_moved_section_at_same_index() {
+    let mut base = SystemPrompt::new();
+    base.push(PromptSection::new("a", "A", "same"));
+    base.push(PromptSection::new("b", "B", "same"));
+    base.push(PromptSection::new("x", "X", "same"));
+    base.push(PromptSection::new("c", "C", "same"));
+
+    let mut moved = SystemPrompt::new();
+    moved.push(PromptSection::new("b", "B", "same"));
+    moved.push(PromptSection::new("c", "C", "same"));
+    moved.push(PromptSection::new("x", "X", "same"));
+    moved.push(PromptSection::new("a", "A", "same"));
+
+    let diff = moved.diff(&base);
+    assert!(diff.changed);
+    assert_eq!(
+        diff.changed_sections,
+        vec!["b", "c", "x", "a"],
+        "every section participating in an order inversion must be reported"
+    );
+}
+
+#[test]
 fn hook_event_serde_roundtrip_and_tags() {
     let events = vec![
         HookEvent::AgentStart,
