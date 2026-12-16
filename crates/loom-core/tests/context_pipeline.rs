@@ -570,7 +570,10 @@ fn provider_gate_hooks_run_in_order_and_first_non_continue_wins() {
             vec![
                 AgentEvent::AgentStart,
                 AgentEvent::Error {
-                    error: LoomError::provider(format!("model call denied: {reason}")),
+                    error: LoomError::new(
+                        loom_core::ErrorKind::Permission,
+                        format!("model call denied: {reason}")
+                    ),
                 },
                 AgentEvent::AgentEnd {
                     reason: AgentEndReason::Error

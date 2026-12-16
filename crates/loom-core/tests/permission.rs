@@ -809,17 +809,21 @@ fn hook_model_ask_fails_closed() {
 
     let events = run_all(&agent, "hi");
 
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[0], AgentEvent::AgentStart);
+    match &events[1] {
+        AgentEvent::Error { error } => {
+            assert_eq!(error.kind, loom_core::ErrorKind::Permission);
+            assert!(!error.retryable, "hook denial must not be retryable");
+            assert_eq!(error.message, "model call denied: model approval");
+        }
+        other => panic!("expected error event, got {other:?}"),
+    }
     assert_eq!(
-        events,
-        vec![
-            AgentEvent::AgentStart,
-            AgentEvent::Error {
-                error: LoomError::provider("model call denied: model approval"),
-            },
-            AgentEvent::AgentEnd {
-                reason: AgentEndReason::Error,
-            },
-        ]
+        events[2],
+        AgentEvent::AgentEnd {
+            reason: AgentEndReason::Error,
+        }
     );
     assert!(provider.requests().is_empty());
 }

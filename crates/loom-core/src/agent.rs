@@ -8,7 +8,7 @@ use tracing::Instrument;
 
 use crate::assistant::PartialAssistant;
 use crate::cancellation::CancellationToken;
-use crate::error::{ErrorPhase, LoomError};
+use crate::error::{ErrorKind, ErrorPhase, LoomError};
 use crate::event::{AgentEndReason, AgentEvent, ModelEvent};
 use crate::guard::{guard_hook, guarded, panic_error};
 use crate::hooks::{ContextTransform, Hook, HookDecision, HookEvent, HookRegistry};
@@ -423,14 +423,14 @@ impl Agent {
                     Ok(HookDecision::Continue) => {}
                     Ok(HookDecision::Deny(reason)) => {
                         yield AgentEvent::Error {
-                            error: LoomError::provider(format!("model call denied: {reason}")),
+                            error: model_call_denied(&reason),
                         };
                         break 'run AgentEndReason::Error;
                     }
                     // Model calls have no approval channel; fail closed.
                     Ok(HookDecision::Ask(reason)) => {
                         yield AgentEvent::Error {
-                            error: LoomError::provider(format!("model call denied: {reason}")),
+                            error: model_call_denied(&reason),
                         };
                         break 'run AgentEndReason::Error;
                     }
@@ -780,6 +780,15 @@ impl Agent {
             }
         })
     }
+}
+
+fn model_call_denied(reason: &str) -> LoomError {
+    // A deliberate hook denial is a policy failure, not a transient provider
+    // error; classifying it as retryable would make callers retry a refusal.
+    LoomError::new(
+        ErrorKind::Permission,
+        format!("model call denied: {reason}"),
+    )
 }
 
 fn record_model_error(span: &tracing::Span, error: &LoomError) {
