@@ -401,3 +401,37 @@ async fn multi_package_update_lockfile_failure_rolls_back_directory_swaps() {
     assert_eq!(listed.len(), 2);
     assert!(listed.iter().all(|package| package.version == "1.0.0"));
 }
+
+#[tokio::test]
+async fn install_over_existing_directory_without_lockfile_requires_consent() {
+    let temp = TempDir::new().unwrap();
+    let source = temp.path().join("source/demo");
+    write_package(
+        &source,
+        "demo",
+        "1.0.0",
+        &["tool:register", "session:write"],
+    );
+    let existing = package_dir(&temp, "demo", "1.0.0");
+    write_package(&existing, "demo", "1.0.0", &["tool:register"]);
+    assert!(!temp.path().join("config/packages.lock").exists());
+
+    let manager = manager(&temp);
+    let error = manager
+        .install(
+            PackageScope::User,
+            &local_spec(&source),
+            &InstallOptions::new(),
+        )
+        .await
+        .unwrap_err();
+    match &error {
+        PackageError::ConsentRequired { added } => {
+            assert_eq!(added, &vec!["session:write".to_string()]);
+        }
+        other => panic!("expected ConsentRequired, got {other:?}"),
+    }
+    let manifest = fs::read_to_string(existing.join("manifest.toml")).unwrap();
+    assert!(!manifest.contains("session:write"));
+    assert!(!temp.path().join("config/packages.lock").exists());
+}

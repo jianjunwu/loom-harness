@@ -548,7 +548,31 @@ impl PackageManager {
             )));
         }
         let capabilities = granted_capabilities(&validated.grant);
-        let previous = lockfile.get(&manifest.name).cloned();
+        let previous = match lockfile.get(&manifest.name).cloned() {
+            Some(entry) => Some(entry),
+            None => {
+                // A directory already present without a lock entry still
+                // counts as installing over an existing package; fail closed
+                // to no previous capabilities if its manifest is unreadable.
+                let existing_dir = root.join(&manifest.name).join(&manifest.version);
+                if fs::symlink_metadata(&existing_dir).is_ok() {
+                    let previous_capabilities =
+                        validate_package(&existing_dir, &self.config.host_capabilities)
+                            .map(|existing| granted_capabilities(&existing.grant))
+                            .unwrap_or_default();
+                    Some(LockedPackage {
+                        name: manifest.name.clone(),
+                        version: manifest.version.clone(),
+                        source: String::new(),
+                        resolved: crate::source::ResolvedSource::default(),
+                        capabilities: previous_capabilities,
+                        installed_path: None,
+                    })
+                } else {
+                    None
+                }
+            }
+        };
         Ok(PreparedInstall {
             name: manifest.name,
             version: manifest.version,
