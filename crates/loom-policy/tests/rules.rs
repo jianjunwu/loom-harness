@@ -1,5 +1,5 @@
 use loom_core::{PermissionDecision, PermissionMode, PermissionPolicy, PermissionRequest};
-use loom_policy::{PermissionRule, PolicyEngine};
+use loom_policy::{PermissionRule, PolicyEngine, escape_glob};
 use serde_json::json;
 
 fn request(
@@ -545,6 +545,185 @@ fn wildcard_tool_rule_matches_unknown_tools() {
             false
         )),
         PermissionDecision::deny("no network")
+    );
+}
+
+#[test]
+fn escaped_literal_command_matches_only_the_exact_text() {
+    let engine = PolicyEngine::with_rules(
+        PermissionMode::new(PermissionMode::DEFAULT),
+        vec![
+            PermissionRule::new("bash", PermissionDecision::allow())
+                .with_command(escape_glob("git log --format=*?\\")),
+        ],
+    );
+    assert_eq!(
+        engine.evaluate(&request(
+            "default",
+            "bash",
+            json!({ "command": "git log --format=*?\\" }),
+            false
+        )),
+        PermissionDecision::allow()
+    );
+    for other in [
+        "git log --format=anything",
+        "git log --format=*a",
+        "git log --format=*?x",
+        "git log --format=??\\",
+        "git log --format=*?",
+    ] {
+        assert_eq!(
+            engine.evaluate(&request(
+                "default",
+                "bash",
+                json!({ "command": other }),
+                false
+            )),
+            PermissionDecision::ask("tool `bash` requires approval"),
+            "{other}"
+        );
+    }
+}
+
+#[test]
+fn escape_glob_round_trips_metacharacters_and_backslashes() {
+    for literal in [
+        "plain command",
+        "echo *",
+        "what?",
+        "a\\b",
+        "\\*\\?\\\\",
+        "backslash at end\\",
+        "path/with/*/literal?.txt",
+    ] {
+        let pattern = escape_glob(literal);
+        let engine = PolicyEngine::new(PermissionMode::new(PermissionMode::DEFAULT)).with_rule(
+            PermissionRule::new("bash", PermissionDecision::allow()).with_command(&pattern),
+        );
+        assert_eq!(
+            engine.evaluate(&request(
+                "default",
+                "bash",
+                json!({ "command": literal }),
+                false
+            )),
+            PermissionDecision::allow(),
+            "{literal:?} escaped as {pattern:?}"
+        );
+        if literal.is_ascii() && !literal.is_empty() {
+            let mut mutated = literal.replace('*', "x");
+            mutated = mutated.replace('?', "y");
+            mutated = mutated.replace('\\', "z");
+            if mutated != literal {
+                assert_eq!(
+                    engine.evaluate(&request(
+                        "default",
+                        "bash",
+                        json!({ "command": mutated }),
+                        false
+                    )),
+                    PermissionDecision::ask("tool `bash` requires approval"),
+                    "{literal:?} escaped as {pattern:?} must not match {mutated:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn trailing_lone_backslash_matches_a_literal_backslash() {
+    let engine = PolicyEngine::new(PermissionMode::new(PermissionMode::DEFAULT)).with_rule(
+        PermissionRule::new("bash", PermissionDecision::allow()).with_command("echo \\"),
+    );
+    assert_eq!(
+        engine.evaluate(&request(
+            "default",
+            "bash",
+            json!({ "command": "echo \\" }),
+            false
+        )),
+        PermissionDecision::allow()
+    );
+    assert_eq!(
+        engine.evaluate(&request(
+            "default",
+            "bash",
+            json!({ "command": "echo " }),
+            false
+        )),
+        PermissionDecision::ask("tool `bash` requires approval")
+    );
+}
+
+#[test]
+fn path_mode_supports_escaped_metacharacters_and_backslashes() {
+    let engine = PolicyEngine::with_rules(
+        PermissionMode::new(PermissionMode::DEFAULT),
+        vec![
+            PermissionRule::new("write", PermissionDecision::allow())
+                .with_path(escape_glob("src/*.rs")),
+            PermissionRule::new("write", PermissionDecision::allow())
+                .with_path(escape_glob("docs/what?.md")),
+            PermissionRule::new("write", PermissionDecision::allow()).with_path("notes\\*.txt"),
+        ],
+    );
+    for allowed in ["src/*.rs", "docs/what?.md", "notes*.txt"] {
+        assert_eq!(
+            engine.evaluate(&request(
+                "default",
+                "write",
+                json!({ "path": allowed }),
+                false
+            )),
+            PermissionDecision::allow(),
+            "{allowed}"
+        );
+    }
+    for denied in [
+        "src/a.rs",
+        "src/nested/*.rs",
+        "docs/whatever.md",
+        "docs/what.md",
+        "notes-a.txt",
+    ] {
+        assert_eq!(
+            engine.evaluate(&request(
+                "default",
+                "write",
+                json!({ "path": denied }),
+                false
+            )),
+            PermissionDecision::ask("tool `write` requires approval"),
+            "{denied}"
+        );
+    }
+
+    let backslash = PolicyEngine::with_rules(
+        PermissionMode::new(PermissionMode::DEFAULT),
+        vec![
+            PermissionRule::new("write", PermissionDecision::allow())
+                .with_path(escape_glob("dir\\file.txt")),
+            PermissionRule::new("write", PermissionDecision::allow()).with_path("tail/"),
+        ],
+    );
+    assert_eq!(
+        backslash.evaluate(&request(
+            "default",
+            "write",
+            json!({ "path": "dir\\file.txt" }),
+            false
+        )),
+        PermissionDecision::allow()
+    );
+    assert_eq!(
+        backslash.evaluate(&request(
+            "default",
+            "write",
+            json!({ "path": "dir/file.txt" }),
+            false
+        )),
+        PermissionDecision::ask("tool `write` requires approval")
     );
 }
 

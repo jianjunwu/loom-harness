@@ -19,6 +19,19 @@ pub(crate) fn glob_match(pattern: &str, text: &str, mode: GlobMode) -> bool {
     match_at(&pattern, &text, 0, 0, mode, &mut memo)
 }
 
+/// Escape glob metacharacters (`\`, `*`, `?`) so the result matches only the
+/// literal input text in either glob mode.
+pub fn escape_glob(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if matches!(ch, '\\' | '*' | '?') {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped
+}
+
 /// Memoized recursive matcher. `(pi, ti)` is the next pattern/text position;
 /// memoization keeps backtracking over multiple wildcards polynomial instead of
 /// exponential on adversarial patterns.
@@ -35,6 +48,17 @@ fn match_at(
     }
     let result = if pi == pattern.len() {
         ti == text.len()
+    } else if pattern[pi] == '\\' {
+        if pi + 1 < pattern.len() {
+            ti < text.len()
+                && pattern[pi + 1] == text[ti]
+                && match_at(pattern, text, pi + 2, ti + 1, mode, memo)
+        } else {
+            // A trailing lone backslash matches a literal backslash.
+            ti < text.len()
+                && text[ti] == '\\'
+                && match_at(pattern, text, pi + 1, ti + 1, mode, memo)
+        }
     } else if pattern[pi] == '*' {
         match_star(pattern, text, pi, ti, mode, memo)
     } else if pattern[pi] == '?' {

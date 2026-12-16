@@ -61,7 +61,7 @@ impl PermissionRule {
         self
     }
 
-    fn matches(&self, request: &PermissionRequest) -> bool {
+    pub fn matches(&self, request: &PermissionRequest) -> bool {
         if self.tool != "*" && self.tool != request.tool_name {
             return false;
         }
