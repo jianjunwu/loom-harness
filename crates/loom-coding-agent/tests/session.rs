@@ -151,6 +151,7 @@ async fn new_with_provider_creates_session_with_prompt_snapshot_and_model_change
                     "grep",
                     "enter_plan_mode",
                     "exit_plan_mode",
+                    "ask_user",
                     "tool_search"
                 ]
                 .map(String::from)
@@ -521,6 +522,7 @@ async fn fork_switches_leaf_and_branches() {
     let provider = Arc::new(ScriptedProvider::new(vec![
         assistant_text("one"),
         assistant_text("two"),
+        assistant_text("branch summary"),
         assistant_text("branch"),
     ]));
     let mut session =
@@ -546,23 +548,41 @@ async fn fork_switches_leaf_and_branches() {
         })
         .unwrap();
 
-    session.fork(&first_user_id).unwrap();
-    assert_eq!(
-        session.load_session().unwrap().leaf.as_deref(),
-        Some(first_user_id.as_str())
-    );
+    let summary = session.fork(&first_user_id).await.unwrap();
+    assert_eq!(summary.as_deref(), Some("branch summary"));
+    let forked_leaf = session.load_session().unwrap().leaf.clone().unwrap();
+    assert_ne!(forked_leaf, first_user_id);
+    assert!(matches!(
+        session
+            .load_session()
+            .unwrap()
+            .get(&forked_leaf)
+            .unwrap()
+            .kind,
+        EntryKind::BranchSummary { .. }
+    ));
     let projected = session.project().unwrap();
-    assert_eq!(projected, vec![Message::user("first")]);
+    assert_eq!(
+        projected,
+        vec![
+            Message::user("first"),
+            Message::user("[branch summary]\nbranch summary")
+        ]
+    );
 
     assert_eq!(
         run(&mut session, "branched").await.0,
         AgentEndReason::Completed
     );
     let branched = session.project().unwrap();
-    assert_eq!(branched.len(), 3);
+    assert_eq!(branched.len(), 4);
     assert_eq!(branched[0], Message::user("first"));
-    assert_eq!(branched[1], Message::user("branched"));
-    assert_eq!(branched[2], Message::assistant_text("branch"));
+    assert_eq!(
+        branched[1],
+        Message::user("[branch summary]\nbranch summary")
+    );
+    assert_eq!(branched[2], Message::user("branched"));
+    assert_eq!(branched[3], Message::assistant_text("branch"));
 
     let reloaded = session.load_session().unwrap();
     let original = reloaded.project_at(&old_leaf).unwrap();

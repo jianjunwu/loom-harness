@@ -15,7 +15,9 @@ pub mod session;
 pub mod tools;
 
 pub use app_server::app_server_factory;
-pub use approval::{ApprovalRequest, ChannelPermissionBroker};
+pub use approval::{
+    ApprovalRequest, ChannelPermissionBroker, ChannelUserInputBroker, UserInputRequest,
+};
 pub use config::Config;
 pub use permission::{CodingPermissionPolicy, PlanModeState};
 pub use session::{CodingSession, SteerHandle, build_system_prompt, build_system_prompt_sections};

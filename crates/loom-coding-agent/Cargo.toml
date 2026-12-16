@@ -15,6 +15,7 @@ scripting = ["dep:loom-script"]
 loom-app-server = { path = "../loom-app-server" }
 loom-core = { path = "../loom-core" }
 loom-policy = { path = "../loom-policy" }
+loom-protocol = { path = "../loom-protocol" }
 loom-providers = { path = "../loom-providers" }
 loom-resources = { path = "../loom-resources" }
 loom-session = { path = "../loom-session" }

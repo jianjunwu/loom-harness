@@ -138,7 +138,8 @@ async fn six_builtin_tools_end_to_end() {
             "glob",
             "grep",
             "enter_plan_mode",
-            "exit_plan_mode"
+            "exit_plan_mode",
+            "ask_user"
         ]
     );
 

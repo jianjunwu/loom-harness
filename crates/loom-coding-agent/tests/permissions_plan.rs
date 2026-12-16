@@ -876,7 +876,7 @@ async fn repl_approval_allow_persists_pending_and_resolved_entries() {
     .await;
 
     assert!(
-        output.contains("approve tool bash {\"command\":\"echo hi\"}? [y/N]"),
+        output.contains("approve tool bash {\"command\":\"echo hi\"}? [y/N/a]"),
         "missing approval prompt:\n{output}"
     );
     assert!(
@@ -929,7 +929,7 @@ async fn repl_approval_deny_resolves_interaction_and_blocks_tool() {
     .await;
 
     assert!(
-        output.contains("approve tool bash {\"command\":\"touch marker.txt\"}? [y/N]"),
+        output.contains("approve tool bash {\"command\":\"touch marker.txt\"}? [y/N/a]"),
         "missing approval prompt:\n{output}"
     );
     assert!(
@@ -975,7 +975,7 @@ async fn repl_approval_eof_denies_with_no_input_available() {
     .await;
 
     assert!(
-        output.contains("approve tool bash {\"command\":\"echo hi\"}? [y/N]"),
+        output.contains("approve tool bash {\"command\":\"echo hi\"}? [y/N/a]"),
         "missing approval prompt:\n{output}"
     );
 

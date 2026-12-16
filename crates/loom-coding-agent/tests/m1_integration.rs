@@ -309,6 +309,7 @@ async fn toolkit_exposes_builtin_groups_and_tool_search() {
             "grep",
             "enter_plan_mode",
             "exit_plan_mode",
+            "ask_user",
             "tool_search"
         ]
     );
@@ -332,6 +333,7 @@ async fn toolkit_exposes_builtin_groups_and_tool_search() {
             "grep",
             "enter_plan_mode",
             "exit_plan_mode",
+            "ask_user",
             "tool_search"
         ]
     );
@@ -357,6 +359,7 @@ async fn toolkit_exposes_builtin_groups_and_tool_search() {
             "grep",
             "enter_plan_mode",
             "exit_plan_mode",
+            "ask_user",
             "tool_search"
         ]
         .map(String::from)

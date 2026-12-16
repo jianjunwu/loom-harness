@@ -6,9 +6,9 @@ use loom_core::{
     Agent, AgentEndReason, AgentEvent, AgentInput, BlobStore, CancellationToken, CompactionHandler,
     CompactionMiddleware, ContentBlock, HookRegistry, LoomError, Message, ModelProvider,
     OutputBudgetConfig, PermissionBroker, PermissionMode, RetryMiddleware, SystemPrompt, Tool,
-    ToolDefinition, ToolGroup, Toolkit,
+    ToolDefinition, ToolGroup, Toolkit, UserInputBroker,
 };
-use loom_policy::PolicyEngine;
+use loom_policy::{PermissionRule, PolicyEngine};
 use loom_providers::ModelCatalog;
 use loom_resources::{ResourceSet, SkillTool, load_resources};
 use loom_session::{
@@ -17,7 +17,9 @@ use loom_session::{
     record_prompt_snapshot, record_usage,
 };
 
-use crate::approval::{ApprovalRequest, ChannelPermissionBroker};
+use crate::approval::{
+    ApprovalRequest, ChannelPermissionBroker, ChannelUserInputBroker, UserInputRequest,
+};
 use crate::artifacts::FileBlobStore;
 use crate::compaction::{CodingCompactionHandler, latest_relevant_usage};
 use crate::config::{self, Config, ResolvedModel};
@@ -56,33 +58,54 @@ pub fn config_dir(workspace: &Path) -> PathBuf {
     workspace.join(".loom")
 }
 
-fn builtin_groups() -> Vec<ToolGroup> {
+fn builtin_groups(settings: &config::ToolsSettings) -> Vec<ToolGroup> {
+    let active = |name: &str| match &settings.active_groups {
+        Some(groups) => groups.iter().any(|group| group == name),
+        None => true,
+    };
     vec![
         ToolGroup::new(
             "files",
             "Read, write, and edit files in the workspace.",
             ["read", "write", "edit"],
-            true,
+            active("files"),
         ),
         ToolGroup::new(
             "search",
             "Find files and search file contents.",
             ["glob", "grep"],
-            true,
+            active("search"),
         ),
         ToolGroup::new(
             "shell",
             "Run shell commands in the workspace.",
             ["bash"],
-            true,
+            active("shell"),
         ),
         ToolGroup::new(
             "planning",
             "Enter or exit read-only planning mode.",
             ["enter_plan_mode", "exit_plan_mode"],
-            true,
+            active("planning"),
         ),
     ]
+}
+
+type UserInputSlot = Arc<Mutex<Option<Arc<dyn UserInputBroker>>>>;
+
+fn resolve_session_settings(
+    config: &Config,
+    workspace: &Path,
+) -> Result<(Vec<PermissionRule>, PathBuf, UserInputSlot), LoomError> {
+    let permission_rules = config::permission_rules(config)?;
+    config::validate_tool_groups(config)?;
+    let user_config_path =
+        Config::user_config_path().unwrap_or_else(|| config_dir(workspace).join("config.toml"));
+    Ok((
+        permission_rules,
+        user_config_path,
+        Arc::new(Mutex::new(None)),
+    ))
 }
 
 fn assemble_tools(
@@ -91,12 +114,14 @@ fn assemble_tools(
     mut extension_tools: Vec<Arc<dyn Tool>>,
     plan: PlanModeState,
     config: &Config,
+    user_input: UserInputSlot,
 ) -> Vec<Arc<dyn Tool>> {
     let mut tools = tools::builtin_tools_with_image_limit(
         workspace.to_path_buf(),
         plan,
         config.media.resolved_read_max_image_bytes(),
     );
+    tools.push(Arc::new(tools::AskUserTool::new(user_input)));
     tools.append(&mut extension_tools);
     if !resources.skills.is_empty() {
         tools.push(Arc::new(SkillTool::new(resources.clone())));
@@ -154,7 +179,10 @@ pub struct CodingSession {
     agent: Agent,
     pending_steering: Arc<Mutex<Vec<AgentInput>>>,
     permission_mode: PermissionMode,
+    permission_rules: Vec<PermissionRule>,
     permission_broker: Option<Arc<dyn PermissionBroker>>,
+    user_config_path: PathBuf,
+    user_input_slot: UserInputSlot,
     plan: PlanModeState,
     #[cfg_attr(not(feature = "scripting"), allow(dead_code))]
     extensions: Extensions,
@@ -199,6 +227,8 @@ impl CodingSession {
         provider_override: Option<Arc<dyn ModelProvider>>,
     ) -> Result<Self, LoomError> {
         let permission_mode = config::resolved_permission_mode(&config)?;
+        let (permission_rules, user_config_path, user_input_slot) =
+            resolve_session_settings(&config, &workspace)?;
         let store: Arc<dyn SessionStore> =
             Arc::new(FileSessionStore::new(sessions_dir(&workspace)));
         let session = store.create()?;
@@ -226,6 +256,7 @@ impl CodingSession {
             extension_tools(&extensions),
             plan.clone(),
             &config,
+            user_input_slot.clone(),
         );
         let hooks = extension_hooks(&extensions, &plan, &workspace);
         let (agent, toolkit, system_prompt) = rebuild_agent(AgentBuild {
@@ -239,6 +270,7 @@ impl CodingSession {
             hooks,
             config: &config,
             permission_mode: &permission_mode,
+            permission_rules: &permission_rules,
             permission_broker: None,
             plan: &plan,
         });
@@ -265,7 +297,10 @@ impl CodingSession {
             agent,
             pending_steering: Arc::new(Mutex::new(Vec::new())),
             permission_mode,
+            permission_rules,
             permission_broker: None,
+            user_config_path,
+            user_input_slot,
             plan,
             extensions,
             extension_generation_reported: 0,
@@ -311,6 +346,8 @@ impl CodingSession {
         provider_override: Option<Arc<dyn ModelProvider>>,
     ) -> Result<Self, LoomError> {
         let permission_mode = config::resolved_permission_mode(&config)?;
+        let (permission_rules, user_config_path, user_input_slot) =
+            resolve_session_settings(&config, &workspace)?;
         let store: Arc<dyn SessionStore> =
             Arc::new(FileSessionStore::new(sessions_dir(&workspace)));
         store.load(session_id)?;
@@ -339,6 +376,7 @@ impl CodingSession {
             extension_tools(&extensions),
             plan.clone(),
             &config,
+            user_input_slot.clone(),
         );
         let hooks = extension_hooks(&extensions, &plan, &workspace);
         let (agent, toolkit, _system_prompt) = rebuild_agent(AgentBuild {
@@ -352,6 +390,7 @@ impl CodingSession {
             hooks,
             config: &config,
             permission_mode: &permission_mode,
+            permission_rules: &permission_rules,
             permission_broker: None,
             plan: &plan,
         });
@@ -371,7 +410,10 @@ impl CodingSession {
             agent,
             pending_steering: Arc::new(Mutex::new(Vec::new())),
             permission_mode,
+            permission_rules,
             permission_broker: None,
+            user_config_path,
+            user_input_slot,
             plan,
             extensions,
             extension_generation_reported: 0,
@@ -424,6 +466,27 @@ impl CodingSession {
         self.rebuild_current_agent();
     }
 
+    pub fn permission_rules(&self) -> &[PermissionRule] {
+        &self.permission_rules
+    }
+
+    pub fn set_user_config_path(&mut self, path: PathBuf) {
+        self.user_config_path = path;
+    }
+
+    /// Append one permission rule to the user config and rebuild the policy.
+    /// Duplicate rules are a no-op; the in-memory rule list is updated only
+    /// after the file write succeeds.
+    pub fn add_permission_rule(&mut self, rule: PermissionRule) -> Result<(), LoomError> {
+        if self.permission_rules.contains(&rule) {
+            return Ok(());
+        }
+        config::append_permission_rule(&self.user_config_path, &rule)?;
+        self.permission_rules.push(rule);
+        self.rebuild_current_agent();
+        Ok(())
+    }
+
     /// Install a channel-backed broker for interactive approval prompts and
     /// return the receiver the UI answers on.
     pub fn install_interactive_broker(
@@ -433,6 +496,32 @@ impl CodingSession {
             ChannelPermissionBroker::new(self.store.clone(), self.session_id_shared.clone());
         self.set_permission_broker(Some(Arc::new(broker)));
         rx
+    }
+
+    pub fn set_user_input_broker(&mut self, broker: Option<Arc<dyn UserInputBroker>>) {
+        *self
+            .user_input_slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = broker;
+    }
+
+    /// Install a channel-backed broker for `ask_user` prompts and return the
+    /// receiver the UI answers on.
+    pub fn install_interactive_user_input(
+        &mut self,
+    ) -> tokio::sync::mpsc::UnboundedReceiver<UserInputRequest> {
+        let (broker, rx) =
+            ChannelUserInputBroker::new(self.store.clone(), self.session_id_shared.clone());
+        self.set_user_input_broker(Some(Arc::new(broker)));
+        rx
+    }
+
+    pub fn model_infos(&self) -> Vec<loom_providers::ModelInfo> {
+        self.catalog.iter().cloned().collect()
+    }
+
+    pub fn set_plan_mode(&mut self, active: bool) {
+        self.plan.set_active(active);
     }
 
     pub fn is_plan_mode(&self) -> bool {
@@ -528,6 +617,7 @@ impl CodingSession {
                 set.tools(),
                 self.plan.clone(),
                 &self.config,
+                self.user_input_slot.clone(),
             );
             let hooks = extension_hooks(&self.extensions, &self.plan, &self.workspace);
             let (agent, toolkit, _system_prompt) = rebuild_agent(AgentBuild {
@@ -541,6 +631,7 @@ impl CodingSession {
                 hooks,
                 config: &self.config,
                 permission_mode: &self.permission_mode,
+                permission_rules: &self.permission_rules,
                 permission_broker: self.permission_broker.as_ref(),
                 plan: &self.plan,
             });
@@ -590,6 +681,7 @@ impl CodingSession {
             hooks,
             config: &self.config,
             permission_mode: &self.permission_mode,
+            permission_rules: &self.permission_rules,
             permission_broker: self.permission_broker.as_ref(),
             plan: &self.plan,
         });
@@ -639,6 +731,12 @@ impl CodingSession {
             self.compact(true).await?;
         }
         let mut context = self.project()?;
+        // Truncate older large tool results in the request projection only; the
+        // session log keeps the original entries.
+        context = loom_session::microcompact_messages(
+            &context,
+            &loom_session::MicroCompactionConfig::default(),
+        );
         // Cap older images in the model-visible request only; the session log
         // keeps every original media block.
         limit_context_media(
@@ -816,6 +914,7 @@ impl CodingSession {
             extension_tools(&self.extensions),
             plan.clone(),
             &self.config,
+            self.user_input_slot.clone(),
         );
         let hooks = extension_hooks(&self.extensions, &self.plan, &self.workspace);
         let (agent, toolkit, system_prompt) = rebuild_agent(AgentBuild {
@@ -829,6 +928,7 @@ impl CodingSession {
             hooks,
             config: &self.config,
             permission_mode: &self.permission_mode,
+            permission_rules: &self.permission_rules,
             permission_broker: self.permission_broker.as_ref(),
             plan: &plan,
         });
@@ -848,10 +948,23 @@ impl CodingSession {
         Ok(new_id)
     }
 
-    pub fn fork(&mut self, entry_id: &str) -> Result<(), LoomError> {
-        let entry_id = entry_id.to_string();
-        self.store.fork(&self.session_id, &entry_id)?;
-        Ok(())
+    pub async fn fork(&mut self, entry_id: &str) -> Result<Option<String>, LoomError> {
+        let summarizer = ProviderSummarizer::new(
+            self.provider.clone(),
+            self.resolved.model.clone(),
+            self.resolved.params.clone(),
+        );
+        let outcome = loom_session::fork_with_summary(
+            self.store.as_ref(),
+            &self.session_id,
+            entry_id,
+            &summarizer,
+        )
+        .await?;
+        Ok(outcome.summary_entry.and_then(|entry| match entry.kind {
+            EntryKind::BranchSummary { summary, .. } => Some(summary),
+            _ => None,
+        }))
     }
 }
 
@@ -866,12 +979,13 @@ struct AgentBuild<'a> {
     hooks: HookRegistry,
     config: &'a Config,
     permission_mode: &'a PermissionMode,
+    permission_rules: &'a [PermissionRule],
     permission_broker: Option<&'a Arc<dyn PermissionBroker>>,
     plan: &'a PlanModeState,
 }
 
 fn rebuild_agent(build: AgentBuild<'_>) -> (Agent, Toolkit, SystemPrompt) {
-    let toolkit = Toolkit::new(build.tools.to_vec(), builtin_groups());
+    let toolkit = Toolkit::new(build.tools.to_vec(), builtin_groups(&build.config.tools));
     let definitions = toolkit.active_definitions();
     let system_prompt =
         system_prompt_for(build.workspace, &definitions, build.resources, build.plan);
@@ -895,7 +1009,10 @@ fn build_agent(build: &AgentBuild<'_>, toolkit: Toolkit, system_prompt: SystemPr
         blob_store.clone(),
     ));
     let policy = Arc::new(CodingPermissionPolicy::new(
-        PolicyEngine::new(build.permission_mode.clone()),
+        PolicyEngine::with_rules(
+            build.permission_mode.clone(),
+            build.permission_rules.to_vec(),
+        ),
         build.plan.clone(),
     ));
     // Middleware order is outermost-first: media resolution/capability gating

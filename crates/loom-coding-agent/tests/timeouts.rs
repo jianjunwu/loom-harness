@@ -124,6 +124,7 @@ async fn configured_default_timeout_turns_hung_tool_into_error_result() {
     let config = test_config(ToolsSettings {
         default_timeout_ms: Some(50),
         timeouts: Default::default(),
+        active_groups: None,
     });
     let provider = Arc::new(ScriptedProvider::new(vec![
         vec![ModelEvent::Message(Message::assistant(vec![
@@ -168,6 +169,7 @@ async fn per_tool_timeout_overrides_default_for_that_tool_only() {
     let config = test_config(ToolsSettings {
         default_timeout_ms: Some(50),
         timeouts: [("bash".to_string(), 5000)].into_iter().collect(),
+        active_groups: None,
     });
     let provider = Arc::new(ScriptedProvider::new(vec![
         vec![ModelEvent::Message(Message::assistant(vec![

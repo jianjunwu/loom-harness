@@ -82,6 +82,7 @@ async fn resume_sees_full_transcript_and_fork_branches_in_same_file() {
     // Resume with a fresh scripted provider and run another turn.
     let provider2 = Arc::new(ScriptedProvider::new(vec![
         assistant_text("after resume"),
+        assistant_text("resume branch summary"),
         assistant_text("branch answer"),
     ]));
     let mut resumed = CodingSession::resume_with_provider(
@@ -139,14 +140,20 @@ async fn resume_sees_full_transcript_and_fork_branches_in_same_file() {
         })
         .expect("expected a user message entry");
 
-    // Fork at the first user message.
-    resumed.fork(&first_user_entry_id).unwrap();
+    // Fork at the first user message; the abandoned tail is summarized and the
+    // summary entry becomes the new leaf.
+    let summary = resumed.fork(&first_user_entry_id).await.unwrap();
+    assert_eq!(summary.as_deref(), Some("resume branch summary"));
     let forked_projection = resumed.project().unwrap();
-    assert_eq!(forked_projection, vec![Message::user("create file")]);
     assert_eq!(
-        resumed.load_session().unwrap().leaf.as_deref(),
-        Some(first_user_entry_id.as_str())
+        forked_projection,
+        vec![
+            Message::user("create file"),
+            Message::user("[branch summary]\nresume branch summary")
+        ]
     );
+    let forked_leaf = resumed.load_session().unwrap().leaf.clone().unwrap();
+    assert_ne!(forked_leaf, first_user_entry_id);
 
     // Run a new turn on the branch.
     assert_eq!(
@@ -158,6 +165,7 @@ async fn resume_sees_full_transcript_and_fork_branches_in_same_file() {
         branch_projection,
         vec![
             Message::user("create file"),
+            Message::user("[branch summary]\nresume branch summary"),
             Message::user("branch input"),
             Message::assistant_text("branch answer"),
         ]
@@ -199,5 +207,5 @@ async fn resume_sees_full_transcript_and_fork_branches_in_same_file() {
     // Path lengths include the non-message ModelChange entry.
     assert_eq!(reloaded.path(&old_leaf).unwrap().len(), 8);
     let branch_leaf = reloaded.leaf.clone().unwrap();
-    assert_eq!(reloaded.path(&branch_leaf).unwrap().len(), 5);
+    assert_eq!(reloaded.path(&branch_leaf).unwrap().len(), 6);
 }

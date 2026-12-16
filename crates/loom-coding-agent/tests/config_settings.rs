@@ -1,9 +1,12 @@
 use std::time::Duration;
 
 use loom_coding_agent::config::{
-    Config, DEFAULT_MAX_CONTEXT_IMAGES, DEFAULT_READ_MAX_IMAGE_BYTES, MediaSettings, RetrySettings,
-    ToolsSettings,
+    Config, DEFAULT_MAX_CONTEXT_IMAGES, DEFAULT_READ_MAX_IMAGE_BYTES, MediaSettings,
+    PermissionRuleConfig, PermissionsSettings, RetrySettings, ToolsSettings, permission_rules,
+    validate_tool_groups,
 };
+use loom_core::{ErrorKind, PermissionDecision};
+use loom_policy::PermissionRule;
 
 fn parse(toml_str: &str) -> Config {
     toml::from_str(toml_str).expect("valid config TOML")
@@ -77,6 +80,7 @@ bash = 2000
     let per_tool_only = ToolsSettings {
         default_timeout_ms: None,
         timeouts: [("bash".to_string(), 500)].into_iter().collect(),
+        active_groups: None,
     };
     assert_eq!(
         per_tool_only.resolve_timeout("bash"),
@@ -184,4 +188,193 @@ read_max_image_bytes = 2048
     assert_eq!(config.media.read_max_image_bytes, Some(2048));
     assert_eq!(config.media.resolved_max_context_images(), 3);
     assert_eq!(config.media.resolved_read_max_image_bytes(), 2048);
+}
+
+#[test]
+fn permissions_parse_resolve_default_reasons_and_invalid_action() {
+    let parsed = parse(
+        r#"
+[[permissions.rules]]
+action = "allow"
+tool = "bash"
+command = "git *"
+
+[[permissions.rules]]
+action = "ask"
+tool = "write"
+path = "src/**"
+
+[[permissions.rules]]
+action = "deny"
+tool = "bash"
+argument_contains = "rm -rf"
+reason = "blocked"
+"#,
+    );
+    assert_eq!(parsed.permissions.rules.len(), 3);
+    assert_eq!(
+        parsed.permissions,
+        PermissionsSettings {
+            rules: vec![
+                PermissionRuleConfig {
+                    action: "allow".to_string(),
+                    tool: "bash".to_string(),
+                    command: Some("git *".to_string()),
+                    path: None,
+                    argument_contains: None,
+                    reason: None,
+                },
+                PermissionRuleConfig {
+                    action: "ask".to_string(),
+                    tool: "write".to_string(),
+                    command: None,
+                    path: Some("src/**".to_string()),
+                    argument_contains: None,
+                    reason: None,
+                },
+                PermissionRuleConfig {
+                    action: "deny".to_string(),
+                    tool: "bash".to_string(),
+                    command: None,
+                    path: None,
+                    argument_contains: Some("rm -rf".to_string()),
+                    reason: Some("blocked".to_string()),
+                },
+            ],
+        }
+    );
+
+    let rules = permission_rules(&parsed).unwrap();
+    assert_eq!(
+        rules,
+        vec![
+            PermissionRule::new("bash", PermissionDecision::allow()).with_command("git *"),
+            PermissionRule::new(
+                "write",
+                PermissionDecision::ask("rule requires approval: write")
+            )
+            .with_path("src/**"),
+            PermissionRule::new("bash", PermissionDecision::deny("blocked"))
+                .with_argument_contains("rm -rf"),
+        ]
+    );
+
+    let default_deny: Config = toml::from_str(
+        r#"
+[[permissions.rules]]
+action = "deny"
+tool = "bash"
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        permission_rules(&default_deny).unwrap(),
+        vec![PermissionRule::new(
+            "bash",
+            PermissionDecision::deny("denied by rule: bash")
+        )]
+    );
+    assert!(Config::default().permissions.rules.is_empty());
+
+    let invalid: Config = toml::from_str(
+        r#"
+[[permissions.rules]]
+action = "block"
+tool = "bash"
+"#,
+    )
+    .unwrap();
+    let error = permission_rules(&invalid).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Config);
+    assert!(
+        error
+            .message
+            .contains("unknown permission rule action: block"),
+        "{error}"
+    );
+}
+
+#[test]
+fn permissions_only_come_from_the_user_config_layer() {
+    let dir = tempfile::tempdir().unwrap();
+    let user_path = dir.path().join("user.toml");
+    let project_path = dir.path().join("project.toml");
+    std::fs::write(
+        &user_path,
+        r#"
+[[permissions.rules]]
+action = "allow"
+tool = "bash"
+command = "git *"
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &project_path,
+        r#"
+[[permissions.rules]]
+action = "deny"
+tool = "*"
+"#,
+    )
+    .unwrap();
+
+    let config = Config::load_paths(Some(&project_path), Some(&user_path)).unwrap();
+    assert_eq!(config.permissions.rules.len(), 1);
+    assert_eq!(config.permissions.rules[0].action, "allow");
+    assert_eq!(config.permissions.rules[0].tool, "bash");
+    assert_eq!(
+        config.permissions.rules[0].command.as_deref(),
+        Some("git *")
+    );
+}
+
+#[test]
+fn tools_active_groups_parse_merge_and_validate() {
+    let user = parse(
+        r#"
+[tools]
+active_groups = ["files"]
+"#,
+    );
+    assert_eq!(user.tools.active_groups, Some(vec!["files".to_string()]));
+    assert_eq!(ToolsSettings::default().active_groups, None);
+    validate_tool_groups(&user).unwrap();
+
+    let project = parse(
+        r#"
+[tools]
+active_groups = ["shell", "files"]
+"#,
+    );
+    let merged = user.merged_with(&project);
+    assert_eq!(
+        merged.tools.active_groups,
+        Some(vec!["shell".to_string(), "files".to_string()])
+    );
+
+    let timeout_only = parse(
+        r#"
+[tools]
+default_timeout_ms = 1000
+"#,
+    );
+    let inherited = user.merged_with(&timeout_only);
+    assert_eq!(
+        inherited.tools.active_groups,
+        Some(vec!["files".to_string()])
+    );
+
+    let invalid = parse(
+        r#"
+[tools]
+active_groups = ["files", "bogus"]
+"#,
+    );
+    let error = validate_tool_groups(&invalid).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Config);
+    assert!(
+        error.message.contains("unknown tool group: bogus"),
+        "{error}"
+    );
 }

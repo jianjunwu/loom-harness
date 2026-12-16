@@ -147,6 +147,7 @@ async fn new_session_records_prompt_snapshot_and_v2_entries() {
             "grep",
             "enter_plan_mode",
             "exit_plan_mode",
+            "ask_user",
             "tool_search"
         ]
     );

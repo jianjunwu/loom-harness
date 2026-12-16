@@ -7,6 +7,7 @@ use loom_core::Tool;
 
 use crate::permission::PlanModeState;
 
+pub mod ask_user;
 pub mod bash;
 pub mod edit;
 pub mod glob_tool;
@@ -16,6 +17,7 @@ pub mod read;
 pub mod timeout;
 pub mod write;
 
+pub use ask_user::AskUserTool;
 pub use bash::BashTool;
 pub use edit::EditTool;
 pub use glob_tool::GlobTool;

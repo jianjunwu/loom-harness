@@ -5,9 +5,10 @@ use std::rc::Rc;
 
 use futures::StreamExt;
 use loom_core::{CancellationToken, LoomError, PermissionDecision, PermissionMode};
+use loom_policy::{PermissionRule, escape_glob};
 use loom_session::EntryKind;
 
-use crate::approval::ApprovalRequest;
+use crate::approval::{ApprovalRequest, UserInputRequest};
 use crate::attachments::build_input;
 use crate::render::Renderer;
 use crate::session::CodingSession;
@@ -202,8 +203,12 @@ pub async fn handle_command(
             if arg.is_empty() {
                 CommandAction::Output("usage: /fork <entry-id>".to_string())
             } else {
-                session.fork(arg)?;
-                CommandAction::Output(format!("forked at {arg} (current leaf)"))
+                match session.fork(arg).await? {
+                    Some(_) => {
+                        CommandAction::Output(format!("forked at {arg} (branch summary written)"))
+                    }
+                    None => CommandAction::Output(format!("forked at {arg} (current leaf)")),
+                }
             }
         }
         "compact" => match session.compact(true).await? {
@@ -294,22 +299,61 @@ fn approval_prompt(approval: &ApprovalRequest) -> String {
         arguments
     };
     format!(
-        "approve tool {} {}? [y/N]",
+        "approve tool {} {}? [y/N/a]",
         approval.request.tool_name, arguments
     )
 }
 
-fn answer_approval(out: &Rc<RefCell<impl Write>>, approval: ApprovalRequest, answer: &str) {
+fn always_allow_rule(approval: &ApprovalRequest) -> PermissionRule {
+    let tool = approval.request.tool_name.clone();
+    let rule = PermissionRule::new(tool.clone(), PermissionDecision::allow());
+    if tool == "bash"
+        && let Some(command) = approval
+            .request
+            .arguments
+            .get("command")
+            .and_then(|value| value.as_str())
+    {
+        return rule.with_command(escape_glob(command));
+    }
+    if let Some(path) = approval
+        .request
+        .arguments
+        .get("path")
+        .and_then(|value| value.as_str())
+    {
+        return rule.with_path(escape_glob(path));
+    }
+    rule
+}
+
+fn answer_approval(
+    out: &Rc<RefCell<impl Write>>,
+    approval: ApprovalRequest,
+    answer: &str,
+) -> Option<PermissionRule> {
     let normalized = answer.trim().to_ascii_lowercase();
     if normalized.starts_with('y') {
         let _ = approval.respond_to.send(PermissionDecision::allow());
         writeln_out(out, "(approved)");
+        None
+    } else if normalized == "a" || normalized == "always" {
+        let rule = always_allow_rule(&approval);
+        let _ = approval.respond_to.send(PermissionDecision::allow());
+        writeln_out(out, "(approved)");
+        Some(rule)
     } else {
         let _ = approval
             .respond_to
             .send(PermissionDecision::deny("denied by user"));
         writeln_out(out, "(denied)");
+        None
     }
+}
+
+enum PendingPrompt {
+    Approval(ApprovalRequest),
+    UserInput(UserInputRequest),
 }
 
 /// Interactive line REPL reading from stdin.
@@ -357,6 +401,7 @@ pub async fn run_repl_with_lines_mode<W: Write>(
     let mut lines = std::pin::pin!(lines);
     let out = Rc::new(RefCell::new(out));
     let mut approval_rx = session.install_interactive_broker();
+    let mut user_input_rx = session.install_interactive_user_input();
     let workspace = session.workspace().to_path_buf();
     let blob_store = session.blob_store();
 
@@ -405,6 +450,7 @@ pub async fn run_repl_with_lines_mode<W: Write>(
         };
 
         let input = build_input(&turn_text, &workspace, blob_store.as_ref()).await;
+        let mut new_rules: Vec<PermissionRule> = Vec::new();
         let turn_result = {
             let cancel = CancellationToken::new();
             let steer = steer_during_turn.then(|| session.steering_handle());
@@ -413,50 +459,84 @@ pub async fn run_repl_with_lines_mode<W: Write>(
             let turn_fut = session.run_turn(input, cancel.clone(), &mut on_event);
             futures::pin_mut!(turn_fut);
             let mut lines_open = true;
-            let mut pending_approvals: std::collections::VecDeque<ApprovalRequest> =
+            let mut pending_prompts: std::collections::VecDeque<PendingPrompt> =
                 std::collections::VecDeque::new();
             loop {
                 tokio::select! {
                     result = &mut turn_fut => break result,
                     Some(approval) = approval_rx.recv() => {
-                        if lines_open {
+                        let auto_allowed = new_rules.iter().any(|rule| {
+                            matches!(rule.decision, PermissionDecision::Allow)
+                                && rule.matches(&approval.request)
+                        });
+                        if auto_allowed {
+                            let _ = approval.respond_to.send(PermissionDecision::allow());
+                            writeln_out(&out, "(approved)");
+                        } else if lines_open {
                             writeln_out(&out, &approval_prompt(&approval));
-                            pending_approvals.push_back(approval);
+                            pending_prompts.push_back(PendingPrompt::Approval(approval));
                         } else {
                             let _ = approval
                                 .respond_to
                                 .send(PermissionDecision::deny("no input available for approval"));
                         }
                     }
-                    maybe_line = lines.next(), if lines_open && (steer_during_turn || !pending_approvals.is_empty()) => {
+                    Some(request) = user_input_rx.recv() => {
+                        if lines_open {
+                            write_out(&out, &format!("{}\n> ", request.prompt));
+                            pending_prompts.push_back(PendingPrompt::UserInput(request));
+                        } else {
+                            let _ = request
+                                .respond_to
+                                .send(Err("no input available".to_string()));
+                        }
+                    }
+                    maybe_line = lines.next(), if lines_open && (steer_during_turn || !pending_prompts.is_empty()) => {
                         match maybe_line {
                             Some(line) => {
-                                if let Some(approval) = pending_approvals.pop_front() {
-                                    answer_approval(&out, approval, &line);
-                                } else {
-                                    let trimmed = line.trim();
-                                    if trimmed == "/quit" {
-                                        cancel.cancel();
-                                    } else if !trimmed.is_empty() {
-                                        if let Some(steer) = &steer {
-                                            let input = build_input(
-                                                trimmed,
-                                                &workspace,
-                                                blob_store.as_ref(),
-                                            )
-                                            .await;
-                                            steer.steer(input);
+                                match pending_prompts.pop_front() {
+                                    Some(PendingPrompt::Approval(approval)) => {
+                                        if let Some(rule) = answer_approval(&out, approval, &line) {
+                                            new_rules.push(rule);
                                         }
-                                        writeln_out(&out, "(queued steering input)");
+                                    }
+                                    Some(PendingPrompt::UserInput(request)) => {
+                                        let _ = request.respond_to.send(Ok(line));
+                                    }
+                                    None => {
+                                        let trimmed = line.trim();
+                                        if trimmed == "/quit" {
+                                            cancel.cancel();
+                                        } else if !trimmed.is_empty() {
+                                            if let Some(steer) = &steer {
+                                                let input = build_input(
+                                                    trimmed,
+                                                    &workspace,
+                                                    blob_store.as_ref(),
+                                                )
+                                                .await;
+                                                steer.steer(input);
+                                            }
+                                            writeln_out(&out, "(queued steering input)");
+                                        }
                                     }
                                 }
                             }
                             None => {
-                                // No client input can answer a pending approval: fail closed.
-                                while let Some(approval) = pending_approvals.pop_front() {
-                                    let _ = approval
-                                        .respond_to
-                                        .send(PermissionDecision::deny("no input available for approval"));
+                                // No client input can answer pending prompts: fail closed.
+                                while let Some(prompt) = pending_prompts.pop_front() {
+                                    match prompt {
+                                        PendingPrompt::Approval(approval) => {
+                                            let _ = approval.respond_to.send(PermissionDecision::deny(
+                                                "no input available for approval",
+                                            ));
+                                        }
+                                        PendingPrompt::UserInput(request) => {
+                                            let _ = request
+                                                .respond_to
+                                                .send(Err("no input available".to_string()));
+                                        }
+                                    }
                                 }
                                 lines_open = false;
                             }
@@ -469,6 +549,14 @@ pub async fn run_repl_with_lines_mode<W: Write>(
                 }
             }
         };
+        for rule in new_rules {
+            if let Err(error) = session.add_permission_rule(rule) {
+                writeln_out(
+                    &out,
+                    &format!("(failed to persist permission rule: {error})"),
+                );
+            }
+        }
         if let Err(error) = turn_result {
             writeln_out(&out, &format!("error: {error}"));
         }

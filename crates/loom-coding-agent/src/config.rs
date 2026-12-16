@@ -4,8 +4,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use loom_core::{
-    LoomError, ModelParams, ModelProvider, PermissionMode, RetryConfig, ThinkingConfig,
+    LoomError, ModelParams, ModelProvider, PermissionDecision, PermissionMode, RetryConfig,
+    ThinkingConfig,
 };
+use loom_policy::PermissionRule;
 use loom_providers::{
     AnthropicProvider, Modality, ModelCapabilities, ModelCatalog, ModelInfo, OpenAiProvider,
 };
@@ -16,6 +18,7 @@ pub const FALLBACK_CONTEXT_WINDOW: usize = 128_000;
 pub const FALLBACK_MAX_OUTPUT_TOKENS: usize = 8_192;
 pub const DEFAULT_MAX_CONTEXT_IMAGES: usize = 5;
 pub const DEFAULT_READ_MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
+pub const BUILTIN_TOOL_GROUP_NAMES: [&str; 4] = ["files", "search", "shell", "planning"];
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct Config {
@@ -42,11 +45,34 @@ pub struct Config {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_mode: Option<String>,
     #[serde(default)]
+    pub permissions: PermissionsSettings,
+    #[serde(default)]
     pub retry: RetrySettings,
     #[serde(default)]
     pub tools: ToolsSettings,
     #[serde(default)]
     pub media: MediaSettings,
+}
+
+/// `[permissions]`: ordered permission rules from the user config layer only.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct PermissionsSettings {
+    #[serde(default)]
+    pub rules: Vec<PermissionRuleConfig>,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct PermissionRuleConfig {
+    pub action: String,
+    pub tool: String,
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub argument_contains: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
 }
 
 /// `[retry]`: model-call retry policy owned by the core retry middleware.
@@ -91,6 +117,10 @@ pub struct ToolsSettings {
     pub default_timeout_ms: Option<u64>,
     #[serde(default)]
     pub timeouts: BTreeMap<String, u64>,
+    /// When set, only the named builtin tool groups start active; when `None`
+    /// every builtin group stays default-active.
+    #[serde(default)]
+    pub active_groups: Option<Vec<String>>,
 }
 
 impl ToolsSettings {
@@ -112,6 +142,10 @@ impl ToolsSettings {
         ToolsSettings {
             default_timeout_ms: overlay.default_timeout_ms.or(self.default_timeout_ms),
             timeouts,
+            active_groups: overlay
+                .active_groups
+                .clone()
+                .or_else(|| self.active_groups.clone()),
         }
     }
 }
@@ -230,6 +264,9 @@ impl Config {
             output_budget_chars: overlay.output_budget_chars.or(self.output_budget_chars),
             max_turns: overlay.max_turns.or(self.max_turns),
             permission_mode: self.permission_mode.clone(),
+            // Permission rules grant or restrict capabilities and must never be
+            // defined by repository-controlled project config.
+            permissions: self.permissions.clone(),
             retry: self.retry.merged_with(&overlay.retry),
             tools: self.tools.merged_with(&overlay.tools),
             media: self.media.merged_with(&overlay.media),
@@ -272,6 +309,163 @@ pub fn resolved_permission_mode(config: &Config) -> Result<PermissionMode, LoomE
             }
         }
     }
+}
+
+/// Resolve configured permission rule entries into engine rules, validating the
+/// action names and filling in default ask/deny reasons.
+pub fn permission_rules(config: &Config) -> Result<Vec<PermissionRule>, LoomError> {
+    let mut rules = Vec::with_capacity(config.permissions.rules.len());
+    for entry in &config.permissions.rules {
+        let action = entry.action.trim().to_ascii_lowercase();
+        let decision = match action.as_str() {
+            "allow" => PermissionDecision::allow(),
+            "ask" => PermissionDecision::ask(
+                entry
+                    .reason
+                    .clone()
+                    .unwrap_or_else(|| format!("rule requires approval: {}", entry.tool)),
+            ),
+            "deny" => PermissionDecision::deny(
+                entry
+                    .reason
+                    .clone()
+                    .unwrap_or_else(|| format!("denied by rule: {}", entry.tool)),
+            ),
+            _ => {
+                return Err(LoomError::config(format!(
+                    "unknown permission rule action: {}",
+                    entry.action
+                )));
+            }
+        };
+        let mut rule = PermissionRule::new(entry.tool.clone(), decision);
+        if let Some(command) = &entry.command {
+            rule = rule.with_command(command.clone());
+        }
+        if let Some(path) = &entry.path {
+            rule = rule.with_path(path.clone());
+        }
+        if let Some(argument_contains) = &entry.argument_contains {
+            rule = rule.with_argument_contains(argument_contains.clone());
+        }
+        rules.push(rule);
+    }
+    Ok(rules)
+}
+
+/// Reject unknown builtin tool group names before a session starts using the
+/// toolkit, so a typo fails at construction rather than silently hiding tools.
+pub fn validate_tool_groups(config: &Config) -> Result<(), LoomError> {
+    if let Some(groups) = &config.tools.active_groups {
+        for name in groups {
+            if !BUILTIN_TOOL_GROUP_NAMES.contains(&name.as_str()) {
+                return Err(LoomError::config(format!("unknown tool group: {name}")));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Render a permission rule as a TOML snippet appended to the user config.
+fn permission_rule_toml(rule: &PermissionRule) -> String {
+    let mut entry = toml::map::Map::new();
+    let (action, reason) = match &rule.decision {
+        PermissionDecision::Allow => ("allow", None),
+        PermissionDecision::Ask { reason } => ("ask", Some(reason.as_str())),
+        PermissionDecision::Deny { reason } => ("deny", Some(reason.as_str())),
+    };
+    entry.insert(
+        "action".to_string(),
+        toml::Value::String(action.to_string()),
+    );
+    entry.insert("tool".to_string(), toml::Value::String(rule.tool.clone()));
+    if let Some(command) = &rule.command {
+        entry.insert("command".to_string(), toml::Value::String(command.clone()));
+    }
+    if let Some(path) = &rule.path {
+        entry.insert("path".to_string(), toml::Value::String(path.clone()));
+    }
+    if let Some(argument_contains) = &rule.argument_contains {
+        entry.insert(
+            "argument_contains".to_string(),
+            toml::Value::String(argument_contains.clone()),
+        );
+    }
+    if let Some(reason) = reason {
+        entry.insert(
+            "reason".to_string(),
+            toml::Value::String(reason.to_string()),
+        );
+    }
+    let mut permissions = toml::map::Map::new();
+    permissions.insert(
+        "rules".to_string(),
+        toml::Value::Array(vec![toml::Value::Table(entry)]),
+    );
+    let mut root = toml::map::Map::new();
+    root.insert("permissions".to_string(), toml::Value::Table(permissions));
+    toml::to_string(&toml::Value::Table(root)).expect("permission rule serializes to TOML")
+}
+
+/// Append a `[[permissions.rules]]` entry to a user config file, creating
+/// parent directories and separating it from an existing unterminated last line.
+pub(crate) fn append_permission_rule(path: &Path, rule: &PermissionRule) -> Result<(), LoomError> {
+    let snippet = permission_rule_toml(rule);
+    let existing = match std::fs::read_to_string(path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => {
+            return Err(LoomError::config(format!(
+                "failed to read config file `{}`: {error}",
+                path.display()
+            )));
+        }
+    };
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|error| {
+            LoomError::config(format!(
+                "failed to create config directory `{}`: {error}",
+                parent.display()
+            ))
+        })?;
+    }
+    let needs_newline = !existing.is_empty() && !existing.ends_with('\n');
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|error| {
+            LoomError::config(format!(
+                "failed to open config file `{}`: {error}",
+                path.display()
+            ))
+        })?;
+    use std::io::Write as _;
+    if needs_newline {
+        file.write_all(b"\n").map_err(|error| {
+            LoomError::config(format!(
+                "failed to write config file `{}`: {error}",
+                path.display()
+            ))
+        })?;
+    }
+    file.write_all(snippet.as_bytes())
+        .and_then(|()| {
+            if snippet.ends_with('\n') {
+                Ok(())
+            } else {
+                file.write_all(b"\n")
+            }
+        })
+        .map_err(|error| {
+            LoomError::config(format!(
+                "failed to write config file `{}`: {error}",
+                path.display()
+            ))
+        })?;
+    Ok(())
 }
 
 impl ModelOverride {

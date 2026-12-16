@@ -2,11 +2,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use loom_app_server::{BackendFactory, BackendRequest, SessionBackend, SteerSink};
+use loom_app_server::{BackendFactory, BackendRequest, PlanState, SessionBackend, SteerSink};
 use loom_core::{
     AgentEndReason, AgentEvent, AgentInput, CancellationToken, ErrorKind, LoomError, ModelProvider,
-    PermissionBroker,
+    PermissionBroker, PermissionMode, UserInputBroker,
 };
+use loom_protocol::results::ModelSummary;
 use loom_session::SessionStore;
 
 use crate::config::{self, Config};
@@ -43,6 +44,10 @@ impl SessionBackend for CodingSessionBackend {
         self.session.set_permission_broker(broker);
     }
 
+    fn set_user_input_broker(&mut self, broker: Option<Arc<dyn UserInputBroker>>) {
+        self.session.set_user_input_broker(broker);
+    }
+
     fn steering_handle(&self) -> Box<dyn SteerSink> {
         Box::new(SessionSteerSink(self.session.steering_handle()))
     }
@@ -65,6 +70,61 @@ impl SessionBackend for CodingSessionBackend {
             .compact(true)
             .await
             .map(|entry| entry.is_some())
+    }
+
+    fn models(&self) -> Vec<ModelSummary> {
+        self.session
+            .model_infos()
+            .into_iter()
+            .map(|info| ModelSummary {
+                id: info.id,
+                provider: info.provider,
+                context_window: info.effective.context_window,
+                max_output_tokens: info.effective.max_output_tokens,
+            })
+            .collect()
+    }
+
+    async fn set_model(&mut self, model: &str) -> Result<(), LoomError> {
+        if !self
+            .session
+            .model_infos()
+            .iter()
+            .any(|info| info.id == model)
+        {
+            return Err(LoomError::new(
+                ErrorKind::InvalidRequest,
+                format!("unknown model: {model}"),
+            ));
+        }
+        self.session.switch_model(model)
+    }
+
+    async fn set_permission_mode(&mut self, mode: &str) -> Result<(), LoomError> {
+        if !PermissionMode::BUILTIN_MODES.contains(&mode) {
+            return Err(LoomError::new(
+                ErrorKind::InvalidRequest,
+                format!("unknown permission mode: {mode}"),
+            ));
+        }
+        self.session.set_permission_mode(PermissionMode::new(mode))
+    }
+
+    async fn fork(&mut self, from_entry_id: Option<String>) -> Result<(), LoomError> {
+        if let Some(entry_id) = from_entry_id {
+            self.session.fork(&entry_id).await?;
+        }
+        Ok(())
+    }
+
+    async fn plan(&mut self, active: Option<bool>) -> Result<PlanState, LoomError> {
+        if let Some(active) = active {
+            self.session.set_plan_mode(active);
+        }
+        Ok(PlanState {
+            active: self.session.is_plan_mode(),
+            contents: self.session.plan_contents(),
+        })
     }
 }
 
