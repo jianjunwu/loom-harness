@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use loom_core::{
-    InteractionResolution, LoomError, PendingInteraction, PermissionBroker, PermissionDecision,
-    PermissionRequest,
+    ErrorKind, InteractionResolution, LoomError, PendingInteraction, PermissionBroker,
+    PermissionDecision, PermissionRequest, UserInputBroker,
 };
 use loom_protocol::SessionEvent;
 use loom_protocol::results::InteractionResolveStatus;
@@ -14,10 +14,11 @@ use uuid::Uuid;
 use crate::error::is_session_not_found;
 use crate::runtime::RuntimeShared;
 
-/// Permission broker that turns approval requests into `interaction_pending`
-/// notifications and waits for a client `interaction/resolve`. Persisting the
-/// pending interaction happens before the notification so a reconnect can
-/// recover; any persistence failure denies (fail closed).
+/// Broker that turns permission and user-input requests into
+/// `interaction_pending` notifications and waits for a client
+/// `interaction/resolve`. Persisting the pending interaction happens before the
+/// notification so a reconnect can recover; any persistence failure denies
+/// (fail closed).
 pub struct ProtocolPermissionBroker {
     shared: Arc<RuntimeShared>,
 }
@@ -73,6 +74,65 @@ impl PermissionBroker for ProtocolPermissionBroker {
     }
 }
 
+#[async_trait]
+impl UserInputBroker for ProtocolPermissionBroker {
+    async fn request_user_input(&self, prompt: &str) -> Result<String, LoomError> {
+        let interaction_id = Uuid::new_v4().simple().to_string();
+        let interaction = PendingInteraction::user_input(interaction_id.clone(), prompt);
+        let (tx, rx) = oneshot::channel();
+        // Register the waiter and persist the pending entry under the
+        // interaction lock so resolution paths cannot miss the waiter or
+        // observe a resolution before the pending event.
+        let interaction_lock = self.shared.interaction_lock.lock().await;
+        {
+            let mut state = self.shared.state.lock().await;
+            state.input_waiters.insert(interaction_id.clone(), tx);
+        }
+        if let Err(error) = self.shared.store.append(
+            &self.shared.session_id,
+            EntryKind::PendingInteraction {
+                interaction: interaction.clone(),
+            },
+        ) {
+            let mut state = self.shared.state.lock().await;
+            state.input_waiters.remove(&interaction_id);
+            drop(state);
+            drop(interaction_lock);
+            return Err(LoomError::new(
+                ErrorKind::ToolError,
+                format!("failed to persist pending interaction: {error}"),
+            ));
+        }
+        self.shared
+            .emit(SessionEvent::InteractionPending { interaction })
+            .await;
+        drop(interaction_lock);
+        match rx.await {
+            Ok(resolution) => input_result_from_resolution(&resolution),
+            Err(_) => Err(LoomError::new(
+                ErrorKind::ToolError,
+                "user input waiter dropped",
+            )),
+        }
+    }
+}
+
+fn input_result_from_resolution(resolution: &InteractionResolution) -> Result<String, LoomError> {
+    match resolution {
+        InteractionResolution::Answered { answer } => Ok(answer.clone()),
+        InteractionResolution::Denied { reason } => Err(LoomError::new(
+            ErrorKind::ToolError,
+            reason
+                .clone()
+                .unwrap_or_else(|| "user input denied".to_string()),
+        )),
+        InteractionResolution::Approved => Err(LoomError::new(
+            ErrorKind::ToolError,
+            "unexpected approval for user input",
+        )),
+    }
+}
+
 pub fn decision_from_resolution(resolution: &InteractionResolution) -> PermissionDecision {
     match resolution {
         InteractionResolution::Approved => PermissionDecision::allow(),
@@ -82,6 +142,23 @@ pub fn decision_from_resolution(resolution: &InteractionResolution) -> Permissio
         InteractionResolution::Answered { .. } => {
             PermissionDecision::deny("unexpected answer for tool approval")
         }
+    }
+}
+
+enum InteractionWaiter {
+    Permission(oneshot::Sender<PermissionDecision>),
+    Input(oneshot::Sender<InteractionResolution>),
+}
+
+fn deny_waiter(waiter: Option<InteractionWaiter>, reason: &str) {
+    match waiter {
+        Some(InteractionWaiter::Permission(tx)) => {
+            let _ = tx.send(PermissionDecision::deny(reason));
+        }
+        Some(InteractionWaiter::Input(tx)) => {
+            let _ = tx.send(InteractionResolution::denied(Some(reason.to_string())));
+        }
+        None => {}
     }
 }
 
@@ -96,14 +173,16 @@ pub async fn try_resolve_interaction(
     let _guard = shared.interaction_lock.lock().await;
     let waiter = {
         let mut state = shared.state.lock().await;
-        state.waiters.remove(interaction_id)
+        let permission = state.waiters.remove(interaction_id);
+        let input = state.input_waiters.remove(interaction_id);
+        permission
+            .map(InteractionWaiter::Permission)
+            .or_else(|| input.map(InteractionWaiter::Input))
     };
     let session = match shared.store.load(&shared.session_id) {
         Ok(session) => session,
         Err(error) => {
-            if let Some(tx) = waiter {
-                let _ = tx.send(PermissionDecision::deny("failed to load session"));
-            }
+            deny_waiter(waiter, "failed to load session");
             if is_session_not_found(&error) {
                 return Ok(None);
             }
@@ -122,20 +201,38 @@ pub async fn try_resolve_interaction(
         .any(|interaction| interaction.id == interaction_id);
 
     if waiter.is_some() || is_pending {
-        loom_session::resolve_interaction(
+        if !is_pending {
+            // A waiter without a persisted pending interaction is unexpected;
+            // fail closed instead of leaving the waiter hanging.
+            deny_waiter(waiter, "interaction is not pending");
+            if already_resolved {
+                return Ok(Some(InteractionResolveStatus::AlreadyResolved));
+            }
+            return Ok(None);
+        }
+        if let Err(error) = loom_session::resolve_interaction(
             shared.store.as_ref(),
             &shared.session_id,
             interaction_id,
             resolution.clone(),
-        )?;
+        ) {
+            deny_waiter(waiter, "failed to resolve interaction");
+            return Err(error);
+        }
         shared
             .emit(SessionEvent::InteractionResolved {
                 interaction_id: interaction_id.to_string(),
                 resolution: resolution.clone(),
             })
             .await;
-        if let Some(tx) = waiter {
-            let _ = tx.send(decision_from_resolution(&resolution));
+        match waiter {
+            Some(InteractionWaiter::Permission(tx)) => {
+                let _ = tx.send(decision_from_resolution(&resolution));
+            }
+            Some(InteractionWaiter::Input(tx)) => {
+                let _ = tx.send(resolution);
+            }
+            None => {}
         }
         return Ok(Some(InteractionResolveStatus::Resolved));
     }
@@ -152,13 +249,28 @@ pub async fn resolve_all_pending(
     reason: &str,
 ) -> Result<(), LoomError> {
     let _guard = shared.interaction_lock.lock().await;
-    let session = shared.store.load(&shared.session_id)?;
-    let pending = loom_session::pending_interactions(&session)?;
+    let session = match shared.store.load(&shared.session_id) {
+        Ok(session) => session,
+        Err(error) => {
+            deny_all_waiters(shared, reason).await;
+            return Err(error);
+        }
+    };
+    let pending = match loom_session::pending_interactions(&session) {
+        Ok(pending) => pending,
+        Err(error) => {
+            deny_all_waiters(shared, reason).await;
+            return Err(error);
+        }
+    };
     for interaction in pending {
         let resolution = InteractionResolution::denied(Some(reason.to_string()));
-        let waiter = {
+        let (permission_waiter, input_waiter) = {
             let mut state = shared.state.lock().await;
-            state.waiters.remove(&interaction.id)
+            (
+                state.waiters.remove(&interaction.id),
+                state.input_waiters.remove(&interaction.id),
+            )
         };
         let resolved = loom_session::resolve_interaction(
             shared.store.as_ref(),
@@ -167,10 +279,13 @@ pub async fn resolve_all_pending(
             resolution.clone(),
         );
         if let Err(_error) = resolved {
-            // Already resolved through another path: still unblock the waiter
-            // fail-closed instead of leaving the tool call hanging.
-            if let Some(tx) = waiter {
+            // Already resolved through another path: still unblock the waiters
+            // fail-closed instead of leaving calls hanging.
+            if let Some(tx) = permission_waiter {
                 let _ = tx.send(PermissionDecision::deny(reason));
+            }
+            if let Some(tx) = input_waiter {
+                let _ = tx.send(resolution);
             }
             continue;
         }
@@ -180,9 +295,31 @@ pub async fn resolve_all_pending(
                 resolution: resolution.clone(),
             })
             .await;
-        if let Some(tx) = waiter {
+        if let Some(tx) = permission_waiter {
             let _ = tx.send(decision_from_resolution(&resolution));
         }
+        if let Some(tx) = input_waiter {
+            let _ = tx.send(resolution);
+        }
     }
+    deny_all_waiters(shared, reason).await;
     Ok(())
+}
+
+/// Unblocks any waiter whose pending interaction was not found in the store so
+/// shutdown paths never leave a waiter hanging.
+async fn deny_all_waiters(shared: &Arc<RuntimeShared>, reason: &str) {
+    let (permission_waiters, input_waiters) = {
+        let mut state = shared.state.lock().await;
+        (
+            std::mem::take(&mut state.waiters),
+            std::mem::take(&mut state.input_waiters),
+        )
+    };
+    for (_id, tx) in permission_waiters {
+        let _ = tx.send(PermissionDecision::deny(reason));
+    }
+    for (_id, tx) in input_waiters {
+        let _ = tx.send(InteractionResolution::denied(Some(reason.to_string())));
+    }
 }

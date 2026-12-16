@@ -63,6 +63,7 @@ pub struct RuntimeState {
     pub active: Option<ActiveTurnState>,
     pub follow_ups: VecDeque<QueuedTurn>,
     pub waiters: HashMap<String, oneshot::Sender<PermissionDecision>>,
+    pub input_waiters: HashMap<String, oneshot::Sender<InteractionResolution>>,
     pub compacting: bool,
 }
 
@@ -171,6 +172,7 @@ impl RuntimeShared {
                 active: None,
                 follow_ups: VecDeque::new(),
                 waiters: HashMap::new(),
+                input_waiters: HashMap::new(),
                 compacting: false,
             }),
             interaction_lock: AsyncMutex::new(()),

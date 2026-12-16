@@ -14,7 +14,7 @@ use loom_app_server::{
 use loom_core::{
     AgentEndReason, AgentEvent, AgentInput, ArtifactRef, BlobStore, CancellationToken, ErrorKind,
     LoomError, MediaKind, Message, PermissionBroker, PermissionDecision, PermissionMode,
-    PermissionRequest, Role, StopReason, ToolResult, Usage,
+    PermissionRequest, Role, StopReason, ToolResult, Usage, UserInputBroker,
 };
 use loom_protocol::jsonrpc::{Request, RequestId};
 use loom_protocol::{SessionEvent, SessionEventParams, read_frame, write_frame};
@@ -77,6 +77,7 @@ pub enum RunBehavior {
         call_id: String,
         tool_name: String,
     },
+    UserInput,
     WaitCancel,
     Gated {
         started: Arc<Notify>,
@@ -90,6 +91,7 @@ pub struct SharedHooks {
     pub inputs: Mutex<Vec<AgentInput>>,
     pub steers: Arc<Mutex<Vec<AgentInput>>>,
     pub approvals: Mutex<Vec<PermissionDecision>>,
+    pub user_input_results: Mutex<Vec<Result<String, String>>>,
     pub compacts: Mutex<VecDeque<Result<bool, LoomError>>>,
     pub compact_calls: Mutex<usize>,
 }
@@ -107,6 +109,7 @@ struct TestBackend {
     store: Arc<FileSessionStore>,
     model: Option<String>,
     broker: Option<Arc<dyn PermissionBroker>>,
+    user_input_broker: Option<Arc<dyn UserInputBroker>>,
     hooks: Arc<SharedHooks>,
 }
 
@@ -138,6 +141,10 @@ impl SessionBackend for TestBackend {
 
     fn set_permission_broker(&mut self, broker: Option<Arc<dyn PermissionBroker>>) {
         self.broker = broker;
+    }
+
+    fn set_user_input_broker(&mut self, broker: Option<Arc<dyn UserInputBroker>>) {
+        self.user_input_broker = broker;
     }
 
     fn steering_handle(&self) -> Box<dyn SteerSink> {
@@ -227,6 +234,42 @@ impl SessionBackend for TestBackend {
                 });
                 Ok(AgentEndReason::Completed)
             }
+            RunBehavior::UserInput => {
+                emit(AgentEvent::AgentStart);
+                emit(AgentEvent::TurnStart { turn: 0 });
+                let broker = self
+                    .user_input_broker
+                    .clone()
+                    .expect("user input broker installed");
+                let outcome = broker.request_user_input("which file?").await;
+                self.hooks
+                    .user_input_results
+                    .lock()
+                    .unwrap()
+                    .push(match &outcome {
+                        Ok(answer) => Ok(answer.clone()),
+                        Err(error) => Err(error.message.clone()),
+                    });
+                let text = match &outcome {
+                    Ok(answer) => format!("answer: {answer}"),
+                    Err(error) => format!("error: {}", error.message),
+                };
+                let message = assistant_with_usage(&text, usage);
+                emit(AgentEvent::MessageEnd {
+                    message: message.clone(),
+                });
+                self.append_assistant(&message)?;
+                emit(AgentEvent::TurnEnd { turn: 0 });
+                let reason = if cancel.is_cancelled() {
+                    AgentEndReason::Cancelled
+                } else {
+                    AgentEndReason::Completed
+                };
+                emit(AgentEvent::AgentEnd {
+                    reason: reason.clone(),
+                });
+                Ok(reason)
+            }
             RunBehavior::WaitCancel => {
                 emit(AgentEvent::AgentStart);
                 emit(AgentEvent::TurnStart { turn: 0 });
@@ -311,6 +354,7 @@ impl TestEnv {
             inputs: Mutex::new(Vec::new()),
             steers: Arc::new(Mutex::new(Vec::new())),
             approvals: Mutex::new(Vec::new()),
+            user_input_results: Mutex::new(Vec::new()),
             compacts: Mutex::new(VecDeque::new()),
             compact_calls: Mutex::new(0),
         });
@@ -336,6 +380,7 @@ impl TestEnv {
                 store,
                 model,
                 broker: None,
+                user_input_broker: None,
                 hooks: factory_hooks.clone(),
             }))
         });

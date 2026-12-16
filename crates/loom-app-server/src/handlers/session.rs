@@ -64,7 +64,8 @@ fn create_runtime(
         state.config.journal_dir.as_deref(),
     )?);
     let broker = Arc::new(ProtocolPermissionBroker::new(shared.clone()));
-    backend.set_permission_broker(Some(broker));
+    backend.set_permission_broker(Some(broker.clone()));
+    backend.set_user_input_broker(Some(broker));
     Ok(Arc::new(SessionRuntime {
         shared,
         backend: AsyncMutex::new(backend),
