@@ -5,6 +5,7 @@ use loom_core::{
     ModelRequest, ModelStream, Role, StopReason, Usage,
 };
 use serde_json::{Map, Value, json};
+use tracing::Instrument;
 
 use crate::errors::{SendOutcome, classify_stream_read_error, send_once};
 use crate::images::{OPENAI_MEDIA_LIMITS, validate_request_media};
@@ -71,6 +72,14 @@ impl ModelProvider for OpenAiProvider {
         let base_url = self.base_url.clone();
 
         Box::pin(async_stream::stream! {
+            // Debug-level span: libraries only emit spans; the host installs
+            // the subscriber/exporter and decides filtering.
+            let request_span = tracing::debug_span!(
+                "provider.request",
+                provider = "openai",
+                model = %request.model,
+                status = tracing::field::Empty,
+            );
             if let Err(error) = validate_request_media(&request, OPENAI_MEDIA_LIMITS) {
                 yield ModelEvent::Error(error);
                 return;
@@ -94,15 +103,26 @@ impl ModelProvider for OpenAiProvider {
                     .header("content-type", "application/json")
                     .body(body_text.clone())
             })
+            .instrument(request_span.clone())
             .await;
 
             let response = match outcome {
                 SendOutcome::Cancelled => return,
                 SendOutcome::Error(error) => {
+                    if let Some(status) = error.http_status {
+                        request_span.record("status", status);
+                    }
+                    {
+                        let _enter = request_span.enter();
+                        tracing::debug!(error = %error, "provider request failed");
+                    }
                     yield ModelEvent::Error(error);
                     return;
                 }
-                SendOutcome::Response(response) => response,
+                SendOutcome::Response(response) => {
+                    request_span.record("status", response.status().as_u16());
+                    response
+                }
             };
 
             let mut state = OpenAiState::default();
@@ -113,7 +133,10 @@ impl ModelProvider for OpenAiProvider {
             let mut cancelled = false;
 
             'read: loop {
-                match next_stream_or_cancel(byte_stream.as_mut(), &cancel).await {
+                match next_stream_or_cancel(byte_stream.as_mut(), &cancel)
+                    .instrument(request_span.clone())
+                    .await
+                {
                     NextOutcome::Cancelled => {
                         cancelled = true;
                         break 'read;
@@ -146,7 +169,12 @@ impl ModelProvider for OpenAiProvider {
                         }
                     }
                     NextOutcome::Item(Err(error)) => {
-                        yield ModelEvent::Error(classify_stream_read_error("openai", &error));
+                        let error = classify_stream_read_error("openai", &error);
+                        {
+                            let _enter = request_span.enter();
+                            tracing::debug!(error = %error, "provider stream read failed");
+                        }
+                        yield ModelEvent::Error(error);
                         terminated = true;
                         break 'read;
                     }

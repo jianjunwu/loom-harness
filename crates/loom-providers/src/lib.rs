@@ -1,3 +1,8 @@
+//! Provider adapters for loom-harness.
+//!
+//! Libraries only *emit* tracing spans and events; the host installs the
+//! subscriber and any exporter.
+
 pub mod anthropic;
 pub mod catalog;
 pub mod images;

@@ -1,3 +1,9 @@
+//! Core contracts and pi-style agent loop for loom-harness.
+//!
+//! Libraries in this workspace only *emit* tracing spans and events; they
+//! never install a subscriber or exporter. Hosts decide filtering and where
+//! spans are exported (e.g. an OTel bridge).
+
 pub mod agent;
 pub mod cancellation;
 pub mod compaction;

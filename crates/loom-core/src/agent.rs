@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use futures::future::Either;
 use futures::{FutureExt, StreamExt};
+use tracing::Instrument;
 
 use crate::cancellation::CancellationToken;
 use crate::error::{ErrorPhase, LoomError};
@@ -247,7 +248,15 @@ impl Agent {
     ) -> AgentRun {
         let agent = self.clone();
         let mut input: AgentInput = input.into();
-        Box::pin(async_stream::stream! {
+        // Libraries only emit spans; the host installs any subscriber/exporter.
+        // `debug_span!` keeps default filtering quiet so embedding hosts are
+        // not flooded unless they opt in.
+        let run_span = tracing::debug_span!(
+            "agent.run",
+            model = %agent.config.model,
+            provider = %agent.provider.name(),
+        );
+        let mut inner = Box::pin(async_stream::stream! {
             let Agent {
                 provider,
                 tools,
@@ -294,8 +303,12 @@ impl Agent {
                     break 'run AgentEndReason::MaxTurns;
                 }
                 turn += 1;
+                let turn_span = tracing::debug_span!("agent.turn", turn);
 
-                if let Err(e) = guard_hook(hooks.transform_context(&mut messages)).await {
+                if let Err(e) = guard_hook(hooks.transform_context(&mut messages))
+                    .instrument(turn_span.clone())
+                    .await
+                {
                     yield AgentEvent::Error { error: e };
                     break 'run AgentEndReason::Error;
                 }
@@ -303,7 +316,10 @@ impl Agent {
                 // System prompt is assembled fresh per turn: config sections,
                 // hook mutation, middleware wrapping, then rendered for the wire.
                 let mut prompt = config.system_prompt.clone();
-                if let Err(e) = guard_hook(hooks.on_system_prompt(&mut prompt.sections)).await {
+                if let Err(e) = guard_hook(hooks.on_system_prompt(&mut prompt.sections))
+                    .instrument(turn_span.clone())
+                    .await
+                {
                     yield AgentEvent::Error { error: e };
                     break 'run AgentEndReason::Error;
                 }
@@ -312,6 +328,7 @@ impl Agent {
                     "middleware",
                     middlewares.run_system_prompt(prompt, |prompt| Box::pin(async move { prompt })),
                 )
+                .instrument(turn_span.clone())
                 .await
                 {
                     Ok(prompt) => prompt,
@@ -326,6 +343,7 @@ impl Agent {
                         prompt: rendered_system.clone(),
                     }),
                 )
+                .instrument(turn_span.clone())
                 .await
                 {
                     yield AgentEvent::Error { error: e };
@@ -354,7 +372,10 @@ impl Agent {
                     cancel: cancel.clone(),
                 };
 
-                match guard_hook(hooks.before_model_call(&mut request)).await {
+                match guard_hook(hooks.before_model_call(&mut request))
+                    .instrument(turn_span.clone())
+                    .await
+                {
                     Ok(HookDecision::Continue) => {}
                     Ok(HookDecision::Deny(reason)) => {
                         yield AgentEvent::Error {
@@ -376,7 +397,10 @@ impl Agent {
                 }
 
                 yield AgentEvent::TurnStart { turn };
-                if let Err(e) = guard_hook(hooks.emit(&HookEvent::TurnStart { turn })).await {
+                if let Err(e) = guard_hook(hooks.emit(&HookEvent::TurnStart { turn }))
+                    .instrument(turn_span.clone())
+                    .await
+                {
                     yield AgentEvent::Error { error: e };
                     break 'run AgentEndReason::Error;
                 }
@@ -386,13 +410,21 @@ impl Agent {
                 if let Err(e) = guard_hook(hooks.emit(&HookEvent::ModelCallStart {
                     model: request.model.clone(),
                 }))
+                .instrument(turn_span.clone())
                 .await
                 {
                     yield AgentEvent::Error { error: e };
                     break 'run AgentEndReason::Error;
                 }
 
-                let provider_for_call = provider.clone();
+                let assistant = {
+                    let model_span = tracing::debug_span!(
+                        parent: &turn_span,
+                        "model.call",
+                        model = %request.model,
+                        error = tracing::field::Empty,
+                    );
+                    let provider_for_call = provider.clone();
                 let call_fut = middlewares.run_model_call(request, move |req| {
                     let provider = provider_for_call.clone();
                     Box::pin(async move {
@@ -420,34 +452,45 @@ impl Agent {
                 let mut guarded_call = Box::pin(guarded_call);
                 let cancel_fut = cancel.cancelled();
                 futures::pin_mut!(cancel_fut);
-                let mut model_stream =
-                    match futures::future::select(guarded_call.as_mut(), cancel_fut).await {
-                        Either::Left((Ok(stream), _)) => stream,
-                        Either::Left((Err(error), _)) => {
-                            yield AgentEvent::Error { error };
-                            break 'run AgentEndReason::Error;
-                        }
-                        Either::Right((_, _)) => break 'run AgentEndReason::Cancelled,
-                    };
+                let mut model_stream = match futures::future::select(
+                    guarded_call.as_mut().instrument(model_span.clone()),
+                    cancel_fut,
+                )
+                .await
+                {
+                    Either::Left((Ok(stream), _)) => stream,
+                    Either::Left((Err(error), _)) => {
+                        record_model_error(&model_span, &error);
+                        yield AgentEvent::Error { error };
+                        break 'run AgentEndReason::Error;
+                    }
+                    Either::Right((_, _)) => break 'run AgentEndReason::Cancelled,
+                };
 
-                let assistant = 'stream: loop {
-                    match next_or_cancel(&mut model_stream, &cancel).await {
+                'stream: loop {
+                    match next_or_cancel(&mut model_stream, &cancel)
+                        .instrument(model_span.clone())
+                        .await
+                    {
                         NextEvent::Cancelled => break 'run AgentEndReason::Cancelled,
                         NextEvent::Panicked(error) => {
+                            record_model_error(&model_span, &error);
                             yield AgentEvent::Error { error };
                             break 'run AgentEndReason::Error;
                         }
                         NextEvent::Ended => {
-                            yield AgentEvent::Error {
-                                error: LoomError::provider(
-                                    "model stream ended without terminal message",
-                                ),
-                            };
+                            let error = LoomError::provider(
+                                "model stream ended without terminal message",
+                            );
+                            record_model_error(&model_span, &error);
+                            yield AgentEvent::Error { error };
                             break 'run AgentEndReason::Error;
                         }
                         NextEvent::Event(event) => match event {
                             ModelEvent::Message(mut msg) => {
-                                if let Err(e) = guard_hook(hooks.after_model_call(&mut msg)).await
+                                if let Err(e) = guard_hook(hooks.after_model_call(&mut msg))
+                                    .instrument(turn_span.clone())
+                                    .await
                                 {
                                     yield AgentEvent::Error { error: e };
                                     break 'run AgentEndReason::Error;
@@ -455,6 +498,7 @@ impl Agent {
                                 if let Err(e) = guard_hook(hooks.emit(&HookEvent::ModelCallEnd {
                                     message: msg.clone(),
                                 }))
+                                .instrument(turn_span.clone())
                                 .await
                                 {
                                     yield AgentEvent::Error { error: e };
@@ -467,6 +511,7 @@ impl Agent {
                                 break 'stream msg;
                             }
                             ModelEvent::Error(error) => {
+                                record_model_error(&model_span, &error);
                                 yield AgentEvent::Error { error };
                                 break 'run AgentEndReason::Error;
                             }
@@ -505,6 +550,7 @@ impl Agent {
                             }
                         },
                     }
+                }
                 };
 
                 if cancel.is_cancelled() {
@@ -561,6 +607,7 @@ impl Agent {
                                 tool_name: name.clone(),
                                 arguments: arguments.clone(),
                             }))
+                            .instrument(turn_span.clone())
                             .await
                             {
                                 yield AgentEvent::Error { error: e };
@@ -568,13 +615,16 @@ impl Agent {
                             }
                             let (tx, mut rx) =
                                 futures::channel::mpsc::unbounded::<serde_json::Value>();
-                            let mut call_fut = Box::pin(run_tool_call(
-                                exec.clone(),
-                                id.clone(),
-                                name.clone(),
-                                arguments.clone(),
-                                Some(ToolUpdateSender::new(tx)),
-                            ));
+                            let mut call_fut = Box::pin(
+                                run_tool_call(
+                                    exec.clone(),
+                                    id.clone(),
+                                    name.clone(),
+                                    arguments.clone(),
+                                    Some(ToolUpdateSender::new(tx)),
+                                )
+                                .instrument(turn_span.clone()),
+                            );
                             let mut updates_open = true;
                             let outcome = loop {
                                 if !updates_open {
@@ -627,6 +677,7 @@ impl Agent {
                                             tool_name: name.clone(),
                                             is_error: result.is_error,
                                         }))
+                                        .instrument(turn_span.clone())
                                         .await
                                     {
                                         yield AgentEvent::Error { error: e };
@@ -664,6 +715,7 @@ impl Agent {
                                 tool_name: name.clone(),
                                 arguments: arguments.clone(),
                             }))
+                            .instrument(turn_span.clone())
                             .await
                             {
                                 yield AgentEvent::Error { error: e };
@@ -682,16 +734,20 @@ impl Agent {
                             let name = name.clone();
                             let arguments = arguments.clone();
                             let shared_tx = update_tx.clone();
+                            let call_span = turn_span.clone();
                             pending.push(async move {
                                 let (tx, mut rx) =
                                     futures::channel::mpsc::unbounded::<serde_json::Value>();
-                                let mut call_fut = Box::pin(run_tool_call(
-                                    exec,
-                                    id,
-                                    name,
-                                    arguments,
-                                    Some(ToolUpdateSender::new(tx)),
-                                ));
+                                let mut call_fut = Box::pin(
+                                    run_tool_call(
+                                        exec,
+                                        id,
+                                        name,
+                                        arguments,
+                                        Some(ToolUpdateSender::new(tx)),
+                                    )
+                                    .instrument(call_span),
+                                );
                                 let mut updates_open = true;
                                 let outcome = loop {
                                     if !updates_open {
@@ -794,6 +850,7 @@ impl Agent {
                                 tool_name: name.clone(),
                                 is_error: result.is_error,
                             }))
+                            .instrument(turn_span.clone())
                             .await
                             {
                                 yield AgentEvent::Error { error: e };
@@ -815,7 +872,10 @@ impl Agent {
                     messages.push(input.to_user_message());
                 }
 
-                if let Err(e) = guard_hook(hooks.emit(&HookEvent::TurnEnd { turn })).await {
+                if let Err(e) = guard_hook(hooks.emit(&HookEvent::TurnEnd { turn }))
+                    .instrument(turn_span.clone())
+                    .await
+                {
                     yield AgentEvent::Error { error: e };
                     break 'run AgentEndReason::Error;
                 }
@@ -841,8 +901,22 @@ impl Agent {
                     };
                 }
             }
+        });
+
+        // The loop body is an `async_stream::stream!`; instrument the boxed
+        // stream at each poll instead of holding a span guard across awaits.
+        Box::pin(async_stream::stream! {
+            while let Some(event) = inner.next().instrument(run_span.clone()).await {
+                yield event;
+            }
         })
     }
+}
+
+fn record_model_error(span: &tracing::Span, error: &LoomError) {
+    span.record("error", true);
+    let _enter = span.enter();
+    tracing::debug!(error = %error, "model call failed");
 }
 
 enum ParallelStep {

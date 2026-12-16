@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use futures::future::Either;
+use tracing::Instrument;
 
 use crate::agent::AgentConfig;
 use crate::cancellation::CancellationToken;
@@ -160,6 +161,30 @@ async fn gate_tool_call(
 }
 
 pub(crate) async fn run_tool_call(
+    exec: ToolExec,
+    call_id: String,
+    tool_name: String,
+    arguments: serde_json::Value,
+    updates: Option<ToolUpdateSender>,
+) -> ToolOutcome {
+    // Debug-level span: the library only emits spans and the host decides
+    // filtering, so embedding hosts stay quiet unless they opt in.
+    let span = tracing::debug_span!(
+        "tool.call",
+        tool = %tool_name,
+        call_id = %call_id,
+        is_error = tracing::field::Empty,
+    );
+    let outcome = run_tool_call_inner(exec, call_id, tool_name, arguments, updates)
+        .instrument(span.clone())
+        .await;
+    if let ToolOutcome::Done { result } = &outcome {
+        span.record("is_error", result.is_error);
+    }
+    outcome
+}
+
+async fn run_tool_call_inner(
     exec: ToolExec,
     call_id: String,
     tool_name: String,
