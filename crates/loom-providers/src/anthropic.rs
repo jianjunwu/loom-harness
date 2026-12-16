@@ -951,6 +951,9 @@ fn handle_anthropic_payload(payload: &str, state: &mut AnthropicState) -> (Vec<M
         }
         "message_stop" => {
             let mut content = Vec::new();
+            // Truncated tool arguments are expected on a max_tokens cutoff;
+            // the core turns them into synthetic tool errors for a retry.
+            let truncated = matches!(state.stop_reason, Some(StopReason::MaxTokens));
             for block in state.blocks.values() {
                 match block {
                     BlockState::Text { text } => {
@@ -973,6 +976,7 @@ fn handle_anthropic_payload(payload: &str, state: &mut AnthropicState) -> (Vec<M
                         } else {
                             match serde_json::from_str::<Value>(json) {
                                 Ok(value) => value,
+                                Err(_) if truncated => json!({}),
                                 Err(error) => {
                                     events.push(ModelEvent::Error(stream_protocol_error(format!(
                                         "invalid tool arguments JSON: {error}"

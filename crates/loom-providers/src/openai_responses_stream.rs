@@ -863,6 +863,9 @@ fn finalize_responses(
                 }
                 let arguments = match parse_tool_arguments(&tool.arguments) {
                     Ok(value) => value,
+                    // Truncated arguments on a max-output-token cutoff are
+                    // answered by the core's synthetic MaxTokens tool errors.
+                    Err(_) if incomplete => json!({}),
                     Err(error) => return (vec![ModelEvent::Error(error)], true),
                 };
                 let index = content.len();

@@ -649,6 +649,10 @@ impl OpenAiState {
     fn finalize(&self) -> Vec<ModelEvent> {
         let mut content = Vec::new();
         let mut block_ends = Vec::new();
+        // A length cutoff can truncate tool-call JSON mid-stream; the core
+        // replaces tool calls on MaxTokens messages with synthetic errors so
+        // the model can retry instead of failing the whole stream.
+        let truncated = matches!(self.stop_reason, Some(StopReason::MaxTokens));
         for (block_index, kind) in self.blocks.iter().enumerate() {
             match *kind {
                 OpenAiBlockKind::Thinking => {
@@ -682,6 +686,7 @@ impl OpenAiState {
                     } else {
                         match serde_json::from_str::<Value>(trimmed) {
                             Ok(value) => value,
+                            Err(_) if truncated => json!({}),
                             Err(error) => {
                                 return vec![ModelEvent::Error(stream_protocol_error(format!(
                                     "invalid tool arguments JSON: {error}"
