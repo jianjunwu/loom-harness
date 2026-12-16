@@ -1,0 +1,514 @@
+use std::collections::BTreeMap;
+
+use loom_core::{
+    ContentBlock, LoomError, Message, ModelEvent, ModelProvider, ModelRequest, ModelStream, Role,
+    StopReason, Usage,
+};
+use serde_json::{Map, Value, json};
+
+use crate::retry::{RetryConfig, SendOutcome, send_with_retry};
+use crate::shared::{NextOutcome, join_text_blocks, json_f32, next_stream_or_cancel};
+use crate::sse::SseDecoder;
+
+const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
+
+#[derive(Clone)]
+pub struct OpenAiProvider {
+    client: reqwest::Client,
+    api_key: String,
+    base_url: String,
+    retry: RetryConfig,
+}
+
+impl OpenAiProvider {
+    pub fn new(api_key: impl Into<String>) -> Self {
+        Self {
+            client: reqwest::Client::new(),
+            api_key: api_key.into(),
+            base_url: DEFAULT_BASE_URL.to_string(),
+            retry: RetryConfig::default(),
+        }
+    }
+
+    pub fn from_env() -> Result<Self, LoomError> {
+        match std::env::var("OPENAI_API_KEY") {
+            Ok(api_key) if !api_key.trim().is_empty() => Ok(Self::new(api_key)),
+            _ => Err(LoomError::config("OPENAI_API_KEY is not set or is empty")),
+        }
+    }
+
+    pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
+        self.base_url = base_url.into();
+        self
+    }
+
+    pub fn with_retry(mut self, retry: RetryConfig) -> Self {
+        self.retry = retry;
+        self
+    }
+
+    pub fn with_client(mut self, client: reqwest::Client) -> Self {
+        self.client = client;
+        self
+    }
+
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+}
+
+impl ModelProvider for OpenAiProvider {
+    fn name(&self) -> &str {
+        "openai"
+    }
+
+    fn stream(&self, request: ModelRequest) -> ModelStream {
+        let client = self.client.clone();
+        let api_key = self.api_key.clone();
+        let base_url = self.base_url.clone();
+        let retry = self.retry.clone();
+        let ModelRequest {
+            model,
+            messages,
+            tools,
+            params,
+            cancel,
+        } = request;
+
+        Box::pin(async_stream::stream! {
+            let request = ModelRequest {
+                model,
+                messages,
+                tools,
+                params,
+                cancel: cancel.clone(),
+            };
+            let body = build_openai_request(&request);
+            drop(request);
+            let body_text = serde_json::to_string(&body).unwrap_or_else(|_| "{}".to_string());
+            let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
+
+            let outcome = send_with_retry("openai", &retry, &cancel, || {
+                client
+                    .post(&url)
+                    .header("authorization", format!("Bearer {api_key}"))
+                    .header("content-type", "application/json")
+                    .body(body_text.clone())
+            })
+            .await;
+
+            let response = match outcome {
+                SendOutcome::Cancelled => return,
+                SendOutcome::Error(error) => {
+                    yield ModelEvent::Error(error);
+                    return;
+                }
+                SendOutcome::Response(response) => response,
+            };
+
+            let mut state = OpenAiState::default();
+            let mut decoder = SseDecoder::new();
+            let byte_stream = response.bytes_stream();
+            futures::pin_mut!(byte_stream);
+            let mut terminated = false;
+            let mut cancelled = false;
+
+            'read: loop {
+                match next_stream_or_cancel(byte_stream.as_mut(), &cancel).await {
+                    NextOutcome::Cancelled => {
+                        cancelled = true;
+                        break 'read;
+                    }
+                    NextOutcome::Eof => {
+                        for payload in decoder.finish() {
+                            let events = handle_openai_payload(&payload, &mut state);
+                            let done = events.iter().any(is_terminal_event);
+                            for event in events {
+                                yield event;
+                            }
+                            if done {
+                                terminated = true;
+                                break 'read;
+                            }
+                        }
+                        break 'read;
+                    }
+                    NextOutcome::Item(Ok(bytes)) => {
+                        for payload in decoder.push(&bytes) {
+                            let events = handle_openai_payload(&payload, &mut state);
+                            let done = events.iter().any(is_terminal_event);
+                            for event in events {
+                                yield event;
+                            }
+                            if done {
+                                terminated = true;
+                                break 'read;
+                            }
+                        }
+                    }
+                    NextOutcome::Item(Err(error)) => {
+                        yield ModelEvent::Error(LoomError::provider(format!(
+                            "openai stream read error: {error}"
+                        )));
+                        terminated = true;
+                        break 'read;
+                    }
+                }
+            }
+
+            if !cancelled && !terminated {
+                yield ModelEvent::Error(LoomError::provider(
+                    "openai stream ended before [DONE]",
+                ));
+            }
+        })
+    }
+}
+
+fn is_terminal_event(event: &ModelEvent) -> bool {
+    matches!(event, ModelEvent::Message(_) | ModelEvent::Error(_))
+}
+
+pub fn build_openai_request(request: &ModelRequest) -> Value {
+    let mut body = Map::new();
+    body.insert("model".into(), json!(request.model));
+    body.insert("stream".into(), Value::Bool(true));
+    body.insert("stream_options".into(), json!({"include_usage": true}));
+    if let Some(max_tokens) = request.params.max_tokens {
+        body.insert("max_tokens".into(), json!(max_tokens));
+    }
+    if let Some(temperature) = request.params.temperature {
+        body.insert("temperature".into(), json_f32(temperature));
+    }
+
+    let mut messages: Vec<Value> = Vec::new();
+    for message in &request.messages {
+        match message.role {
+            Role::System => {
+                let content = join_text_blocks(&message.content, "\n");
+                messages.push(json!({"role": "system", "content": content}));
+            }
+            Role::User => {
+                let all_text = message
+                    .content
+                    .iter()
+                    .all(|block| matches!(block, ContentBlock::Text { .. }));
+                if all_text {
+                    let content: String = message
+                        .content
+                        .iter()
+                        .filter_map(|block| match block {
+                            ContentBlock::Text { text } => Some(text.as_str()),
+                            _ => None,
+                        })
+                        .collect();
+                    messages.push(json!({"role": "user", "content": content}));
+                } else {
+                    let mut parts = Vec::new();
+                    for block in &message.content {
+                        match block {
+                            ContentBlock::Text { text } => {
+                                parts.push(json!({"type": "text", "text": text}));
+                            }
+                            ContentBlock::Image { media_type, data } => {
+                                parts.push(json!({
+                                    "type": "image_url",
+                                    "image_url": {
+                                        "url": format!("data:{media_type};base64,{data}")
+                                    }
+                                }));
+                            }
+                            _ => {}
+                        }
+                    }
+                    messages.push(json!({"role": "user", "content": parts}));
+                }
+            }
+            Role::Assistant => {
+                let content_text = join_text_blocks(&message.content, "\n");
+                let tool_calls: Vec<Value> = message
+                    .content
+                    .iter()
+                    .filter_map(|block| match block {
+                        ContentBlock::ToolCall {
+                            id,
+                            name,
+                            arguments,
+                        } => {
+                            let arguments = serde_json::to_string(arguments)
+                                .unwrap_or_else(|_| "{}".to_string());
+                            Some(json!({
+                                "id": id,
+                                "type": "function",
+                                "function": {
+                                    "name": name,
+                                    "arguments": arguments,
+                                }
+                            }))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                let mut object = Map::new();
+                object.insert("role".into(), json!("assistant"));
+                let content_value = if content_text.is_empty() && !tool_calls.is_empty() {
+                    Value::Null
+                } else {
+                    Value::String(content_text)
+                };
+                object.insert("content".into(), content_value);
+                if !tool_calls.is_empty() {
+                    object.insert("tool_calls".into(), Value::Array(tool_calls));
+                }
+                messages.push(Value::Object(object));
+            }
+            Role::Tool => {
+                for block in &message.content {
+                    if let ContentBlock::ToolResult {
+                        tool_call_id,
+                        content,
+                        ..
+                    } = block
+                    {
+                        let text = join_text_blocks(content, "\n");
+                        messages.push(json!({
+                            "role": "tool",
+                            "tool_call_id": tool_call_id,
+                            "content": text,
+                        }));
+                    }
+                }
+            }
+        }
+    }
+    body.insert("messages".into(), Value::Array(messages));
+
+    if !request.tools.is_empty() {
+        let tools: Vec<Value> = request
+            .tools
+            .iter()
+            .map(|tool| {
+                json!({
+                    "type": "function",
+                    "function": {
+                        "name": tool.name,
+                        "description": tool.description,
+                        "parameters": tool.parameters,
+                    }
+                })
+            })
+            .collect();
+        body.insert("tools".into(), Value::Array(tools));
+    }
+
+    Value::Object(body)
+}
+
+#[derive(Debug, Default)]
+struct OpenAiToolCallState {
+    id: String,
+    name: String,
+    arguments: String,
+    start_emitted: bool,
+}
+
+#[derive(Debug, Default)]
+struct OpenAiState {
+    text: String,
+    thinking: String,
+    tool_calls: BTreeMap<usize, OpenAiToolCallState>,
+    stop_reason: Option<StopReason>,
+    input_tokens: u64,
+    output_tokens: u64,
+    cache_read_input_tokens: Option<u64>,
+}
+
+impl OpenAiState {
+    fn usage(&self) -> Usage {
+        Usage {
+            input_tokens: self.input_tokens,
+            output_tokens: self.output_tokens,
+            cache_read_input_tokens: self.cache_read_input_tokens,
+            cache_creation_input_tokens: None,
+        }
+    }
+
+    fn finalize(&self) -> Vec<ModelEvent> {
+        let mut content = Vec::new();
+        if !self.thinking.is_empty() {
+            content.push(ContentBlock::Thinking {
+                thinking: self.thinking.clone(),
+                signature: None,
+            });
+        }
+        if !self.text.is_empty() {
+            content.push(ContentBlock::Text {
+                text: self.text.clone(),
+            });
+        }
+        for tool_call in self.tool_calls.values() {
+            let trimmed = tool_call.arguments.trim();
+            let arguments = if trimmed.is_empty() {
+                json!({})
+            } else {
+                match serde_json::from_str::<Value>(trimmed) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        return vec![ModelEvent::Error(LoomError::provider(format!(
+                            "invalid tool arguments JSON: {error}"
+                        )))];
+                    }
+                }
+            };
+            content.push(ContentBlock::ToolCall {
+                id: tool_call.id.clone(),
+                name: tool_call.name.clone(),
+                arguments,
+            });
+        }
+        vec![ModelEvent::Message(Message {
+            role: Role::Assistant,
+            content,
+            stop_reason: Some(self.stop_reason.clone().unwrap_or(StopReason::EndTurn)),
+            usage: Some(self.usage()),
+        })]
+    }
+}
+
+fn map_openai_finish_reason(reason: &str) -> Option<StopReason> {
+    match reason {
+        "stop" => Some(StopReason::EndTurn),
+        "tool_calls" | "function_call" => Some(StopReason::ToolUse),
+        "length" => Some(StopReason::MaxTokens),
+        "content_filter" => Some(StopReason::EndTurn),
+        _ => None,
+    }
+}
+
+fn handle_openai_payload(payload: &str, state: &mut OpenAiState) -> Vec<ModelEvent> {
+    if payload.trim() == "[DONE]" {
+        return state.finalize();
+    }
+
+    let value: Value = match serde_json::from_str(payload) {
+        Ok(value) => value,
+        Err(error) => {
+            return vec![ModelEvent::Error(LoomError::provider(format!(
+                "openai stream invalid JSON: {error}"
+            )))];
+        }
+    };
+
+    if let Some(error) = value.get("error").filter(|error| !error.is_null()) {
+        let message = error
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| error.as_str().map(str::to_string))
+            .unwrap_or_else(|| error.to_string());
+        return vec![ModelEvent::Error(LoomError::provider(format!(
+            "openai stream error: {message}"
+        )))];
+    }
+
+    if let Some(usage) = value.get("usage").filter(|usage| usage.is_object()) {
+        if let Some(value) = usage.get("prompt_tokens").and_then(Value::as_u64) {
+            state.input_tokens = value;
+        }
+        if let Some(value) = usage.get("completion_tokens").and_then(Value::as_u64) {
+            state.output_tokens = value;
+        }
+        if let Some(cached) = usage
+            .get("prompt_tokens_details")
+            .and_then(|details| details.get("cached_tokens"))
+            .and_then(Value::as_u64)
+        {
+            state.cache_read_input_tokens = Some(cached);
+        }
+    }
+
+    let mut events = Vec::new();
+    if let Some(choices) = value.get("choices").and_then(Value::as_array) {
+        for choice in choices {
+            if let Some(delta) = choice.get("delta").filter(|delta| delta.is_object()) {
+                if let Some(content) = delta.get("content").and_then(Value::as_str)
+                    && !content.is_empty()
+                {
+                    state.text.push_str(content);
+                    events.push(ModelEvent::TextDelta {
+                        delta: content.to_string(),
+                    });
+                }
+                if let Some(reasoning) = delta.get("reasoning_content").and_then(Value::as_str)
+                    && !reasoning.is_empty()
+                {
+                    state.thinking.push_str(reasoning);
+                    events.push(ModelEvent::ThinkingDelta {
+                        delta: reasoning.to_string(),
+                    });
+                }
+                if let Some(tool_calls) = delta.get("tool_calls").and_then(Value::as_array) {
+                    for (position, tool_call) in tool_calls.iter().enumerate() {
+                        let index = tool_call
+                            .get("index")
+                            .and_then(Value::as_u64)
+                            .map(|index| index as usize)
+                            .unwrap_or(position);
+                        let id = tool_call
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .filter(|id| !id.is_empty());
+                        let function = tool_call.get("function");
+                        let name = function
+                            .and_then(|function| function.get("name"))
+                            .and_then(Value::as_str)
+                            .filter(|name| !name.is_empty());
+                        let arguments = function
+                            .and_then(|function| function.get("arguments"))
+                            .and_then(Value::as_str);
+
+                        let entry = state.tool_calls.entry(index).or_default();
+                        if let Some(id) = id {
+                            entry.id = id.to_string();
+                        }
+                        if let Some(name) = name {
+                            entry.name = name.to_string();
+                        }
+                        if !entry.start_emitted && !entry.id.is_empty() && !entry.name.is_empty() {
+                            entry.start_emitted = true;
+                            events.push(ModelEvent::ToolCallStart {
+                                index,
+                                id: entry.id.clone(),
+                                name: entry.name.clone(),
+                            });
+                        }
+                        if let Some(arguments) = arguments
+                            && !arguments.is_empty()
+                        {
+                            if !entry.start_emitted {
+                                entry.start_emitted = true;
+                                events.push(ModelEvent::ToolCallStart {
+                                    index,
+                                    id: entry.id.clone(),
+                                    name: entry.name.clone(),
+                                });
+                            }
+                            entry.arguments.push_str(arguments);
+                            events.push(ModelEvent::ToolCallArgsDelta {
+                                index,
+                                delta: arguments.to_string(),
+                            });
+                        }
+                    }
+                }
+            }
+            if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str)
+                && let Some(stop_reason) = map_openai_finish_reason(reason)
+            {
+                state.stop_reason = Some(stop_reason);
+            }
+        }
+    }
+
+    events
+}

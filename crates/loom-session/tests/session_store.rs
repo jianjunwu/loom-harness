@@ -1,0 +1,375 @@
+use std::collections::HashSet;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use loom_core::{LoomError, Message};
+use loom_session::{EntryKind, FileSessionStore, Session, SessionStore};
+use serde_json::json;
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "loom-session-store-test-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&path).unwrap();
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn message_kind(message: Message) -> EntryKind {
+    EntryKind::Message { message }
+}
+
+fn user(text: &str) -> EntryKind {
+    message_kind(Message::user(text))
+}
+
+fn assistant(text: &str) -> EntryKind {
+    message_kind(Message::assistant_text(text))
+}
+
+fn assert_session_error_contains(result: Result<impl std::fmt::Debug, LoomError>, needle: &str) {
+    match result {
+        Err(LoomError::Session(msg)) => {
+            assert!(msg.contains(needle), "expected {needle:?} in {msg:?}");
+        }
+        other => panic!("expected session error containing {needle:?}, got {other:?}"),
+    }
+}
+
+#[test]
+fn create_append_load_projects_root_to_leaf() {
+    let tmp = TempDir::new();
+    let root = tmp.path().join("sessions");
+    let store = FileSessionStore::new(&root);
+    assert_eq!(store.root(), root.as_path());
+
+    let session = store.create().unwrap();
+    assert_eq!(session.entries.len(), 0);
+    assert_eq!(session.leaf, None);
+    assert_eq!(session.id.len(), 32);
+    assert!(session.id.chars().all(|c| c.is_ascii_alphanumeric()));
+    assert!(store.session_path(&session.id).exists());
+
+    let e1 = store.append(&session.id, user("hello")).unwrap();
+    assert_eq!(e1.parent_id, None);
+    assert_eq!(e1.id.len(), 32);
+    let e2 = store.append(&session.id, assistant("world")).unwrap();
+    assert_eq!(e2.parent_id, Some(e1.id.clone()));
+
+    let loaded = store.load(&session.id).unwrap();
+    assert_eq!(loaded.id, session.id);
+    assert_eq!(loaded.entries, vec![e1.clone(), e2.clone()]);
+    assert_eq!(loaded.leaf, Some(e2.id.clone()));
+    assert_eq!(
+        loaded.project().unwrap(),
+        vec![Message::user("hello"), Message::assistant_text("world")]
+    );
+
+    let contents = fs::read_to_string(store.session_path(&session.id)).unwrap();
+    assert!(contents.ends_with('\n'));
+    let lines: Vec<&str> = contents.lines().collect();
+    assert_eq!(lines.len(), 4);
+    assert_eq!(lines[0], e1.to_json_line());
+    assert_eq!(
+        lines[1],
+        format!(r#"{{"type":"leaf","leafId":"{}"}}"#, e1.id)
+    );
+    assert_eq!(lines[2], e2.to_json_line());
+    assert_eq!(
+        lines[3],
+        format!(r#"{{"type":"leaf","leafId":"{}"}}"#, e2.id)
+    );
+}
+
+#[test]
+fn projection_skips_model_change_and_custom_entries() {
+    let tmp = TempDir::new();
+    let store = FileSessionStore::new(tmp.path().join("sessions"));
+    let session = store.create().unwrap();
+
+    store.append(&session.id, user("q")).unwrap();
+    store
+        .append(
+            &session.id,
+            EntryKind::ModelChange {
+                model: "m".to_string(),
+                provider: Some("p".to_string()),
+            },
+        )
+        .unwrap();
+    store
+        .append(
+            &session.id,
+            EntryKind::Custom {
+                data: json!({"x": 1}),
+            },
+        )
+        .unwrap();
+    store.append(&session.id, assistant("a")).unwrap();
+
+    let loaded = store.load(&session.id).unwrap();
+    assert_eq!(loaded.entries.len(), 4);
+    assert_eq!(
+        loaded.project().unwrap(),
+        vec![Message::user("q"), Message::assistant_text("a")]
+    );
+}
+
+#[test]
+fn fork_creates_independent_branches_sharing_prefix() {
+    let tmp = TempDir::new();
+    let store = FileSessionStore::new(tmp.path().join("sessions"));
+    let session = store.create().unwrap();
+
+    let e1 = store.append(&session.id, user("q")).unwrap();
+    let e2 = store.append(&session.id, assistant("old answer")).unwrap();
+
+    let forked = store.fork(&session.id, &e1.id).unwrap();
+    assert_eq!(forked.leaf, Some(e1.id.clone()));
+    assert_eq!(forked.entries.len(), 2);
+    assert_eq!(forked.id, session.id);
+
+    let e3 = store.append(&session.id, assistant("new answer")).unwrap();
+    assert_eq!(e3.parent_id, Some(e1.id.clone()));
+
+    let loaded = store.load(&session.id).unwrap();
+    assert_eq!(loaded.entries.len(), 3);
+    assert_eq!(loaded.leaf, Some(e3.id.clone()));
+    assert_eq!(
+        loaded.project().unwrap(),
+        vec![Message::user("q"), Message::assistant_text("new answer")]
+    );
+    assert_eq!(
+        loaded.project_at(&e2.id).unwrap(),
+        vec![Message::user("q"), Message::assistant_text("old answer")]
+    );
+    let branch_ids = |leaf: &str| -> Vec<String> {
+        loaded
+            .path(leaf)
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.id.clone())
+            .collect()
+    };
+    assert_eq!(branch_ids(&e3.id), vec![e1.id.clone(), e3.id.clone()]);
+    assert_eq!(branch_ids(&e2.id), vec![e1.id.clone(), e2.id.clone()]);
+
+    // Both branches are stored in the same file.
+    let contents = fs::read_to_string(store.session_path(&session.id)).unwrap();
+    assert_eq!(contents.lines().count(), 7);
+}
+
+#[test]
+fn set_leaf_and_append_from_validate_entries() {
+    let tmp = TempDir::new();
+    let store = FileSessionStore::new(tmp.path().join("sessions"));
+    let session = store.create().unwrap();
+    let e1 = store.append(&session.id, user("q")).unwrap();
+    let e2 = store.append(&session.id, assistant("a")).unwrap();
+
+    assert_session_error_contains(
+        store.set_leaf(&session.id, &"missing".to_string()),
+        "unknown leaf",
+    );
+    assert_session_error_contains(
+        store.append_from(&session.id, &"missing".to_string(), user("x")),
+        "unknown parent",
+    );
+    assert_session_error_contains(
+        store.fork(&session.id, &"missing".to_string()),
+        "unknown fork entry",
+    );
+
+    store.set_leaf(&session.id, &e1.id).unwrap();
+    let loaded = store.load(&session.id).unwrap();
+    assert_eq!(loaded.leaf, Some(e1.id.clone()));
+    assert_eq!(loaded.project().unwrap(), vec![Message::user("q")]);
+
+    let e3 = store
+        .append_from(&session.id, &e1.id, assistant("branch"))
+        .unwrap();
+    assert_eq!(e3.parent_id, Some(e1.id.clone()));
+    let loaded = store.load(&session.id).unwrap();
+    assert_eq!(loaded.leaf, Some(e3.id.clone()));
+    assert_eq!(
+        loaded.project().unwrap(),
+        vec![Message::user("q"), Message::assistant_text("branch")]
+    );
+    assert_eq!(
+        loaded.project_at(&e2.id).unwrap(),
+        vec![Message::user("q"), Message::assistant_text("a")]
+    );
+}
+
+#[test]
+fn list_summaries_sorted_and_accurate() {
+    let tmp = TempDir::new();
+    let root = tmp.path().join("sessions");
+    let store = FileSessionStore::new(&root);
+    assert_eq!(store.list().unwrap(), vec![]);
+
+    let s1 = store.create().unwrap();
+    store.append(&s1.id, user("one")).unwrap();
+    store
+        .append(
+            &s1.id,
+            EntryKind::ModelChange {
+                model: "m".to_string(),
+                provider: None,
+            },
+        )
+        .unwrap();
+    let last1 = store.append(&s1.id, assistant("two")).unwrap();
+
+    let s2 = store.create().unwrap();
+    let last2 = store.append(&s2.id, user("solo")).unwrap();
+
+    let summaries = store.list().unwrap();
+    assert_eq!(summaries.len(), 2);
+    let mut expected_ids = vec![s1.id.clone(), s2.id.clone()];
+    expected_ids.sort();
+    let actual_ids: Vec<String> = summaries.iter().map(|s| s.id.clone()).collect();
+    assert_eq!(actual_ids, expected_ids);
+
+    let summary1 = summaries.iter().find(|s| s.id == s1.id).unwrap();
+    assert_eq!(summary1.leaf, Some(last1.id.clone()));
+    assert_eq!(summary1.entry_count, 3);
+    assert_eq!(summary1.message_count, 2);
+
+    let summary2 = summaries.iter().find(|s| s.id == s2.id).unwrap();
+    assert_eq!(summary2.leaf, Some(last2.id.clone()));
+    assert_eq!(summary2.entry_count, 1);
+    assert_eq!(summary2.message_count, 1);
+
+    let empty_root_store = FileSessionStore::new(tmp.path().join("does-not-exist"));
+    assert_eq!(empty_root_store.list().unwrap(), vec![]);
+}
+
+#[test]
+fn invalid_session_ids_are_rejected() {
+    let tmp = TempDir::new();
+    let store = FileSessionStore::new(tmp.path().join("sessions"));
+    let leaf = "e1".to_string();
+    for bad in ["", ".", "..", "../x", "a/b", "a\\b"] {
+        assert_session_error_contains(store.load(bad), "invalid session id");
+        assert_session_error_contains(store.append(bad, user("x")), "invalid session id");
+        assert_session_error_contains(
+            store.append_from(bad, &leaf, user("x")),
+            "invalid session id",
+        );
+        assert_session_error_contains(store.set_leaf(bad, &leaf), "invalid session id");
+        assert_session_error_contains(store.fork(bad, &leaf), "invalid session id");
+    }
+}
+
+#[test]
+fn missing_session_errors() {
+    let tmp = TempDir::new();
+    let store = FileSessionStore::new(tmp.path().join("sessions"));
+    assert_session_error_contains(store.load("nope"), "session not found: nope");
+    assert_session_error_contains(store.append("nope", user("x")), "session not found: nope");
+    assert_session_error_contains(
+        store.set_leaf("nope", &"e".to_string()),
+        "session not found: nope",
+    );
+    assert_session_error_contains(
+        store.fork("nope", &"e".to_string()),
+        "session not found: nope",
+    );
+}
+
+#[test]
+fn malformed_lines_report_line_numbers() {
+    let tmp = TempDir::new();
+    let root = tmp.path().join("sessions");
+    let store = FileSessionStore::new(&root);
+    let session = store.create().unwrap();
+    let entry = store.append(&session.id, user("ok")).unwrap();
+
+    let path = store.session_path(&session.id);
+    let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+    writeln!(file, "{{not json").unwrap();
+    drop(file);
+    assert_session_error_contains(store.load(&session.id), "line 3");
+
+    // Unknown leaf target.
+    let unknown_leaf_path = store.session_path("manual");
+    fs::write(
+        &unknown_leaf_path,
+        format!(
+            "{}\n{}\n",
+            entry.to_json_line(),
+            r#"{"type":"leaf","leafId":"ghost"}"#
+        ),
+    )
+    .unwrap();
+    assert_session_error_contains(store.load("manual"), "line 2");
+    assert_session_error_contains(store.load("manual"), "ghost");
+
+    // Unknown entry kind on line 1.
+    fs::write(
+        store.session_path("badkind"),
+        r#"{"id":"e1","type":"bogus"}"#,
+    )
+    .unwrap();
+    assert_session_error_contains(store.load("badkind"), "line 1");
+}
+
+#[test]
+fn empty_file_loads_as_empty_session() {
+    let tmp = TempDir::new();
+    let root = tmp.path().join("sessions");
+    fs::create_dir_all(&root).unwrap();
+    let store = FileSessionStore::new(&root);
+    fs::write(store.session_path("empty"), "").unwrap();
+    let loaded = store.load("empty").unwrap();
+    assert_eq!(
+        loaded,
+        Session {
+            id: "empty".to_string(),
+            entries: vec![],
+            leaf: None,
+        }
+    );
+    assert_eq!(loaded.project().unwrap(), vec![]);
+}
+
+#[test]
+fn generated_entry_ids_are_unique() {
+    let tmp = TempDir::new();
+    let store = FileSessionStore::new(tmp.path().join("sessions"));
+    let session = store.create().unwrap();
+    let mut ids = HashSet::new();
+    let mut previous: Option<String> = None;
+    for i in 0..20 {
+        let entry = store.append(&session.id, user(&format!("m{i}"))).unwrap();
+        assert_eq!(entry.id.len(), 32);
+        assert!(entry.id.chars().all(|c| c.is_ascii_hexdigit()));
+        assert!(ids.insert(entry.id.clone()), "duplicate id {}", entry.id);
+        if let Some(prev) = previous.replace(entry.id.clone()) {
+            assert_eq!(entry.parent_id, Some(prev));
+        }
+    }
+    assert_eq!(ids.len(), 20);
+    let loaded = store.load(&session.id).unwrap();
+    assert_eq!(loaded.entries.len(), 20);
+    assert_eq!(loaded.project().unwrap().len(), 20);
+}

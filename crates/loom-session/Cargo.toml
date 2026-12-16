@@ -1,0 +1,15 @@
+[package]
+name = "loom-session"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+async-trait = "0.1"
+loom-core = { path = "../loom-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+futures = "0.3"

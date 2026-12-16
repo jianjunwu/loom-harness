@@ -1,0 +1,517 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use async_trait::async_trait;
+use futures::executor::block_on;
+use loom_core::{ContentBlock, LoomError, Message, Role};
+use loom_session::{
+    CompactionConfig, EntryKind, FileSessionStore, Session, SessionEntry, SessionStore, Summarizer,
+    compact_session, estimate_message_tokens, estimate_tokens, needs_compaction, plan_compaction,
+};
+use serde_json::json;
+
+fn message_entry(id: &str, parent: Option<&str>, message: Message) -> SessionEntry {
+    SessionEntry::new(
+        id,
+        parent.map(str::to_string),
+        EntryKind::Message { message },
+    )
+}
+
+fn session_from(entries: Vec<SessionEntry>, leaf: Option<&str>) -> Session {
+    Session {
+        id: "s".to_string(),
+        entries,
+        leaf: leaf.map(str::to_string),
+    }
+}
+
+fn padded(label: &str) -> String {
+    format!("{label}:{}", "a".repeat(200))
+}
+
+#[test]
+fn estimate_message_tokens_counts_text_thinking_tool_calls_and_results() {
+    assert_eq!(estimate_message_tokens(&Message::user("")), 0);
+    assert_eq!(estimate_message_tokens(&Message::user("abcd")), 1);
+    assert_eq!(estimate_message_tokens(&Message::user("abcde")), 2);
+    assert_eq!(estimate_message_tokens(&Message::user("12345")), 2);
+    assert_eq!(estimate_message_tokens(&Message::system("abcdefgh")), 2);
+
+    let thinking = Message::new(
+        Role::Assistant,
+        vec![
+            ContentBlock::Thinking {
+                thinking: "abcdefg".to_string(),
+                signature: Some("ignored signature".to_string()),
+            },
+            ContentBlock::text("abcdefgh"),
+        ],
+    );
+    assert_eq!(estimate_message_tokens(&thinking), 4);
+
+    // `{"a":1}` is 7 chars, "tool" is 4 chars => 11 chars => 3 tokens.
+    let tool_call = Message::assistant(vec![ContentBlock::tool_call(
+        "call-id-not-counted",
+        "tool",
+        json!({"a": 1}),
+    )]);
+    assert_eq!(estimate_message_tokens(&tool_call), 3);
+
+    let nested_result = Message::tool_results(vec![ContentBlock::tool_result(
+        "long-call-id-not-counted",
+        Some("long-tool-name-not-counted".to_string()),
+        vec![
+            ContentBlock::text("abcdefgh"),
+            ContentBlock::tool_result("nested-id", None, vec![ContentBlock::text("ijkl")], false),
+        ],
+        false,
+    )]);
+    assert_eq!(estimate_message_tokens(&nested_result), 3);
+
+    let image = Message::new(
+        Role::User,
+        vec![ContentBlock::Image {
+            media_type: "image/png".to_string(),
+            data: "AAAA".to_string(),
+        }],
+    );
+    assert_eq!(estimate_message_tokens(&image), 0);
+
+    let messages = vec![
+        Message::user("abcd"),
+        Message::user("abcdefgh"),
+        Message::user(""),
+    ];
+    assert_eq!(estimate_tokens(&messages), 3);
+    assert_eq!(estimate_tokens(&[]), 0);
+}
+
+#[test]
+fn needs_compaction_threshold_and_reserve_ratio() {
+    let config = CompactionConfig::new(1000);
+    assert_eq!(config.context_window, 1000);
+    assert_eq!(config.reserve_ratio, 0.2);
+    assert_eq!(config.keep_turns, 2);
+
+    let at_threshold = vec![Message::user("a".repeat(3200))];
+    assert_eq!(estimate_tokens(&at_threshold), 800);
+    assert!(!needs_compaction(&at_threshold, &config));
+
+    let over_threshold = vec![Message::user("a".repeat(3201))];
+    assert_eq!(estimate_tokens(&over_threshold), 801);
+    assert!(needs_compaction(&over_threshold, &config));
+
+    let zero_window = CompactionConfig::new(0);
+    assert!(!needs_compaction(&over_threshold, &zero_window));
+
+    let mut half_reserve = CompactionConfig::new(1000);
+    half_reserve.reserve_ratio = 0.5;
+    let at_500 = vec![Message::user("a".repeat(2000))];
+    assert_eq!(estimate_tokens(&at_500), 500);
+    assert!(!needs_compaction(&at_500, &half_reserve));
+    let over_500 = vec![Message::user("a".repeat(2001))];
+    assert_eq!(estimate_tokens(&over_500), 501);
+    assert!(needs_compaction(&over_500, &half_reserve));
+}
+
+fn three_turn_session() -> Session {
+    let entries = vec![
+        message_entry("s0", None, Message::system("sys")),
+        message_entry("u1", Some("s0"), Message::user(padded("u1"))),
+        message_entry("a1", Some("u1"), Message::assistant_text(padded("a1"))),
+        message_entry("u2", Some("a1"), Message::user(padded("u2"))),
+        message_entry("a2", Some("u2"), Message::assistant_text(padded("a2"))),
+        message_entry("u3", Some("a2"), Message::user(padded("u3"))),
+        message_entry("a3", Some("u3"), Message::assistant_text(padded("a3"))),
+    ];
+    session_from(entries, Some("a3"))
+}
+
+#[test]
+fn plan_compaction_summarizes_old_turns_and_keeps_recent() {
+    let session = three_turn_session();
+    let mut config = CompactionConfig::new(100);
+    config.keep_turns = 1;
+
+    let plan = plan_compaction(&session, &config).unwrap().unwrap();
+    assert_eq!(plan.replaces_up_to, "a2");
+    assert_eq!(
+        plan.messages_to_summarize,
+        vec![
+            Message::user(padded("u1")),
+            Message::assistant_text(padded("a1")),
+            Message::user(padded("u2")),
+            Message::assistant_text(padded("a2")),
+        ]
+    );
+    assert_eq!(
+        plan.kept_messages,
+        vec![
+            Message::user(padded("u3")),
+            Message::assistant_text(padded("a3")),
+        ]
+    );
+    let projected_tokens = estimate_tokens(&session.project().unwrap());
+    assert_eq!(plan.estimated_tokens, projected_tokens);
+    assert!(plan.estimated_tokens > 80);
+}
+
+#[test]
+fn plan_compaction_returns_none_when_not_needed_or_too_few_turns() {
+    let session = three_turn_session();
+
+    let mut keep_all = CompactionConfig::new(100);
+    keep_all.keep_turns = 3;
+    assert!(plan_compaction(&session, &keep_all).unwrap().is_none());
+
+    let mut keep_more = CompactionConfig::new(100);
+    keep_more.keep_turns = 5;
+    assert!(plan_compaction(&session, &keep_more).unwrap().is_none());
+
+    let mut large_window = CompactionConfig::new(100_000);
+    large_window.keep_turns = 1;
+    assert!(plan_compaction(&session, &large_window).unwrap().is_none());
+
+    let sys_only = session_from(
+        vec![message_entry("s0", None, Message::system("a".repeat(1000)))],
+        Some("s0"),
+    );
+    let mut aggressive = CompactionConfig::new(1);
+    aggressive.keep_turns = 0;
+    aggressive.reserve_ratio = 0.0;
+    assert!(plan_compaction(&sys_only, &aggressive).unwrap().is_none());
+
+    let empty = session_from(vec![], None);
+    assert!(plan_compaction(&empty, &aggressive).unwrap().is_none());
+}
+
+#[test]
+fn plan_compaction_groups_leading_non_user_messages_into_first_turn() {
+    let entries = vec![
+        message_entry("s0", None, Message::system("sys")),
+        message_entry("a0", Some("s0"), Message::assistant_text("a".repeat(400))),
+        message_entry("u1", Some("a0"), Message::user("u1")),
+        message_entry("a1", Some("u1"), Message::assistant_text("a1")),
+    ];
+    let s = session_from(entries, Some("a1"));
+    let mut config = CompactionConfig::new(100);
+    config.keep_turns = 1;
+
+    let plan = plan_compaction(&s, &config).unwrap().unwrap();
+    assert_eq!(plan.replaces_up_to, "a0");
+    assert_eq!(
+        plan.messages_to_summarize,
+        vec![Message::assistant_text("a".repeat(400))]
+    );
+    assert_eq!(
+        plan.kept_messages,
+        vec![Message::user("u1"), Message::assistant_text("a1")]
+    );
+}
+
+#[test]
+fn plan_compaction_only_summary_falls_back_to_existing_boundary() {
+    let summary_text = "s".repeat(500);
+    let entries = vec![
+        message_entry("s0", None, Message::system("sys")),
+        message_entry("u1", Some("s0"), Message::user("u1")),
+        message_entry("a1", Some("u1"), Message::assistant_text("a1")),
+        SessionEntry::new(
+            "c1",
+            Some("a1".to_string()),
+            EntryKind::Compaction {
+                summary: summary_text.clone(),
+                replaces_up_to: "a1".to_string(),
+                tokens_before: Some(5),
+            },
+        ),
+    ];
+    let s = session_from(entries, Some("c1"));
+    let mut config = CompactionConfig::new(100);
+    config.keep_turns = 0;
+
+    let plan = plan_compaction(&s, &config).unwrap().unwrap();
+    assert_eq!(plan.replaces_up_to, "a1");
+    assert_eq!(
+        plan.messages_to_summarize,
+        vec![Message::user(format!(
+            "[compaction summary]\n{summary_text}"
+        ))]
+    );
+    assert!(plan.kept_messages.is_empty());
+}
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "loom-session-compaction-test-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&path).unwrap();
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+struct MockSummarizer {
+    seen: Mutex<Vec<Message>>,
+    response: String,
+}
+
+impl MockSummarizer {
+    fn new(response: impl Into<String>) -> Self {
+        Self {
+            seen: Mutex::new(Vec::new()),
+            response: response.into(),
+        }
+    }
+
+    fn seen(&self) -> Vec<Message> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl Summarizer for MockSummarizer {
+    async fn summarize(&self, messages: &[Message]) -> Result<String, LoomError> {
+        self.seen.lock().unwrap().extend_from_slice(messages);
+        Ok(self.response.clone())
+    }
+}
+
+fn setup_three_turns(store: &FileSessionStore) -> (String, Vec<SessionEntry>) {
+    let session = store.create().unwrap();
+    let id = session.id;
+    let entries = vec![
+        store
+            .append(
+                &id,
+                EntryKind::Message {
+                    message: Message::system("sys"),
+                },
+            )
+            .unwrap(),
+        store
+            .append(
+                &id,
+                EntryKind::Message {
+                    message: Message::user(padded("u1")),
+                },
+            )
+            .unwrap(),
+        store
+            .append(
+                &id,
+                EntryKind::Message {
+                    message: Message::assistant_text(padded("a1")),
+                },
+            )
+            .unwrap(),
+        store
+            .append(
+                &id,
+                EntryKind::Message {
+                    message: Message::user(padded("u2")),
+                },
+            )
+            .unwrap(),
+        store
+            .append(
+                &id,
+                EntryKind::Message {
+                    message: Message::assistant_text(padded("a2")),
+                },
+            )
+            .unwrap(),
+        store
+            .append(
+                &id,
+                EntryKind::Message {
+                    message: Message::user(padded("u3")),
+                },
+            )
+            .unwrap(),
+        store
+            .append(
+                &id,
+                EntryKind::Message {
+                    message: Message::assistant_text(padded("a3")),
+                },
+            )
+            .unwrap(),
+    ];
+    (id, entries)
+}
+
+#[test]
+fn compact_session_appends_compaction_entry_and_projection_updates() {
+    let tmp = TempDir::new();
+    let store = FileSessionStore::new(tmp.path().join("sessions"));
+    let (id, entries) = setup_three_turns(&store);
+    let a2_id = entries[4].id.clone();
+    let a3_id = entries[6].id.clone();
+
+    let config = CompactionConfig {
+        context_window: 100,
+        reserve_ratio: 0.2,
+        keep_turns: 1,
+    };
+    let before = store.load(&id).unwrap();
+    let tokens_before = estimate_tokens(&before.project().unwrap());
+
+    let summarizer = MockSummarizer::new("CANNED SUMMARY");
+    let entry = block_on(compact_session(&store, &id, &config, &summarizer))
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(entry.parent_id, Some(a3_id.clone()));
+    match &entry.kind {
+        EntryKind::Compaction {
+            summary,
+            replaces_up_to,
+            tokens_before: recorded,
+        } => {
+            assert_eq!(summary, "CANNED SUMMARY");
+            assert_eq!(replaces_up_to, &a2_id);
+            assert_eq!(*recorded, Some(tokens_before));
+        }
+        other => panic!("expected compaction entry, got {other:?}"),
+    }
+
+    assert_eq!(
+        summarizer.seen(),
+        vec![
+            Message::user(padded("u1")),
+            Message::assistant_text(padded("a1")),
+            Message::user(padded("u2")),
+            Message::assistant_text(padded("a2")),
+        ]
+    );
+
+    let loaded = store.load(&id).unwrap();
+    assert_eq!(loaded.leaf, Some(entry.id.clone()));
+    assert_eq!(
+        loaded.project().unwrap(),
+        vec![
+            Message::system("sys"),
+            Message::user("[compaction summary]\nCANNED SUMMARY"),
+            Message::user(padded("u3")),
+            Message::assistant_text(padded("a3")),
+        ]
+    );
+}
+
+#[test]
+fn compact_session_rejects_empty_summary_without_appending() {
+    let tmp = TempDir::new();
+    let store = FileSessionStore::new(tmp.path().join("sessions"));
+    let (id, entries) = setup_three_turns(&store);
+
+    let config = CompactionConfig {
+        context_window: 100,
+        reserve_ratio: 0.2,
+        keep_turns: 1,
+    };
+    let summarizer = MockSummarizer::new("   \n ");
+    match block_on(compact_session(&store, &id, &config, &summarizer)) {
+        Err(LoomError::Session(msg)) => {
+            assert_eq!(msg, "summarizer returned an empty summary");
+        }
+        other => panic!("expected empty summary error, got {other:?}"),
+    }
+    assert!(!summarizer.seen().is_empty());
+
+    let loaded = store.load(&id).unwrap();
+    assert_eq!(loaded.entries.len(), entries.len());
+    assert_eq!(loaded.leaf, Some(entries[6].id.clone()));
+}
+
+#[test]
+fn compact_session_returns_none_when_not_needed() {
+    let tmp = TempDir::new();
+    let store = FileSessionStore::new(tmp.path().join("sessions"));
+    let (id, entries) = setup_three_turns(&store);
+
+    let config = CompactionConfig {
+        context_window: 1_000_000,
+        reserve_ratio: 0.2,
+        keep_turns: 1,
+    };
+    let summarizer = MockSummarizer::new("SHOULD NOT BE USED");
+    let result = block_on(compact_session(&store, &id, &config, &summarizer)).unwrap();
+    assert!(result.is_none());
+    assert!(summarizer.seen().is_empty());
+    assert_eq!(store.load(&id).unwrap().entries.len(), entries.len());
+}
+
+#[test]
+fn second_compaction_includes_synthetic_summary() {
+    let tmp = TempDir::new();
+    let store = FileSessionStore::new(tmp.path().join("sessions"));
+    let (id, entries) = setup_three_turns(&store);
+    let a2_id = entries[4].id.clone();
+
+    let config = CompactionConfig {
+        context_window: 100,
+        reserve_ratio: 0.2,
+        keep_turns: 1,
+    };
+    let first = block_on(compact_session(
+        &store,
+        &id,
+        &config,
+        &MockSummarizer::new("FIRST"),
+    ))
+    .unwrap()
+    .unwrap();
+
+    let second_summarizer = MockSummarizer::new("SECOND");
+    let second = block_on(compact_session(&store, &id, &config, &second_summarizer))
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(
+        second_summarizer.seen(),
+        vec![Message::user("[compaction summary]\nFIRST")]
+    );
+    assert_eq!(second.parent_id, Some(first.id.clone()));
+    match &second.kind {
+        EntryKind::Compaction {
+            summary,
+            replaces_up_to,
+            tokens_before,
+        } => {
+            assert_eq!(summary, "SECOND");
+            assert_eq!(replaces_up_to, &a2_id);
+            assert!(tokens_before.is_some());
+        }
+        other => panic!("expected compaction entry, got {other:?}"),
+    }
+
+    let loaded = store.load(&id).unwrap();
+    assert_eq!(
+        loaded.project().unwrap(),
+        vec![
+            Message::system("sys"),
+            Message::user("[compaction summary]\nSECOND"),
+            Message::user(padded("u3")),
+            Message::assistant_text(padded("a3")),
+        ]
+    );
+}
