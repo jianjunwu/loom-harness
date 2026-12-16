@@ -418,6 +418,88 @@ fn invalid_final_answer_retry_includes_tool_result_for_the_failed_call() {
     ));
 }
 
+#[derive(Debug, JsonSchema, PartialEq)]
+struct StrictAnswer {
+    answer: i32,
+}
+
+impl<'de> Deserialize<'de> for StrictAnswer {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = Value::deserialize(deserializer)?;
+        let answer = match value.get("answer").and_then(Value::as_i64) {
+            Some(answer) if answer != 0 && (i32::MIN as i64..=i32::MAX as i64).contains(&answer) => {
+                answer as i32
+            }
+            _ => {
+                return Err(serde::de::Error::custom(
+                    "answer must be a non-zero i32",
+                ));
+            }
+        };
+        Ok(StrictAnswer { answer })
+    }
+}
+
+#[test]
+fn final_answer_interrupt_keeps_sibling_tool_calls_paired_on_retry() {
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        vec![ModelEvent::Message(Message::assistant(vec![
+            ContentBlock::tool_call("call_final", "final_answer", json!({"answer": 0})),
+            ContentBlock::tool_call("call_lookup", "lookup", json!({})),
+        ]))],
+        vec![ModelEvent::Message(Message::assistant(vec![
+            ContentBlock::tool_call("call_good", "final_answer", json!({"answer": 7})),
+        ]))],
+    ]));
+    let agent = Agent::builder(provider.clone(), "test-model")
+        .tool(Arc::new(DummyTool {
+            name: "lookup",
+            description: "look up a value",
+        }))
+        .build();
+
+    let answer: StrictAnswer = block_on(loom_structured::run_structured(
+        &agent,
+        vec![],
+        "give me an answer",
+        CancellationToken::new(),
+    ))
+    .unwrap();
+    assert_eq!(answer, StrictAnswer { answer: 7 });
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 2);
+    let messages = &requests[1].messages;
+    let assistant_pos = messages
+        .iter()
+        .position(|message| {
+            message.role == Role::Assistant
+                && message.content.iter().any(|block| {
+                    matches!(block, ContentBlock::ToolCall { id, .. } if id == "call_final")
+                })
+        })
+        .expect("assistant message with interrupted final_answer");
+    let mut result_ids = Vec::new();
+    for message in &messages[assistant_pos + 1..] {
+        if message.role != Role::Tool {
+            break;
+        }
+        for block in &message.content {
+            if let ContentBlock::ToolResult { tool_call_id, .. } = block {
+                result_ids.push(tool_call_id.clone());
+            }
+        }
+    }
+    assert!(
+        result_ids.contains(&"call_final".to_string())
+            && result_ids.contains(&"call_lookup".to_string()),
+        "every tool call in the interrupted assistant message needs a result, got {result_ids:?}"
+    );
+}
+
 #[test]
 fn cancelled_token_before_start_returns_cancelled_error() {
     let provider = Arc::new(ScriptedProvider::new(vec![]));

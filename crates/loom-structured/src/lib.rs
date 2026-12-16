@@ -145,6 +145,15 @@ where
                                 result.content,
                                 result.is_error,
                             ));
+                            // Dropping the stream early stops sibling calls
+                            // from running; synthesize their results so a retry
+                            // never sends an assistant tool_call without a
+                            // matching tool_result.
+                            if let Some(assistant) = collected_messages.last()
+                                && assistant.role == Role::Assistant
+                            {
+                                fill_unanswered_tool_calls(assistant, &mut pending_tool_results);
+                            }
                             // Drop the stream early: the tool already recorded
                             // the answer, no further model turn is needed.
                             break;
@@ -248,6 +257,30 @@ where
         ErrorKind::InvalidRequest,
         format!("structured output failed validation after {MAX_ATTEMPTS} attempts"),
     ))
+}
+
+fn fill_unanswered_tool_calls(assistant: &Message, results: &mut Vec<ContentBlock>) {
+    let answered: Vec<String> = results
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::ToolResult { tool_call_id, .. } => Some(tool_call_id.clone()),
+            _ => None,
+        })
+        .collect();
+    for block in &assistant.content {
+        if let ContentBlock::ToolCall { id, name, .. } = block
+            && !answered.iter().any(|answered_id| answered_id == id)
+        {
+            results.push(ContentBlock::tool_result(
+                id.clone(),
+                Some(name.clone()),
+                vec![ContentBlock::text(
+                    "tool call skipped: final_answer already provided",
+                )],
+                true,
+            ));
+        }
+    }
 }
 
 fn last_assistant_text(messages: &[Message]) -> Option<String> {
