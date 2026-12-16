@@ -83,9 +83,9 @@ impl PermissionRule {
             let Some(path) = request.arguments.get("path").and_then(|v| v.as_str()) else {
                 return false;
             };
-            let path = strip_leading_dot_slash(path);
-            let pattern = strip_leading_escaped_dot_slash(strip_leading_dot_slash(pattern));
-            if !glob_match(pattern, path, GlobMode::Path) {
+            let path = normalize_path(path);
+            let pattern = normalize_path(strip_leading_escaped_dot_slash(pattern));
+            if !glob_match(&pattern, &path, GlobMode::Path) {
                 return false;
             }
         }
@@ -93,8 +93,32 @@ impl PermissionRule {
     }
 }
 
-fn strip_leading_dot_slash(path: &str) -> &str {
-    path.strip_prefix("./").unwrap_or(path)
+/// Lexically normalize a path before glob matching so duplicate separators,
+/// `.` segments, and `..` segments cannot dodge deny rules or escape allow
+/// globs (`src/../secrets/key` normalizes to `secrets/key`).
+fn normalize_path(path: &str) -> String {
+    let absolute = path.starts_with('/');
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in path.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => match segments.last() {
+                Some(last) if *last != ".." => {
+                    segments.pop();
+                }
+                _ if absolute => {}
+                _ => segments.push(".."),
+            },
+            other => segments.push(other),
+        }
+    }
+    if absolute {
+        format!("/{}", segments.join("/"))
+    } else if segments.is_empty() {
+        ".".to_string()
+    } else {
+        segments.join("/")
+    }
 }
 
 /// Hand-written glob patterns may escape the literal dot as `\./`; normalize it
