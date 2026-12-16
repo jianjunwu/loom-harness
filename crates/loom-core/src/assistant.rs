@@ -15,6 +15,8 @@ use crate::streaming_json::parse_partial_json;
 #[derive(Default)]
 pub(crate) struct PartialAssistant {
     blocks: Vec<Option<PartialBlock>>,
+    provider: Option<String>,
+    model: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -28,35 +30,44 @@ enum PartialBlock {
         id: String,
         name: String,
         args: String,
+        /// Set when the block came from a complete terminal message so the
+        /// structured arguments survive without a lossy string round-trip.
+        fixed: Option<Value>,
     },
+    /// Blocks that have no streaming delta form (media, hints, custom, ...).
+    Raw(ContentBlock),
 }
 
 impl PartialAssistant {
     pub(crate) fn from_message(message: &Message) -> Self {
-        let mut partial = Self::default();
+        let mut partial = Self {
+            provider: message.provider.clone(),
+            model: message.model.clone(),
+            ..Self::default()
+        };
         for block in &message.content {
-            match block {
-                ContentBlock::Text { text } => {
-                    partial.blocks.push(Some(PartialBlock::Text(text.clone())))
-                }
+            let partial_block = match block {
+                ContentBlock::Text { text } => PartialBlock::Text(text.clone()),
                 ContentBlock::Thinking {
                     thinking,
                     signature,
-                } => partial.blocks.push(Some(PartialBlock::Thinking {
+                } => PartialBlock::Thinking {
                     thinking: thinking.clone(),
                     signature: signature.clone(),
-                })),
+                },
                 ContentBlock::ToolCall {
                     id,
                     name,
                     arguments,
-                } => partial.blocks.push(Some(PartialBlock::ToolCall {
+                } => PartialBlock::ToolCall {
                     id: id.clone(),
                     name: name.clone(),
-                    args: arguments.to_string(),
-                })),
-                _ => partial.blocks.push(None),
-            }
+                    args: String::new(),
+                    fixed: Some(arguments.clone()),
+                },
+                other => PartialBlock::Raw(other.clone()),
+            };
+            partial.blocks.push(Some(partial_block));
         }
         partial
     }
@@ -92,15 +103,22 @@ impl PartialAssistant {
                     id: id.clone(),
                     name: name.clone(),
                     args: String::new(),
+                    fixed: None,
                 });
             }
             MessageDelta::ToolCallArgsDelta { index, delta } => match self.slot(*index) {
-                Some(PartialBlock::ToolCall { args, .. }) => args.push_str(delta),
+                Some(PartialBlock::ToolCall { args, fixed, .. }) => {
+                    if let Some(value) = fixed.take() {
+                        args.push_str(&value.to_string());
+                    }
+                    args.push_str(delta);
+                }
                 slot => {
                     *slot = Some(PartialBlock::ToolCall {
                         id: String::new(),
                         name: String::new(),
                         args: delta.clone(),
+                        fixed: None,
                     })
                 }
             },
@@ -109,8 +127,12 @@ impl PartialAssistant {
     }
 
     pub(crate) fn finish(self, stop_reason: StopReason) -> Message {
-        let content = self
-            .blocks
+        let PartialAssistant {
+            blocks,
+            provider,
+            model,
+        } = self;
+        let content = blocks
             .into_iter()
             .filter_map(|block| match block? {
                 PartialBlock::Text(text) => Some(ContentBlock::Text { text }),
@@ -121,15 +143,23 @@ impl PartialAssistant {
                     thinking,
                     signature,
                 }),
-                PartialBlock::ToolCall { id, name, args } => Some(ContentBlock::ToolCall {
+                PartialBlock::ToolCall {
                     id,
                     name,
-                    arguments: partial_arguments(&args),
+                    args,
+                    fixed,
+                } => Some(ContentBlock::ToolCall {
+                    id,
+                    name,
+                    arguments: fixed.unwrap_or_else(|| partial_arguments(&args)),
                 }),
+                PartialBlock::Raw(block) => Some(block),
             })
             .collect();
         let mut message = Message::assistant(content);
         message.stop_reason = Some(stop_reason);
+        message.provider = provider;
+        message.model = model;
         message
     }
 
