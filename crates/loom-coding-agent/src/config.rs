@@ -33,6 +33,10 @@ pub struct Config {
     pub trust_project: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_budget_chars: Option<usize>,
+    /// Caps the model/tool turns within a single agent run; omitted means
+    /// unbounded turns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_turns: Option<usize>,
     /// Permission mode name; `None` resolves to `bypass` (see
     /// [`resolved_permission_mode`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -224,6 +228,7 @@ impl Config {
             // only from the user config layer.
             trust_project: self.trust_project,
             output_budget_chars: overlay.output_budget_chars.or(self.output_budget_chars),
+            max_turns: overlay.max_turns.or(self.max_turns),
             permission_mode: self.permission_mode.clone(),
             retry: self.retry.merged_with(&overlay.retry),
             tools: self.tools.merged_with(&overlay.tools),

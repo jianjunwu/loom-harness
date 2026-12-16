@@ -854,7 +854,7 @@ async fn repl_mode_and_plan_commands() {
     assert_eq!(
         handle_command(&mut session, "/bogus").await.unwrap(),
         CommandAction::Output(
-            "unknown command: /bogus; commands: /model /new /sessions /fork /compact /mode /plan /quit"
+            "unknown command: /bogus; commands: /model /new /sessions /fork /compact /mode /plan /init /quit; prompt templates are also available as /<name> [args]"
                 .to_string()
         )
     );

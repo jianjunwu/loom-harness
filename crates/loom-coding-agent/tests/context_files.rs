@@ -1,0 +1,470 @@
+use std::cell::RefCell;
+use std::io::Write;
+use std::path::Path;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use futures::stream;
+use loom_coding_agent::config::Config;
+use loom_coding_agent::context_files::{
+    CONTEXT_MAX_BYTES, apply_context_sections, load_context_sections,
+};
+use loom_coding_agent::prompt::build_system_prompt_sections;
+use loom_coding_agent::repl::{CommandAction, INIT_PROMPT, handle_command, run_repl_with_lines};
+use loom_coding_agent::session::CodingSession;
+use loom_core::{
+    AgentEndReason, AgentEvent, CancellationToken, ContentBlock, Message, ModelEvent, Role,
+    ScriptedProvider,
+};
+use loom_resources::ResourceSet;
+use loom_session::latest_prompt_snapshot;
+use serde_json::json;
+
+fn test_config() -> Config {
+    Config {
+        model: Some("test-model".to_string()),
+        provider: Some("openai".to_string()),
+        ..Config::default()
+    }
+}
+
+fn assistant_text(text: &str) -> Vec<ModelEvent> {
+    vec![ModelEvent::Message(Message::assistant_text(text))]
+}
+
+fn text_response(text: &str) -> Vec<ModelEvent> {
+    vec![
+        ModelEvent::TextDelta {
+            index: 0,
+            delta: text.to_string(),
+        },
+        ModelEvent::Message(Message::assistant_text(text)),
+    ]
+}
+
+fn assistant_tool_call(id: &str, name: &str, arguments: serde_json::Value) -> Vec<ModelEvent> {
+    vec![ModelEvent::Message(Message {
+        role: Role::Assistant,
+        content: vec![ContentBlock::tool_call(id, name, arguments)],
+        stop_reason: None,
+        usage: None,
+    })]
+}
+
+fn base_sections() -> Vec<loom_core::PromptSection> {
+    vec![
+        loom_core::PromptSection::new("role", "Role", "default role"),
+        loom_core::PromptSection::new("workspace", "Workspace", "/ws"),
+        loom_core::PromptSection::new("tools", "Tools", "- read: Read"),
+        loom_core::PromptSection::new("guidelines", "Guidelines", "- be nice"),
+    ]
+}
+
+fn section_ids(sections: &[loom_core::PromptSection]) -> Vec<&str> {
+    sections.iter().map(|section| section.id.as_str()).collect()
+}
+
+async fn run(session: &mut CodingSession, input: &str) -> AgentEndReason {
+    let cancel = CancellationToken::new();
+    session
+        .run_turn(input, cancel, &mut |_: &AgentEvent| {})
+        .await
+        .unwrap()
+}
+
+fn user_text(message: &Message) -> String {
+    message
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("")
+}
+
+#[derive(Clone)]
+struct SharedBuf(Rc<RefCell<Vec<u8>>>);
+
+impl SharedBuf {
+    fn new() -> Self {
+        Self(Rc::new(RefCell::new(Vec::new())))
+    }
+
+    fn contents(&self) -> String {
+        String::from_utf8(self.0.borrow().clone()).unwrap()
+    }
+}
+
+impl Write for SharedBuf {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.borrow_mut().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn agents_files_load_user_then_ancestors_outermost_to_workspace() {
+    let dir = tempfile::tempdir().unwrap();
+    let user_config = dir.path().join("config");
+    let project = dir.path().join("project");
+    let workspace = project.join("sub").join("deep");
+    std::fs::create_dir_all(&user_config).unwrap();
+    std::fs::create_dir_all(&workspace).unwrap();
+
+    std::fs::write(user_config.join("AGENTS.md"), "user rules").unwrap();
+    std::fs::write(project.join("AGENTS.md"), "project rules").unwrap();
+    std::fs::write(project.join("sub").join("AGENTS.md"), "sub rules").unwrap();
+    std::fs::write(workspace.join("AGENTS.md"), "workspace rules").unwrap();
+
+    let sections = load_context_sections(&workspace, &user_config);
+    assert_eq!(section_ids(&sections), vec!["context"]);
+    let body = &sections[0].body;
+    let expected_order = [
+        (user_config.join("AGENTS.md"), "user rules"),
+        (project.join("AGENTS.md"), "project rules"),
+        (project.join("sub").join("AGENTS.md"), "sub rules"),
+        (workspace.join("AGENTS.md"), "workspace rules"),
+    ];
+    let mut previous = 0;
+    for (path, contents) in expected_order {
+        let rendered = format!("# {}\n{}", path.display(), contents);
+        let position = body
+            .find(&rendered)
+            .unwrap_or_else(|| panic!("missing `{rendered}` in {body}"));
+        assert!(position >= previous, "out of order: {body}");
+        previous = position;
+    }
+    assert!(body.contains("user rules\n\n# "));
+    assert!(body.contains("workspace rules"));
+}
+
+#[test]
+fn agents_context_truncates_at_cap_on_char_boundary() {
+    let dir = tempfile::tempdir().unwrap();
+    let user_config = dir.path().join("config");
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&user_config).unwrap();
+    std::fs::create_dir_all(&workspace).unwrap();
+    // Multi-byte content forces the truncation point onto a char boundary.
+    let big = "é".repeat(CONTEXT_MAX_BYTES);
+    std::fs::write(user_config.join("AGENTS.md"), &big).unwrap();
+
+    let sections = load_context_sections(&workspace, &user_config);
+    assert_eq!(section_ids(&sections), vec!["context"]);
+    let body = &sections[0].body;
+    let marker = "\n[context truncated]";
+    let truncated = body
+        .strip_suffix(marker)
+        .expect("truncated context ends with marker");
+    assert!(truncated.len() <= CONTEXT_MAX_BYTES);
+    assert!(truncated.len() + 4 > CONTEXT_MAX_BYTES, "cut too early");
+    assert!(truncated.starts_with("# "));
+}
+
+#[test]
+fn missing_context_files_add_no_sections() {
+    let dir = tempfile::tempdir().unwrap();
+    let user_config = dir.path().join("config");
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&user_config).unwrap();
+    std::fs::create_dir_all(&workspace).unwrap();
+
+    assert!(load_context_sections(&workspace, &user_config).is_empty());
+
+    let mut sections = base_sections();
+    apply_context_sections(&mut sections, &workspace, &user_config);
+    assert_eq!(
+        section_ids(&sections),
+        vec!["role", "workspace", "tools", "guidelines"]
+    );
+}
+
+#[test]
+fn apply_context_sections_orders_context_after_workspace_and_before_plan() {
+    let dir = tempfile::tempdir().unwrap();
+    let user_config = dir.path().join("config");
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&user_config).unwrap();
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::write(workspace.join("AGENTS.md"), "rules").unwrap();
+
+    let mut sections = vec![
+        loom_core::PromptSection::new("role", "Role", "default role"),
+        loom_core::PromptSection::new("workspace", "Workspace", "/ws"),
+        loom_core::PromptSection::new("plan", "Plan", "plan body"),
+        loom_core::PromptSection::new("tools", "Tools", "- read: Read"),
+        loom_core::PromptSection::new("guidelines", "Guidelines", "- be nice"),
+    ];
+    apply_context_sections(&mut sections, &workspace, &user_config);
+    assert_eq!(
+        section_ids(&sections),
+        vec![
+            "role",
+            "workspace",
+            "context",
+            "plan",
+            "tools",
+            "guidelines"
+        ]
+    );
+    assert!(sections[2].body.contains("rules"));
+
+    // Re-applying replaces rather than duplicates.
+    apply_context_sections(&mut sections, &workspace, &user_config);
+    assert_eq!(
+        section_ids(&sections),
+        vec![
+            "role",
+            "workspace",
+            "context",
+            "plan",
+            "tools",
+            "guidelines"
+        ]
+    );
+}
+
+#[test]
+fn system_md_replaces_role_guidelines_and_append_system_appends() {
+    let dir = tempfile::tempdir().unwrap();
+    let user_config = dir.path().join("config");
+    let outer = dir.path().join("outer");
+    let workspace = outer.join("ws");
+    std::fs::create_dir_all(&user_config).unwrap();
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::write(user_config.join("SYSTEM.md"), "user system").unwrap();
+    std::fs::write(outer.join("SYSTEM.md"), "ancestor system").unwrap();
+    std::fs::write(workspace.join("SYSTEM.md"), "near system").unwrap();
+    std::fs::write(workspace.join("APPEND_SYSTEM.md"), "extra rules").unwrap();
+    std::fs::write(workspace.join("AGENTS.md"), "context rules").unwrap();
+
+    let sections = load_context_sections(&workspace, &user_config);
+    assert_eq!(
+        section_ids(&sections),
+        vec!["system", "context", "system_append"]
+    );
+    assert_eq!(sections[0].title, "System");
+    assert_eq!(sections[0].body, "near system");
+    assert_eq!(sections[2].id, "system_append");
+    assert_eq!(sections[2].title, "System Append");
+    assert_eq!(sections[2].body, "extra rules");
+
+    let mut applied = base_sections();
+    apply_context_sections(&mut applied, &workspace, &user_config);
+    assert_eq!(
+        section_ids(&applied),
+        vec!["system", "workspace", "context", "tools", "system_append"]
+    );
+    assert_eq!(applied[0].body, "near system");
+    assert!(!applied.iter().any(|section| section.id == "role"));
+    assert!(!applied.iter().any(|section| section.id == "guidelines"));
+
+    // Without a workspace-level SYSTEM.md the nearest ancestor wins over the
+    // user config fallback.
+    std::fs::remove_file(workspace.join("SYSTEM.md")).unwrap();
+    let ancestor = load_context_sections(&workspace, &user_config);
+    assert_eq!(ancestor[0].body, "ancestor system");
+
+    // With no SYSTEM.md in any ancestor, the user config file is the fallback.
+    let other_workspace = dir.path().join("unrelated");
+    std::fs::create_dir_all(&other_workspace).unwrap();
+    // Remove the ancestor SYSTEM.md along the shared temp root path as well.
+    std::fs::remove_file(outer.join("SYSTEM.md")).unwrap();
+    let fallback = load_context_sections(&other_workspace, &user_config);
+    assert_eq!(fallback[0].body, "user system");
+}
+
+#[tokio::test]
+async fn system_md_and_append_are_reflected_in_prompt_sections_and_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::write(workspace.join("SYSTEM.md"), "custom system prompt").unwrap();
+    std::fs::write(workspace.join("APPEND_SYSTEM.md"), "appended rules").unwrap();
+
+    let definitions = Vec::new();
+    let prompt = build_system_prompt_sections(&workspace, &definitions, &ResourceSet::default());
+    let ids: Vec<&str> = prompt.sections.iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(ids, vec!["system", "workspace", "tools", "system_append"]);
+    assert_eq!(prompt.sections[0].body, "custom system prompt");
+    assert_eq!(prompt.sections[3].body, "appended rules");
+    assert!(!prompt.render().contains("You are loom"));
+    assert!(prompt.render().contains("# System\ncustom system prompt"));
+    assert!(prompt.render().contains("# System Append\nappended rules"));
+
+    let provider = Arc::new(ScriptedProvider::new(vec![assistant_text("ok")]));
+    let mut session =
+        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+    let loaded = session.load_session().unwrap();
+    let snapshot = latest_prompt_snapshot(&loaded).unwrap().unwrap();
+    let snapshot_ids: Vec<&str> = snapshot
+        .sections
+        .iter()
+        .map(|section| section.id.as_str())
+        .collect();
+    assert_eq!(
+        snapshot_ids,
+        vec!["system", "workspace", "tools", "system_append"]
+    );
+    assert!(snapshot.prompt.contains("custom system prompt"));
+    assert!(snapshot.prompt.contains("appended rules"));
+
+    assert_eq!(run(&mut session, "hi").await, AgentEndReason::Completed);
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 1);
+    let system = requests[0].system.as_deref().unwrap();
+    assert!(system.contains("custom system prompt"));
+    assert!(system.contains("appended rules"));
+}
+
+#[tokio::test]
+async fn agents_md_is_reread_between_turns_within_one_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::write(workspace.join("AGENTS.md"), "alpha rules").unwrap();
+
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        assistant_text("one"),
+        assistant_text("two"),
+    ]));
+    let mut session =
+        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+
+    assert_eq!(run(&mut session, "first").await, AgentEndReason::Completed);
+    std::fs::write(workspace.join("AGENTS.md"), "beta rules").unwrap();
+    assert_eq!(run(&mut session, "second").await, AgentEndReason::Completed);
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 2);
+    let first = requests[0].system.as_deref().unwrap();
+    assert!(first.contains("alpha rules"), "{first}");
+    assert!(!first.contains("beta rules"), "{first}");
+    let second = requests[1].system.as_deref().unwrap();
+    assert!(second.contains("beta rules"), "{second}");
+    assert!(!second.contains("alpha rules"), "{second}");
+
+    let loaded = session.load_session().unwrap();
+    let snapshot = latest_prompt_snapshot(&loaded).unwrap().unwrap();
+    assert!(snapshot.prompt.contains("beta rules"));
+}
+
+#[tokio::test]
+async fn prompt_template_slash_command_expands_and_runs_a_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(workspace.join(".loom/prompts")).unwrap();
+    std::fs::write(
+        workspace.join(".loom/prompts/greet.md"),
+        "---\ndescription: Greet someone\n---\nSay hello to $1 from ${2:-the team}.\n",
+    )
+    .unwrap();
+
+    let mut config = test_config();
+    config.trust_project = true;
+    let provider = Arc::new(ScriptedProvider::new(vec![assistant_text("greeted")]));
+    let mut session =
+        CodingSession::new_with_provider(&workspace, config, provider.clone()).unwrap();
+
+    let action = handle_command(&mut session, "/greet world").await.unwrap();
+    let CommandAction::Input(text) = action else {
+        panic!("expected Input action, got {action:?}");
+    };
+    assert_eq!(text, "Say hello to world from the team.");
+
+    assert_eq!(run(&mut session, &text).await, AgentEndReason::Completed);
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 1);
+    let user = requests[0]
+        .messages
+        .iter()
+        .find(|message| message.role == Role::User)
+        .expect("user message sent to provider");
+    assert_eq!(user_text(user), text);
+}
+
+#[tokio::test]
+async fn builtin_commands_take_precedence_over_prompt_templates() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(workspace.join(".loom/prompts")).unwrap();
+    std::fs::write(workspace.join(".loom/prompts/model.md"), "template $1").unwrap();
+
+    let mut config = test_config();
+    config.trust_project = true;
+    let provider = Arc::new(ScriptedProvider::new(vec![]));
+    let mut session = CodingSession::new_with_provider(&workspace, config, provider).unwrap();
+
+    let action = handle_command(&mut session, "/model").await.unwrap();
+    assert!(matches!(action, CommandAction::Output(_)), "{action:?}");
+
+    let unknown = handle_command(&mut session, "/bogus").await.unwrap();
+    match unknown {
+        CommandAction::Output(text) => {
+            assert!(text.contains("unknown command"), "{text}");
+            assert!(text.contains("prompt templates"), "{text}");
+        }
+        other => panic!("expected Output, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn init_command_returns_instruct_prompt_and_repl_sends_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let provider = Arc::new(ScriptedProvider::new(vec![text_response("done")]));
+
+    let mut session =
+        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+    let action = handle_command(&mut session, "/init").await.unwrap();
+    assert_eq!(action, CommandAction::Input(INIT_PROMPT.to_string()));
+    assert!(INIT_PROMPT.contains("AGENTS.md"), "{INIT_PROMPT}");
+
+    let out = SharedBuf::new();
+    let lines = stream::iter(vec!["/init".to_string()]);
+    run_repl_with_lines(session, lines, out.clone())
+        .await
+        .unwrap();
+
+    let output = out.contents();
+    assert!(output.contains("done"), "{output}");
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 1);
+    let user = requests[0]
+        .messages
+        .iter()
+        .find(|message| message.role == Role::User)
+        .expect("user message sent to provider");
+    assert_eq!(user_text(user), INIT_PROMPT);
+}
+
+#[tokio::test]
+async fn max_turns_config_stops_tool_loop_with_max_turns_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::write(workspace.join("AGENTS.md"), "rules").unwrap();
+
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        assistant_tool_call("call_1", "read", json!({"path": "AGENTS.md"})),
+        assistant_text("never requested"),
+    ]));
+    let mut config = test_config();
+    config.max_turns = Some(1);
+    let mut session =
+        CodingSession::new_with_provider(&workspace, config, provider.clone()).unwrap();
+
+    assert_eq!(run(&mut session, "go").await, AgentEndReason::MaxTurns);
+    assert_eq!(provider.requests().len(), 1);
+    assert!(
+        Path::new(&workspace).join("AGENTS.md").exists(),
+        "read target exists"
+    );
+}

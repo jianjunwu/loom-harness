@@ -559,6 +559,29 @@ output_budget_chars = 4096
 }
 
 #[test]
+fn parse_and_merge_max_turns() {
+    let parsed = test_config("max_turns = 4\n");
+    assert_eq!(parsed.max_turns, Some(4));
+    assert_eq!(Config::default().max_turns, None);
+
+    let dir = tempfile::tempdir().unwrap();
+    let user_path = dir.path().join("user.toml");
+    let project_path = dir.path().join("project.toml");
+    std::fs::write(&user_path, "max_turns = 2\n").unwrap();
+    std::fs::write(&project_path, "max_turns = 5\n").unwrap();
+
+    let merged = Config::load_paths(Some(&project_path), Some(&user_path)).unwrap();
+    assert_eq!(merged.max_turns, Some(5), "overlay wins");
+
+    std::fs::write(&project_path, "model = \"b\"\n").unwrap();
+    let inherited = Config::load_paths(Some(&project_path), Some(&user_path)).unwrap();
+    assert_eq!(inherited.max_turns, Some(2), "user value survives");
+
+    let user_only = Config::load_paths(None, Some(&user_path)).unwrap();
+    assert_eq!(user_only.max_turns, Some(2));
+}
+
+#[test]
 fn effective_capabilities_override_feeds_compaction_config() {
     let mut config = Config {
         model: Some("gpt-4o".to_string()),

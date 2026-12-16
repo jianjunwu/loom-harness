@@ -25,7 +25,8 @@ pub fn build_system_prompt_sections(
 }
 
 /// Like [`build_system_prompt_sections`], adding the persisted plan section
-/// after the workspace section when a non-empty plan file exists.
+/// after the workspace (or context) section when a non-empty plan file exists,
+/// then applying context instruction files for the workspace.
 pub fn build_system_prompt_sections_with_plan(
     workspace: &Path,
     tools: &[ToolDefinition],
@@ -67,6 +68,11 @@ pub fn build_system_prompt_sections_with_plan(
         "Guidelines",
         GUIDELINES.join("\n"),
     ));
+    crate::context_files::apply_context_sections(
+        &mut prompt.sections,
+        workspace,
+        &crate::session::config_dir(workspace),
+    );
     prompt
 }
 
@@ -86,7 +92,7 @@ fn plan_section(plan: &PlanModeState) -> Option<PromptSection> {
 /// Refreshes the plan section before every model call: the plan file can be
 /// written or changed by tools while the agent (and its static prompt) stays
 /// the same, so the hook re-reads it and keeps the section right after the
-/// workspace section.
+/// context (or workspace) section.
 pub struct PlanPromptHook {
     plan: PlanModeState,
 }
@@ -104,7 +110,12 @@ impl Hook for PlanPromptHook {
         if let Some(section) = plan_section(&self.plan) {
             let index = sections
                 .iter()
-                .position(|section| section.id == "workspace")
+                .position(|section| section.id == "context")
+                .or_else(|| {
+                    sections
+                        .iter()
+                        .position(|section| section.id == "workspace")
+                })
                 .map(|position| position + 1)
                 .unwrap_or(0);
             sections.insert(index, section);

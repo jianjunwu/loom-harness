@@ -339,6 +339,58 @@ fn template_render_handles_unclosed_placeholder() {
 }
 
 #[test]
+fn template_render_args_substitutes_positionals_and_defaults() {
+    let template = PromptTemplate {
+        name: "greet".to_string(),
+        description: None,
+        body: "Hello $1 and ${2} from ${3:-the team}: ${4:-fallback}".to_string(),
+        source: ResourceSource::User,
+        path: PathBuf::from("greet.md"),
+    };
+
+    assert_eq!(
+        template.render_args("Ada Lovelace Grace"),
+        "Hello Ada and Lovelace from Grace: fallback"
+    );
+    assert_eq!(
+        template.render_args("Ada Lovelace Grace Extra"),
+        "Hello Ada and Lovelace from Grace: Extra"
+    );
+    assert_eq!(
+        template.render_args(""),
+        "Hello  and  from the team: fallback"
+    );
+    assert_eq!(
+        template.render_args("only"),
+        "Hello only and  from the team: fallback"
+    );
+}
+
+#[test]
+fn template_render_args_preserves_unknown_placeholders_and_text() {
+    let template = PromptTemplate {
+        name: "raw".to_string(),
+        description: None,
+        body: "keep $0 ${0} $10 ${10} $ ${x} {{name}} and $1!".to_string(),
+        source: ResourceSource::User,
+        path: PathBuf::from("raw.md"),
+    };
+    assert_eq!(
+        template.render_args("arg"),
+        "keep $0 ${0} $10 ${10} $ ${x} {{name}} and arg!"
+    );
+
+    let unclosed = PromptTemplate {
+        name: "unclosed".to_string(),
+        description: None,
+        body: "a ${1 b $".to_string(),
+        source: ResourceSource::User,
+        path: PathBuf::from("unclosed.md"),
+    };
+    assert_eq!(unclosed.render_args("x"), "a ${1 b $");
+}
+
+#[test]
 fn skills_metadata_body_is_deterministic() {
     let empty = ResourceSet::default();
     assert_eq!(empty.skills_metadata_body(), None);

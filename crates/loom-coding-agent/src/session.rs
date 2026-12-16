@@ -227,7 +227,7 @@ impl CodingSession {
             plan.clone(),
             &config,
         );
-        let hooks = extension_hooks(&extensions, &plan);
+        let hooks = extension_hooks(&extensions, &plan, &workspace);
         let (agent, toolkit, system_prompt) = rebuild_agent(AgentBuild {
             workspace: &workspace,
             provider: &provider,
@@ -340,7 +340,7 @@ impl CodingSession {
             plan.clone(),
             &config,
         );
-        let hooks = extension_hooks(&extensions, &plan);
+        let hooks = extension_hooks(&extensions, &plan, &workspace);
         let (agent, toolkit, _system_prompt) = rebuild_agent(AgentBuild {
             workspace: &workspace,
             provider: &provider,
@@ -529,7 +529,7 @@ impl CodingSession {
                 self.plan.clone(),
                 &self.config,
             );
-            let hooks = extension_hooks(&self.extensions, &self.plan);
+            let hooks = extension_hooks(&self.extensions, &self.plan, &self.workspace);
             let (agent, toolkit, _system_prompt) = rebuild_agent(AgentBuild {
                 workspace: &self.workspace,
                 provider: &self.provider,
@@ -578,7 +578,7 @@ impl CodingSession {
     }
 
     fn rebuild_current_agent(&mut self) {
-        let hooks = extension_hooks(&self.extensions, &self.plan);
+        let hooks = extension_hooks(&self.extensions, &self.plan, &self.workspace);
         let (agent, toolkit, _system_prompt) = rebuild_agent(AgentBuild {
             workspace: &self.workspace,
             provider: &self.provider,
@@ -817,7 +817,7 @@ impl CodingSession {
             plan.clone(),
             &self.config,
         );
-        let hooks = extension_hooks(&self.extensions, &self.plan);
+        let hooks = extension_hooks(&self.extensions, &self.plan, &self.workspace);
         let (agent, toolkit, system_prompt) = rebuild_agent(AgentBuild {
             workspace: &self.workspace,
             provider: &self.provider,
@@ -926,6 +926,9 @@ fn build_agent(build: &AgentBuild<'_>, toolkit: Toolkit, system_prompt: SystemPr
         && max_output_chars > 0
     {
         builder = builder.output_budget(OutputBudgetConfig::new(max_output_chars));
+    }
+    if let Some(max_turns) = build.config.max_turns {
+        builder = builder.max_turns(max_turns);
     }
     builder.build()
 }

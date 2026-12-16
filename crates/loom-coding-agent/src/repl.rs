@@ -115,7 +115,11 @@ pub fn usage() -> String {
     text.push_str("    /compact         Compact the session history\n");
     text.push_str("    /mode [name]     Show or set the permission mode\n");
     text.push_str("    /plan            Show the current plan\n");
-    text.push_str("    /quit            Exit the REPL\n\n");
+    text.push_str("    /init            Ask the model to create or update AGENTS.md\n");
+    text.push_str("    /quit            Exit the REPL\n");
+    text.push_str(
+        "    /<name> [args]   Run a prompt template from prompts/ with positional args\n\n",
+    );
     text.push_str("CONFIG:\n");
     text.push_str("    .loom/config.toml\n");
     text.push_str("    ~/.config/loom/config.toml\n");
@@ -126,7 +130,15 @@ pub fn usage() -> String {
 pub enum CommandAction {
     Output(String),
     Quit,
+    /// Send the text as a normal user turn (prompt templates and `/init`).
+    Input(String),
 }
+
+/// Prompt used by `/init` to seed a workspace `AGENTS.md`.
+pub const INIT_PROMPT: &str = "Inspect this workspace with the available tools and create or update \
+AGENTS.md at the workspace root. Describe the build, test, and lint commands, the architecture and \
+layout, coding conventions, and known gotchas. Keep it concise and only document what you verified \
+from the repository.";
 
 /// A trimmed line starts with `/`.
 pub fn is_command(line: &str) -> bool {
@@ -230,12 +242,15 @@ pub async fn handle_command(
                 CommandAction::Output(format!("no plan yet ({})", session.plan_path().display()))
             }
         },
+        "init" => CommandAction::Input(INIT_PROMPT.to_string()),
         other => {
             if let Some(output) = session.run_extension_command(other, arg).await? {
                 CommandAction::Output(output)
+            } else if let Some(template) = session.resources().template(other) {
+                CommandAction::Input(template.render_args(arg))
             } else {
                 CommandAction::Output(format!(
-                    "unknown command: /{other}; commands: /model /new /sessions /fork /compact /mode /plan /quit"
+                    "unknown command: /{other}; commands: /model /new /sessions /fork /compact /mode /plan /init /quit; prompt templates are also available as /<name> [args]"
                 ))
             }
         }
@@ -372,16 +387,24 @@ pub async fn run_repl_with_lines_mode<W: Write>(
         if trimmed.is_empty() {
             continue;
         }
-        if is_command(trimmed) {
+        let turn_text = if is_command(trimmed) {
             match handle_command(&mut session, trimmed).await {
-                Ok(CommandAction::Output(text)) => writeln_out(&out, &text),
+                Ok(CommandAction::Output(text)) => {
+                    writeln_out(&out, &text);
+                    continue;
+                }
                 Ok(CommandAction::Quit) => break,
-                Err(error) => writeln_out(&out, &format!("error: {error}")),
+                Ok(CommandAction::Input(text)) => text,
+                Err(error) => {
+                    writeln_out(&out, &format!("error: {error}"));
+                    continue;
+                }
             }
-            continue;
-        }
+        } else {
+            trimmed.to_string()
+        };
 
-        let input = build_input(trimmed, &workspace, blob_store.as_ref()).await;
+        let input = build_input(&turn_text, &workspace, blob_store.as_ref()).await;
         let turn_result = {
             let cancel = CancellationToken::new();
             let steer = steer_during_turn.then(|| session.steering_handle());

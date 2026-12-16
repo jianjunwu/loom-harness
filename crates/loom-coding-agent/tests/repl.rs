@@ -630,6 +630,7 @@ async fn command_quit_unknown_and_whitespace() {
             assert!(text.contains("/model"), "{text}");
         }
         CommandAction::Quit => panic!("unknown command must not quit"),
+        CommandAction::Input(_) => panic!("unknown command must not run a turn"),
     }
 }
 

@@ -56,6 +56,71 @@ impl PromptTemplate {
         out.push_str(rest);
         out
     }
+
+    /// Replace positional placeholders from a whitespace-separated argument
+    /// string: `$1`..`$9` and `${N}` expand to the positional (empty when
+    /// missing) and `${N:-default}` falls back to `default` when the position
+    /// is absent or empty. Other `$` text is left untouched.
+    pub fn render_args(&self, args: &str) -> String {
+        let positionals: Vec<&str> = args.split_whitespace().collect();
+        let mut out = String::with_capacity(self.body.len());
+        let mut rest = self.body.as_str();
+        while let Some(dollar) = rest.find('$') {
+            out.push_str(&rest[..dollar]);
+            let after = &rest[dollar + 1..];
+            if let Some(braced) = after.strip_prefix('{') {
+                if let Some(close) = braced.find('}') {
+                    let inner = &braced[..close];
+                    if let Some(value) = braced_arg(inner, &positionals) {
+                        out.push_str(&value);
+                        rest = &braced[close + 1..];
+                        continue;
+                    }
+                }
+                out.push('$');
+                rest = after;
+                continue;
+            }
+            let digits = after
+                .bytes()
+                .take_while(|byte| byte.is_ascii_digit())
+                .count();
+            if digits > 0
+                && let Ok(index) = after[..digits].parse::<usize>()
+                && (1..=9).contains(&index)
+            {
+                if let Some(arg) = positionals.get(index - 1) {
+                    out.push_str(arg);
+                }
+                rest = &after[digits..];
+            } else {
+                out.push('$');
+                rest = after;
+            }
+        }
+        out.push_str(rest);
+        out
+    }
+}
+
+fn braced_arg(inner: &str, positionals: &[&str]) -> Option<String> {
+    let (index_part, default) = match inner.split_once(":-") {
+        Some((index_part, default)) => (index_part, Some(default)),
+        None => (inner, None),
+    };
+    if index_part.is_empty() || !index_part.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let index: usize = index_part.parse().ok()?;
+    if !(1..=9).contains(&index) {
+        return None;
+    }
+    let value = positionals.get(index - 1).copied().unwrap_or("");
+    if value.is_empty() {
+        Some(default.unwrap_or("").to_string())
+    } else {
+        Some(value.to_string())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

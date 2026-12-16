@@ -4,6 +4,7 @@ pub mod artifacts;
 pub mod attachments;
 pub mod compaction;
 pub mod config;
+pub mod context_files;
 pub mod extensions;
 pub mod media;
 pub mod permission;

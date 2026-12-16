@@ -13,6 +13,7 @@ use loom_session::EntryKind;
 use loom_session::SessionStore;
 
 use crate::config::{self, ResolvedModel};
+use crate::context_files::ContextPromptHook;
 use crate::permission::PlanModeState;
 use crate::prompt::PlanPromptHook;
 
@@ -134,10 +135,19 @@ pub(crate) fn extension_tools(extensions: &Extensions) -> Vec<Arc<dyn Tool>> {
     }
 }
 
-pub(crate) fn extension_hooks(extensions: &Extensions, plan: &PlanModeState) -> HookRegistry {
+pub(crate) fn extension_hooks(
+    extensions: &Extensions,
+    plan: &PlanModeState,
+    workspace: &Path,
+) -> HookRegistry {
     let mut hooks = HookRegistry::new();
-    // The plan hook runs before extension hooks so scripts observe the latest
-    // plan section in `on_system_prompt`.
+    // Context files are re-read first so the plan hook places the plan section
+    // relative to the refreshed context section; extension hooks run last so
+    // scripts observe the fully assembled sections in `on_system_prompt`.
+    hooks.add(Arc::new(ContextPromptHook::new(
+        workspace,
+        crate::session::config_dir(workspace),
+    )));
     hooks.add(Arc::new(PlanPromptHook::new(plan.clone())));
     #[cfg(feature = "scripting")]
     if let Some(host) = extensions.as_ref() {
