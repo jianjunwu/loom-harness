@@ -749,6 +749,11 @@ impl Agent {
                 yield AgentEvent::MessageEnd { message };
             }
             if turn_open {
+                if let Err(e) = guard_hook(hooks.emit(&HookEvent::TurnEnd { turn: open_turn }))
+                    .await
+                {
+                    yield AgentEvent::Error { error: e };
+                }
                 yield AgentEvent::TurnEnd { turn: open_turn };
             }
 

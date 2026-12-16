@@ -579,3 +579,46 @@ fn provider_gate_hooks_run_in_order_and_first_non_continue_wins() {
         );
     }
 }
+
+struct LifecycleHook {
+    log: Arc<Mutex<Vec<String>>>,
+}
+
+#[async_trait]
+impl Hook for LifecycleHook {
+    async fn on_event(&self, event: &HookEvent) -> Result<(), LoomError> {
+        let entry = match event {
+            HookEvent::AgentStart => "AgentStart".to_string(),
+            HookEvent::TurnStart { turn } => format!("TurnStart:{turn}"),
+            HookEvent::TurnEnd { turn } => format!("TurnEnd:{turn}"),
+            HookEvent::AgentEnd { .. } => "AgentEnd".to_string(),
+            _ => return Ok(()),
+        };
+        self.log.lock().unwrap().push(entry);
+        Ok(())
+    }
+}
+
+#[test]
+fn hook_turn_end_is_emitted_when_model_call_fails() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let provider = Arc::new(ScriptedProvider::new(vec![vec![ModelEvent::Error(
+        LoomError::provider("boom"),
+    )]]));
+    let agent = Agent::builder(provider, "m")
+        .hook(Arc::new(LifecycleHook { log: log.clone() }))
+        .build();
+
+    let events = run_all(&agent);
+
+    assert_eq!(
+        events.last(),
+        Some(&AgentEvent::AgentEnd {
+            reason: AgentEndReason::Error
+        })
+    );
+    assert_eq!(
+        *log.lock().unwrap(),
+        vec!["AgentStart", "TurnStart:1", "TurnEnd:1", "AgentEnd"]
+    );
+}
