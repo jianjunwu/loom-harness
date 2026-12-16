@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use loom_core::{Tool, ToolContext, ToolResult};
+use loom_core::{ContentBlock, LoomError, Tool, ToolContext, ToolResult};
 use mlua::{Lua, Value};
 use serde_json::Value as JsonValue;
 
@@ -95,6 +95,31 @@ fn content_to_text(content: Value) -> Result<String, String> {
     }
 }
 
+fn parse_content_blocks(json: JsonValue) -> Result<Vec<ContentBlock>, String> {
+    match json {
+        JsonValue::Array(_) => serde_json::from_value(json).map_err(|e| e.to_string()),
+        JsonValue::Object(map) if map.is_empty() => Ok(Vec::new()),
+        other => Err(format!(
+            "content must be an array of content blocks, got {other}"
+        )),
+    }
+}
+
+fn blocks_summary(blocks: &[ContentBlock]) -> String {
+    let text: String = blocks
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    if text.is_empty() {
+        "tool returned an error".to_string()
+    } else {
+        text
+    }
+}
+
 pub(crate) fn convert_tool_result(value: Value) -> Result<ToolResult, String> {
     match value {
         Value::Nil => Ok(ToolResult::text("")),
@@ -116,10 +141,6 @@ pub(crate) fn convert_tool_result(value: Value) -> Result<ToolResult, String> {
                 let text = serde_json::to_string(&json).map_err(|e| e.to_string())?;
                 return Ok(ToolResult::text(text));
             }
-            let text = match content {
-                Value::String(s) => s.to_string_lossy(),
-                other => content_to_text(other)?,
-            };
             let is_error = match field(&table, "is_error") {
                 Value::Nil => false,
                 Value::Boolean(b) => b,
@@ -130,11 +151,29 @@ pub(crate) fn convert_tool_result(value: Value) -> Result<ToolResult, String> {
                     ));
                 }
             };
-            if is_error {
-                Ok(ToolResult::error(text))
+            // A block array keeps media blocks intact; legacy `type = "image"`
+            // tables are normalized to `Media` by core's deserializer. Any
+            // other table falls back to the JSON-text rendering used before.
+            let blocks = match content {
+                Value::String(s) => vec![ContentBlock::text(s.to_string_lossy())],
+                Value::Table(_) => {
+                    match lua_to_json(content.clone()).and_then(parse_content_blocks) {
+                        Ok(blocks) => blocks,
+                        Err(_) => vec![ContentBlock::text(content_to_text(content)?)],
+                    }
+                }
+                other => vec![ContentBlock::text(content_to_text(other)?)],
+            };
+            let error = if is_error {
+                Some(LoomError::tool(blocks_summary(&blocks)))
             } else {
-                Ok(ToolResult::text(text))
-            }
+                None
+            };
+            Ok(ToolResult {
+                content: blocks,
+                is_error,
+                error,
+            })
         }
         other => {
             let json = lua_to_json(other)?;

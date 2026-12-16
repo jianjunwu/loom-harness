@@ -2,8 +2,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use loom_core::{
-    AgentEndReason, CancellationToken, ContentBlock, Hook, HookDecision, HookEvent, Message,
-    ModelParams, ModelRequest, PromptSection, ToolCallContext, ToolResult,
+    AgentEndReason, AgentInput, CancellationToken, ContentBlock, Hook, HookDecision, HookEvent,
+    Message, ModelParams, ModelRequest, PromptSection, ToolCallContext, ToolResult,
 };
 use loom_script::{ExtensionHost, ExtensionSet};
 use serde_json::{Value, json};
@@ -155,6 +155,7 @@ loom.register_tool{
                 call_id: "c".to_string(),
                 tool_name: "seen".to_string(),
                 cancel: CancellationToken::new(),
+                updates: None,
             },
         )
         .await;
@@ -215,6 +216,7 @@ loom.register_tool{
                 call_id: "c".to_string(),
                 tool_name: "ran".to_string(),
                 cancel: CancellationToken::new(),
+                updates: None,
             },
         )
         .await;
@@ -640,23 +642,23 @@ end)
     let set = host.current();
     let hook = hook_of(&set);
 
-    let mut input = "mod".to_string();
+    let mut input = AgentInput::text("mod");
     hook.transform_input(&mut input).await.unwrap();
-    assert_eq!(input, "changed");
-    let mut input = "mod_missing".to_string();
+    assert_eq!(input, AgentInput::text("changed"));
+    let mut input = AgentInput::text("mod_missing");
     hook.transform_input(&mut input).await.unwrap();
-    assert_eq!(input, "mod_missing");
-    let mut input = "cont".to_string();
+    assert_eq!(input, AgentInput::text("mod_missing"));
+    let mut input = AgentInput::text("cont");
     hook.transform_input(&mut input).await.unwrap();
-    assert_eq!(input, "cont");
-    let mut input = "legacy".to_string();
+    assert_eq!(input, AgentInput::text("cont"));
+    let mut input = AgentInput::text("legacy");
     hook.transform_input(&mut input).await.unwrap();
-    assert_eq!(input, "legacy-changed");
+    assert_eq!(input, AgentInput::text("legacy-changed"));
     assert!(set.take_runtime_errors().is_empty());
     for case in ["deny", "ask", "unknown"] {
-        let mut input = case.to_string();
+        let mut input = AgentInput::text(case);
         hook.transform_input(&mut input).await.unwrap();
-        assert_eq!(input, case);
+        assert_eq!(input, AgentInput::text(case));
         let errors = set.take_runtime_errors();
         assert_eq!(errors.len(), 1, "case {case}");
         assert_eq!(errors[0].source, "hook:transform_input");

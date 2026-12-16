@@ -208,7 +208,7 @@ async fn provider_error_propagates_without_touching_context_or_memory() {
         .respond("hello", CancellationToken::new())
         .await
         .unwrap_err();
-    assert_eq!(err, LoomError::Provider("boom".to_string()));
+    assert_eq!(err, LoomError::provider("boom"));
     assert!(assistant.context().is_empty());
     assert!(
         memory
@@ -225,7 +225,7 @@ async fn cancelled_token_returns_cancel_without_model_call() {
     let cancel = CancellationToken::new();
     cancel.cancel();
     let err = assistant.respond("hello", cancel).await.unwrap_err();
-    assert_eq!(err, LoomError::Cancel);
+    assert_eq!(err, LoomError::cancel());
     assert!(assistant.context().is_empty());
     assert!(provider.requests().is_empty());
     assert!(

@@ -52,7 +52,7 @@ impl PersonalAssistant {
     /// Run one user turn, record it in memory, and extend the transcript.
     ///
     /// A model error aborts the turn with that error and leaves `context` and
-    /// memory untouched; cancellation returns [`LoomError::Cancel`]. On
+    /// memory untouched; cancellation returns [`LoomError::cancel`]. On
     /// completion the user input plus every assistant message emitted by the
     /// run are appended to `context`, and memory observes the exchange.
     pub async fn respond(
@@ -90,7 +90,7 @@ impl PersonalAssistant {
             return Err(err);
         }
         match end_reason {
-            Some(AgentEndReason::Cancelled) => return Err(LoomError::Cancel),
+            Some(AgentEndReason::Cancelled) => return Err(LoomError::cancel()),
             Some(AgentEndReason::Error) => {
                 return Err(LoomError::provider("agent ended with error"));
             }

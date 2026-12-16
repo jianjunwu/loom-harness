@@ -28,7 +28,7 @@ impl FileMemoryBackend {
     }
 
     fn store_error(err: impl Display) -> LoomError {
-        LoomError::Tool(format!("memory store error: {err}"))
+        LoomError::tool(format!("memory store error: {err}"))
     }
 }
 
@@ -288,7 +288,7 @@ mod tests {
 
         let err = backend.recall(MemoryQuery::new("valid")).await.unwrap_err();
         assert!(
-            matches!(&err, LoomError::Tool(msg) if msg.starts_with("memory store error: invalid line 1:")),
+            matches!(&err, LoomError { kind: loom_core::ErrorKind::ToolError, message: msg, .. } if msg.starts_with("memory store error: invalid line 1:")),
             "unexpected error: {err:?}"
         );
     }
@@ -305,7 +305,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            matches!(&err, LoomError::Tool(msg) if msg.starts_with("memory store error:")),
+            matches!(&err, LoomError { kind: loom_core::ErrorKind::ToolError, message: msg, .. } if msg.starts_with("memory store error:")),
             "unexpected error: {err:?}"
         );
     }

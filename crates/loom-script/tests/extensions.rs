@@ -3,9 +3,9 @@ use std::sync::Arc;
 
 use futures::StreamExt;
 use loom_core::{
-    Agent, AgentEndReason, AgentEvent, CancellationToken, ContentBlock, Hook, HookDecision,
-    HookRegistry, LoomError, Message, ModelEvent, ModelParams, ModelProvider, ModelRequest, Role,
-    ScriptedProvider, Tool, ToolCallContext, ToolContext, ToolResult,
+    Agent, AgentEndReason, AgentEvent, AgentInput, CancellationToken, ContentBlock, ErrorKind,
+    Hook, HookDecision, HookRegistry, LoomError, Message, ModelEvent, ModelParams, ModelProvider,
+    ModelRequest, Role, ScriptedProvider, Tool, ToolCallContext, ToolContext, ToolResult,
 };
 use loom_script::{
     ExtensionCommandInfo, ExtensionHost, ExtensionSet, default_config_dir, extension_dirs,
@@ -44,6 +44,7 @@ fn tool_ctx(tool_name: &str, cancel: CancellationToken) -> ToolContext {
         call_id: "call-1".to_string(),
         tool_name: tool_name.to_string(),
         cancel,
+        updates: None,
     }
 }
 
@@ -380,12 +381,12 @@ end)
     let set = host.current();
     let hook = hook_of(&set);
 
-    let mut input = "hello".to_string();
+    let mut input = AgentInput::text("hello");
     hook.transform_input(&mut input).await.unwrap();
-    assert_eq!(input, "prefix:hello");
-    let mut input = "skip".to_string();
+    assert_eq!(input, AgentInput::text("prefix:hello"));
+    let mut input = AgentInput::text("skip");
     hook.transform_input(&mut input).await.unwrap();
-    assert_eq!(input, "skip");
+    assert_eq!(input, AgentInput::text("skip"));
 
     let mut messages = vec![Message::user("old")];
     hook.transform_context(&mut messages).await.unwrap();
@@ -560,32 +561,6 @@ end)
 }
 
 #[tokio::test]
-async fn agent_loop_receives_transformed_input() {
-    let (_dir, host) = host_with_script(
-        r#"
-loom.on("transform_input", function(ev) return "EXT:" .. ev.input end)
-"#,
-    );
-    let set = host.current();
-    let scripted = Arc::new(ScriptedProvider::new(vec![vec![ModelEvent::Message(
-        Message::assistant_text("ok"),
-    )]]));
-    let provider: Arc<dyn ModelProvider> = scripted.clone();
-    let agent = Agent::builder(provider, "m")
-        .hooks(hook_registry(&set))
-        .build();
-    let _events: Vec<AgentEvent> = agent
-        .run(vec![], "hello", CancellationToken::new())
-        .collect()
-        .await;
-    let requests = scripted.requests();
-    assert_eq!(requests.len(), 1);
-    let last = requests[0].messages.last().unwrap();
-    assert_eq!(last.role, Role::User);
-    assert_eq!(last.content, vec![ContentBlock::text("EXT:hello")]);
-}
-
-#[tokio::test]
 async fn commands_run_and_report_errors() {
     let (_dir, host) = host_with_script(
         r#"
@@ -639,7 +614,7 @@ loom.register_command{
         json!({"a": 1})
     );
     let error = set.run_command("fail", "").await.unwrap_err();
-    assert!(matches!(error, LoomError::Tool(_)));
+    assert_eq!(error.kind, ErrorKind::ToolError);
     assert!(
         error
             .to_string()
@@ -660,7 +635,7 @@ loom.register_provider{
   stream = function(request)
     local user = request.messages[1].content[1].text
     return {
-      { type = "text_delta", delta = "hi" },
+      { type = "text_delta", index = 0, delta = "hi" },
       {
         type = "message",
         role = "assistant",
@@ -707,6 +682,7 @@ loom.register_provider{
     assert_eq!(
         events[0],
         ModelEvent::TextDelta {
+            index: 0,
             delta: "hi".to_string()
         }
     );
@@ -725,7 +701,11 @@ loom.register_provider{
     let broken: Vec<ModelEvent> = providers[1].1.stream(request()).collect().await;
     assert_eq!(broken.len(), 1);
     match &broken[0] {
-        ModelEvent::Error(LoomError::Provider(message)) => {
+        ModelEvent::Error(LoomError {
+            kind: ErrorKind::Upstream,
+            message,
+            ..
+        }) => {
             assert!(message.contains("invalid model event"));
         }
         other => panic!("expected provider error, got {other:?}"),
@@ -737,15 +717,17 @@ loom.register_provider{
     let convenience: Vec<ModelEvent> = providers[2].1.stream(request()).collect().await;
     assert_eq!(
         convenience,
-        vec![ModelEvent::Error(LoomError::Provider(
-            "provider boom".to_string()
-        ))]
+        vec![ModelEvent::Error(LoomError::provider("provider boom"))]
     );
 
     let raises: Vec<ModelEvent> = providers[3].1.stream(request()).collect().await;
     assert_eq!(raises.len(), 1);
     match &raises[0] {
-        ModelEvent::Error(LoomError::Provider(message)) => {
+        ModelEvent::Error(LoomError {
+            kind: ErrorKind::Upstream,
+            message,
+            ..
+        }) => {
             assert!(message.contains("stream exploded"));
         }
         other => panic!("expected provider error, got {other:?}"),
@@ -862,9 +844,9 @@ loom.on("after_model_call", function(ev) return { role = "bogus", content = {} }
     assert_eq!(errors.len(), 2);
     assert!(errors.iter().all(|e| e.source == "hook:before_tool_call"));
 
-    let mut input = "same".to_string();
+    let mut input = AgentInput::text("same");
     hook.transform_input(&mut input).await.unwrap();
-    assert_eq!(input, "same");
+    assert_eq!(input, AgentInput::text("same"));
     let errors = set.take_runtime_errors();
     assert_eq!(errors.len(), 1);
     assert_eq!(errors[0].source, "hook:transform_input");

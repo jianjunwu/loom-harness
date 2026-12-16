@@ -288,7 +288,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            matches!(&err, LoomError::Config(msg) if msg == "trigger interval must be at least 1 second"),
+            matches!(&err, LoomError { kind: loom_core::ErrorKind::Config, message: msg, .. } if msg == "trigger interval must be at least 1 second"),
             "unexpected error: {err:?}"
         );
     }
@@ -317,7 +317,7 @@ mod tests {
 
         let err = scheduler.register(one_shot("after", 0)).await.unwrap_err();
         assert!(
-            matches!(&err, LoomError::Tool(msg) if msg == "scheduler is shut down"),
+            matches!(&err, LoomError { kind: loom_core::ErrorKind::ToolError, message: msg, .. } if msg == "scheduler is shut down"),
             "unexpected error: {err:?}"
         );
         // The aborted interval must never fire.

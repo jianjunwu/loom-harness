@@ -26,7 +26,7 @@
 //!   name = "mock",
 //!   stream = function(request)
 //!     return {
-//!       { type = "text_delta", delta = "hi" },
+//!       { type = "text_delta", index = 0, delta = "hi" },
 //!       {
 //!         type = "message",
 //!         role = "assistant",
@@ -63,8 +63,10 @@
 //! to stderr prefixed `[extension] `). A string return becomes a text result; a
 //! table `{ error = "..." }` becomes an error result; a table
 //! `{ content = "...", is_error = true|false }` becomes a text or error result,
-//! with non-string content rendered as text or JSON; a table without those keys
-//! and any other scalar are JSON-serialized into text; `nil` yields empty text.
+//! with non-string content rendered as text or JSON; a `content` array of
+//! content blocks (including media blocks) is preserved as structured content,
+//! and a table without those keys and any other scalar are JSON-serialized into
+//! text; `nil` yields empty text.
 //!
 //! # Hooks
 //!
@@ -72,7 +74,13 @@
 //! `before_tool_call`, `after_tool_call`, `transform_context`, and
 //! `transform_input`. Callbacks receive an event table and run in registration
 //! order on the current (possibly already rewritten) context. Returning
-//! `nil`/`false` passes through. `transform_input` accepts a replacement string.
+//! `nil`/`false` passes through. For single-text input, `transform_input`
+//! receives `ev.input` (string) and accepts a replacement string or
+//! `{ decision = "modify", input = "..." }`. For input containing media or
+//! multiple blocks, the event exposes `ev.content` (a content-block array
+//! table) instead of `ev.input`; a returned string collapses the input to one
+//! text block, while a bare block array or
+//! `{ decision = "modify", content = { ... } }` replaces the content blocks.
 //! `transform_context` accepts a replacement message array. `before_model_call`
 //! accepts `{ deny = "..." }` or `{ deny = true }`, and may update `model`,
 //! `params`, and `messages`. `after_model_call` accepts a replacement message

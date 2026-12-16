@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use loom_core::{
-    Hook, HookDecision, HookEvent as CoreHookEvent, LoomError, Message, ModelParams, ModelRequest,
-    PromptSection, ToolCallContext, ToolResult,
+    AgentInput, ContentBlock, Hook, HookDecision, HookEvent as CoreHookEvent, LoomError, Message,
+    ModelParams, ModelRequest, PromptSection, ToolCallContext, ToolResult,
 };
 use mlua::{Lua, Value};
 use serde_json::{Value as JsonValue, json};
@@ -101,7 +101,7 @@ fn invalid_return(event: HookEvent, value: &Value, expected: &str) -> String {
 
 #[async_trait]
 impl Hook for LuaHook {
-    async fn transform_input(&self, input: &mut String) -> Result<(), LoomError> {
+    async fn transform_input(&self, input: &mut AgentInput) -> Result<(), LoomError> {
         const EVENT: HookEvent = HookEvent::TransformInput;
         let guard = self.runtime.lua.lock().await;
         let caller = HookCaller {
@@ -110,41 +110,34 @@ impl Hook for LuaHook {
             hooks: &self.hooks,
         };
         for reg in caller.hooks_for(EVENT) {
-            let event_json = json!({ "type": "transform_input", "input": input.as_str() });
+            // Single-text input keeps the legacy string `ev.input` contract so
+            // existing scripts work unchanged. Any other input (empty, media,
+            // or multiple blocks) is exposed as `ev.content`, a serialized
+            // content-block array, so media is never flattened to text.
+            let single_text = match input.content.as_slice() {
+                [ContentBlock::Text { text }] => Some(text.clone()),
+                _ => None,
+            };
+            let event_json = match &single_text {
+                Some(text) => json!({ "type": "transform_input", "input": text }),
+                None => match serialize(&input.content) {
+                    Ok(content) => json!({ "type": "transform_input", "content": content }),
+                    Err(e) => {
+                        caller.record(EVENT, format!("failed to serialize input: {e}"));
+                        continue;
+                    }
+                },
+            };
             let Some(event) = caller.event(EVENT, &event_json) else {
                 continue;
             };
             let Some(result) = caller.call(EVENT, reg, event).await else {
                 continue;
             };
-            match result {
-                Value::Nil | Value::Boolean(false) => {}
-                Value::String(s) => *input = s.to_string_lossy(),
-                Value::Table(table) => match parse_decision(caller.runtime, EVENT, &table) {
-                    Some(decision) => match unsupported_decision(caller.runtime, EVENT, decision) {
-                        Decision::Continue => {}
-                        Decision::Modify => {
-                            if has_key(&table, "input") {
-                                match field(&table, "input") {
-                                    Value::String(s) => *input = s.to_string_lossy(),
-                                    other => caller.record(
-                                        EVENT,
-                                        format!(
-                                            "invalid `input` value: expected string, got {}",
-                                            other.type_name()
-                                        ),
-                                    ),
-                                }
-                            }
-                        }
-                        Decision::Deny(_) | Decision::Ask(_) => unreachable!(),
-                    },
-                    None => caller.record(
-                        EVENT,
-                        invalid_return(EVENT, &Value::Table(table), "string, table, or nil"),
-                    ),
-                },
-                other => caller.record(EVENT, invalid_return(EVENT, &other, "string or nil")),
+            if single_text.is_some() {
+                apply_text_input(&caller, EVENT, result, input);
+            } else {
+                apply_block_input(&caller, EVENT, result, input);
             }
         }
         Ok(())
@@ -784,6 +777,97 @@ impl Hook for LuaHook {
     }
 }
 
+/// Applies a `transform_input` return value for single-text input: a string or
+/// `{ input = "..." }` replaces the text, `nil`/false/continue passes through.
+fn apply_text_input(
+    caller: &HookCaller<'_>,
+    event: HookEvent,
+    result: Value,
+    input: &mut AgentInput,
+) {
+    match result {
+        Value::Nil | Value::Boolean(false) => {}
+        Value::String(s) => *input = AgentInput::text(s.to_string_lossy()),
+        Value::Table(table) => match parse_decision(caller.runtime, event, &table) {
+            Some(decision) => match unsupported_decision(caller.runtime, event, decision) {
+                Decision::Continue => {}
+                Decision::Modify => {
+                    if has_key(&table, "input") {
+                        match field(&table, "input") {
+                            Value::String(s) => *input = AgentInput::text(s.to_string_lossy()),
+                            other => caller.record(
+                                event,
+                                format!(
+                                    "invalid `input` value: expected string, got {}",
+                                    other.type_name()
+                                ),
+                            ),
+                        }
+                    }
+                }
+                Decision::Deny(_) | Decision::Ask(_) => unreachable!(),
+            },
+            None => caller.record(
+                event,
+                invalid_return(event, &Value::Table(table), "string, table, or nil"),
+            ),
+        },
+        other => caller.record(event, invalid_return(event, &other, "string or nil")),
+    }
+}
+
+/// Applies a `transform_input` return value for multi-block input: a string
+/// collapses the input to one text block, a bare array table or
+/// `{ decision = "modify", content = {...} }` replaces the content blocks.
+fn apply_block_input(
+    caller: &HookCaller<'_>,
+    event: HookEvent,
+    result: Value,
+    input: &mut AgentInput,
+) {
+    match result {
+        Value::Nil | Value::Boolean(false) => {}
+        Value::String(s) => *input = AgentInput::text(s.to_string_lossy()),
+        Value::Table(table) => match parse_decision(caller.runtime, event, &table) {
+            Some(decision) => match unsupported_decision(caller.runtime, event, decision) {
+                Decision::Continue => {}
+                Decision::Modify => {
+                    if has_key(&table, "content") {
+                        match parse_content_blocks(field(&table, "content")) {
+                            Ok(blocks) => *input = AgentInput::new(blocks),
+                            Err(e) => {
+                                caller.record(event, format!("invalid `content` value: {e}"));
+                            }
+                        }
+                    } else {
+                        caller.record(
+                            event,
+                            "invalid transform_input return: modify table for block input must contain `content`",
+                        );
+                    }
+                }
+                Decision::Deny(_) | Decision::Ask(_) => unreachable!(),
+            },
+            None => match parse_content_blocks(Value::Table(table)) {
+                Ok(blocks) => *input = AgentInput::new(blocks),
+                Err(e) => caller.record(event, format!("invalid transform_input return: {e}")),
+            },
+        },
+        other => caller.record(event, invalid_return(event, &other, "string or nil")),
+    }
+}
+
+fn parse_content_blocks(value: Value) -> Result<Vec<ContentBlock>, String> {
+    let json = lua_to_json(value)?;
+    // An empty Lua table is the only way a script can spell an empty list.
+    if let JsonValue::Object(map) = &json
+        && map.is_empty()
+    {
+        return Ok(Vec::new());
+    }
+    serde_json::from_value(json).map_err(|e| e.to_string())
+}
+
 /// Lua's `#` length operator reports zero for hash tables, so emptiness must
 /// be checked via key-value pairs; a non-empty map is not an empty content list.
 fn lua_table_is_empty(table: &mlua::Table) -> bool {
@@ -863,6 +947,7 @@ fn apply_tool_result_replacement(
             *result = ToolResult {
                 content: Vec::new(),
                 is_error,
+                error: is_error.then(|| LoomError::tool("tool returned an error")),
             };
         }
         Value::Table(_) => {
