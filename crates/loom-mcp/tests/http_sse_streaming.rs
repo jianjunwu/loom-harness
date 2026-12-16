@@ -93,6 +93,55 @@ fn initialize_result() -> Value {
 }
 
 #[tokio::test]
+async fn http_sse_accepts_cr_only_framing() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let server = thread::spawn(move || {
+        for _ in 0..3 {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let request = read_request(&mut stream);
+            match request.method.as_str() {
+                "initialize" => {
+                    write_json_response(&mut stream, &request.body["id"], initialize_result());
+                }
+                "notifications/initialized" => write_accepted(&mut stream),
+                "tools/call" => {
+                    write_sse_headers(&mut stream);
+                    let progress = json!({
+                        "jsonrpc": "2.0",
+                        "method": "notifications/progress",
+                        "params": {"progressToken": "loom-progress-1", "progress": 1, "total": 2},
+                    });
+                    write_chunk(&mut stream, &format!("data: {progress}\r\r"));
+                    let response = json!({
+                        "jsonrpc": "2.0",
+                        "id": request.body["id"],
+                        "result": {"content": [{"type": "text", "text": "cr"}], "isError": false},
+                    });
+                    write_chunk(&mut stream, &format!("data: {response}\r\r"));
+                    write!(stream, "0\r\n\r\n").expect("write terminating chunk");
+                    stream.flush().expect("flush terminating chunk");
+                }
+                other => panic!("unexpected method {other}"),
+            }
+        }
+    });
+
+    let client = McpClient::connect_http(HttpConfig::new(format!("http://{addr}/mcp")))
+        .await
+        .expect("connect");
+    let result = tokio::time::timeout(
+        Duration::from_secs(3),
+        client.call_tool("x", json!({})),
+    )
+    .await
+    .expect("call should complete")
+    .expect("call result");
+    assert_eq!(result.content, vec![ContentBlock::text("cr")]);
+    server.join().expect("server thread");
+}
+
+#[tokio::test]
 async fn http_sse_progress_reaches_sink_before_final_response_is_released() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let addr = listener.local_addr().expect("addr");

@@ -27,21 +27,7 @@ impl SseDecoder {
     pub fn push(&mut self, chunk: &[u8]) -> Vec<String> {
         self.buffer.extend_from_slice(chunk);
         let mut events = Vec::new();
-        let mut start = 0;
-
-        while let Some(rel) = self.buffer[start..].iter().position(|&b| b == b'\n') {
-            let line_end = start + rel;
-            let mut line = self.buffer[start..line_end].to_vec();
-            if line.last() == Some(&b'\r') {
-                line.pop();
-            }
-            self.process_line(&line, &mut events);
-            start = line_end + 1;
-        }
-
-        if start > 0 {
-            self.buffer.drain(..start);
-        }
+        self.scan_lines(false, &mut events);
         events
     }
 
@@ -49,17 +35,52 @@ impl SseDecoder {
     /// blank line, return it.
     pub fn finish(&mut self) -> Vec<String> {
         let mut events = Vec::new();
+        self.scan_lines(true, &mut events);
         if !self.buffer.is_empty() {
-            let mut remaining = std::mem::take(&mut self.buffer);
-            if remaining.last() == Some(&b'\r') {
-                remaining.pop();
-            }
+            let remaining = std::mem::take(&mut self.buffer);
             self.process_line(&remaining, &mut events);
         }
         if !self.data_lines.is_empty() {
             self.flush_event(&mut events);
         }
         events
+    }
+
+    /// Consume complete lines terminated by CR, LF, or CRLF. A trailing CR at
+    /// a chunk boundary is left buffered until the next byte arrives (or EOF)
+    /// so a CRLF split across chunks is not mistaken for two line endings.
+    fn scan_lines(&mut self, eof: bool, events: &mut Vec<String>) {
+        let mut start = 0;
+        loop {
+            let Some(rel) = self.buffer[start..]
+                .iter()
+                .position(|&b| b == b'\n' || b == b'\r')
+            else {
+                break;
+            };
+            let line_end = start + rel;
+            let terminator = self.buffer[line_end];
+            let next_start = if terminator == b'\r' {
+                if line_end + 1 >= self.buffer.len() {
+                    if !eof {
+                        break;
+                    }
+                    line_end + 1
+                } else if self.buffer[line_end + 1] == b'\n' {
+                    line_end + 2
+                } else {
+                    line_end + 1
+                }
+            } else {
+                line_end + 1
+            };
+            let line = self.buffer[start..line_end].to_vec();
+            self.process_line(&line, events);
+            start = next_start;
+        }
+        if start > 0 {
+            self.buffer.drain(..start);
+        }
     }
 
     fn process_line(&mut self, line: &[u8], events: &mut Vec<String>) {
@@ -117,6 +138,18 @@ mod tests {
         assert!(decoder.push(b"data: x\r").is_empty());
         assert!(decoder.push(b"\n\r").is_empty());
         assert_eq!(decoder.push(b"\n"), vec!["x".to_string()]);
+    }
+
+    #[test]
+    fn decodes_bare_cr_line_terminators() {
+        let mut decoder = SseDecoder::new();
+        // A trailing CR stays buffered until the next chunk disambiguates it
+        // from CRLF, so the final event flushes at EOF.
+        assert_eq!(decoder.push(b"data: a\r\rdata: b\r"), vec!["a".to_string()]);
+        assert_eq!(decoder.finish(), vec!["b".to_string()]);
+        let mut trailing = SseDecoder::new();
+        assert!(trailing.push(b"data: tail\r").is_empty());
+        assert_eq!(trailing.finish(), vec!["tail".to_string()]);
     }
 
     #[test]

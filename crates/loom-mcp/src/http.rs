@@ -646,9 +646,29 @@ async fn read_sse_response(
             break;
         };
         pending.extend_from_slice(&chunk);
-        while let Some(newline) = pending.iter().position(|byte| *byte == b'\n') {
-            let line: Vec<u8> = pending.drain(..=newline).collect();
-            let line = sse_line_text(&line[..line.len() - 1]);
+        loop {
+            let Some(pos) = pending
+                .iter()
+                .position(|byte| *byte == b'\n' || *byte == b'\r')
+            else {
+                break;
+            };
+            let terminator = pending[pos];
+            let next = if terminator == b'\r' {
+                if pos + 1 >= pending.len() {
+                    // Wait for the next chunk to distinguish CR from CRLF.
+                    break;
+                }
+                if pending[pos + 1] == b'\n' {
+                    pos + 2
+                } else {
+                    pos + 1
+                }
+            } else {
+                pos + 1
+            };
+            let line = sse_line_text(&pending[..pos]);
+            pending.drain(..next);
             match feed_sse_line(&line, &mut data_lines, id, token, sink)? {
                 SseStep::Continue => {}
                 SseStep::Progress => deadline = tokio::time::Instant::now() + timeout,
@@ -657,10 +677,13 @@ async fn read_sse_response(
         }
     }
     if !pending.is_empty() {
-        let line = sse_line_text(&pending);
-        match feed_sse_line(&line, &mut data_lines, id, token, sink)? {
-            SseStep::Continue | SseStep::Progress => {}
-            SseStep::Response(result) => return Ok(result),
+        let remaining = pending.strip_suffix(b"\r").unwrap_or(&pending);
+        if !remaining.is_empty() {
+            let line = sse_line_text(remaining);
+            match feed_sse_line(&line, &mut data_lines, id, token, sink)? {
+                SseStep::Continue | SseStep::Progress => {}
+                SseStep::Response(result) => return Ok(result),
+            }
         }
     }
     if let SseStep::Response(result) = dispatch_sse_event(&mut data_lines, id, token, sink)? {
