@@ -14,7 +14,10 @@ boundary; this note defines it. It builds on the structured errors from
 and attachment contract from
 [Multimodal media contract](2026-12-16-multimodal-media-contract.md), and the
 framework baseline in
-[Loom harness v2 architecture](2026-12-16-loom-harness-v2.md).
+[Loom harness v2 architecture](2026-12-16-loom-harness-v2.md). The
+[minimal core redesign](2026-12-16-minimal-core-redesign.md) extends the
+protocol with command/extension discovery and reload methods (26 methods total)
+and an `api_version` field in the initialize result.
 
 ## Decision
 
@@ -37,7 +40,8 @@ framework baseline in
   `SessionBackend` trait (session id, model, store, permission broker,
   user-input broker, steering handle, `run_turn`, `compact`, plus default
   control hooks `set_model`, `set_permission_mode`, `fork`, `plan`, `models`,
-  `usage_summary`) plus `SteerSink` and a `BackendFactory`.
+  `usage_summary`, `list_commands`, `run_command`, `list_extensions`,
+  `reload_extensions`) plus `SteerSink` and a `BackendFactory`.
 - **Reference binary**: `loom --app-server [--workspace <dir>]` in
   `loom-coding-agent` (which depends on `loom-app-server`) through
   `app_server_factory`, reusing the existing config, session, tools,
@@ -82,11 +86,13 @@ framework baseline in
 not_initialized`); handshake and pre-initialize requests run inline, and
 post-initialize requests are dispatched concurrently. Params
 `{ client_info: { name, version }, protocol_version: u32, capabilities? }`;
-result `{ server_info: { name, version }, protocol_version: 1, capabilities:
-{ attachments, streaming: { text, thinking, tool_input, tool_output }, media:
-[image, audio, video, file], steering: ["steer", "follow_up"],
-compaction_events, retry_events, methods, durable_journal } }`. `methods`
-lists every request method in `loom_protocol::methods::ALL` (22 methods);
+result `{ server_info: { name, version }, protocol_version: 1, api_version,
+capabilities: { attachments, streaming: { text, thinking, tool_input,
+tool_output }, media: [image, audio, video, file], steering: ["steer",
+"follow_up"], compaction_events, retry_events, methods, durable_journal } }`.
+`api_version` is the extension host API version supported by the server
+(absent or zero from older servers that do not host extensions). `methods`
+lists every request method in `loom_protocol::methods::ALL` (26 methods);
 `durable_journal` is true only when `ServerConfig::journal_dir` is set. A
 mismatched version returns `-32600 invalid_request` with
 `details.supported_protocol_versions: [1]`; a duplicate `initialize` returns
@@ -173,7 +179,8 @@ back to `progress`. Compaction trigger includes `manual`.
 `session/set_model`, `session/set_permission_mode`, `session/fork`,
 `session/plan`, `session/set_name`, `session/delete`, `interaction/resolve`,
 `attachment/begin`, `attachment/chunk`, `attachment/commit`,
-`attachment/abort`, `artifact/read`, plus `session/event` notifications. A
+`attachment/abort`, `artifact/read`, `command/list`, `command/run`,
+`extension/list`, `extension/reload`, plus `session/event` notifications. A
 prompt attachment item flattens `AttachmentRef` alongside its `type` tag; the
 server verifies the referenced blob exists before building
 `MediaSource::Artifact` input.
@@ -211,6 +218,24 @@ session already registered on the connection by create/load/subscribe/resume;
 an unregistered session returns `session_not_found`. `session/set_model`,
 `session/set_permission_mode`, `session/fork`, and `session/plan` load the
 session on demand.
+
+### Commands and extensions
+
+`handlers/commands.rs` implements the command and extension methods through
+`SessionBackend` hooks:
+
+- `command/list { session_id }` returns `{ commands: [{ name, description,
+  kind, source?, argument_hint? }] }` where `kind` is `extension`, `skill`,
+  `template`, or `builtin`. It is read-only and loads the session on demand.
+- `command/run { session_id, name, arguments? }` rejects an empty name,
+  requires an idle session (`invalid_state` while a turn is running), and
+  returns `{ output }` text from the backend's command path.
+- `extension/list { session_id }` returns `{ generation, extensions }` with
+  `ExtensionInfo { name, version, source?, api_version?, capabilities, errors }`,
+  including failed extension loads and their errors. It is read-only and loads
+  the session on demand.
+- `extension/reload { session_id }` requires an idle session and returns
+  `{ reloaded }`.
 
 ### Concurrency, prompt, cancel and compaction semantics
 
@@ -350,13 +375,17 @@ a single workspace is simpler; multi-workspace routing stays deferred.
 - New crates added files subject to the 1000-line Rust ratchet; the protocol
   and host modules were split up front (`handlers/`, `runtime.rs`, `turn.rs`,
   `translate.rs`, `broker.rs`, `attachments.rs`, `journal.rs`).
+- Command execution and extension reload are serialized behind the same idle
+  session rule as other mutations, so a running turn blocks them until it ends
+  or is cancelled; read-only lists load sessions on demand and never block.
 
 ## Verification
 
-- `crates/loom-protocol/tests/wire.rs` and unit tests round-trip the envelope,
-  params, results, and every `SessionEvent` variant as snake_case JSON; the LF
-  codec enforces frame limits and malformed-input behavior (invalid UTF-8, batch
-  arrays, blank lines, `RequestId::Null`).
+- `crates/loom-protocol/tests/wire.rs`, `commands_wire.rs`, and unit tests
+  round-trip the envelope, params, results (including `InitializeResult`
+  `api_version` and command/extension types), and every `SessionEvent` variant
+  as snake_case JSON; the LF codec enforces frame limits and malformed-input
+  behavior (invalid UTF-8, batch arrays, blank lines, `RequestId::Null`).
 - `crates/loom-app-server/tests/`: `handshake.rs` (ordering, version, duplicate
   rules, capabilities), `session_flow.rs` (create/prompt/streamed
   thinking/text/tool events, compact, cancel), `subscribe_resume.rs` (replay
@@ -366,9 +395,11 @@ a single workspace is simpler; multi-workspace routing stays deferred.
   denial), `user_input.rs` (persisted user-input interactions, fail-closed
   paths), `attachments.rs` (upload limits, sha256, commit, abort,
   `artifact/read`), `control.rs` (`model/list`, `session/list`, `set_model`,
-  `set_permission_mode`, `fork`, `plan`, `set_name`, `delete`), `usage_summary.rs`
-  (snapshot usage totals), and `streaming.rs` (bounded outbound backpressure
-  without drops).
+  `set_permission_mode`, `fork`, `plan`, `set_name`, `delete`), `commands.rs`
+  (`command/list`, `command/run`, `extension/list`, `extension/reload` and
+  idle-session rules), `usage_summary.rs` (snapshot usage totals), and
+  `streaming.rs` (bounded outbound backpressure without drops); protocol
+  `commands_wire` tests round-trip the command/extension wire types.
 - `crates/loom-coding-agent/tests/app_server_e2e.rs`, `app_server_flows.rs`,
   `app_server_errors.rs`, and `app_server_usage.rs` drive the real `loom
   --app-server` binary/backend over in-memory duplex pipes with

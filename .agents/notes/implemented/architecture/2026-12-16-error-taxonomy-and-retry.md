@@ -16,7 +16,12 @@ signals. The surrounding design baseline is
 media-specific errors are described in
 [Multimodal media contract](2026-12-16-multimodal-media-contract.md) and the
 wire-level error codes in
-[App-server protocol](2026-12-16-app-server-protocol.md).
+[App-server protocol](2026-12-16-app-server-protocol.md). The
+[minimal core redesign](2026-12-16-minimal-core-redesign.md) partially
+supersedes this note: `LoomError` no longer has an `http_status` field (status
+travels in `details.http_status`), HTTP `Retry-After` parsing moved to
+`loom-providers::retry_after`, and structured output moved to
+`loom-structured`.
 
 ## Decision
 
@@ -31,12 +36,15 @@ pub struct LoomError {
     pub message: String,
     pub retryable: bool,
     pub retry_after_ms: Option<u64>,
-    pub http_status: Option<u16>,
     pub provider_code: Option<String>,
     pub phase: Option<ErrorPhase>,
     pub details: Option<serde_json::Value>,
 }
 ```
+
+HTTP status is not a dedicated field; providers and MCP attach it under
+`details.http_status` using `loom_providers::attach_http_status` /
+`HTTP_STATUS_DETAIL_KEY` (and read it back with `http_status_of`).
 
 - `ErrorKind` (16 variants, snake_case): `auth | permission | invalid_request |
   not_found | rate_limit | upstream | network | timeout | context_overflow |
@@ -82,21 +90,24 @@ tokio-free).
   honored verbatim (clamped to `max_backoff`) without jitter. The sleep is
   cancellation-aware: cancelling during backoff yields `RetryEnd { outcome: cancelled }`
   followed by an `Error` with kind `cancelled`.
-- `parse_retry_after` accepts integer and fractional delta-seconds plus HTTP-date
-  values (IMF-fixdate, RFC 850, asctime) with a dependency-free date parser.
+- `loom-providers::retry_after::parse_retry_after` (with `parse_http_date`)
+  accepts integer and fractional delta-seconds plus HTTP-date values
+  (IMF-fixdate, RFC 850, asctime) with a dependency-free date parser; core
+  `RetryMiddleware` only honors the resulting `retry_after_ms`.
 - Emits `ModelEvent::RetryStart { attempt, delay_ms, reason }` and
   `ModelEvent::RetryEnd { attempt, outcome: succeeded | exhausted | cancelled }`,
   mapped to `AgentEvent::RetryStart` / `RetryEnd`.
 - Provider adapters (Anthropic, OpenAI Chat Completions, and OpenAI Responses)
   have no internal retry loop: `loom-providers/src/errors.rs` makes a single
   attempt (`send_once`) and classifies failures as `retryable`,
-  `retry_after_ms`, `http_status`, `provider_code` and `phase`. HTTP 401/403 →
-  `auth`, 408 → `timeout`, 429 → `rate_limit` with `retry_after_ms`, 404 →
-  `not_found`, other 4xx → `invalid_request`, 5xx → `upstream`; transport errors
-  → `network`/`timeout`; stream parse errors → `upstream`/`internal` with phase
-  `stream`; `provider_code` comes from `error.code` or `error.type`; overflow
-  responses are reclassified to `context_overflow`. The Responses adapter uses
-  the same single-attempt classification and `openai-responses` provider name.
+  `retry_after_ms`, HTTP status under `details.http_status`, `provider_code`,
+  and `phase`. HTTP 401/403 → `auth`, 408 → `timeout`, 429 → `rate_limit` with
+  `retry_after_ms`, 404 → `not_found`, other 4xx → `invalid_request`, 5xx →
+  `upstream`; transport errors → `network`/`timeout`; stream parse errors →
+  `upstream`/`internal` with phase `stream`; `provider_code` comes from
+  `error.code` or `error.type`; overflow responses are reclassified to
+  `context_overflow`. The Responses adapter uses the same single-attempt
+  classification and `openai-responses` provider name.
 - Coding-agent layered TOML gains `[retry]` (`max_retries`, `initial_backoff_ms`,
   `max_backoff_ms`, `jitter`) resolved to `RetryConfig`; the defaults match
   core.
@@ -141,7 +152,7 @@ start/end pair synchronously.
 
 ### Structured output errors
 
-`Agent::run_structured<T>` (`loom-core/src/structured.rs`) retries schema
+`loom_structured::run_structured<T>` (`loom-structured`) retries schema
 validation failures up to `MAX_ATTEMPTS = 3` (the initial attempt plus two
 retries with a schema-error feedback user message). Provider, middleware, and
 hook errors surface as-is and are not retried by this loop; cancellation
@@ -178,7 +189,7 @@ middleware keeps classification in adapters and policy in one place.
 
 **Safe-anchor mid-stream resume, as in ZCode.** Resuming a partially emitted
 model stream requires provider-specific anchors and risks duplicating partial
-output. This phase explicitly refuses to retry after any content is emitted;
+output. This design explicitly refuses to retry after any content is emitted;
 mid-stream recovery stays deferred.
 
 **Panic = abort the process.** A single buggy tool taking down the whole agent
@@ -209,7 +220,8 @@ results; only model calls with zero emitted content are retried automatically.
 - Tool updates are best-effort transient signals; consumers that disconnect
   mid-tool see only the persisted transcript and terminal `tool_end`.
 - The 1000-line Rust file-size ratchet limited growth in `agent.rs` and core
-  tests; new logic lives in `guard.rs`, `retry.rs`, `tool_exec.rs`.
+  tests; new logic lives in `guard.rs`, `retry.rs`, `tool_exec.rs`,
+  `tool_batch.rs`, `tool_validate.rs`, and `streaming_json.rs`.
 
 ## Verification
 
@@ -217,15 +229,21 @@ results; only model calls with zero emitted content are retried automatically.
   `ErrorKind`/`ErrorPhase` round-trips, and `is_context_overflow`.
 - `crates/loom-core/tests/panic_isolation.rs` covers panicking tools (error
   result, loop continues) and panicking hooks/providers (error event, run ends).
-- `crates/loom-core/tests/retry_middleware.rs` covers retry budgets, backoff and
-  `retry_after` formats, cancellation during backoff, no retry after content,
-  metadata buffering, and `RetryStart`/`RetryEnd` events.
-- `crates/loom-core/tests/tool_streaming.rs` and `compaction_events.rs` cover
-  `ToolExecutionUpdate` emission and compaction lifecycle events.
+- `crates/loom-core/tests/retry_middleware.rs` covers retry budgets, backoff
+  and `retry_after_ms` handling, cancellation during backoff, no retry after
+  content, metadata buffering, and `RetryStart`/`RetryEnd` events;
+  `crates/loom-providers/tests/retry_after.rs` covers Retry-After and HTTP-date
+  parsing.
+- `crates/loom-core/tests/tool_streaming.rs`, `streaming_json.rs`,
+  `tool_validate.rs`, and `preflight_and_hooks.rs` cover tool updates,
+  streaming argument parsing, argument validation, and preflight/after-hook
+  behavior; `crates/loom-compaction/tests/compaction_events.rs` covers
+  compaction lifecycle events.
 - `crates/loom-providers/tests/error_classification.rs` covers single-attempt
   HTTP/transport/stream classification and `openai_responses.rs` covers the
-  Responses adapter's mapping and errors; `crates/loom-core/tests/structured_output.rs`
-  covers native/fallback structured output and validation retries.
+  Responses adapter's mapping and errors;
+  `crates/loom-structured/tests/structured_output.rs` covers native/fallback
+  structured output and validation retries.
 - `crates/loom-coding-agent/tests/retry_pipeline.rs`, `timeouts.rs`,
   `custom_providers.rs`, and `config_settings.rs` cover `[retry]`, `[tools]`,
   `[media]`, and custom provider kind wiring.
@@ -237,3 +255,5 @@ results; only model calls with zero emitted content are retried automatically.
 - Mid-stream resume and safe-anchor retry after partial content.
 - Provider-specific structured overflow codes to replace message heuristics.
 - Tool-level automatic retry.
+- Automatic 401 token refresh/retry in the model loop; auth failures remain
+  explicit errors while provider OAuth refresh is exposed programmatically.

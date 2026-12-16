@@ -16,7 +16,11 @@ silently degraded. This sits in the v2 baseline described in
 consumed by the app-server is defined in
 [App-server protocol](2026-12-16-app-server-protocol.md) and the structured
 errors it relies on in
-[Error taxonomy and retry](2026-12-16-error-taxonomy-and-retry.md).
+[Error taxonomy and retry](2026-12-16-error-taxonomy-and-retry.md). The
+[minimal core redesign](2026-12-16-minimal-core-redesign.md) partially
+supersedes the crate placement here: `ArtifactRef` stays in core, while
+`Artifact`, `BlobStore`, output-budget code, and `FileBlobStore` live in
+`loom-artifacts`; media token estimates live in `loom-compaction`.
 
 ## Decision
 
@@ -57,7 +61,8 @@ enum MediaSource {
 
 ### Blob storage
 
-Core defines a generic blob contract:
+`loom-artifacts` defines the generic blob contract (`BlobStore`) and
+`Artifact`; `ArtifactRef` stays in `loom-core` (`artifact.rs`):
 
 ```rust
 #[async_trait]
@@ -68,15 +73,17 @@ pub trait BlobStore: Send + Sync {
 ```
 
 - `ArtifactRef { id, location, bytes, sha256: Option<String> }`.
-- `FileBlobStore` lives in `loom-coding-agent` (`.loom/blobs/<sha256>` under the
-  workspace), addressed by content hash, written atomically through a temp file
-  and rename, and deduplicated because identical bytes map to the same path.
+- `loom_artifacts::file::FileBlobStore` lives in `loom-artifacts` and is used by
+  the coding agent (`.loom/blobs/<sha256>` under the workspace), addressed by
+  content hash, written atomically through a temp file and rename, and
+  deduplicated because identical bytes map to the same path.
 - Session deletion does not garbage-collect blobs; GC is deferred to avoid
   cross-session reference counting.
-- `apply_output_budget` takes `Option<&dyn BlobStore>`: the serialized `Artifact`
-  JSON is stored as a blob and the truncation note references its `ArtifactRef`;
-  media blocks stay in the result (they do not count toward the text budget) and
-  `error` is preserved.
+- `loom_artifacts::apply_output_budget` takes `Option<&dyn BlobStore>`: the
+  serialized `Artifact` JSON is stored as a blob and the truncation note
+  references its `ArtifactRef`; media blocks stay in the result (they do not
+  count toward the text budget) and `error` is preserved. The coding agent
+  wires it through `OutputBudgetMiddleware`.
 
 ### Attachments
 
@@ -105,7 +112,8 @@ pub trait BlobStore: Send + Sync {
   `loom_providers::validate_request_capabilities`. Both failures are terminal
   non-retryable errors (phase `setup`) emitted without calling the provider;
   the middleware sits outermost in the model-call chain (media → retry →
-  compaction → provider), so provider crates never depend on `BlobStore`.
+  built-in compaction → output budget → extension middlewares → provider), so
+  provider crates never depend on `BlobStore`.
 - Protocol `session/prompt` accepts only uploaded attachment refs (verified to
   exist in the blob store), never arbitrary URLs; only embedded or programmatic
   callers construct `Url` sources directly.
@@ -135,9 +143,11 @@ pub trait BlobStore: Send + Sync {
 
 ### Accounting and budgets
 
-- Core token estimates per media block: Image = 1200, Audio = 2000, Video =
-  4000, File = 1000 (`media_token_estimate`), used by compaction and request
-  estimation in both core and `loom-session`.
+- `loom-compaction` token estimates per media block: Image = 1200, Audio =
+  2000, Video = 4000, File = 1000 (`media_token_estimate`), used by compaction
+  and request estimation in `loom-compaction` and `loom-session`. Providers
+  keep their own token-estimate constants in `loom-providers/src/tokens.rs` and
+  add `TokenCounter` implementations (heuristic and Anthropic `count_tokens`).
 - Context image budget defaults to 5 images via `[media] max_context_images`.
   `loom_session::{count_context_media, limit_context_media}` keeps the newest
   images and replaces older ones in the model-visible request projection with
@@ -173,7 +183,7 @@ the model sees hides misconfiguration as a model-quality problem; a structured
 `UnsupportedMedia` error makes the capability mismatch observable and lets
 callers opt into any future downgrade policy explicitly.
 
-**Automatic downscaling in this phase.** Resizing requires image codec
+**Automatic downscaling in this design.** Resizing requires image codec
 dependencies and model-specific size profiles. Validation plus structured errors
 covers the immediate correctness gap; resizing can be added behind the same
 resolution middleware without changing the content contract.
@@ -204,7 +214,8 @@ self-contained.
   rejects URLs surfaces its own error, and the model cannot inspect URL content
   offline.
 - Fixed per-block token estimates are approximations that will drift from real
-  multimodal tokenizer costs; the constants are a single place to adjust.
+  multimodal tokenizer costs; `loom-compaction` and `loom-providers` each keep a
+  single constants module to adjust.
 - The image context cap applies only to the model-visible projection, so the
   session log stays lossless while long sessions stop resending every old image.
 - App-server `tool_end` events trim oversized tool text blocks to a 32 KiB
@@ -212,14 +223,19 @@ self-contained.
   the frame limit; the full text stays in the session log/artifact store and is
   reachable through `artifact/read`.
 - The 1000-line Rust file-size ratchet constrained where media/accounting code
-  lives; media helpers moved into `loom-core`, `loom-providers/src/images.rs`,
-  `loom-session/src/media.rs`, and coding-agent `media.rs`/`attachments.rs`.
+  lives; media helpers moved into `loom-core`, `loom-artifacts` (`file.rs`),
+  `loom-compaction`, `loom-providers/src/images.rs`,
+  `loom-providers/src/tokens.rs`, `loom-session/src/media.rs`, and coding-agent
+  `media.rs`/`attachments.rs`.
 
 ## Verification
 
-- `crates/loom-core/tests/media_input.rs` and `output_budget.rs` cover media
-  blocks, legacy deserialization, `AgentInput` conversions, and blob-backed
-  output budget.
+- `crates/loom-core/tests/media_input.rs` covers media blocks, legacy
+  deserialization, and `AgentInput` conversions;
+  `crates/loom-artifacts/tests/output_budget.rs` covers blob-backed output
+  budget.
+- `crates/loom-providers/tests/provider_tokens.rs` covers token counters and
+  `media_conformance.rs` covers provider media handling.
 - `crates/loom-providers/tests/media_conformance.rs` covers the Anthropic and
   OpenAI media matrix, nested tool-result handling, unsupported media errors,
   and capability gating with wiremock fixtures.

@@ -15,7 +15,12 @@ originally hung off is kept as history in the archived
 [loom-harness core architecture](../../archived/architecture/2026-12-16-loom-harness-architecture.md).
 The v2 architecture generation extends this layer: see
 [Lua extension v2](2026-12-16-lua-extension-v2.md) and
-[loom-harness v2 architecture](2026-12-16-loom-harness-v2.md).
+[loom-harness v2 architecture](2026-12-16-loom-harness-v2.md). The
+[minimal core redesign](2026-12-16-minimal-core-redesign.md) partially
+supersedes the runtime and packaging details: the extension contract lives in
+`loom-ext` (manifest/API version/capability tokens/generations/lifecycle),
+`loom-script` runs one actor VM per generation with JSON messages, transform
+errors fail closed, and `loom-packages` ships package installs and consent.
 
 ## Decision
 
@@ -25,67 +30,73 @@ registration surface as in-process Rust extensions.
 
 ### Extension points
 
-- Hook callbacks: `before_model_call`, `after_model_call`, `before_tool_call`,
-  `after_tool_call`, `transform_context`, `transform_input`, and v2's
-  `on_system_prompt`.
-- Event notifications (v2, `loom.on(event, fn)`): `agent_start`, `turn_start`,
+- Hook callbacks (canonical names): `transform_context`, `convert_to_llm`,
+  `before_provider_request`, `after_provider_response`, `before_tool_call`,
+  `after_tool_call`, `transform_input`, `on_system_prompt`, with legacy aliases
+  (`before_model_call`, `after_model_call`, `context`, etc.) still accepted.
+- Event notifications (`loom.on(event, fn)`): `agent_start`, `turn_start`,
   `turn_end`, `agent_end`, `model_call_start`, `model_call_end`,
-  `tool_call_start`, `tool_call_end`, `system_prompt_assembled`, and `custom`,
-  alongside the callback event names; Lua event names map 1:1 to core hook
-  events.
-- Registration: `register_tool`, `register_provider`, `register_command`, plus
-  v2 `append_entry` for host-configured session persistence.
-- Extension packages: v2 `manifest.toml` with `requires` capability gating.
-- Deferred: virtual models, MCP registration, TUI renderer registration, and an
-  extension package manager/installer or richer versioned capability
-  negotiation.
+  `tool_call_start`, `tool_call_end`, `system_prompt_assembled`, `custom`, and
+  lifecycle `session_start`/`session_shutdown`; Lua event names map to core
+  hook/lifecycle events.
+- Registration: `register_tool`, `register_provider`, `register_command`,
+  `register_middleware`, `register_skill`, `register_template`, plus
+  `append_entry` for host-configured session persistence.
+- Extension packages: `loom-ext` manifest validation (`name`, `version`,
+  `api_version` range, `entry`, `requires`, `sha256`, `skills`, `prompts`) and
+  explicit capability tokens plus `mode:*`/`skill:*`/`feature:*`/`tool:*`
+  host compatibility kinds.
+- Package installs: `loom-packages` installs local/git/archive/registry-index
+  packages into user or trusted project package directories with lockfiles and
+  capability consent.
+- Deferred: virtual models, MCP registration, TUI renderer registration, WASM
+  extension runtime, and hosted package marketplaces.
 
 ### Runtime and API
 
-- Lua runs via `mlua` 0.10.5 with vendored Lua 5.4 and the `send`, `async`,
-  and `serialize` features, integrated with `tokio` sync primitives.
-  `loom-core`, `loom-providers`, and `loom-session` build and test without the
-  `scripting` feature.
-- `ExtensionHost::load(workspace, config_dir)` loads `*.lua` files (regular
-  files only) from `extension_dirs(workspace, config_dir)`, which is
-  `[config_dir/extensions, workspace/.loom/extensions]` in that order with
-  files sorted per directory; later registrations replace earlier ones by
-  name, so workspace scripts override user scripts. `default_config_dir()`
-  resolves `$HOME/.config/loom`. v2 adds a `manifest.toml` package format
-  (immediate subdirectory with `name`, `version`, optional `entry` defaulting
-  to `main.lua`, and optional `requires = ["category:value", ...]`); a package
-  whose requirements are not supported by `ExtensionCapabilities` is skipped
-  with a `missing requirement` load error, and package entry paths must stay
-  inside their directory. `ExtensionHost::load_with_options(workspace,
-  config_dir, ExtensionOptions { entry_sink, capabilities })` wires an
-  optional `EntrySink` and host `ExtensionCapabilities` (categories `mode`,
-  `skill`, `feature`, `tool`).
+- Lua runs via `mlua` with vendored Lua 5.4; each generation runs as an actor
+  on one OS thread with a current-thread tokio runtime/local set, and JSON
+  messages carry the generation id. `loom-core`, `loom-providers`, and
+  `loom-session` build and test without the `scripting` feature.
+- Extension directories are `[config_dir/extensions, workspace/.loom/extensions]`
+  in that order (sorted, skipping symbolic links) plus installed package
+  directories; loose top-level `*.lua` files are user-trusted extensions with
+  synthesized names. `loom-ext` validates `manifest.toml` (`name`, `version`,
+  optional `api_version` range, `entry` defaulting to `main.lua`, `requires`,
+  optional `sha256`, `description`, `skills`, `prompts`) and rejects escaping
+  paths; missing capability tokens fail closed with `missing requirement:
+  <token>`. `ExtensionOptions { entry_sink, host_capabilities, package_dirs }`
+  wires host-provided state.
 - The global `loom` table provides:
   - `loom.register_tool{ name, description, schema, execute = function(args,
     ctx) ... end }`
   - `loom.register_command{ name, description, execute = function(args, ctx)
     ... end }`
   - `loom.register_provider{ name, stream = function(request) ... end }`
+  - `loom.register_middleware`, `loom.register_skill`,
+    `loom.register_template`
   - `loom.on(event, fn)` for the hook callbacks and notifications listed
     above; callbacks receive an event table and run in registration order on
     the current (possibly rewritten) context. Returning `nil`/`false` passes
-    through; v1 replacement values and `{ deny = ... }` forms remain supported,
-    and v2 adds decision tables `{ decision = "continue" | "modify" | "deny" |
-    "ask", ... }` with default reasons for deny/ask. `on_system_prompt`
+    through; legacy replacement values and `{ deny = ... }` forms remain
+    supported, and decision tables `{ decision = "continue" | "modify" | "deny"
+    | "ask", ... }` carry default reasons for deny/ask. `on_system_prompt`
     receives `{ type = "on_system_prompt", sections = [...] }` and can return
-    modified sections; event notifications ignore return values.
-  - `loom.append_entry{ namespace, data }` (v2) persists a custom session entry
+    modified sections; event notifications ignore return values. Transform
+    hooks and middleware fail closed on runtime errors; notification/lifecycle
+    errors are recorded and swallowed.
+  - `loom.append_entry{ namespace, data }` persists a custom session entry
     through the configured `EntrySink` (`namespace` defaults to `"extension"`),
     rejecting callbacks from a stale reload generation with a Lua error.
-- Lua callbacks are invoked asynchronously through `call_async` under a tokio
-  mutex; scripts remain synchronous from the author's point of view. `ctx` for
-  tools and commands exposes `workspace`, `config_dir`, and `log` (stderr
-  prefixed `[extension] `); tool contexts also expose `tool_call_id`,
-  `tool_name`, and `is_cancelled()`. Hook events carry the mutable request,
-  message, context, or tool-call fields, and `before_model_call` may update
-  `model`, `system` (nil clears it), `params`, and `messages`;
-  `before_tool_call` may replace `arguments` and/or `tool_name`; v2 decision
-  tables may modify the same fields their hook allows.
+- Lua callbacks are dispatched to the generation actor as JSON messages and run
+  synchronously inside the actor; host await points bridge back through async
+  tasks. `ctx` for tools and commands exposes `workspace`, `config_dir`, and
+  `log` (stderr prefixed `[extension] `); tool contexts also expose
+  `tool_call_id`, `tool_name`, and `is_cancelled()`; provider contexts expose
+  `emit`. Hook events carry the mutable request, message, context, or tool-call
+  fields; `before_provider_request` (legacy `before_model_call`) may update
+  `model`, `system` (nil clears it), `params`, and `messages`; `before_tool_call`
+  may replace `arguments` and/or `tool_name`.
 - Tool results: a string return becomes a text result, `{ error = ... }` an
   error result, `{ content = ..., is_error = ... }` a text or error result;
   `after_tool_call` additionally accepts a full `ToolResult` JSON table.
@@ -93,63 +104,70 @@ registration surface as in-process Rust extensions.
   JSON-converted tables and returns an array of `ModelEvent` JSON tables
   (`{ type = "error", error = "..." }` is accepted as a provider-error
   shorthand).
-- `ExtensionSet` exposes `generation`, `tools()`, `hooks()` (at most one
-  dispatch hook aggregating registered subscriptions), `commands()`,
-  `run_command()`, `providers()`, `load_errors()`, `take_runtime_errors()`,
-  and `is_empty()`. `ExtensionError { source, message }` attributes contained
-  failures to a script path or callback label. Load/registration errors are
-  collected in `load_errors`, and runtime errors in `take_runtime_errors`;
-  scripts never panic or crash the host.
+- `ExtensionSnapshot`/`ExtensionSet` expose `generation`, `tools()`,
+  `hooks()`, `middlewares()`, `commands()`, `providers()`, load/runtime errors,
+  and extension metadata; `ExtensionError { source, message }` attributes
+  contained failures to a script path or callback label. Load/registration
+  errors are collected, and scripts never panic or crash the host.
 - Scripts are trusted code (as in pi's extensions); there is no sandbox.
-- Reload: `ExtensionHost::reload_if_changed()` fingerprints `.lua` files and
-  `manifest.toml` paths, content hashes, lengths, and mtimes, and — when
-  anything changed — builds a fresh Lua state (generation + 1) before swapping
-  it in. Callers holding an older `ExtensionSet`, tool, or hook keep running
-  against the old Lua state, so in-flight calls finish on the old code; stale
-  `append_entry` callbacks fail the generation guard. Reload happens at REPL
-  input boundaries and manually via `session.reload_extensions()`.
-- `loom-script` adds `toml = "0.8"` for manifest parsing.
-- Coding-agent integration: extension tools are appended after built-in tools,
-  extension hooks are added to the agent after the plan prompt hook,
-  Lua-registered commands are reachable from the REPL as `/name` (unknown slash
-  commands fall back to extension commands), extension load/runtime errors are
-  printed at startup/input/turn boundaries, a Lua-registered provider serves as
-  the model provider when the configured `provider` name matches, and v2 wires
-  a session-backed `EntrySink` plus capabilities listing builtin modes plus
-  `plan`, resource skill names, feature `scripting`, and available tool names.
+- Reload: the runtime fingerprints regular files (path, content hash, length,
+  mtime), runs `session_shutdown(reload)` on the old generation, builds,
+  validates, and publishes the new generation (load-time registrations and
+  `append_entry` succeed), then runs `session_start(reload)`; initial load
+  publishes then runs `session_start(initial)`. `GenerationClock` rejects stale
+  callbacks with `stale extension generation`. Reload happens at REPL input
+  boundaries and manually via `session.reload_extensions()` or the app-server
+  `extension/reload` method.
+- Coding-agent integration: extension tools are appended after built-in tools
+  (same-name extension registrations replace built-ins); extension hooks and
+  middlewares run after built-in ones, Lua-registered commands are reachable
+  from the REPL as `/name` and via `command/run`, extension load/runtime errors
+  are surfaced at startup/input/turn boundaries and in `extension/list`, a
+  Lua-registered provider serves as the model provider when the configured
+  `provider` name matches, and the host wires a session-backed `EntrySink` plus
+  `HostCapabilities` (`mode:*`, `skill:*`, `feature:*`, `tool:*`) and package
+  directories.
 
 ## Verification
 
-- `crates/loom-script/tests/extensions.rs` covers loading and ordering,
-  tool/command/provider registration, hook rewriting and denial, result
-  conversion, contained load/runtime errors, reload generations, and
-  in-flight snapshot behavior against Lua. v2 test files are `hooks_v2.rs`
-  (decision tables, legacy forms, event notifications), `system_prompt.rs`
-  (`on_system_prompt`), `entries.rs` (`append_entry`, sinks, capabilities,
-  stale generation guard), and `extension_packages.rs` (`manifest.toml`,
-  `requires` gating, fingerprinting).
-- `crates/loom-coding-agent/tests/scripting.rs` and `scripting_entries.rs`
-  (feature-gated) cover the coding-agent integration: extension tools callable
-  by the model, `/name` commands, hooks, extension provider serving as the
-  model provider, error surfacing, and session entry persistence. Run with
+- `crates/loom-ext/tests/` covers manifests, capabilities, host generations,
+  and registry snapshots; `crates/loom-packages/tests/` covers consent, git and
+  local sources, lockfiles, and the registry index.
+- `crates/loom-script/tests/` covers actors, registrations, hooks (canonical
+  and legacy), middleware, decisions, agent input, streaming, system prompt,
+  entries, capabilities, resources, package directories, lifecycle, runtime
+  errors, stale generations, timeout, and extension packages.
+- `crates/loom-coding-agent/tests/scripting.rs`, `scripting_entries.rs`,
+  `extensions.rs`, and package tests (feature-gated where applicable) cover the
+  coding-agent integration; run with
+  `cargo test --workspace --all-features` or
   `cargo test -p loom-coding-agent --features scripting`.
 - `cargo test --workspace` builds and passes without the `scripting` feature;
-  `cargo clippy --workspace --all-targets -- -D warnings` is clean; and
-  `python3 tools/verify_agent_notes.py` passes.
+  `cargo fmt --all -- --check`,
+  `cargo clippy --workspace --all-targets --all-features -- -D warnings`, and
+  `python3 tools/verify_agent_notes.py` run in checks.
 
 ## Deferred
 
 - Virtual models.
 - MCP registration.
 - TUI renderer registration.
-- Extension package manager/installer and richer versioned capability
-  negotiation.
+- Hosted package marketplace and richer dependency resolution (the
+  `loom-packages` installer, lockfiles, and capability consent ship).
+- WASM extension runtime.
 - Sandboxing of extension scripts.
 
 ## Alternatives considered
 
-**WASM (wasmtime/wasmer) plugin runtime.** Thoroughly rejected: toolchain,
-binary-size, and complexity tax; not wanted for this project.
+**WASM (wasmtime/wasmer) plugin runtime.** Ruled out in the original scripting
+layer for toolchain, binary-size, and complexity cost; the minimal core
+redesign keeps WASM deferred rather than permanent, with Lua as the single
+shipped runtime.
+
+**Single long-lived Lua state with mutexes.** The v1 layer serialized callbacks
+through a tokio mutex around one state; the redesign moved to one actor thread
+per generation with JSON messages and generation ids to isolate reloads and
+make stale-generation checks natural.
 
 **JavaScript via rquickjs (native QuickJS, no WASM).** Closest to pi's JS/TS
 extension style and familiar to extension authors, but Rust↔JS async bridging is
@@ -176,9 +194,9 @@ flexibility is a stated goal.
   and the rest of the workspace free of a Lua dependency via the `scripting`
   feature gate.
 - Async bridging between the Lua VM and tokio is the hardest part of the
-  layer; the v1 script API is deliberately minimal, and all Lua callbacks are
-  serialized through a tokio mutex, so scripts do not run concurrently across
-  the VM.
+  layer; the redesign runs one actor thread per generation with JSON messages,
+  so scripts do not run concurrently within a generation and each generation
+  costs a thread plus conversion overhead at boundaries.
 - Scripts are unsandboxed trusted code with full host permissions; there is no
   sandbox or permission gate, and documentation/extension authors must treat
   them like in-process plugins. Sandboxing is deferred.
@@ -187,7 +205,9 @@ flexibility is a stated goal.
   behavior for a single call is avoided, at the cost of keeping old Lua states
   alive while snapshots are held.
 - The script API surface churned before v1 shipped and was extended by the v2
-  generation with decision tables, `on_system_prompt`, event notifications,
-  `append_entry` persistence, and `manifest.toml` `requires` gating while
-  keeping legacy return forms. Virtual models, MCP registration, TUI renderer
-  registration, and packaging remain deferred and a compatibility risk.
+  and minimal-core generations with decision tables, `on_system_prompt`, event
+  notifications, `append_entry` persistence, explicit capability tokens,
+  API-versioned manifests, installable packages, actor generations, and
+  fail-closed transforms while keeping legacy return forms and hook aliases.
+  Virtual models, MCP registration, TUI renderer registration, WASM, and hosted
+  marketplaces remain deferred.

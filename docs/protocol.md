@@ -64,8 +64,9 @@ Responses are `{"jsonrpc":"2.0","id":1,"result":{...}}` or
 
 When an error originates from a `LoomError`, `error.data` carries the full
 structured error object `{kind, message, retryable, retry_after_ms?,
-http_status?, provider_code?, phase?, details?}` so clients can branch without
-parsing messages. Unsupported protocol versions also include
+provider_code?, phase?, details?}` so clients can branch without parsing
+messages; provider and MCP HTTP status codes are attached under
+`details.http_status`. Unsupported protocol versions also include
 `details.supported_protocol_versions`.
 
 ## Handshake: `initialize`

@@ -30,25 +30,37 @@ pieces still lacked the last mile that makes the harness usable end-to-end:
   libraries.
 
 Each gap had to be closed without moving I/O into `loom-core` or coupling the
-app-server host to the coding agent.
+app-server host to the coding agent. The
+[minimal core redesign](2026-12-16-minimal-core-redesign.md) partially
+supersedes this note: structured output, subagent runtime, and `ScriptedProvider`
+moved out of core into `loom-structured`, `loom-subagent`, and `loom-testing`;
+extension packages ship through `loom-packages`/`/ext`/`loom ext`; the protocol
+grows to 26 methods with command/extension discovery and `api_version`;
+coding-agent built-ins are registered through `loom-ext`.
 
 ## Decision
 
 Each capability lives at the layer that already owns its concerns:
 
-- **Core contracts and runtime**: `UserInputBroker`, structured output helper,
-  `SubagentRuntime`, and a private async semaphore.
+- **Core contracts**: `UserInputBroker` and other pure contracts.
 - **Libraries**: `loom-policy` owns rule matching and glob escaping;
   `loom-session` owns usage totals, microcompaction, branch summaries, and
-  session deletion; `loom-resources` owns template rendering; `loom-providers`
-  owns provider kinds, thinking budgets, catalog pricing, prompt-cache
+  session deletion; `loom-resources` owns template rendering and
+  package-bundled loading; `loom-providers` owns provider kinds, thinking
+  budgets, auth, catalog pricing/refresh, token counters, prompt-cache
   breakpoints, and native schema mapping; `loom-mcp` stays transport/client
-  only.
-- **App host**: `loom-app-server` implements control methods, durable journal,
-  replay, and the combined permission/user-input broker.
+  only; `loom-structured` owns `run_structured`; `loom-subagent` owns the
+  bounded `SubagentRuntime` and a private async semaphore; `loom-artifacts` and
+  `loom-compaction` own output-budget/blob and compaction middleware pieces;
+  `loom-ext`/`loom-packages`/`loom-script` own extensions and packages;
+  `loom-testing` owns `ScriptedProvider`.
+- **App host**: `loom-app-server` implements control/command/extension methods,
+  durable journal, replay, and the combined permission/user-input broker.
 - **Coding agent**: wires config layering, context files, MCP lifecycle,
-  subagents, headless mode, REPL slash commands, and interactive brokers.
-- **Testing**: `loom-evals` runs TOML scenarios against `ScriptedProvider`.
+  built-in extensions, packages, subagents, headless mode, REPL slash commands,
+  and interactive brokers.
+- **Testing**: `loom-evals` runs TOML scenarios against
+  `loom_testing::ScriptedProvider`.
 
 These capabilities ship in the same `0.1.0` workspace and are documented by
 behavior; they introduce no new deployment or gating concept.
@@ -95,8 +107,9 @@ directory) as `system` and removing the default `role`/`guidelines`; all
 outermost to innermost as `context`, each prefixed with `# <path>` and combined
 under a 32 KiB cap cut on a char boundary with `\n[context truncated]`; and
 nearest `APPEND_SYSTEM.md` as `system_append`. Symlinks and non-regular files
-are ignored. `ContextPromptHook` re-applies these sections on every model call,
-so edits apply to a running session. Prompt templates add positional argument
+are ignored. `ContextPromptHook` (registered through the built-in extension layer)
+re-applies these sections on every model call, so edits apply to a running
+session. Prompt templates add positional argument
 rendering (`render_args`: whitespace-split `$1`..`$9`, `${N}`, `${N:-default}`,
 supporting one through nine arguments) and REPL dispatch `/<name> [args]`;
 `/init` sends a fixed prompt asking the model to create or update the workspace
@@ -115,12 +128,13 @@ a 10 s connect timeout, guards connection panics, and reports
 prefixed `mcp__<server>__<tool>`; each server becomes a deferred `ToolGroup`
 named `mcp:<server>` (`default_active = false`) that `tool_search` activates;
 servers whose `resources/list` succeeds also expose a sequential
-`mcp__<server>__read_resource` synthetic tool (`{uri}`). `/mcp` formats status,
+`mcp__<server>__read_resource` synthetic tool (`{uri}`). The MCP wiring and
+`mcp` command are registered as a built-in extension; `/mcp` formats status,
 and `/mcp add|remove|enable|disable|reload` edits the user `mcp.json`
 atomically (temporary file plus rename), with disable/enable copying the
 effective fallback entry when absent. `FileOAuthTokenStore` persists HTTP OAuth
-tokens in `<config_dir>/mcp-auth.json`. A session rebuilds its agent when MCP
-tools or groups change.
+tokens in `<config_dir>/mcp-auth.json`. A session rebuilds its agent and
+built-in snapshot when MCP tools or groups change.
 
 ### Model configuration, caching, thinking, cost, and structured output
 
@@ -130,38 +144,43 @@ overrides, and `[providers.<name>]` with `kind` (`anthropic`, `openai`,
 `prompt_cache`, and per-provider model entries carrying context limits,
 modalities, capabilities, and pricing. Configured provider models join the
 catalog under the provider name, with `[models.<id>]` overrides applied last;
-`openai-compatible` requires `base_url` and uses the OpenAI Chat adapter.
-`ThinkingConfig::from_level` maps `off`, `low` (1024), `medium` (4096), and
-`high` (8192), clamps the budget below `max_tokens`, and is switchable with
-`/thinking`; `LOOM_MODEL`, `LOOM_PROVIDER`, and `LOOM_BASE_URL` override model
-selection and endpoints. Anthropic prompt caching is an opt-in request-shape
-change adding at most two ephemeral breakpoints (system prompt and last content
-block of the last mapped message), with the effective flag resolved from
-provider `prompt_cache`, then top-level `prompt_cache`, then the model's catalog
-`prompt_caching` capability; OpenAI adapters do not consume the flag.
-`loom_session::usage_totals` aggregates lifetime usage on the current branch by
-model (compaction does not reset it), `/cost` prices those totals with catalog
-pricing, and app-server snapshots expose `usage: SessionUsageSummary`
-(tokens plus optional `cost_usd`).
+`openai-compatible` requires `base_url` and uses the OpenAI Chat adapter. Model
+params also carry `top_p`, `stop`, `tool_choice`, and `extra` (merged last);
+provider auth supports API-key/OAuth with token refresh, the catalog supports
+conditional refresh (ETag/Last-Modified/304), and providers expose token
+counters (heuristic and Anthropic `count_tokens`). `ThinkingConfig::from_level`
+maps `off`, `low` (1024), `medium` (4096), and `high` (8192), clamps the budget
+below `max_tokens`, and is switchable with `/thinking`; `LOOM_MODEL`,
+`LOOM_PROVIDER`, and `LOOM_BASE_URL` override model selection and endpoints.
+Anthropic prompt caching is an opt-in request-shape change adding at most two
+ephemeral breakpoints (system prompt and last content block of the last mapped
+message), with the effective flag resolved from provider `prompt_cache`, then
+top-level `prompt_cache`, then the model's catalog `prompt_caching` capability;
+OpenAI adapters do not consume the flag. `loom_session::usage_totals`
+aggregates lifetime usage on the current branch by model (compaction does not
+reset it), `/cost` prices those totals with catalog pricing, and app-server
+snapshots expose `usage: SessionUsageSummary` (tokens plus optional
+`cost_usd`).
 
-`Agent::run_structured<T>` sends `ModelParams.response_schema` natively where
-the provider supports it (OpenAI Chat `response_format` json schema, OpenAI
-Responses `text.format` json schema; Anthropic intentionally ignores it) and
-always derives an agent carrying a schema-describing `final_answer` tool.
-Validation failures retry up to three attempts total with schema feedback,
-accepting either a `final_answer` call or assistant text parsed as raw JSON, a
-fenced ```json block, or the span from first `{` to last `}`. Non-validation
-errors are returned without retry.
+`loom_structured::run_structured<T>` sends `ModelParams.response_schema`
+natively where the provider supports it (OpenAI Chat `response_format` json
+schema, OpenAI Responses `text.format` json schema; Anthropic intentionally
+ignores it) and always derives an agent carrying a schema-describing
+`final_answer` tool. Validation failures retry up to three attempts total with
+schema feedback, accepting either a `final_answer` call or assistant text
+parsed as raw JSON, a fenced ```json block, or the span from first `{` to last
+`}`. Non-validation errors are returned without retry.
 
 ### App-server control methods and durable journal
 
 `loom-protocol` adds `model/list`, `session/list`, `session/set_model`,
 `session/set_permission_mode`, `session/fork`, `session/plan`,
-`session/set_name`, and `session/delete` (22 request methods total).
-`loom-app-server` implements them via default `SessionBackend` hooks, requiring
-idle sessions for mutations; session names are persisted as a custom entry in
-the `session` namespace. `initialize` capabilities now advertise `methods`
-(all request methods) and `durable_journal`; snapshots include
+`session/set_name`, and `session/delete`; the redesign adds `command/list`,
+`command/run`, `extension/list`, and `extension/reload` (26 request methods
+total). `loom-app-server` implements them via default `SessionBackend` hooks,
+requiring idle sessions for mutations; session names are persisted as a custom
+entry in the `session` namespace. `initialize` capabilities advertise `methods`
+(all request methods), `api_version`, and `durable_journal`; snapshots include
 `usage: Option<SessionUsageSummary>` refreshed from the backend at runtime
 creation and after each turn. The journal is still always kept in memory and
 bounded by `max_journal_events` (default 4096); when the host configures
@@ -182,23 +201,25 @@ interactions, closes and removes journal files, and deletes the stored session.
 
 `loom-coding-agent --print`/`-p` runs a single turn through `run_headless` with
 no interactive brokers, so approvals fail closed and tool calls requiring
-approval become tool errors unless the permission mode does not ask.
-`--output-format text` (default) writes the final assistant text after the
-turn; `json` writes each translated `SessionEventParams` as one compact JSON
-line flushed immediately, with diagnostics on stderr. `--session` resumes an
-existing session by id; `--model` and `--permission-mode` override config for
-the process and cannot be combined with `--app-server`; `--print` cannot be
-combined with `--app-server` or `--resume`. Exit status is 0 only when the turn
-ends `completed`, 1 for configuration/runtime errors or other end reasons, and
-2 for CLI usage errors.
+approval become tool errors unless the permission mode does not ask. Slash
+commands run through the session command path without a model call, and JSON
+output emits a command result line for them. `--output-format text` (default)
+writes the final assistant text after the turn; `json` writes each translated
+`SessionEventParams` as one compact JSON line flushed immediately, with
+diagnostics on stderr. `--session` resumes an existing session by id; `--model`
+and `--permission-mode` override config for the process and cannot be combined
+with `--app-server`; `--print` cannot be combined with `--app-server` or
+`--resume`. Exit status is 0 only when the turn ends `completed`, 1 for
+configuration/runtime errors or other end reasons, and 2 for CLI usage errors.
 
 ### Subagent delegation
 
-Core `SubagentRuntime` bounds concurrent delegations with `SubagentLimits`
-(default `max_concurrent = 4`, `max_turns = 20`, both floored at 1) using a
-private cancel-aware semaphore, and emits `SubAgentEvent::{Started, Completed,
-Failed}` around `ChildSessionLauncher::spawn_child` and
-`ChildAgentRunner::run_child`. The coding agent's `delegate` tool creates a
+`loom_subagent::SubagentRuntime` bounds concurrent delegations with
+`SubagentLimits` (default `max_concurrent = 4`, `max_turns = 20`, both floored
+at 1) using a private cancel-aware semaphore, and emits
+`SubAgentEvent::{Started, Completed, Failed}` around
+`ChildSessionLauncher::spawn_child` and `ChildAgentRunner::run_child`; the
+subagent contract types live in `loom-subagent`. The coding agent's `delegate` tool creates a
 fresh child session (no fork mode) persisted in the same store with a
 `subagent`-namespaced custom entry recording parent session/entry, mode, name,
 and worktree flag. The child gets only the read/write/edit/bash/glob/grep
@@ -220,8 +241,9 @@ TOML with `name`, `prompt`, optional `system_prompt` and `max_turns`, a required
 non-empty `responses` array (`text` and/or `tool_calls` with deterministic
 `call_1` ids when omitted), and `expect` assertions (`end_reason`,
 `final_text_equals`, `final_text_contains`, `tool_calls`, `tool_error_count`,
-`request_count`). The runner drives the core `Agent` with `ScriptedProvider`
-and built-in `echo`/`fail` tools under `bypass` mode. Shipped scenarios under
+`request_count`). The runner drives the core `Agent` with
+`loom_testing::ScriptedProvider` and built-in `echo`/`fail` tools under
+`bypass` mode. Shipped scenarios under
 `evals/` cover text response, tool call, tool error, max turns, and exhausted
 responses. Libraries emit debug-level `tracing` spans (`agent.run`,
 `agent.turn`, `model.call`, `tool.call`, `provider.request`) and never
@@ -313,19 +335,22 @@ runtime dependencies into libraries and force a logging policy on hosts.
 Libraries only emit cheap debug spans; applications install and filter their
 own subscriber/exporter.
 
-**Deferred surfaces: TUI/web apps, plugin package manager, Google/Bedrock
-adapters.** `loom-tui`/`loom-app` remain future frontends; extension packages
-use the existing manifest/capability discovery without a marketplace or
-installer; provider coverage stays Anthropic plus OpenAI Chat/Responses with
-custom endpoint support via `[providers.<name>]` rather than adding Google or
-Bedrock adapters now.
+**Deferred surfaces: TUI/web apps, hosted package marketplace, Google/Bedrock
+adapters.** `loom-tui`/`loom-app` remain future frontends; the minimal core
+redesign ships a package installer (`loom-packages`, `/ext`, `loom ext`) with
+installs from local/git/archive/registry-index sources and capability consent,
+while a hosted marketplace and dependency resolution remain deferred; provider
+coverage stays Anthropic plus OpenAI Chat/Responses with custom endpoint
+support via `[providers.<name>]` rather than adding Google or Bedrock adapters
+now; WASM extension runtimes remain deferred.
 
 ## Consequences
 
-- The library-first boundary holds: core gained only contracts and pure runtime
-  helpers (`UserInputBroker`, structured loop, subagent runtime, semaphore);
-  all filesystem, git, HTTP, MCP, and protocol concerns stay in app/support
-  crates.
+- The library-first boundary holds: core keeps only contracts and the loop
+  (`UserInputBroker` and other pure contracts); the structured loop, subagent
+  runtime, output budget, compaction middleware, and testing helpers live in
+  focused crates, and all filesystem, git, HTTP, MCP, and protocol concerns
+  stay in app/support crates.
 - Permission rules are safer by construction: project config cannot grant
   permissions, generated always-allow rules escape glob metacharacters, and
   fail-closed behavior remains the default when no broker is installed (headless
@@ -368,18 +393,23 @@ Bedrock adapters now.
 
 ## Verification
 
-- `python tools/verify_agent_notes.py` validates this note and all active notes.
-- `cargo test -p loom-core` covers `structured_output.rs` and
-  `subagent_runtime.rs` alongside existing contracts.
+- `python3 tools/verify_agent_notes.py` validates this note and all active
+  notes.
+- `cargo test -p loom-structured` covers `structured_output.rs` and
+  `cargo test -p loom-subagent` covers `subagent_runtime.rs`; core tests cover
+  the loop, contracts, media, preflight, and retry surfaces.
 - `cargo test -p loom-policy` covers rule matchers, globs, escaping, and
   dangerous-command escalation.
 - `cargo test -p loom-session` covers usage totals, microcompaction, branch
   summaries, and session deletion.
 - `cargo test -p loom-protocol` and `cargo test -p loom-app-server` cover the
-  new methods, capabilities, journal replay, usage summaries, and user input.
-- `cargo test -p loom-coding-agent` covers context files, permission rules,
-  `ask_user`, headless CLI/output, MCP config/manager/session, subagent
-  delegation, custom providers, thinking/cost, and config settings.
+  methods (including commands/extensions), capabilities/`api_version`, journal
+  replay, usage summaries, and user input.
+- `cargo test --workspace --all-features` (or
+  `cargo test -p loom-coding-agent --features scripting`) covers context files,
+  permission rules, `ask_user`, packages/extensions/commands, headless
+  CLI/output, MCP config/manager/session, subagent delegation, custom
+  providers, thinking/cost, and config settings.
 - `cargo run -p loom-evals -- evals/` runs the committed offline scenarios.
 - `docs/protocol.md` documents the wire surface for clients.
 
@@ -387,8 +417,11 @@ Bedrock adapters now.
 
 - Sandboxed tool execution and stronger isolation boundaries.
 - TUI (`loom-tui`) and application (`loom-app`) frontends.
-- Plugin marketplace/installer and package management.
-- Google and Bedrock provider adapters; provider OAuth browser flow.
+- Hosted package marketplace and dependency resolution beyond the shipped
+  `loom-packages` installer (`/ext`, `loom ext`).
+- WASM extension tier.
+- Google and Bedrock provider adapters; provider OAuth browser flow;
+  automatic 401 refresh/retry in the model loop.
 - OpenTelemetry exporter or subscriber shipped from libraries.
 - Mid-run subagent mailboxes, steering, recursion, and team orchestration.
 - Blob-store and worktree garbage collection.
@@ -397,6 +430,7 @@ Bedrock adapters now.
 ## Related
 
 - [loom-harness v2 architecture](2026-12-16-loom-harness-v2.md)
+- [Minimal core redesign](2026-12-16-minimal-core-redesign.md)
 - [Permission model](2026-12-16-permission-model.md)
 - [Session v2 schema](2026-12-16-session-v2-schema.md)
 - [Compaction and tool context](2026-12-16-compaction-and-tool-context.md)

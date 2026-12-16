@@ -41,7 +41,8 @@ a subsystem record of the
   `LoomError` (`ErrorKind::ToolError`, `provider_code` = server code, details
   with code/data). Transport and HTTP failures classify structurally: HTTP
   401/403 auth, 404 not found, 408/429 timeout/rate limit (with
-  `retry_after_ms`), other 4xx invalid request, 5xx upstream retryable; stdio
+  `retry_after_ms`), other 4xx invalid request, 5xx upstream retryable (HTTP
+  status is carried under `details.http_status`); stdio
   pipe/read failures are network retryable, malformed framing is internal.
 - Every request is wrapped in a configurable timeout (default
   `DEFAULT_REQUEST_TIMEOUT_MS = 120_000`, `with_request_timeout` on the client
@@ -120,6 +121,9 @@ and the browser authorization flow is deferred.
   file (copying a project entry as fallback when needed); `/mcp reload` reloads
   both layers. User-file edits re-serialize `mcp.json` through a temp file and
   rename, and session tool lists/groups are rebuilt when server state changes.
+  The [minimal core redesign](../architecture/2026-12-16-minimal-core-redesign.md)
+  registers this wiring and the `mcp` command through a `builtin:mcp`
+  extension in the coding-agent built-in extension layer.
 
 ### Not included
 

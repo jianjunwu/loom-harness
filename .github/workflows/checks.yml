@@ -10,6 +10,23 @@ permissions:
   contents: read
 
 jobs:
+  # Formatting, lints, and tests across every workspace crate and feature.
+  rust:
+    name: Rust fmt + clippy + tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - name: Tests
+        run: cargo test --workspace --all-features
+
   # Agent Notes: path/format gate + frozen archive seals. Rules live in
   # .agents/notes/README.md; the gate checks structure and hashes, not prose.
   agent-notes:

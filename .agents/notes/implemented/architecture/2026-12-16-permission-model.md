@@ -9,7 +9,10 @@ framework-level answer to "may this tool call run?" that hooks, apps, policy
 rules, and an interactive user can all participate in. The v2 architecture
 also needs plan mode as a coding-agent workflow and durable pending/resolved
 interaction state for suspendable approvals. This note is a subsystem record
-of the [loom-harness v2 architecture](2026-12-16-loom-harness-v2.md).
+of the [loom-harness v2 architecture](2026-12-16-loom-harness-v2.md). The
+[minimal core redesign](2026-12-16-minimal-core-redesign.md) adds sequential
+tool preflight (argument coercion/validation and hook rewrites before the
+permission gate) and `StopReason::MaxTokens` tool calls that never execute.
 
 ## Decision
 
@@ -40,26 +43,32 @@ of the [loom-harness v2 architecture](2026-12-16-loom-harness-v2.md).
 
 ### Agent gating and ordering
 
-The loop in `crates/loom-core/src/agent.rs` gates every tool call before
-execution:
+The loop in `crates/loom-core` runs a sequential preflight for each tool call
+in assistant source order before any execution starts:
 
-1. `HookRegistry::before_tool_call` runs; `Deny` returns a
-   `tool call denied: …` error result.
-2. `Ask(reason)` requires a permission broker; without one the call fails
-   closed with `tool call denied: approval required: …`. With a broker the
-   request carries the tool's read-only flag and the broker's decision applies
-   (`Ask` from a broker is also fail-closed).
-3. Unknown tools produce an `unknown tool: …` error result.
+1. Resolve the tool name; unknown tools produce an `unknown tool: …` error
+   result.
+2. Coerce and validate arguments (`tool_validate.rs`); invalid or unsupported
+   arguments produce an `invalid_request` result error.
+3. `HookRegistry::before_tool_call` runs; a hook may rewrite the tool name or
+   arguments, which are re-resolved and re-validated. `Deny` returns a
+   `tool call denied: …` error result. `Ask(reason)` requires a permission
+   broker; without one the call fails closed with
+   `tool call denied: approval required: …`.
 4. The configured `PermissionPolicy` evaluates the request; no policy means
-   `Allow`. `Allow` executes the tool; `Deny` returns the denial;
-   `Ask` fails closed without a broker or goes through `request_approval`,
-   raced against cancellation.
+   `Allow`. `Allow` proceeds; `Deny` returns the denial; `Ask` fails closed
+   without a broker or goes through `request_approval`, raced against
+   cancellation.
 5. Broker approval requests race cancellation; a cancelled broker outcome
    marks the tool call cancelled (cancelling the child token and ending that
    call's outcome as cancelled). Failures never fall through to execution.
 
-Tool execution itself races the timeout and middleware onion against the
-cancellation token; denied or timed-out calls never run `after_tool_call`.
+Tool calls in a `StopReason::MaxTokens` response are replaced with synthetic
+`invalid_request` errors and never enter preflight or execute. Tool execution
+itself races the timeout and middleware onion against the cancellation token;
+denied, invalid, timed-out, cancelled, or panicking calls never run
+`after_tool_call`. `after_tool_call` runs only after a tool body returns and
+may rewrite the result.
 
 ### `loom-policy`
 
@@ -170,7 +179,10 @@ cancellation token; denied or timed-out calls never run `after_tool_call`.
 ## Verification
 
 - Core: `crates/loom-core/tests/permission.rs` covers modes, gating order,
-  hook `Ask`, broker fail-closed behavior, and cancellation races.
+  hook `Ask`, broker fail-closed behavior, and cancellation races;
+  `preflight_and_hooks.rs` and `tool_validate.rs` cover preflight ordering,
+  argument validation/coercion, `after_tool_call` rewrite semantics, and
+  `MaxTokens` non-execution.
 - Policy: `crates/loom-policy/tests/engine.rs`, `rules.rs`, `danger.rs`, and
   `guard.rs` cover rule matching (including typed command/path globs and
   escaping), mode fallbacks, dangerous-command cases (including

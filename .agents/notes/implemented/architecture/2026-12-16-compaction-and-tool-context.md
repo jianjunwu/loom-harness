@@ -10,25 +10,34 @@ description visible even when a task needs only a subset. The v2 framework
 needs a shared compaction mechanism, output-budget and artifact contracts,
 on-demand tool groups, and metadata-first skill loading. This note is a
 subsystem record of the
-[loom-harness v2 architecture](2026-12-16-loom-harness-v2.md).
+[loom-harness v2 architecture](2026-12-16-loom-harness-v2.md). The crate
+boundaries below are superseded in part by the
+[minimal core redesign](2026-12-16-minimal-core-redesign.md): compaction
+middleware/estimators now live in `loom-compaction`, output-budget/blob code in
+`loom-artifacts`, and `tool_search` in the coding-agent built-in extension
+layer; `CompactionTrigger`/`CompactionOutcome`, compaction events, `ArtifactRef`,
+and `Toolkit` groups stay in `loom-core`.
 
 ## Decision
 
-### Core compaction middleware
+### Compaction middleware
 
-`crates/loom-core/src/compaction.rs` owns loop-level compaction control:
+`loom-compaction` owns loop-level compaction control; `CompactionTrigger`,
+`CompactionOutcome`, and the compaction `ModelEvent`/`AgentEvent` variants stay
+in `loom-core`:
 
-- `CompactionTrigger` is `Threshold { estimated_tokens }`,
-  `Overflow { attempt }`, or `Manual`. `CompactionHandler` asynchronously
-  returns `Result<Option<Vec<Message>>, LoomError>` for a trigger; `None`
-  means no compaction was available.
+- `CompactionTrigger` (core) is `Threshold { estimated_tokens }`,
+  `Overflow { attempt }`, or `Manual`. `CompactionHandler` (in
+  `loom-compaction`) asynchronously returns
+  `Result<Option<Vec<Message>>, LoomError>` for a trigger; `None` means no
+  compaction was available.
 - `estimate_request_tokens(&ModelRequest)` estimates chars/4 over the system
   prompt, message text/thinking/tool calls/tool results/hints/custom blocks;
-  media blocks contribute flat per-kind token estimates (`Image` 1200,
-  `Audio` 2000, `Video` 4000, `File` 1000; see
+  media blocks contribute flat per-kind token estimates defined in
+  `loom-compaction` (`Image` 1200, `Audio` 2000, `Video` 4000, `File` 1000; see
   [Multimodal media contract](2026-12-16-multimodal-media-contract.md)).
-- `CompactionMiddleware` wraps `model_call`. Defaults are one overflow retry
-  and proactive checks enabled, configurable with
+- `CompactionMiddleware` (in `loom-compaction`) wraps `model_call`. Defaults are
+  one overflow retry and proactive checks enabled, configurable with
   `with_max_overflow_retries` / `with_check_before_call`. Every handler
   invocation emits `ModelEvent::CompactionStart` before and
   `ModelEvent::CompactionEnd { outcome: Compacted | Skipped | Failed, error? }`
@@ -44,11 +53,11 @@ subsystem record of the
   - Once any non-error first event is yielded, the remainder of the stream is
     forwarded without retrying so a partial assistant response is never
     replayed.
-- Overflow classification lives in `error.rs`: `ErrorKind::ContextOverflow`
-  plus `is_context_overflow()`, which also recognizes provider error messages
-  containing indicators such as `context_length_exceeded`, maximum context
-  length phrases, `too many tokens`, `prompt is too long`, and
-  `request too large` (see
+- Overflow classification lives in `loom-core` `error.rs`:
+  `ErrorKind::ContextOverflow` plus `is_context_overflow()`, which also
+  recognizes provider error messages containing indicators such as
+  `context_length_exceeded`, maximum context length phrases, `too many tokens`,
+  `prompt is too long`, and `request too large` (see
   [Error taxonomy and retry](2026-12-16-error-taxonomy-and-retry.md)).
 
 ### Session compaction v2
@@ -92,7 +101,7 @@ session data transform:
 ### Coding-agent compaction handler
 
 `crates/loom-coding-agent/src/compaction.rs` adapts session compaction to the
-core middleware:
+`CompactionMiddleware` crate contract:
 
 - `CodingCompactionHandler` implements `CompactionHandler`. For `Threshold` it
   loads the session, reads `latest_relevant_usage` (the latest `Usage` since
@@ -109,15 +118,18 @@ core middleware:
   the request projection and applies `loom_session::microcompact_messages` with
   default settings plus `limit_context_media` before recording the prompt
   snapshot and sending the request; the session log keeps the original entries.
-- The agent builder always installs `CompactionMiddleware` with this handler.
+- The agent builder contributes `CompactionMiddleware` with this handler from
+  the coding agent's built-in extension layer, positioned after media/retry
+  and before the output-budget middleware and external extension middlewares.
 
 ### Output budget and blob store
 
-`crates/loom-core/src/output.rs` defines `OutputBudgetConfig { max_output_chars }`,
-`Artifact { tool_call_id, tool_name, content }`, `ArtifactRef { id, location,
-bytes, sha256: Option<String> }`, and async `BlobStore { put(bytes) -> ArtifactRef,
-read(ref, offset, limit) -> Vec<u8> }`. `apply_output_budget` takes
-`Option<&dyn BlobStore>`:
+`loom-artifacts` defines `OutputBudgetConfig { max_output_chars }`,
+`Artifact { tool_call_id, tool_name, content }`, async `BlobStore { put(bytes)
+-> ArtifactRef, read(ref, offset, limit) -> Vec<u8> }`,
+`apply_output_budget`, and `OutputBudgetMiddleware`; `ArtifactRef { id,
+location, bytes, sha256: Option<String> }` stays in `loom-core` (`artifact.rs`).
+`apply_output_budget` takes `Option<&dyn BlobStore>`:
 
 - keeps a result unchanged when its budgeted blocks total at most the cap;
 - otherwise truncates `Text` and `Hint` blocks head-first on character
@@ -128,30 +140,32 @@ read(ref, offset, limit) -> Vec<u8> }`. `apply_output_budget` takes
   shown/total chars and the artifact id, location, and size; without a store
   the note omits artifact details.
 
-`crates/loom-coding-agent/src/artifacts.rs` implements `FileBlobStore`:
+`loom-artifacts/src/file.rs` implements `FileBlobStore`:
 content-addressed files under workspace `.loom/blobs/<sha256>` written
 atomically (temp file + rename) with dedupe, returning an `ArtifactRef` with
-id/location/bytes/sha256; reads accept offset/limit. The coding agent always
-provides it to the agent as `blob_store` and enables output budget truncation
-when `output_budget_chars` is configured and positive.
+id/location/bytes/sha256; reads accept offset/limit. The coding agent uses it
+as its `blob_store` and enables output budget truncation when
+`output_budget_chars` is configured and positive.
 
 ### Toolkit, tool groups, and `tool_search`
 
 `crates/loom-core/src/toolkit.rs` implements dynamic visibility:
 
 - `ToolGroup { name, description, tools, default_active }` declares named tool
-  sets; `Toolkit::new(tools, groups)` keeps ungrouped tools always active and
-  auto-adds a `ToolSearchTool` named `tool_search` when groups exist and none
-  was supplied.
+  sets; `Toolkit::new(tools, groups)` keeps ungrouped tools always active.
 - `Toolkit` reports `groups`, `active_tools`, `active_definitions`,
   `is_tool_active`, `active_groups`, group metadata, and activation methods;
   unknown group names return a config-kind `LoomError` (`LoomError::config`).
-- `ToolSearchTool` uses `ExecutionMode::Sequential` because it mutates shared
-  activation state. It matches the lowercase query as a substring against
-  group name/description and tool name/description, activates matching groups,
-  and reports matched groups and newly activated tools (or available groups
-  when nothing matched). The agent snapshots active tools once per tool batch,
-  so new tools appear on the next model turn.
+- `ToolSearchTool` and `toolkit_with_tool_search` live in the coding agent
+  (`crates/loom-coding-agent/src/tools/tool_search.rs`) and are wired by the
+  built-in extension layer. `ToolSearchTool` uses `ExecutionMode::Sequential`
+  because it mutates shared activation state. It matches the lowercase query as
+  a substring against group name/description and tool name/description,
+  activates matching groups, and reports matched groups and newly activated
+  tools (or available groups when nothing matched). Injection skips an
+  existing `tool_search` tool, so a same-name extension registration wins. The
+  agent snapshots active tools once per tool batch, so new tools appear on the
+  next model turn.
 - The coding agent defines builtin groups `files`, `search`, `shell`, and
   `planning` (default-active unless `[tools].active_groups` names a subset;
   unknown group names are rejected as config errors) and passes the toolkit to
@@ -198,23 +212,29 @@ when `output_budget_chars` is configured and positive.
 
 ## Verification
 
-- Core: `crates/loom-core/tests/compaction_middleware.rs`,
-  `compaction_events.rs`, `media_input.rs`, `tool_streaming.rs`,
-  `output_budget.rs`, and `toolkit.rs`.
+- Core: `crates/loom-core/tests/` covers `media_input.rs`,
+  `tool_streaming.rs`, `toolkit.rs`, `tool_validate.rs`, and
+  `streaming_json.rs`.
+- Compaction: `crates/loom-compaction/tests/compaction_middleware.rs` and
+  `compaction_events.rs`.
+- Artifacts: `crates/loom-artifacts/tests/output_budget.rs`.
 - Session: `crates/loom-session/tests/compaction_v2.rs`, `microcompact.rs`,
   `media.rs`, and `branch_summary.rs`.
-- Resources: `crates/loom-resources/tests/resources.rs` and `skill_tool.rs`.
+- Resources: `crates/loom-resources/tests/resources.rs`, `skill_tool.rs`, and
+  `bundled.rs`.
 - Coding agent: session and integration tests exercise compaction wiring,
   toolkit groups, artifacts, skills, context instruction files, prompt
-  templates, and `/init` (`context_files.rs`, `session_features.rs`,
-  `prompt_sections.rs`, and related integration tests). All fixtures are
-  offline.
+  templates, packages, and `/init` (`context_files.rs`,
+  `session_features.rs`, `prompt_sections.rs`, `tool_search.rs`, `packages.rs`,
+  and related integration tests). All fixtures are offline.
 
 ## Alternatives considered
 
-**Put compaction algorithms in core or the app.** Rejected: trigger/overflow
-loop control belongs in a core middleware, summarization belongs in
-`loom-session`, and the app supplies the handler and summarizer.
+**Put compaction algorithms in core, only in the app, or keep loop control in
+core.** Rejected: trigger/overflow loop control belongs in a dedicated
+`loom-compaction` middleware crate, summarization belongs in `loom-session`,
+and the app supplies the handler and summarizer; `loom-core` keeps only the
+trigger/outcome event contracts.
 
 **Keep the system prompt in the transcript with pi-style section diff events.**
 Rejected: request-time assembly with change-driven `PromptSnapshot` entries
@@ -222,7 +242,8 @@ avoids session bloat and keeps prompt state out of the model-visible chain.
 
 **Implement output truncation in the app.** Rejected: truncation and
 artifact-reference formatting are part of the tool-result contract consumed by
-the loop; only the `BlobStore` I/O stays app-provided.
+the loop and live in `loom-artifacts`; only the `BlobStore` I/O stays
+host-provided.
 
 **Keep all tools always visible, or expose only a static allowlist.** Rejected:
 grouped on-demand activation with `tool_search` keeps the prompt small while
@@ -249,4 +270,9 @@ needed; project resources stay trust-gated.
   mutate group state must be sequential, and mutating workspace tools still
   declare sequential execution explicitly.
 - Resource loading is deterministic and non-fatal on malformed files, with
-  trust gating protecting project-local skills and templates.
+  trust gating protecting project-local skills and templates. Package-bundled
+  and extension-registered skills/templates layer above disk resources
+  (disk < package < extension).
+- Splitting compaction, artifacts, structured output, and subagent runtime into
+  separate crates keeps `loom-core` light, at the cost of coordinating more
+  crates and middleware ordering in the coding agent.
