@@ -14,8 +14,8 @@ use loom_core::hooks::{Hook, HookDecision, ToolCallContext};
 use loom_core::message::{AgentInput, ContentBlock, Message, ToolResult};
 use loom_core::middleware::{Middleware, ModelCallNext, ToolCallNext};
 use loom_core::provider::{ModelProvider, ModelRequest, ModelStream};
-use loom_core::testing::ScriptedProvider;
 use loom_core::tool::{ExecutionMode, Tool, ToolContext};
+use loom_testing::ScriptedProvider;
 
 fn run_all(agent: &Agent, input: &str) -> Vec<AgentEvent> {
     let cancel = CancellationToken::new();

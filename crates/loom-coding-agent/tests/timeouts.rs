@@ -1,3 +1,4 @@
+use loom_testing::ScriptedProvider;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -6,8 +7,8 @@ use loom_coding_agent::config::{Config, ModelOverride, ToolsSettings};
 use loom_coding_agent::session::CodingSession;
 use loom_coding_agent::tools::TimeoutTool;
 use loom_core::{
-    AgentEndReason, CancellationToken, ExecutionMode, Message, ModelEvent, Role, ScriptedProvider,
-    Tool, ToolContext, ToolResult,
+    AgentEndReason, CancellationToken, ExecutionMode, Message, ModelEvent, Role, Tool, ToolContext,
+    ToolResult,
 };
 use serde_json::{Value, json};
 use tempfile::tempdir;

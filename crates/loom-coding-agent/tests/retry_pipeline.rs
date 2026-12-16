@@ -4,8 +4,9 @@ use loom_coding_agent::config::{Config, ModelOverride, RetrySettings};
 use loom_coding_agent::session::CodingSession;
 use loom_core::{
     AgentEndReason, AgentEvent, CancellationToken, ErrorKind, LoomError, Message, ModelEvent,
-    RetryOutcome, ScriptedProvider,
+    RetryOutcome,
 };
+use loom_testing::ScriptedProvider;
 use tempfile::tempdir;
 
 fn test_config(retry: RetrySettings) -> Config {

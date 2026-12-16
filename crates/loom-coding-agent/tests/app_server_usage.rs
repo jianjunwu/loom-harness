@@ -1,11 +1,12 @@
 mod app_server_support;
 
+use loom_testing::ScriptedProvider;
 use std::sync::Arc;
 
 use app_server_support::{
     create_session, spawn_server, test_config, text_prompt, vision_config, wait_idle,
 };
-use loom_core::{Message, ModelEvent, ScriptedProvider, Usage};
+use loom_core::{Message, ModelEvent, Usage};
 use serde_json::json;
 use tempfile::tempdir;
 

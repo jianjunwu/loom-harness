@@ -9,7 +9,7 @@ use loom_core::message::{ContentBlock, Role};
 use loom_core::permission::PermissionMode;
 use loom_core::prompt::{PromptSection, SystemPrompt};
 use loom_core::provider::ModelProvider;
-use loom_core::testing::ScriptedProvider;
+use loom_testing::ScriptedProvider;
 
 use crate::error::EvalError;
 use crate::scenario::Scenario;

@@ -5,14 +5,14 @@ use futures::StreamExt;
 use futures::executor::block_on;
 use serde_json::{Value, json};
 
+use loom_core::ArtifactRef;
 use loom_core::LoomError;
 use loom_core::agent::{Agent, SteeringQueue};
 use loom_core::cancellation::CancellationToken;
 use loom_core::event::ModelEvent;
 use loom_core::hooks::Hook;
 use loom_core::message::{AgentInput, ContentBlock, MediaKind, MediaSource, Message, Role};
-use loom_core::output::ArtifactRef;
-use loom_core::testing::ScriptedProvider;
+use loom_testing::ScriptedProvider;
 
 fn assert_roundtrip<T>(value: &T)
 where

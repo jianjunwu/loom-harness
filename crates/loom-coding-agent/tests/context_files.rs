@@ -1,3 +1,4 @@
+use loom_testing::ScriptedProvider;
 use std::cell::RefCell;
 use std::io::Write;
 use std::path::Path;
@@ -14,7 +15,6 @@ use loom_coding_agent::repl::{CommandAction, INIT_PROMPT, handle_command, run_re
 use loom_coding_agent::session::CodingSession;
 use loom_core::{
     AgentEndReason, AgentEvent, CancellationToken, ContentBlock, Message, ModelEvent, Role,
-    ScriptedProvider,
 };
 use loom_resources::ResourceSet;
 use loom_session::latest_prompt_snapshot;

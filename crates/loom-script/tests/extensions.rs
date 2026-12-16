@@ -1,3 +1,4 @@
+use loom_testing::ScriptedProvider;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -5,7 +6,7 @@ use futures::StreamExt;
 use loom_core::{
     Agent, AgentEndReason, AgentEvent, AgentInput, CancellationToken, ContentBlock, ErrorKind,
     Hook, HookDecision, HookRegistry, LoomError, Message, ModelEvent, ModelParams, ModelProvider,
-    ModelRequest, Role, ScriptedProvider, Tool, ToolCallContext, ToolContext, ToolResult,
+    ModelRequest, Role, Tool, ToolCallContext, ToolContext, ToolResult,
 };
 use loom_script::{
     ExtensionCommandInfo, ExtensionHost, ExtensionSet, default_config_dir, extension_dirs,

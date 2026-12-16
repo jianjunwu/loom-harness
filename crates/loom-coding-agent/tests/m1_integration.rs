@@ -1,16 +1,19 @@
 use std::sync::Arc;
 
+use loom_artifacts::BlobStore;
 use loom_coding_agent::artifacts::{FileBlobStore, sha256_hex};
 use loom_coding_agent::compaction::{CodingCompactionHandler, latest_relevant_usage};
 use loom_coding_agent::config::{CompactionSettings, Config, ModelOverride};
 use loom_coding_agent::session::{
     CodingSession, ProviderSummarizer, SESSIONS_SUBDIR, sessions_dir,
 };
+use loom_compaction::CompactionHandler;
 use loom_core::{
-    AgentEndReason, AgentEvent, BlobStore, CancellationToken, CompactionHandler, CompactionTrigger,
-    ContentBlock, LoomError, Message, ModelEvent, ModelParams, Role, ScriptedProvider, Usage,
+    AgentEndReason, AgentEvent, CancellationToken, CompactionTrigger, ContentBlock, LoomError,
+    Message, ModelEvent, ModelParams, Role, Usage,
 };
 use loom_session::{CompactionConfig, EntryKind, FileSessionStore, SessionStore, latest_usage};
+use loom_testing::ScriptedProvider;
 use serde_json::{Value, json};
 use tempfile::tempdir;
 

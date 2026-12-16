@@ -2,10 +2,12 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures::StreamExt;
+use loom_artifacts::BlobStore;
+use loom_compaction::CompactionHandler;
 use loom_core::CancellationToken;
 use loom_core::{
-    BlobStore, CompactionHandler, CompactionTrigger, ContentBlock, LoomError, MediaKind, Message,
-    ModelEvent, ModelParams, ModelProvider, ModelRequest, Role, Usage,
+    CompactionTrigger, ContentBlock, LoomError, MediaKind, Message, ModelEvent, ModelParams,
+    ModelProvider, ModelRequest, Role, Usage,
 };
 
 use crate::media::resolve_messages;

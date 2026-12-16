@@ -15,5 +15,6 @@ thiserror.workspace = true
 tracing = "0.1"
 
 [dev-dependencies]
+loom-testing = { path = "../loom-testing" }
 futures.workspace = true
 serde_json.workspace = true

@@ -1,7 +1,11 @@
 use async_trait::async_trait;
 use loom_core::{
-    ChildSessionMode, ChildSessionSpec, ErrorKind, ExecutionMode, SubagentProgress, Tool,
-    ToolContext, ToolResult, parse_tool_args,
+    CancellationToken, ErrorKind, ExecutionMode, LoomError, Tool, ToolContext, ToolResult,
+    parse_tool_args,
+};
+use loom_subagent::{
+    ChildAgentRunner, ChildRunResult, ChildSessionHandle, ChildSessionLauncher, ChildSessionMode,
+    ChildSessionSpec, SubagentProgress,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -23,6 +27,50 @@ pub struct DelegateTool {
 impl DelegateTool {
     pub fn new(host: SubagentHost) -> Self {
         Self { host }
+    }
+}
+
+/// Per-call launcher carrying the coding-agent worktree flag outside the
+/// generic subagent contract.
+struct DelegateLauncher {
+    host: SubagentHost,
+    worktree: bool,
+}
+
+#[async_trait]
+impl ChildSessionLauncher for DelegateLauncher {
+    async fn spawn_child(&self, spec: ChildSessionSpec) -> Result<ChildSessionHandle, LoomError> {
+        self.host
+            .spawn_child_with_worktree(spec, self.worktree)
+            .await
+    }
+}
+
+struct DelegateRunner {
+    host: SubagentHost,
+    worktree: bool,
+}
+
+#[async_trait]
+impl ChildAgentRunner for DelegateRunner {
+    async fn run_child(
+        &self,
+        child_session_id: &str,
+        prompt: &str,
+        max_turns: usize,
+        cancel: CancellationToken,
+        progress: Option<SubagentProgress>,
+    ) -> Result<ChildRunResult, LoomError> {
+        self.host
+            .run_child_with_worktree(
+                child_session_id,
+                prompt,
+                max_turns,
+                self.worktree,
+                cancel,
+                progress,
+            )
+            .await
     }
 }
 
@@ -93,7 +141,6 @@ impl Tool for DelegateTool {
             );
         };
         let spec = ChildSessionSpec::new(context.session_id.clone(), ChildSessionMode::Fresh)
-            .with_worktree(args.worktree)
             .with_name(brief_name(&args.prompt));
         let updates = ctx.updates.clone();
         let progress: SubagentProgress = std::sync::Arc::new(move |update: Value| {
@@ -102,10 +149,18 @@ impl Tool for DelegateTool {
             }
         });
         let runtime = self.host.runtime();
+        let launcher = DelegateLauncher {
+            host: self.host.clone(),
+            worktree: args.worktree,
+        };
+        let runner = DelegateRunner {
+            host: self.host.clone(),
+            worktree: args.worktree,
+        };
         let outcome = runtime
             .delegate(
-                &self.host,
-                &self.host,
+                &launcher,
+                &runner,
                 spec,
                 &args.prompt,
                 ctx.cancel.clone(),

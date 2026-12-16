@@ -1,11 +1,11 @@
+use loom_testing::ScriptedProvider;
 use std::path::Path;
 use std::sync::Arc;
 
 use futures::StreamExt;
 use loom_core::{
     Agent, AgentEvent, AgentInput, CancellationToken, ContentBlock, ErrorKind, Hook, HookRegistry,
-    MediaKind, MediaSource, Message, ModelEvent, ModelProvider, Role, ScriptedProvider,
-    ToolContext, ToolResult,
+    MediaKind, MediaSource, Message, ModelEvent, ModelProvider, Role, ToolContext, ToolResult,
 };
 use loom_script::{ExtensionHost, ExtensionSet};
 use serde_json::{Value, json};

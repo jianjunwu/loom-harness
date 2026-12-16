@@ -2,9 +2,19 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 
-use crate::compaction::CompactionTrigger;
 use crate::error::LoomError;
 use crate::message::{Message, ToolResult};
+
+/// Why compaction was requested. Carried into the handler so apps can log or
+/// budget differently for proactive checks, overflow recovery, and explicit
+/// user-triggered compaction.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum CompactionTrigger {
+    Threshold { estimated_tokens: usize },
+    Overflow { attempt: usize },
+    Manual,
+}
 
 /// Wire delta for [`AgentEvent::MessageUpdate`]. `index` is the content block
 /// index so streaming consumers can route deltas to the right block.

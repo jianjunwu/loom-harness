@@ -59,7 +59,7 @@ async fn wait_for_interaction(
 #[tokio::test]
 async fn approval_flow_resolves_pending_interaction_and_runs_write() {
     let (_dir, ws) = workspace();
-    let provider: Arc<dyn ModelProvider> = Arc::new(loom_core::ScriptedProvider::new(vec![
+    let provider: Arc<dyn ModelProvider> = Arc::new(loom_testing::ScriptedProvider::new(vec![
         tool_call_response(
             "call-write",
             "write",
@@ -198,7 +198,7 @@ async fn approval_flow_resolves_pending_interaction_and_runs_write() {
 #[tokio::test]
 async fn approval_denied_blocks_write_and_reports_error_tool_result() {
     let (_dir, ws) = workspace();
-    let provider: Arc<dyn ModelProvider> = Arc::new(loom_core::ScriptedProvider::new(vec![
+    let provider: Arc<dyn ModelProvider> = Arc::new(loom_testing::ScriptedProvider::new(vec![
         tool_call_response(
             "call-write",
             "write",

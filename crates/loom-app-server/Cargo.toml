@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+loom-artifacts = { path = "../loom-artifacts" }
 loom-core = { path = "../loom-core" }
 loom-protocol = { path = "../loom-protocol", features = ["io"] }
 loom-session = { path = "../loom-session" }

@@ -1,0 +1,8 @@
+[package]
+name = "loom-testing"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+futures = "0.3"
+loom-core = { path = "../loom-core" }

@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use loom_core::{
     LoomError, ModelParams, ModelProvider, PermissionDecision, PermissionMode, RetryConfig,
-    SubagentLimits, ThinkingConfig,
+    ThinkingConfig,
 };
 use loom_policy::PermissionRule;
 use loom_providers::{
@@ -13,6 +13,7 @@ use loom_providers::{
     OpenAiResponsesProvider,
 };
 use loom_session::CompactionConfig;
+use loom_subagent::SubagentLimits;
 
 pub const DEFAULT_MODEL: &str = "claude-sonnet-4-5";
 pub const FALLBACK_CONTEXT_WINDOW: usize = 128_000;

@@ -16,6 +16,7 @@ pub mod grep;
 pub mod plan;
 pub mod read;
 pub mod timeout;
+pub mod tool_search;
 pub mod write;
 
 pub use ask_user::AskUserTool;
@@ -27,6 +28,7 @@ pub use grep::GrepTool;
 pub use plan::{EnterPlanModeTool, ExitPlanModeTool};
 pub use read::ReadTool;
 pub use timeout::TimeoutTool;
+pub use tool_search::{ToolSearchTool, toolkit_with_tool_search};
 pub use write::WriteTool;
 
 /// All built-in tools bound to a workspace root, in order: read, write, edit,

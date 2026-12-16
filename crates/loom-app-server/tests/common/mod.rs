@@ -11,10 +11,11 @@ use loom_app_server::attachments::sha256_hex;
 use loom_app_server::{
     BackendFactory, BackendRequest, ServerConfig, SessionBackend, SteerSink, serve,
 };
+use loom_artifacts::BlobStore;
 use loom_core::{
-    AgentEndReason, AgentEvent, AgentInput, ArtifactRef, BlobStore, CancellationToken, ErrorKind,
-    LoomError, MediaKind, Message, PermissionBroker, PermissionDecision, PermissionMode,
-    PermissionRequest, Role, StopReason, ToolResult, Usage, UserInputBroker,
+    AgentEndReason, AgentEvent, AgentInput, ArtifactRef, CancellationToken, ErrorKind, LoomError,
+    MediaKind, Message, PermissionBroker, PermissionDecision, PermissionMode, PermissionRequest,
+    Role, StopReason, ToolResult, Usage, UserInputBroker,
 };
 use loom_protocol::jsonrpc::{Request, RequestId};
 use loom_protocol::{

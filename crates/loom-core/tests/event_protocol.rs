@@ -68,7 +68,7 @@ fn message_deltas_carry_index_and_snake_case_tags() {
 fn model_event_all_variants_serialize_and_roundtrip() {
     let error = LoomError::provider("overloaded")
         .with_retry_after_ms(250)
-        .with_http_status(529);
+        .with_details(json!({"http_status": 529}));
     let message = Message::assistant_text("hello");
     let events = vec![
         (
@@ -126,7 +126,7 @@ fn model_event_all_variants_serialize_and_roundtrip() {
                     "message": "overloaded",
                     "retryable": true,
                     "retry_after_ms": 250,
-                    "http_status": 529
+                    "details": {"http_status": 529}
                 }
             }),
         ),
@@ -172,7 +172,7 @@ fn model_event_all_variants_serialize_and_roundtrip() {
                     "message": "overloaded",
                     "retryable": true,
                     "retry_after_ms": 250,
-                    "http_status": 529
+                    "details": {"http_status": 529}
                 }
             }),
         ),
@@ -193,7 +193,7 @@ fn model_event_all_variants_serialize_and_roundtrip() {
                     "message": "overloaded",
                     "retryable": true,
                     "retry_after_ms": 250,
-                    "http_status": 529
+                    "details": {"http_status": 529}
                 }
             }),
         ),

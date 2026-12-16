@@ -3,12 +3,13 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use futures::StreamExt;
 use futures::executor::block_on;
+use loom_testing::ScriptedProvider;
 use serde_json::{Value, json};
 
 use loom_core::{
     Agent, AgentEndReason, AgentEvent, CancellationToken, Hook, HookEvent, HookRegistry, LoomError,
     Message, Middleware, MiddlewareRegistry, ModelEvent, ModelRequest, ModelStream, PromptSection,
-    ScriptedProvider, SystemPrompt, Tool, ToolContext, ToolResult,
+    SystemPrompt, Tool, ToolContext, ToolResult,
 };
 
 fn tags(events: &[AgentEvent]) -> Vec<String> {

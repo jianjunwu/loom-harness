@@ -8,9 +8,12 @@ pub mod catalog;
 pub mod images;
 pub mod openai;
 pub mod openai_responses;
+pub mod retry_after;
 pub mod sse;
 
 mod errors;
+
+pub use errors::{HTTP_STATUS_DETAIL_KEY, attach_http_status, http_status_of};
 mod shared;
 
 pub use anthropic::{
@@ -26,4 +29,5 @@ pub use images::{
 };
 pub use openai::{OpenAiProvider, build_openai_request};
 pub use openai_responses::{OpenAiResponsesProvider, build_responses_request};
+pub use retry_after::{parse_http_date, parse_retry_after};
 pub use sse::SseDecoder;

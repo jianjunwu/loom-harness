@@ -80,7 +80,7 @@ async fn http_status_classification() {
     .await;
     assert_eq!(err.kind, ErrorKind::Auth, "error: {err:?}");
     assert!(!err.retryable);
-    assert_eq!(err.http_status, Some(401));
+    assert_eq!(loom_providers::http_status_of(&err), Some(401));
     assert_eq!(err.provider_code.as_deref(), Some("authentication_error"));
     assert_eq!(err.phase, Some(ErrorPhase::Transport));
     assert!(err.message.contains("401"), "message: {}", err.message);
@@ -96,7 +96,7 @@ async fn http_status_classification() {
         anthropic_error_for(403, &[], anthropic_body("permission_error", "forbidden")).await;
     assert_eq!(err.kind, ErrorKind::Auth);
     assert!(!err.retryable);
-    assert_eq!(err.http_status, Some(403));
+    assert_eq!(loom_providers::http_status_of(&err), Some(403));
 
     let (err, requests) = anthropic_error_for(
         429,
@@ -107,7 +107,7 @@ async fn http_status_classification() {
     assert_eq!(err.kind, ErrorKind::RateLimit, "error: {err:?}");
     assert!(err.retryable);
     assert_eq!(err.retry_after_ms, Some(2000));
-    assert_eq!(err.http_status, Some(429));
+    assert_eq!(loom_providers::http_status_of(&err), Some(429));
     assert_eq!(err.provider_code.as_deref(), Some("rate_limit_error"));
     assert_eq!(err.phase, Some(ErrorPhase::Transport));
     assert_eq!(requests, 1);
@@ -135,14 +135,14 @@ async fn http_status_classification() {
     let (err, requests) = anthropic_error_for(500, &[], anthropic_body("api_error", "boom")).await;
     assert_eq!(err.kind, ErrorKind::Upstream, "error: {err:?}");
     assert!(err.retryable);
-    assert_eq!(err.http_status, Some(500));
+    assert_eq!(loom_providers::http_status_of(&err), Some(500));
     assert_eq!(requests, 1);
 
     let (err, requests) =
         anthropic_error_for(503, &[], anthropic_body("overloaded_error", "busy")).await;
     assert_eq!(err.kind, ErrorKind::Upstream);
     assert!(err.retryable);
-    assert_eq!(err.http_status, Some(503));
+    assert_eq!(loom_providers::http_status_of(&err), Some(503));
     assert_eq!(requests, 1);
 }
 
@@ -175,7 +175,7 @@ async fn openai_provider_code_prefers_error_code_over_type() {
         [ModelEvent::Error(err)] => {
             assert_eq!(err.kind, ErrorKind::RateLimit);
             assert_eq!(err.provider_code.as_deref(), Some("rate_limit_exceeded"));
-            assert_eq!(err.http_status, Some(429));
+            assert_eq!(loom_providers::http_status_of(err), Some(429));
             assert!(
                 err.message.contains("openai API error (HTTP 429)"),
                 "message: {}",

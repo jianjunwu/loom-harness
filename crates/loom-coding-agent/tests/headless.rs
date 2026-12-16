@@ -1,3 +1,4 @@
+use loom_testing::ScriptedProvider;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -6,8 +7,7 @@ use loom_coding_agent::config::{Config, ModelOverride};
 use loom_coding_agent::headless::{HeadlessOutcome, OutputFormat, run_headless};
 use loom_coding_agent::session::CodingSession;
 use loom_core::{
-    AgentEndReason, ContentBlock, Message, ModelEvent, ModelProvider, Role, ScriptedProvider,
-    StopReason,
+    AgentEndReason, ContentBlock, Message, ModelEvent, ModelProvider, Role, StopReason,
 };
 use loom_protocol::{SessionEvent, SessionEventParams};
 use serde_json::{Value, json};

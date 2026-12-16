@@ -108,7 +108,7 @@ impl ModelProvider for OpenAiResponsesProvider {
             let response = match outcome {
                 SendOutcome::Cancelled => return,
                 SendOutcome::Error(error) => {
-                    if let Some(status) = error.http_status {
+                    if let Some(status) = crate::errors::http_status_of(&error) {
                         request_span.record("status", status);
                     }
                     {

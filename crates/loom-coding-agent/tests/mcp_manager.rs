@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use loom_coding_agent::mcp::{McpManager, McpServerState, user_mcp_config_path};
+use loom_coding_agent::tools::toolkit_with_tool_search;
 use loom_core::{CancellationToken, ExecutionMode, ToolContext, Toolkit};
 use serde_json::{Value, json};
 use tempfile::tempdir;
@@ -211,7 +212,7 @@ async fn tool_search_activates_default_inactive_mcp_group() {
             .unwrap();
     manager.ensure_ready().await;
 
-    let toolkit = Toolkit::new(manager.tools().to_vec(), manager.groups().to_vec());
+    let toolkit = toolkit_with_tool_search(manager.tools().to_vec(), manager.groups().to_vec());
     let active_names = |toolkit: &Toolkit| -> Vec<String> {
         toolkit
             .active_definitions()

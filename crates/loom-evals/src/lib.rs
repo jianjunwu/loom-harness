@@ -1,4 +1,4 @@
-//! Offline evaluation harness built on `loom-core`'s [`ScriptedProvider`].
+//! Offline evaluation harness built on `loom-testing`'s [`ScriptedProvider`].
 //!
 //! Scenarios are TOML files describing scripted model responses and assertions
 //! about the resulting agent run. No network or runtime is required: the agent

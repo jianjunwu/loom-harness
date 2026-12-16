@@ -4,9 +4,10 @@ use loom_coding_agent::config::{Config, ModelOverride};
 use loom_coding_agent::session::{CodingSession, sessions_dir};
 use loom_core::{
     AgentEndReason, AgentEvent, CancellationToken, ContentBlock, Message, ModelEvent, Role,
-    ScriptedProvider, StopReason,
+    StopReason,
 };
 use loom_session::{FileSessionStore, SessionStore};
+use loom_testing::ScriptedProvider;
 use serde_json::{Value, json};
 use tempfile::tempdir;
 

@@ -5,8 +5,9 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use loom_artifacts::BlobStore;
 use loom_core::{
-    BlobStore, ContentBlock, ErrorPhase, LoomError, MediaSource, Message, Middleware, ModelEvent,
+    ContentBlock, ErrorPhase, LoomError, MediaSource, Message, Middleware, ModelEvent,
     ModelRequest, ModelStream,
 };
 use loom_providers::{ModelCapabilities, validate_request_capabilities};

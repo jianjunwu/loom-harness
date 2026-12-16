@@ -13,6 +13,9 @@ scripting = ["dep:loom-script"]
 
 [dependencies]
 loom-app-server = { path = "../loom-app-server" }
+loom-subagent = { path = "../loom-subagent" }
+loom-compaction = { path = "../loom-compaction" }
+loom-artifacts = { path = "../loom-artifacts" }
 loom-core = { path = "../loom-core" }
 loom-mcp = { path = "../loom-mcp" }
 loom-policy = { path = "../loom-policy" }
@@ -37,6 +40,7 @@ glob = "0.3"
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
+loom-testing = { path = "../loom-testing" }
 loom-protocol = { path = "../loom-protocol", features = ["io"] }
 tempfile = "3"
 

@@ -3,7 +3,8 @@ use std::fmt::Write as _;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use loom_core::{BlobStore, MediaKind};
+use loom_artifacts::BlobStore;
+use loom_core::MediaKind;
 use loom_protocol::jsonrpc::RpcError;
 use loom_protocol::params::{AttachmentBeginParams, AttachmentChunkParams};
 use loom_protocol::results::{

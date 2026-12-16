@@ -13,8 +13,8 @@ use loom_core::error::ErrorKind;
 use loom_core::event::{AgentEndReason, AgentEvent, ModelEvent};
 use loom_core::hooks::{Hook, HookDecision, ToolCallContext};
 use loom_core::message::{ContentBlock, Message, ToolResult};
-use loom_core::testing::ScriptedProvider;
 use loom_core::tool::{ExecutionMode, Tool, ToolContext, ToolUpdateSender};
+use loom_testing::ScriptedProvider;
 
 struct StreamingTool {
     name: &'static str,

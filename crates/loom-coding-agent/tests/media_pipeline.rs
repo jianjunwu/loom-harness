@@ -3,16 +3,18 @@ use std::sync::{Arc, Mutex};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use futures::StreamExt;
+use loom_artifacts::BlobStore;
 use loom_coding_agent::artifacts::FileBlobStore;
 use loom_coding_agent::config::{CompactionSettings, Config, MediaSettings};
 use loom_coding_agent::media::MediaMiddleware;
 use loom_coding_agent::session::{CodingSession, sessions_dir};
 use loom_core::{
-    AgentEndReason, BlobStore, CancellationToken, ContentBlock, ErrorPhase, MediaKind, MediaSource,
-    Message, Middleware, ModelEvent, ModelRequest, ModelStream, Role, ScriptedProvider,
+    AgentEndReason, CancellationToken, ContentBlock, ErrorPhase, MediaKind, MediaSource, Message,
+    Middleware, ModelEvent, ModelRequest, ModelStream, Role,
 };
 use loom_providers::{Modality, ModelCapabilities};
 use loom_session::{EntryKind, FileSessionStore, SessionStore};
+use loom_testing::ScriptedProvider;
 use tempfile::tempdir;
 
 fn capabilities(input_modalities: Vec<Modality>) -> ModelCapabilities {

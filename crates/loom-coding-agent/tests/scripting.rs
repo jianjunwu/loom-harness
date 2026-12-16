@@ -1,3 +1,4 @@
+use loom_testing::ScriptedProvider;
 use std::cell::RefCell;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -10,7 +11,7 @@ use loom_coding_agent::repl::{CommandAction, handle_command, run_repl_with_lines
 use loom_coding_agent::session::CodingSession;
 use loom_core::{
     AgentEndReason, AgentEvent, CancellationToken, ContentBlock, Message, ModelEvent,
-    ModelProvider, Role, ScriptedProvider,
+    ModelProvider, Role,
 };
 use loom_session::{EntryKind, latest_prompt_snapshot};
 use serde_json::{Value, json};

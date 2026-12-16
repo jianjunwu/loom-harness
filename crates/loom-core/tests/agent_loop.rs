@@ -14,8 +14,8 @@ use loom_core::event::{AgentEndReason, AgentEvent, MessageDelta, ModelEvent};
 use loom_core::hooks::{Hook, HookDecision, ToolCallContext};
 use loom_core::message::{AgentInput, ContentBlock, Message, Role, ToolResult};
 use loom_core::provider::{ModelProvider, ModelRequest, ModelStream};
-use loom_core::testing::ScriptedProvider;
 use loom_core::tool::{ExecutionMode, Tool, ToolContext};
+use loom_testing::ScriptedProvider;
 
 // ---------------------------------------------------------------------------
 // Helpers

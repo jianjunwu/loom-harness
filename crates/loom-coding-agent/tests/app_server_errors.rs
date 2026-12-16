@@ -1,12 +1,13 @@
 mod app_server_support;
 
+use loom_testing::ScriptedProvider;
 use std::sync::Arc;
 
 use app_server_support::{
     create_session, spawn_server, test_config, text_prompt, text_response, wait_idle,
 };
 use loom_coding_agent::config::RetrySettings;
-use loom_core::{AgentEndReason, ErrorKind, LoomError, ModelEvent, RetryOutcome, ScriptedProvider};
+use loom_core::{AgentEndReason, ErrorKind, LoomError, ModelEvent, RetryOutcome};
 use loom_protocol::SessionEvent;
 use serde_json::json;
 use tempfile::tempdir;
@@ -30,7 +31,7 @@ async fn retryable_model_error_emits_retry_events_then_content() {
     };
     let error = LoomError::new(ErrorKind::RateLimit, "rate limited")
         .with_retryable(true)
-        .with_http_status(429)
+        .with_details(json!({"http_status": 429}))
         .with_provider_code("rate_limit");
     let provider = Arc::new(ScriptedProvider::new(vec![
         vec![ModelEvent::Error(error)],
@@ -111,7 +112,8 @@ async fn retryable_model_error_emits_retry_events_then_content() {
 #[tokio::test]
 async fn non_retryable_auth_error_emits_error_event_and_agent_end_error() {
     let (_dir, ws) = workspace();
-    let error = LoomError::new(ErrorKind::Auth, "bad api key").with_http_status(401);
+    let error =
+        LoomError::new(ErrorKind::Auth, "bad api key").with_details(json!({"http_status": 401}));
     let provider = Arc::new(ScriptedProvider::new(vec![vec![ModelEvent::Error(error)]]));
     let (mut client, _handle) = spawn_server(&ws, test_config(), Some(provider.clone()));
     client.initialize().await;

@@ -1,13 +1,10 @@
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
-use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
 
 use crate::error::LoomError;
-use crate::message::ToolResult;
-use crate::tool::{ExecutionMode, Tool, ToolContext, ToolDefinition, parse_tool_args};
+use crate::tool::{Tool, ToolDefinition};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolGroup {
@@ -49,8 +46,8 @@ struct GroupEntry {
 }
 
 /// Shared activation state. Holds only names/groups, never tool or Toolkit
-/// handles, so a built-in `ToolSearchTool` owning an `Arc<GroupRuntime>` cannot
-/// form an `Arc` cycle with its `Toolkit`.
+/// handles, so tool search implementations can hold a `Toolkit` without
+/// forming an `Arc` cycle.
 struct GroupRuntime {
     entries: Vec<GroupEntry>,
     grouped_tools: HashSet<String>,
@@ -61,7 +58,7 @@ struct GroupRuntime {
 
 impl GroupRuntime {
     fn tool_active_with(&self, active: &HashSet<String>, name: &str) -> bool {
-        if name == "tool_search" || !self.grouped_tools.contains(name) {
+        if !self.grouped_tools.contains(name) {
             return true;
         }
         self.entries.iter().any(|entry| {
@@ -158,12 +155,6 @@ impl Toolkit {
             active: Arc::new(Mutex::new(active)),
         });
 
-        let mut tools = tools;
-        let has_tool_search = tools.iter().any(|t| t.name() == "tool_search");
-        if !groups.is_empty() && !has_tool_search {
-            let description = metadata_lines(&groups);
-            tools.push(Arc::new(ToolSearchTool::new(&description, runtime.clone())));
-        }
         Self {
             tools,
             groups,
@@ -178,7 +169,7 @@ impl Toolkit {
     /// Returns a derived toolkit with an extra ungrouped tool appended. The
     /// derived runtime resolves group metadata from the combined tool list and
     /// shares activation state with this toolkit, so dynamically activated
-    /// groups and any existing `tool_search` tool keep working.
+    /// groups stay visible across both views.
     pub fn with_tool(&self, tool: Arc<dyn Tool>) -> Toolkit {
         let mut tools = self.tools.clone();
         tools.push(tool);
@@ -313,99 +304,4 @@ fn runtime_parts(
         .flat_map(|group| group.tools.iter().cloned())
         .collect();
     (entries, grouped_tools)
-}
-
-pub struct ToolSearchTool {
-    description: String,
-    runtime: Arc<GroupRuntime>,
-}
-
-impl ToolSearchTool {
-    fn new(groups_metadata: &str, runtime: Arc<GroupRuntime>) -> Self {
-        let description = format!(
-            "Activate on-demand tool groups by keyword. Matched groups become available on the next turn.\nAvailable groups:\n{groups_metadata}"
-        );
-        Self {
-            description,
-            runtime,
-        }
-    }
-}
-
-#[derive(Deserialize)]
-struct ToolSearchArgs {
-    query: String,
-}
-
-#[async_trait]
-impl Tool for ToolSearchTool {
-    fn name(&self) -> &str {
-        "tool_search"
-    }
-
-    fn description(&self) -> &str {
-        &self.description
-    }
-
-    fn parameters(&self) -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "query": {
-                    "type": "string",
-                    "description": "Keywords naming a tool group or capability to activate"
-                }
-            },
-            "required": ["query"]
-        })
-    }
-
-    fn execution_mode(&self) -> ExecutionMode {
-        // Activation mutates shared toolkit state, so serialize any batch
-        // that contains a search.
-        ExecutionMode::Sequential
-    }
-
-    fn is_read_only(&self) -> bool {
-        // Activation only changes what is visible to the model, not workspace
-        // or external state, so it should not require approval.
-        true
-    }
-
-    fn is_concurrency_safe(&self) -> bool {
-        false
-    }
-
-    async fn execute(&self, args: Value, _ctx: ToolContext) -> ToolResult {
-        let args: ToolSearchArgs = match parse_tool_args(args) {
-            Ok(args) => args,
-            Err(err) => return err,
-        };
-        let outcome = self.runtime.search_and_activate(&args.query);
-        if outcome.matched_groups.is_empty() {
-            let available: Vec<&str> = self
-                .runtime
-                .entries
-                .iter()
-                .map(|entry| entry.group.name.as_str())
-                .collect();
-            let available = if available.is_empty() {
-                "(none)".to_string()
-            } else {
-                available.join(", ")
-            };
-            return ToolResult::text(format!(
-                "no tool groups matched; available groups: {available}"
-            ));
-        }
-        let newly = if outcome.newly_active_tools.is_empty() {
-            "none".to_string()
-        } else {
-            outcome.newly_active_tools.join(", ")
-        };
-        ToolResult::text(format!(
-            "matched groups: {}\nnewly activated tools: {newly}",
-            outcome.matched_groups.join(", ")
-        ))
-    }
 }

@@ -3,9 +3,8 @@ use std::sync::Arc;
 use loom_coding_agent::config::{Config, resolved_thinking};
 use loom_coding_agent::repl::{CommandAction, handle_command};
 use loom_coding_agent::session::CodingSession;
-use loom_core::{
-    CancellationToken, ErrorKind, Message, ModelEvent, ScriptedProvider, ThinkingConfig, Usage,
-};
+use loom_core::{CancellationToken, ErrorKind, Message, ModelEvent, ThinkingConfig, Usage};
+use loom_testing::ScriptedProvider;
 use tempfile::tempdir;
 
 fn test_config() -> Config {

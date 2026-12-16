@@ -1,3 +1,4 @@
+use loom_testing::ScriptedProvider;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -9,8 +10,7 @@ use futures::executor::block_on;
 use loom_core::{
     Agent, AgentEndReason, AgentEvent, CancellationToken, CompactionOutcome, CompactionTrigger,
     ErrorKind, LoomError, Message, Middleware, ModelCallNext, ModelEvent, ModelRequest,
-    RetryConfig, RetryMiddleware, RetryOutcome, ScriptedProvider, backoff_delay, parse_http_date,
-    parse_retry_after,
+    RetryConfig, RetryMiddleware, RetryOutcome, backoff_delay,
 };
 
 fn request() -> ModelRequest {
@@ -290,50 +290,6 @@ fn cancel_during_backoff_ends_with_cancelled() {
         &rest[1],
         ModelEvent::Error(err) if err.kind == ErrorKind::Cancelled
     ));
-}
-
-#[test]
-fn parse_retry_after_handles_delta_seconds_and_invalid_values() {
-    assert_eq!(parse_retry_after("3"), Some(Duration::from_secs(3)));
-    assert_eq!(
-        parse_retry_after(" 1.5 "),
-        Some(Duration::from_millis(1500))
-    );
-    assert_eq!(parse_retry_after("0"), Some(Duration::ZERO));
-    assert_eq!(parse_retry_after("-1"), None);
-    assert_eq!(parse_retry_after(""), None);
-    assert_eq!(parse_retry_after("   "), None);
-    assert_eq!(parse_retry_after("soon"), None);
-    assert_eq!(parse_retry_after("NaN"), None);
-    assert_eq!(parse_retry_after("inf"), None);
-}
-
-#[test]
-fn parse_http_date_supports_standard_formats() {
-    assert_eq!(
-        parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT"),
-        Some(784_111_777)
-    );
-    assert_eq!(
-        parse_http_date("Sunday, 06-Nov-94 08:49:37 GMT"),
-        Some(784_111_777)
-    );
-    assert_eq!(
-        parse_http_date("Sun Nov  6 08:49:37 1994"),
-        Some(784_111_777)
-    );
-    assert_eq!(parse_http_date("Sun, 06 Nov 1994 08:49:37 UTC"), None);
-    assert_eq!(parse_http_date("Sun, 06 Foo 1994 08:49:37 GMT"), None);
-    assert_eq!(parse_http_date("Sun, 06 Nov 1994 25:49:37 GMT"), None);
-    assert_eq!(parse_http_date("garbage"), None);
-
-    // Past HTTP-dates saturate to zero; far-future dates yield a large delay.
-    assert_eq!(
-        parse_retry_after("Sun, 06 Nov 1994 08:49:37 GMT"),
-        Some(Duration::ZERO)
-    );
-    let future = parse_retry_after("Fri, 01 Jan 2999 00:00:00 GMT").unwrap();
-    assert!(future > Duration::from_secs(86_400));
 }
 
 #[test]

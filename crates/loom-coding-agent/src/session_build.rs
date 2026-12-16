@@ -1,10 +1,11 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use loom_artifacts::{BlobStore, OutputBudgetConfig, OutputBudgetMiddleware};
+use loom_compaction::{CompactionHandler, CompactionMiddleware};
 use loom_core::{
-    Agent, AgentInput, BlobStore, CompactionHandler, CompactionMiddleware, HookRegistry, LoomError,
-    ModelProvider, OutputBudgetConfig, PermissionBroker, PermissionMode, RetryMiddleware,
-    SystemPrompt, Tool, ToolDefinition, ToolGroup, Toolkit, UserInputBroker,
+    Agent, AgentInput, HookRegistry, LoomError, ModelProvider, PermissionBroker, PermissionMode,
+    RetryMiddleware, SystemPrompt, Tool, ToolDefinition, ToolGroup, Toolkit, UserInputBroker,
 };
 use loom_policy::{PermissionRule, PolicyEngine};
 use loom_resources::{ResourceSet, SkillTool};
@@ -177,7 +178,7 @@ pub(crate) struct AgentBuild<'a> {
 pub(crate) fn rebuild_agent(build: AgentBuild<'_>) -> (Agent, Toolkit, SystemPrompt) {
     let mut groups = builtin_groups(&build.config.tools);
     groups.extend(build.extra_groups.iter().cloned());
-    let toolkit = Toolkit::new(build.tools.to_vec(), groups);
+    let toolkit = tools::toolkit_with_tool_search(build.tools.to_vec(), groups);
     let definitions = toolkit.active_definitions();
     let system_prompt =
         system_prompt_for(build.workspace, &definitions, build.resources, build.plan);
@@ -224,7 +225,6 @@ fn build_agent(build: &AgentBuild<'_>, toolkit: Toolkit, system_prompt: SystemPr
         .system_prompt(system_prompt)
         .permission_mode(build.permission_mode.clone())
         .permission_policy(policy)
-        .blob_store(blob_store)
         .middleware(Arc::new(media))
         .middleware(Arc::new(retry))
         .middleware(Arc::new(compaction));
@@ -234,7 +234,10 @@ fn build_agent(build: &AgentBuild<'_>, toolkit: Toolkit, system_prompt: SystemPr
     if let Some(max_output_chars) = build.config.output_budget_chars
         && max_output_chars > 0
     {
-        builder = builder.output_budget(OutputBudgetConfig::new(max_output_chars));
+        builder = builder.middleware(Arc::new(OutputBudgetMiddleware::new(
+            OutputBudgetConfig::new(max_output_chars),
+            Some(blob_store.clone()),
+        )));
     }
     if let Some(max_turns) = build.config.max_turns {
         builder = builder.max_turns(max_turns);

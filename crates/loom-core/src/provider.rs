@@ -55,7 +55,7 @@ pub struct ModelParams {
     pub thinking: Option<ThinkingConfig>,
     /// Optional JSON Schema for schema-constrained output. Providers with
     /// native support serialize it into the request; others ignore it and
-    /// `Agent::run_structured` relies on its schema-carrying tool instead.
+    /// `loom_structured::run_structured` relies on its schema-carrying tool instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_schema: Option<serde_json::Value>,
 }

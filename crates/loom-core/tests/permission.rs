@@ -1,3 +1,4 @@
+use loom_testing::ScriptedProvider;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -9,8 +10,8 @@ use serde_json::{Value, json};
 use loom_core::{
     Agent, AgentEndReason, AgentEvent, CancellationToken, ContentBlock, Hook, HookDecision,
     LoomError, Message, ModelEvent, ModelRequest, PermissionBroker, PermissionDecision,
-    PermissionMode, PermissionPolicy, PermissionRequest, ScriptedProvider, Tool, ToolCallContext,
-    ToolContext, ToolResult,
+    PermissionMode, PermissionPolicy, PermissionRequest, Tool, ToolCallContext, ToolContext,
+    ToolResult,
 };
 
 // ---------------------------------------------------------------------------

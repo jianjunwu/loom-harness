@@ -1,14 +1,13 @@
 mod app_server_support;
 
+use loom_testing::ScriptedProvider;
 use std::sync::Arc;
 
 use app_server_support::{
     attachment_prompt_content, create_session, spawn_server, test_config, text_prompt,
     text_response, tool_call_response, upload,
 };
-use loom_core::{
-    AgentEndReason, ContentBlock, Message, ModelEvent, ScriptedProvider, StopReason, Usage,
-};
+use loom_core::{AgentEndReason, ContentBlock, Message, ModelEvent, StopReason, Usage};
 use loom_protocol::SessionEvent;
 use loom_protocol::events::MessageDelta as ProtocolDelta;
 use serde_json::{Value, json};

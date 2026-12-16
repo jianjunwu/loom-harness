@@ -1,3 +1,4 @@
+use loom_testing::ScriptedProvider;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -10,7 +11,7 @@ use loom_coding_agent::session::{
 };
 use loom_core::{
     AgentEndReason, AgentEvent, CancellationToken, ContentBlock, LoomError, Message, ModelEvent,
-    ModelParams, Role, ScriptedProvider, ToolDefinition,
+    ModelParams, Role, ToolDefinition,
 };
 use loom_session::{EntryKind, FileSessionStore, SessionStore, Summarizer};
 use serde_json::{Value, json};

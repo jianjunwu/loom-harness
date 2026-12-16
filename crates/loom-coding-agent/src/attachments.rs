@@ -1,6 +1,7 @@
 use std::path::Path;
 
-use loom_core::{AgentInput, BlobStore, ContentBlock, MediaKind, MediaSource};
+use loom_artifacts::BlobStore;
+use loom_core::{AgentInput, ContentBlock, MediaKind, MediaSource};
 
 fn attachment_media_type(path: &Path) -> Option<(MediaKind, &'static str)> {
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();

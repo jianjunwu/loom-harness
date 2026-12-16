@@ -1,7 +1,36 @@
+use crate::retry_after::parse_retry_after;
 use futures::future::Either;
-use loom_core::retry::parse_retry_after;
 use loom_core::{CancellationToken, ErrorKind, ErrorPhase, LoomError};
 use reqwest::StatusCode;
+
+/// Key under which providers and MCP store an HTTP status code in
+/// [`LoomError::details`].
+pub const HTTP_STATUS_DETAIL_KEY: &str = "http_status";
+
+/// Attach an HTTP status code to an error's structured details.
+pub fn attach_http_status(error: LoomError, status: u16) -> LoomError {
+    let mut details = error
+        .details
+        .clone()
+        .unwrap_or_else(|| serde_json::json!({}));
+    if let Some(object) = details.as_object_mut() {
+        object.insert(
+            HTTP_STATUS_DETAIL_KEY.to_string(),
+            serde_json::json!(status),
+        );
+    }
+    error.with_details(details)
+}
+
+/// Read the HTTP status code attached to an error's structured details.
+pub fn http_status_of(error: &LoomError) -> Option<u16> {
+    error
+        .details
+        .as_ref()?
+        .get(HTTP_STATUS_DETAIL_KEY)?
+        .as_u64()
+        .and_then(|value| u16::try_from(value).ok())
+}
 
 pub(crate) enum SendOutcome {
     Response(reqwest::Response),
@@ -134,10 +163,12 @@ pub(crate) fn classify_http_error(
         _ => (ErrorKind::InvalidRequest, false),
     };
     let message = format_http_error(label, status, body);
-    let mut error = LoomError::new(kind, message)
-        .with_retryable(retryable)
-        .with_http_status(code)
-        .with_phase(ErrorPhase::Transport);
+    let mut error = attach_http_status(
+        LoomError::new(kind, message)
+            .with_retryable(retryable)
+            .with_phase(ErrorPhase::Transport),
+        code,
+    );
     if let Some(retry_after) = retry_after
         && let Some(delay) = parse_retry_after(retry_after)
     {

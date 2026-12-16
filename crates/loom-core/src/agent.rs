@@ -13,7 +13,6 @@ use crate::guard::{guard_hook, guarded, panic_error};
 use crate::hooks::{Hook, HookDecision, HookEvent, HookRegistry};
 use crate::message::{AgentInput, ContentBlock, Message, ToolResult};
 use crate::middleware::{Middleware, MiddlewareRegistry};
-use crate::output::{BlobStore, OutputBudgetConfig};
 use crate::permission::{PermissionBroker, PermissionMode, PermissionPolicy};
 use crate::prompt::SystemPrompt;
 use crate::provider::{ModelParams, ModelProvider, ModelRequest, ModelStream};
@@ -24,16 +23,14 @@ use crate::toolkit::Toolkit;
 /// Stream of events emitted by an [`Agent`] run.
 pub type AgentRun = futures::stream::BoxStream<'static, AgentEvent>;
 
-/// Configuration for an [`Agent`]. `Debug` is omitted because the blob store
-/// is a trait object.
+/// Configuration for an [`Agent`]. `Debug` is omitted because policies and
+/// brokers are trait objects.
 #[derive(Clone, Default)]
 pub struct AgentConfig {
     pub model: String,
     pub params: ModelParams,
     pub max_turns: Option<usize>,
     pub system_prompt: SystemPrompt,
-    pub blob_store: Option<Arc<dyn BlobStore>>,
-    pub output_budget: Option<OutputBudgetConfig>,
     pub permission_mode: PermissionMode,
     pub permission_policy: Option<Arc<dyn PermissionPolicy>>,
     pub permission_broker: Option<Arc<dyn PermissionBroker>>,
@@ -90,8 +87,6 @@ pub struct AgentBuilder {
     params: ModelParams,
     max_turns: Option<usize>,
     system_prompt: SystemPrompt,
-    blob_store: Option<Arc<dyn BlobStore>>,
-    output_budget: Option<OutputBudgetConfig>,
     permission_mode: PermissionMode,
     permission_policy: Option<Arc<dyn PermissionPolicy>>,
     permission_broker: Option<Arc<dyn PermissionBroker>>,
@@ -112,16 +107,6 @@ impl AgentBuilder {
     /// precedence over `tool`/`tools` if both are configured.
     pub fn toolkit(mut self, toolkit: Toolkit) -> Self {
         self.toolkit = Some(toolkit);
-        self
-    }
-
-    pub fn blob_store(mut self, store: Arc<dyn BlobStore>) -> Self {
-        self.blob_store = Some(store);
-        self
-    }
-
-    pub fn output_budget(mut self, budget: OutputBudgetConfig) -> Self {
-        self.output_budget = Some(budget);
         self
     }
 
@@ -187,8 +172,6 @@ impl AgentBuilder {
                 params: self.params,
                 max_turns: self.max_turns,
                 system_prompt: self.system_prompt,
-                blob_store: self.blob_store,
-                output_budget: self.output_budget,
                 permission_mode: self.permission_mode,
                 permission_policy: self.permission_policy,
                 permission_broker: self.permission_broker,
@@ -210,8 +193,6 @@ impl Agent {
             params: ModelParams::default(),
             max_turns: None,
             system_prompt: SystemPrompt::default(),
-            blob_store: None,
-            output_budget: None,
             permission_mode: PermissionMode::default(),
             permission_policy: None,
             permission_broker: None,
@@ -239,28 +220,22 @@ impl Agent {
         self.steering.push(input);
     }
 
-    /// Runs the agent and deserializes the final answer into `T`. The schema is
-    /// sent natively when the provider supports it, and a `final_answer` tool
-    /// carries the schema as a fallback for providers that do not.
-    pub async fn run_structured<T>(
-        &self,
-        context: Vec<Message>,
-        input: impl Into<AgentInput>,
-        cancel: CancellationToken,
-    ) -> Result<T, LoomError>
-    where
-        T: serde::de::DeserializeOwned + schemars::JsonSchema,
-    {
-        crate::structured::run_structured(self, context, input.into(), cancel).await
+    /// Current model parameters, for callers that derive a specialized agent.
+    pub fn params(&self) -> &ModelParams {
+        &self.config.params
     }
 
-    pub(crate) fn with_structured_output(
-        &self,
-        tool: Arc<dyn Tool>,
-        schema: serde_json::Value,
-    ) -> Agent {
+    /// Clone this agent with replacement model parameters.
+    pub fn with_params(&self, params: ModelParams) -> Agent {
         let mut derived = self.clone();
-        derived.config.params.response_schema = Some(schema);
+        derived.config.params = params;
+        derived
+    }
+
+    /// Clone this agent with one additional tool registered either in its
+    /// toolkit (preserving group activation state) or its plain tool list.
+    pub fn with_additional_tool(&self, tool: Arc<dyn Tool>) -> Agent {
+        let mut derived = self.clone();
         match &mut derived.toolkit {
             Some(toolkit) => derived.toolkit = Some(toolkit.with_tool(tool)),
             None => derived.tools.push(tool),

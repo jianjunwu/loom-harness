@@ -698,6 +698,7 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "futures",
+ "loom-artifacts",
  "loom-core",
  "loom-protocol",
  "loom-session",
@@ -707,6 +708,20 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "loom-artifacts"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "futures",
+ "loom-core",
+ "loom-testing",
+ "ring",
+ "serde",
+ "serde_json",
  "uuid",
 ]
 
@@ -720,6 +735,8 @@ dependencies = [
  "futures-timer",
  "glob",
  "loom-app-server",
+ "loom-artifacts",
+ "loom-compaction",
  "loom-core",
  "loom-mcp",
  "loom-policy",
@@ -728,6 +745,8 @@ dependencies = [
  "loom-resources",
  "loom-script",
  "loom-session",
+ "loom-subagent",
+ "loom-testing",
  "regex",
  "ring",
  "schemars",
@@ -741,6 +760,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "loom-compaction"
+version = "0.1.0"
+dependencies = [
+ "async-stream",
+ "async-trait",
+ "futures",
+ "loom-core",
+ "loom-testing",
+ "serde_json",
+]
+
+[[package]]
 name = "loom-core"
 version = "0.1.0"
 dependencies = [
@@ -748,6 +779,7 @@ dependencies = [
  "async-trait",
  "futures",
  "futures-timer",
+ "loom-testing",
  "schemars",
  "serde",
  "serde_json",
@@ -762,6 +794,7 @@ dependencies = [
  "async-trait",
  "futures",
  "loom-core",
+ "loom-testing",
  "serde",
  "serde_json",
  "toml",
@@ -774,6 +807,7 @@ dependencies = [
  "async-trait",
  "futures",
  "loom-core",
+ "loom-providers",
  "reqwest",
  "serde",
  "serde_json",
@@ -781,20 +815,6 @@ dependencies = [
  "thiserror",
  "tokio",
  "wiremock",
-]
-
-[[package]]
-name = "loom-pa"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "futures",
- "loom-core",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "uuid",
 ]
 
 [[package]]
@@ -853,6 +873,7 @@ dependencies = [
  "async-trait",
  "futures",
  "loom-core",
+ "loom-testing",
  "mlua",
  "serde",
  "serde_json",
@@ -868,11 +889,44 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "futures",
+ "loom-compaction",
  "loom-core",
  "serde",
  "serde_json",
  "thiserror",
  "uuid",
+]
+
+[[package]]
+name = "loom-structured"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "futures",
+ "loom-core",
+ "loom-testing",
+ "schemars",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "loom-subagent"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "futures",
+ "loom-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "loom-testing"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "loom-core",
 ]
 
 [[package]]

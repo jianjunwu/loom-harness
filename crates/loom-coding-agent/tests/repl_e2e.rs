@@ -1,3 +1,4 @@
+use loom_testing::ScriptedProvider;
 use std::cell::RefCell;
 use std::io::Write;
 use std::rc::Rc;
@@ -8,7 +9,7 @@ use futures::stream;
 use loom_coding_agent::config::{Config, ModelOverride};
 use loom_coding_agent::repl::{run_repl_with_lines, run_repl_with_lines_mode};
 use loom_coding_agent::session::{CodingSession, sessions_dir};
-use loom_core::{ContentBlock, Message, ModelEvent, Role, ScriptedProvider, StopReason};
+use loom_core::{ContentBlock, Message, ModelEvent, Role, StopReason};
 use loom_session::{FileSessionStore, SessionStore};
 use serde_json::json;
 

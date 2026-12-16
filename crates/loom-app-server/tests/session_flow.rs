@@ -24,7 +24,7 @@ fn rich_script() -> Vec<AgentEvent> {
     let assistant = assistant_with_usage("final", Some(sample_usage()));
     let reason = LoomError::provider("slow down")
         .with_retryable(true)
-        .with_http_status(429)
+        .with_details(json!({"http_status": 429}))
         .with_provider_code("rate_limit");
     vec![
         AgentEvent::AgentStart,
@@ -292,7 +292,7 @@ async fn prompt_streams_translated_events_with_monotonic_seq_and_persists() {
     };
     assert_eq!(*attempt, 1);
     assert_eq!(*delay_ms, 250);
-    assert_eq!(reason.http_status, Some(429));
+    assert_eq!(reason.details, Some(json!({"http_status": 429})));
     assert_eq!(*status_code, Some(429));
     assert_eq!(provider_code.as_deref(), Some("rate_limit"));
     assert_eq!(

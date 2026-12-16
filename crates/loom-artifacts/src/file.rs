@@ -1,0 +1,135 @@
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+
+use crate::BlobStore;
+use async_trait::async_trait;
+use loom_core::{ArtifactRef, ErrorKind, ErrorPhase, LoomError};
+use uuid::Uuid;
+
+pub const BLOBS_SUBDIR: &str = ".loom/blobs";
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// Lowercase hex SHA-256 of `bytes`. Used for content addressing and for
+/// verifying attachment uploads.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
+    hex_encode(digest.as_ref())
+}
+
+fn is_blob_id(id: &str) -> bool {
+    id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn io_error(message: String) -> LoomError {
+    LoomError::new(ErrorKind::Internal, message).with_phase(ErrorPhase::Session)
+}
+
+/// Content-addressed blob store under `<workspace>/.loom/blobs/<sha256>`.
+/// Files are written lazily so sessions without attachments or truncation
+/// leave no blob directory.
+pub struct FileBlobStore {
+    root: PathBuf,
+}
+
+impl FileBlobStore {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+
+    pub fn for_workspace(workspace: &Path) -> Self {
+        Self::new(workspace.join(BLOBS_SUBDIR))
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    fn blob_path(&self, id: &str) -> Option<PathBuf> {
+        is_blob_id(id).then(|| self.root.join(id))
+    }
+}
+
+#[async_trait]
+impl BlobStore for FileBlobStore {
+    async fn put(&self, bytes: Vec<u8>) -> Result<ArtifactRef, LoomError> {
+        fs::create_dir_all(&self.root).map_err(|err| {
+            io_error(format!(
+                "failed to create blob directory `{}`: {err}",
+                self.root.display()
+            ))
+        })?;
+        let digest = sha256_hex(&bytes);
+        let path = self.root.join(&digest);
+        if !path.exists() {
+            let temp = self
+                .root
+                .join(format!("{digest}.tmp-{}", Uuid::new_v4().simple()));
+            fs::write(&temp, &bytes).map_err(|err| {
+                io_error(format!("failed to write blob `{}`: {err}", temp.display()))
+            })?;
+            if let Err(err) = fs::rename(&temp, &path) {
+                let _ = fs::remove_file(&temp);
+                return Err(io_error(format!(
+                    "failed to store blob `{}`: {err}",
+                    path.display()
+                )));
+            }
+        }
+        Ok(ArtifactRef {
+            id: digest.clone(),
+            location: path.display().to_string(),
+            bytes: bytes.len(),
+            sha256: Some(digest),
+        })
+    }
+
+    async fn read(
+        &self,
+        artifact: &ArtifactRef,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<u8>, LoomError> {
+        let Some(path) = self.blob_path(&artifact.id) else {
+            return Err(LoomError::new(
+                ErrorKind::NotFound,
+                format!("blob not found: {}", artifact.id),
+            ));
+        };
+        let mut file = File::open(&path).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                LoomError::new(
+                    ErrorKind::NotFound,
+                    format!("blob not found: {}", artifact.id),
+                )
+            } else {
+                io_error(format!("failed to open blob `{}`: {err}", path.display()))
+            }
+        })?;
+        let len = file
+            .metadata()
+            .map_err(|err| io_error(format!("failed to stat blob `{}`: {err}", path.display())))?
+            .len();
+        let offset = u64::try_from(offset).unwrap_or(u64::MAX).min(len);
+        let available = len - offset;
+        let take = u64::try_from(limit).unwrap_or(u64::MAX).min(available);
+        if take == 0 {
+            return Ok(Vec::new());
+        }
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|err| io_error(format!("failed to seek blob `{}`: {err}", path.display())))?;
+        let mut out = vec![0u8; take as usize];
+        file.read_exact(&mut out)
+            .map_err(|err| io_error(format!("failed to read blob `{}`: {err}", path.display())))?;
+        Ok(out)
+    }
+}

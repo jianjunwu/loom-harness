@@ -1,3 +1,4 @@
+use loom_testing::ScriptedProvider;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -7,7 +8,7 @@ use loom_coding_agent::repl::{CommandAction, handle_command, usage};
 use loom_coding_agent::session::CodingSession;
 use loom_core::{
     AgentEndReason, AgentEvent, CancellationToken, ContentBlock, Message, ModelEvent, Role,
-    ScriptedProvider, StopReason,
+    StopReason,
 };
 use serde_json::{Value, json};
 use tempfile::tempdir;

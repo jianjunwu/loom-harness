@@ -4,17 +4,18 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex as StdMutex};
 
-use async_trait::async_trait;
 use futures::StreamExt;
 use loom_core::{
-    Agent, AgentEndReason, AgentEvent, ChildAgentRunner, ChildRunResult, ChildSessionHandle,
-    ChildSessionLauncher, ChildSessionMode, ChildSessionSpec, ContentBlock, ErrorKind, LoomError,
-    Message, ModelParams, ModelProvider, PermissionMode, PromptSection, Role, SubagentProgress,
-    SubagentRuntime, Tool, ToolDefinition,
+    Agent, AgentEndReason, AgentEvent, ContentBlock, ErrorKind, LoomError, Message, ModelParams,
+    ModelProvider, PermissionMode, PromptSection, Role, Tool, ToolDefinition,
 };
 use loom_policy::{PermissionRule, PolicyEngine};
 use loom_resources::ResourceSet;
 use loom_session::{EntryKind, SessionStore, record_prompt_snapshot, record_usage};
+use loom_subagent::{
+    ChildRunResult, ChildSessionHandle, ChildSessionMode, ChildSessionSpec, SubagentProgress,
+    SubagentRuntime,
+};
 use serde_json::json;
 
 use crate::config::Config;
@@ -73,9 +74,14 @@ impl SubagentHost {
     }
 }
 
-#[async_trait]
-impl ChildSessionLauncher for SubagentHost {
-    async fn spawn_child(&self, spec: ChildSessionSpec) -> Result<ChildSessionHandle, LoomError> {
+impl SubagentHost {
+    /// Create a persisted child session; `worktree` is recorded in the
+    /// coding-agent's subagent session metadata entry.
+    pub async fn spawn_child_with_worktree(
+        &self,
+        spec: ChildSessionSpec,
+        worktree: bool,
+    ) -> Result<ChildSessionHandle, LoomError> {
         if spec.mode == ChildSessionMode::Fork {
             return Err(LoomError::new(
                 ErrorKind::InvalidRequest,
@@ -91,7 +97,7 @@ impl ChildSessionLauncher for SubagentHost {
             "parent_entry_id": spec.parent_entry_id.clone(),
             "mode": "fresh",
             "name": spec.name.clone(),
-            "worktree": spec.worktree,
+            "worktree": worktree,
         });
         context.store.append(
             &child.id,
@@ -107,9 +113,9 @@ impl ChildSessionLauncher for SubagentHost {
     }
 }
 
-#[async_trait]
-impl ChildAgentRunner for SubagentHost {
-    async fn run_child(
+impl SubagentHost {
+    /// Run a child agent loop in the parent workspace or a fresh git worktree.
+    pub async fn run_child_with_worktree(
         &self,
         child_session_id: &str,
         prompt: &str,

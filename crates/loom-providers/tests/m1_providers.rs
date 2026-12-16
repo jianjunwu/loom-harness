@@ -398,7 +398,7 @@ async fn http_400_context_overflow_maps_to_context_overflow() {
         ModelEvent::Error(error) => {
             assert_eq!(error.kind, ErrorKind::ContextOverflow, "error: {error:?}");
             assert!(!error.retryable);
-            assert_eq!(error.http_status, Some(400));
+            assert_eq!(loom_providers::http_status_of(error), Some(400));
             assert_eq!(
                 error.provider_code.as_deref(),
                 Some("invalid_request_error")
@@ -450,7 +450,7 @@ async fn normal_http_400_stays_invalid_request() {
         [ModelEvent::Error(error)]
             if error.kind == ErrorKind::InvalidRequest
                 && !error.retryable
-                && error.http_status == Some(400)
+                && loom_providers::http_status_of(error) == Some(400)
                 && error.phase == Some(ErrorPhase::Transport)
     ));
 }

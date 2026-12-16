@@ -206,7 +206,7 @@ async fn http_does_not_retry_tools_call_after_transport_failure() {
         .unwrap_err();
     assert_eq!(err.kind, ErrorKind::Upstream);
     assert!(err.retryable);
-    assert_eq!(err.http_status, Some(500));
+    assert_eq!(loom_providers::http_status_of(&err), Some(500));
     assert_eq!(
         call_calls.load(Ordering::SeqCst),
         1,

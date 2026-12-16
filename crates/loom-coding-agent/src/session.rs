@@ -2,10 +2,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use futures::StreamExt;
+use loom_artifacts::BlobStore;
 use loom_core::{
-    Agent, AgentEndReason, AgentEvent, AgentInput, BlobStore, CancellationToken, ContentBlock,
-    LoomError, Message, ModelProvider, PermissionBroker, PermissionMode, ThinkingConfig, Tool,
-    ToolDefinition, Toolkit, UserInputBroker,
+    Agent, AgentEndReason, AgentEvent, AgentInput, CancellationToken, ContentBlock, LoomError,
+    Message, ModelProvider, PermissionBroker, PermissionMode, ThinkingConfig, Tool, ToolDefinition,
+    Toolkit, UserInputBroker,
 };
 use loom_policy::PermissionRule;
 use loom_providers::ModelCatalog;

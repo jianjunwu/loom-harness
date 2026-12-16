@@ -1,3 +1,4 @@
+use loom_testing::ScriptedProvider;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -6,8 +7,8 @@ use futures::executor::block_on;
 use loom_core::{
     AgentEndReason, AgentEvent, CancellationToken, ContentBlock, ErrorKind, ExecutionMode,
     LoomError, MediaKind, Message, MessageDelta, ModelEvent, ModelParams, ModelProvider,
-    ModelRequest, Role, ScriptedProvider, StopReason, Tool, ToolContext, ToolDefinition,
-    ToolResult, Usage, parse_tool_args, schema_for,
+    ModelRequest, Role, StopReason, Tool, ToolContext, ToolDefinition, ToolResult, Usage,
+    parse_tool_args, schema_for,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;

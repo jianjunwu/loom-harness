@@ -1,3 +1,4 @@
+use loom_testing::ScriptedProvider;
 use std::cell::RefCell;
 use std::io::Write;
 use std::path::PathBuf;
@@ -11,8 +12,7 @@ use loom_coding_agent::repl::run_repl_with_lines_mode;
 use loom_coding_agent::session::{CodingSession, sessions_dir};
 use loom_core::{
     AgentEndReason, AgentEvent, CancellationToken, ContentBlock, ErrorKind, InteractionKind,
-    InteractionResolution, LoomError, Message, ModelEvent, Role, ScriptedProvider, StopReason,
-    UserInputBroker,
+    InteractionResolution, LoomError, Message, ModelEvent, Role, StopReason, UserInputBroker,
 };
 use loom_session::{EntryKind, FileSessionStore, SessionStore, pending_interactions};
 use serde_json::{Value, json};

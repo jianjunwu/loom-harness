@@ -1,7 +1,6 @@
 use async_trait::async_trait;
-use loom_core::{
-    CHARS_PER_TOKEN_ESTIMATE, ContentBlock, LoomError, Message, Role, media_token_estimate,
-};
+use loom_compaction::{CHARS_PER_TOKEN_ESTIMATE, media_token_estimate};
+use loom_core::{ContentBlock, LoomError, Message, Role};
 
 use crate::entry::{EntryId, EntryKind, SessionEntry};
 use crate::session::{Session, effective_messages};

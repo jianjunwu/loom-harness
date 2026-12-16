@@ -81,8 +81,6 @@ pub struct LoomError {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_after_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub http_status: Option<u16>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub phase: Option<ErrorPhase>,
@@ -101,7 +99,6 @@ impl LoomError {
             message: message.into(),
             retryable: kind.default_retryable(),
             retry_after_ms: None,
-            http_status: None,
             provider_code: None,
             phase: None,
             details: None,
@@ -139,11 +136,6 @@ impl LoomError {
 
     pub fn with_retry_after_ms(mut self, ms: u64) -> Self {
         self.retry_after_ms = Some(ms);
-        self
-    }
-
-    pub fn with_http_status(mut self, status: u16) -> Self {
-        self.http_status = Some(status);
         self
     }
 

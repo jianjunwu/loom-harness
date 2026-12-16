@@ -1,3 +1,4 @@
+use loom_testing::ScriptedProvider;
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
@@ -6,9 +7,10 @@ use loom_coding_agent::config::{Config, ModelOverride, SubagentSettings};
 use loom_coding_agent::session::CodingSession;
 use loom_core::{
     AgentEndReason, CancellationToken, ContentBlock, ErrorKind, LoomError, Message, ModelEvent,
-    Role, ScriptedProvider, StopReason, SubagentLimits, Usage,
+    Role, StopReason, Usage,
 };
 use loom_session::EntryKind;
+use loom_subagent::SubagentLimits;
 use serde_json::{Value, json};
 use tempfile::tempdir;
 

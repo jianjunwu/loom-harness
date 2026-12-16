@@ -568,7 +568,6 @@ fn event_params(event: SessionEvent) -> SessionEventParams {
 fn every_session_event_variant_roundtrips_with_wire_type_name() {
     let err = LoomError::new(ErrorKind::RateLimit, "slow down")
         .with_retryable(true)
-        .with_http_status(429)
         .with_provider_code("rate_limit_error")
         .with_phase(loom_core::ErrorPhase::Stream)
         .with_details(json!({"provider": "anthropic"}));

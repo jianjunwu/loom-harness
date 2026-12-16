@@ -5,8 +5,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use loom_core::LoomError;
 use loom_core::error::{ErrorKind, ErrorPhase};
-use loom_core::{LoomError, parse_retry_after};
+use loom_providers::{attach_http_status, http_status_of, parse_retry_after};
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderName, HeaderValue, RETRY_AFTER};
 use reqwest::{Client, Response};
 use serde::{Deserialize, Serialize};
@@ -170,9 +171,10 @@ fn status_error(status: u16, retry_after: Option<&str>, body: &str) -> LoomError
         500..=599 => ErrorKind::Upstream,
         _ => ErrorKind::Upstream,
     };
-    let mut error = LoomError::new(kind, message)
-        .with_http_status(status)
-        .with_phase(ErrorPhase::Transport);
+    let mut error = attach_http_status(
+        LoomError::new(kind, message).with_phase(ErrorPhase::Transport),
+        status,
+    );
     if status == 429
         && let Some(ms) = retry_after
             .and_then(parse_retry_after)
@@ -356,7 +358,7 @@ impl HttpTransport {
     }
 
     fn is_session_not_found(&self, error: &LoomError) -> bool {
-        error.http_status == Some(404)
+        http_status_of(error) == Some(404)
             && error.kind == ErrorKind::NotFound
             && self.session_id().is_some()
     }

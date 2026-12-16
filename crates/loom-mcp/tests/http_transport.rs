@@ -289,7 +289,7 @@ async fn http_non_2xx_errors_include_status_and_body() {
         .unwrap_err();
     assert_eq!(err.kind, ErrorKind::Upstream);
     assert!(err.retryable);
-    assert_eq!(err.http_status, Some(500));
+    assert_eq!(loom_providers::http_status_of(&err), Some(500));
     assert_eq!(err.phase, Some(ErrorPhase::Transport));
     assert!(err.message.contains("HTTP 500"), "{}", err.message);
     assert!(err.message.contains("upstream exploded"), "{}", err.message);
@@ -300,7 +300,7 @@ async fn http_non_2xx_errors_include_status_and_body() {
         .unwrap_err();
     assert_eq!(err.kind, ErrorKind::Upstream);
     assert!(err.retryable);
-    assert_eq!(err.http_status, Some(503));
+    assert_eq!(loom_providers::http_status_of(&err), Some(503));
     assert!(err.message.contains("HTTP 503"), "{}", err.message);
     assert!(err.message.contains("try later"), "{}", err.message);
 
@@ -310,7 +310,7 @@ async fn http_non_2xx_errors_include_status_and_body() {
         .unwrap_err();
     assert_eq!(err.kind, ErrorKind::InvalidRequest);
     assert!(!err.retryable);
-    assert_eq!(err.http_status, Some(400));
+    assert_eq!(loom_providers::http_status_of(&err), Some(400));
     assert!(err.message.contains("HTTP 400"), "{}", err.message);
     assert!(
         err.message.ends_with("..."),
@@ -352,32 +352,32 @@ async fn http_status_classification_maps_kinds_and_retry_after() {
     let err = transport.request("auth/401", json!({})).await.unwrap_err();
     assert_eq!(err.kind, ErrorKind::Auth);
     assert!(!err.retryable);
-    assert_eq!(err.http_status, Some(401));
+    assert_eq!(loom_providers::http_status_of(&err), Some(401));
 
     let err = transport.request("auth/403", json!({})).await.unwrap_err();
     assert_eq!(err.kind, ErrorKind::Auth);
     assert!(!err.retryable);
-    assert_eq!(err.http_status, Some(403));
+    assert_eq!(loom_providers::http_status_of(&err), Some(403));
 
     let err = transport.request("missing", json!({})).await.unwrap_err();
     assert_eq!(err.kind, ErrorKind::NotFound);
     assert!(!err.retryable);
-    assert_eq!(err.http_status, Some(404));
+    assert_eq!(loom_providers::http_status_of(&err), Some(404));
 
     let err = transport.request("invalid", json!({})).await.unwrap_err();
     assert_eq!(err.kind, ErrorKind::InvalidRequest);
     assert!(!err.retryable);
-    assert_eq!(err.http_status, Some(422));
+    assert_eq!(loom_providers::http_status_of(&err), Some(422));
 
     let err = transport.request("timeout", json!({})).await.unwrap_err();
     assert_eq!(err.kind, ErrorKind::Timeout);
     assert!(err.retryable);
-    assert_eq!(err.http_status, Some(408));
+    assert_eq!(loom_providers::http_status_of(&err), Some(408));
 
     let err = transport.request("limited", json!({})).await.unwrap_err();
     assert_eq!(err.kind, ErrorKind::RateLimit);
     assert!(err.retryable);
-    assert_eq!(err.http_status, Some(429));
+    assert_eq!(loom_providers::http_status_of(&err), Some(429));
     assert_eq!(err.retry_after_ms, Some(3000));
 
     let err = transport

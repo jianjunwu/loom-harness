@@ -3,16 +3,18 @@ use std::sync::Arc;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use futures::stream;
+use loom_artifacts::BlobStore;
 use loom_coding_agent::artifacts::{FileBlobStore, sha256_hex};
 use loom_coding_agent::attachments::build_input;
 use loom_coding_agent::config::{Config, ModelOverride};
 use loom_coding_agent::repl::run_repl_with_lines;
 use loom_coding_agent::session::CodingSession;
 use loom_core::{
-    AgentEndReason, AgentEvent, BlobStore, CancellationToken, ContentBlock, MediaKind, MediaSource,
-    Message, ModelEvent, Role, ScriptedProvider,
+    AgentEndReason, AgentEvent, CancellationToken, ContentBlock, MediaKind, MediaSource, Message,
+    ModelEvent, Role,
 };
 use loom_session::SessionStore;
+use loom_testing::ScriptedProvider;
 use tempfile::tempdir;
 
 const PNG_BYTES: &[u8] = &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4];

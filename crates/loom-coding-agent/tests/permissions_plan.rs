@@ -1,3 +1,4 @@
+use loom_testing::ScriptedProvider;
 use std::cell::RefCell;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -12,7 +13,7 @@ use loom_coding_agent::session::{CodingSession, sessions_dir};
 use loom_core::{
     AgentEndReason, AgentEvent, CancellationToken, ContentBlock, InteractionKind,
     InteractionResolution, Message, ModelEvent, ModelProvider, PermissionBroker,
-    PermissionDecision, PermissionMode, PermissionRequest, Role, ScriptedProvider, StopReason,
+    PermissionDecision, PermissionMode, PermissionRequest, Role, StopReason,
 };
 use loom_session::{
     EntryKind, FileSessionStore, SessionEntry, SessionStore, latest_prompt_snapshot,

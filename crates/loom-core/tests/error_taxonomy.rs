@@ -109,13 +109,11 @@ fn constructors_and_builders_set_fields() {
 
     let err = LoomError::provider("rate limited")
         .with_retry_after_ms(1500)
-        .with_http_status(429)
         .with_provider_code("rate_limit_error")
         .with_phase(ErrorPhase::Transport)
         .with_details(json!({"request_id": "req_1"}))
         .with_retryable(true);
     assert_eq!(err.retry_after_ms, Some(1500));
-    assert_eq!(err.http_status, Some(429));
     assert_eq!(err.provider_code.as_deref(), Some("rate_limit_error"));
     assert_eq!(err.phase, Some(ErrorPhase::Transport));
     assert_eq!(err.details, Some(json!({"request_id": "req_1"})));
@@ -137,7 +135,7 @@ fn optional_error_fields_are_omitted_and_roundtrip() {
         json!({"kind": "config", "message": "bad config", "retryable": false})
     );
     assert!(value.get("retry_after_ms").is_none());
-    assert!(value.get("http_status").is_none());
+    assert!(value.get("details").is_none());
     assert!(value.get("provider_code").is_none());
     assert!(value.get("phase").is_none());
     assert!(value.get("details").is_none());
@@ -146,7 +144,6 @@ fn optional_error_fields_are_omitted_and_roundtrip() {
 
     let full = LoomError::new(ErrorKind::RateLimit, "slow down")
         .with_retry_after_ms(250)
-        .with_http_status(429)
         .with_provider_code("rl")
         .with_phase(ErrorPhase::Protocol)
         .with_details(json!({"k": 1}));

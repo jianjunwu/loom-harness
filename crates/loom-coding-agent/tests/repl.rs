@@ -1,3 +1,4 @@
+use loom_testing::ScriptedProvider;
 use std::cell::RefCell;
 use std::io::Write;
 use std::rc::Rc;
@@ -13,7 +14,7 @@ use loom_coding_agent::repl::{
 use loom_coding_agent::session::CodingSession;
 use loom_core::{
     AgentEndReason, AgentEvent, CancellationToken, ContentBlock, LoomError, Message, MessageDelta,
-    ModelEvent, ModelProvider, ScriptedProvider, ToolResult,
+    ModelEvent, ModelProvider, ToolResult,
 };
 use loom_session::EntryKind;
 use serde_json::json;

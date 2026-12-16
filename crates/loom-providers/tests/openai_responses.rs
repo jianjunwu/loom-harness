@@ -449,7 +449,7 @@ async fn responses_http_errors_are_classified() {
     .await;
     assert_eq!(err.kind, ErrorKind::RateLimit, "error: {err:?}");
     assert!(err.retryable);
-    assert_eq!(err.http_status, Some(429));
+    assert_eq!(loom_providers::http_status_of(&err), Some(429));
     assert_eq!(err.phase, Some(ErrorPhase::Transport));
     assert_eq!(err.provider_code.as_deref(), Some("rate_limit_exceeded"));
     assert!(
@@ -466,7 +466,7 @@ async fn responses_http_errors_are_classified() {
     .await;
     assert_eq!(err.kind, ErrorKind::Auth, "error: {err:?}");
     assert!(!err.retryable);
-    assert_eq!(err.http_status, Some(401));
+    assert_eq!(loom_providers::http_status_of(&err), Some(401));
     assert_eq!(err.phase, Some(ErrorPhase::Transport));
 }
 

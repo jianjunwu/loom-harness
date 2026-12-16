@@ -10,7 +10,6 @@ use crate::guard::{guard_hook, guarded};
 use crate::hooks::{HookDecision, HookRegistry, ToolCallContext};
 use crate::message::ToolResult;
 use crate::middleware::MiddlewareRegistry;
-use crate::output::apply_output_budget;
 use crate::permission::{PermissionBroker, PermissionDecision, PermissionRequest};
 use crate::tool::{Tool, ToolContext, ToolUpdateSender};
 
@@ -194,7 +193,6 @@ async fn run_tool_call_inner(
     let ToolExec {
         hooks,
         middlewares,
-        config,
         cancel,
         ..
     } = &exec;
@@ -291,19 +289,6 @@ async fn run_tool_call_inner(
                 },
             }
         }
-    }
-
-    if let Some(budget) = &config.output_budget
-        && budget.max_output_chars > 0
-    {
-        result = apply_output_budget(
-            result,
-            &ctx.call_id,
-            &ctx.tool_name,
-            budget.max_output_chars,
-            config.blob_store.as_deref(),
-        )
-        .await;
     }
 
     if finished {

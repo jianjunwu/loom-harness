@@ -1,0 +1,15 @@
+[package]
+name = "loom-structured"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+async-trait = "0.1"
+futures = "0.3"
+loom-core = { path = "../loom-core" }
+schemars = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+loom-testing = { path = "../loom-testing" }

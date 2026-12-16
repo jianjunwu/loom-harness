@@ -11,9 +11,9 @@ use loom_core::cancellation::CancellationToken;
 use loom_core::error::LoomError;
 use loom_core::event::{AgentEvent, ModelEvent};
 use loom_core::message::{ContentBlock, Message, ToolResult};
-use loom_core::testing::ScriptedProvider;
 use loom_core::tool::{Tool, ToolContext};
 use loom_core::toolkit::{SearchOutcome, ToolGroup, Toolkit};
+use loom_testing::ScriptedProvider;
 
 struct TestTool {
     name: &'static str,
@@ -78,15 +78,6 @@ fn text_of(blocks: &[ContentBlock]) -> String {
         .join("")
 }
 
-fn tool_context(name: &str) -> ToolContext {
-    ToolContext {
-        call_id: "call-1".to_string(),
-        tool_name: name.to_string(),
-        cancel: CancellationToken::new(),
-        updates: None,
-    }
-}
-
 #[test]
 fn grouping_defaults_and_ungrouped_visibility() {
     let tools: Vec<Arc<dyn Tool>> = vec![
@@ -108,22 +99,21 @@ fn grouping_defaults_and_ungrouped_visibility() {
 
     assert_eq!(
         names(&toolkit.all_tools()),
-        vec!["read", "fetch", "web_search", "edit", "tool_search"]
+        vec!["read", "fetch", "web_search", "edit"]
     );
     assert_eq!(
         names(&toolkit.active_tools()),
-        vec!["read", "fetch", "web_search", "tool_search"]
+        vec!["read", "fetch", "web_search"]
     );
     assert_eq!(
         definition_names(&toolkit),
-        vec!["read", "fetch", "web_search", "tool_search"]
+        vec!["read", "fetch", "web_search"]
     );
     assert_eq!(toolkit.active_groups(), vec!["web"]);
     assert_eq!(toolkit.groups().len(), 2);
     assert_eq!(toolkit.groups()[0].name, "web");
     assert!(toolkit.is_tool_active("read"));
     assert!(toolkit.is_tool_active("fetch"));
-    assert!(toolkit.is_tool_active("tool_search"));
     assert!(!toolkit.is_tool_active("edit"));
     assert!(!toolkit.is_tool_active("missing_tool"));
     assert!(!toolkit.is_tool_active("nope"));
@@ -155,7 +145,6 @@ fn activate_and_deactivate_groups_with_errors() {
     assert_eq!(toolkit.deactivate_group("files"), Ok(false));
     assert!(!toolkit.is_tool_active("read"));
     assert!(toolkit.is_tool_active("idle"));
-    assert!(toolkit.is_tool_active("tool_search"));
 
     assert_eq!(
         toolkit.activate_group("missing"),
@@ -241,7 +230,7 @@ fn search_and_activate_matches_and_reports_new_tools() {
 }
 
 #[test]
-fn groups_metadata_and_tool_search_description_are_deterministic() {
+fn groups_metadata_is_deterministic() {
     let toolkit = Toolkit::new(
         vec![Arc::new(TestTool::new("fetch", "fetch a url"))],
         vec![
@@ -253,145 +242,16 @@ fn groups_metadata_and_tool_search_description_are_deterministic() {
         toolkit.groups_metadata(),
         "- web: browse the web (tools: fetch, missing)\n- empty: no tools (tools: )"
     );
-    let search = toolkit
-        .all_tools()
-        .into_iter()
-        .find(|tool| tool.name() == "tool_search")
-        .unwrap();
-    let description = search.description();
-    assert!(description.contains("- web: browse the web (tools: fetch, missing)"));
-    assert!(description.contains("on-demand tool groups"));
-    assert_eq!(
-        search.parameters(),
-        json!({
-            "type": "object",
-            "properties": {
-                "query": {
-                    "type": "string",
-                    "description": "Keywords naming a tool group or capability to activate"
-                }
-            },
-            "required": ["query"]
-        })
-    );
 }
 
 #[test]
-fn toolkit_without_groups_has_no_tool_search() {
+fn toolkit_without_groups_contains_only_declared_tools() {
     let toolkit = Toolkit::new(vec![Arc::new(TestTool::new("echo", "echoes"))], vec![]);
     assert_eq!(names(&toolkit.all_tools()), vec!["echo"]);
     assert_eq!(names(&toolkit.active_tools()), vec!["echo"]);
     assert_eq!(definition_names(&toolkit), vec!["echo"]);
     assert!(!toolkit.is_tool_active("tool_search"));
     assert!(toolkit.groups_metadata().is_empty());
-}
-
-#[test]
-fn existing_tool_search_tool_is_not_replaced() {
-    let toolkit = Toolkit::new(
-        vec![
-            Arc::new(TestTool::new("tool_search", "custom search")),
-            Arc::new(TestTool::new("fetch", "fetch a url")),
-        ],
-        vec![ToolGroup::new("web", "browse the web", ["fetch"], false)],
-    );
-    assert_eq!(names(&toolkit.all_tools()), vec!["tool_search", "fetch"]);
-    let search = toolkit
-        .all_tools()
-        .into_iter()
-        .find(|tool| tool.name() == "tool_search")
-        .unwrap();
-    assert_eq!(search.description(), "custom search");
-}
-
-#[test]
-fn tool_search_reports_no_match_and_invalid_arguments() {
-    let toolkit = Toolkit::new(
-        vec![Arc::new(TestTool::new("fetch", "fetch a url"))],
-        vec![ToolGroup::new("web", "browse the web", ["fetch"], false)],
-    );
-    let search = toolkit
-        .all_tools()
-        .into_iter()
-        .find(|tool| tool.name() == "tool_search")
-        .unwrap();
-
-    let no_match = block_on(search.execute(json!({"query": "zzz"}), tool_context("tool_search")));
-    assert!(!no_match.is_error);
-    assert_eq!(
-        text_of(&no_match.content),
-        "no tool groups matched; available groups: web"
-    );
-
-    let invalid = block_on(search.execute(json!({}), tool_context("tool_search")));
-    assert!(invalid.is_error);
-    assert!(text_of(&invalid.content).starts_with("invalid arguments:"));
-}
-
-#[test]
-fn agent_tool_search_activates_group_for_next_turn() {
-    let provider = Arc::new(ScriptedProvider::new(vec![
-        vec![ModelEvent::Message(Message::assistant(vec![
-            ContentBlock::tool_call("c1", "tool_search", json!({"query": "web"})),
-        ]))],
-        vec![ModelEvent::Message(Message::assistant(vec![
-            ContentBlock::tool_call("c2", "fetch", json!({"url": "x"})),
-        ]))],
-        vec![ModelEvent::Message(Message::assistant_text("done"))],
-    ]));
-    let fetch = Arc::new(TestTool::new("fetch", "fetch a url"));
-    let toolkit = Toolkit::new(
-        vec![
-            fetch.clone(),
-            Arc::new(TestTool::new("read_file", "read a file")),
-        ],
-        vec![ToolGroup::new("web", "browse the web", ["fetch"], false)],
-    );
-    let agent = Agent::builder(provider.clone(), "test-model")
-        .toolkit(toolkit)
-        .build();
-
-    let events = block_on(
-        agent
-            .run(vec![], "go", CancellationToken::new())
-            .collect::<Vec<_>>(),
-    );
-    assert!(events.iter().any(|event| matches!(
-        event,
-        AgentEvent::AgentEnd {
-            reason: loom_core::AgentEndReason::Completed
-        }
-    )));
-    assert_eq!(fetch.calls(), 1);
-
-    let requests = provider.requests();
-    assert_eq!(requests.len(), 3);
-    let tools_for = |index: usize| -> Vec<String> {
-        requests[index]
-            .tools
-            .iter()
-            .map(|definition| definition.name.clone())
-            .collect()
-    };
-    assert_eq!(tools_for(0), vec!["read_file", "tool_search"]);
-    assert_eq!(tools_for(1), vec!["fetch", "read_file", "tool_search"]);
-    assert_eq!(tools_for(2), vec!["fetch", "read_file", "tool_search"]);
-
-    let search_result = requests[1]
-        .messages
-        .iter()
-        .flat_map(|message| &message.content)
-        .find_map(|block| match block {
-            ContentBlock::ToolResult {
-                tool_name: Some(name),
-                content,
-                ..
-            } if name == "tool_search" => Some(text_of(content)),
-            _ => None,
-        })
-        .expect("tool_search result present in second request");
-    assert!(search_result.contains("matched groups: web"));
-    assert!(search_result.contains("newly activated tools: fetch"));
 }
 
 #[test]
@@ -496,13 +356,10 @@ fn with_tool_adds_ungrouped_tool_and_preserves_active_groups() {
     let late = Arc::new(TestTool::new("late", "late arriving tool"));
     let derived = toolkit.with_tool(late);
 
-    assert_eq!(
-        names(&derived.all_tools()),
-        vec!["always", "gated", "tool_search", "late"]
-    );
+    assert_eq!(names(&derived.all_tools()), vec!["always", "gated", "late"]);
     assert_eq!(
         names(&derived.active_tools()),
-        vec!["always", "gated", "tool_search", "late"]
+        vec!["always", "gated", "late"]
     );
     assert_eq!(derived.active_groups(), vec!["files"]);
     assert_eq!(derived.groups(), toolkit.groups());

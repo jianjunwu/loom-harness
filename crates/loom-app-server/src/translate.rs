@@ -137,7 +137,12 @@ impl Translator {
                 attempt: *attempt,
                 delay_ms: *delay_ms,
                 reason: reason.clone(),
-                status_code: reason.http_status,
+                status_code: reason
+                    .details
+                    .as_ref()
+                    .and_then(|details| details.get("http_status"))
+                    .and_then(|value| value.as_u64())
+                    .and_then(|value| u16::try_from(value).ok()),
                 provider_code: reason.provider_code.clone(),
             }],
             AgentEvent::RetryEnd { attempt, outcome } => vec![SessionEvent::RetryEnd {

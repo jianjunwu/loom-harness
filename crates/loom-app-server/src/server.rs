@@ -3,7 +3,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use loom_core::{BlobStore, ErrorKind, ErrorPhase, LoomError};
+use loom_artifacts::BlobStore;
+use loom_core::{ErrorKind, ErrorPhase, LoomError};
 use loom_protocol::jsonrpc::{Incoming, Notification, Request, RequestId, Response, RpcError};
 use loom_protocol::methods;
 use loom_protocol::results::ModelSummary;
