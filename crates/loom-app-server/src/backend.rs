@@ -3,7 +3,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use loom_core::{
     AgentEndReason, AgentEvent, AgentInput, CancellationToken, ErrorKind, LoomError,
-    PermissionBroker,
+    PermissionBroker, UserInputBroker,
 };
 use loom_protocol::results::ModelSummary;
 use loom_session::SessionStore;
@@ -41,6 +41,10 @@ pub trait SessionBackend: Send {
     fn model(&self) -> Option<String>;
     fn store(&self) -> Arc<dyn SessionStore>;
     fn set_permission_broker(&mut self, broker: Option<Arc<dyn PermissionBroker>>);
+
+    /// Installs the broker used for user-input interactions (for example an
+    /// `ask_user` tool). Backends without interactive input can ignore it.
+    fn set_user_input_broker(&mut self, _broker: Option<Arc<dyn UserInputBroker>>) {}
     fn steering_handle(&self) -> Box<dyn SteerSink>;
 
     // The explicit `for<'a>` binder is required: `async_trait` hoists elided

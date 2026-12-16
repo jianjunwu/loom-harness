@@ -1,4 +1,7 @@
+use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+
+use crate::error::LoomError;
 
 /// Stateless interaction vocabulary: describe a pending interaction and its
 /// resolution without owning any runtime waiting state.
@@ -86,4 +89,12 @@ impl InteractionResolution {
             answer: answer.into(),
         }
     }
+}
+
+/// Broker that asks a connected client for free-form input (for example the
+/// `ask_user` tool). Implementations own persistence of the pending
+/// interaction and must fail closed when no client can answer.
+#[async_trait]
+pub trait UserInputBroker: Send + Sync {
+    async fn request_user_input(&self, prompt: &str) -> Result<String, LoomError>;
 }

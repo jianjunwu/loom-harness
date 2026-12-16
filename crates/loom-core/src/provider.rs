@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::cancellation::CancellationToken;
+use crate::error::LoomError;
 use crate::event::ModelEvent;
 use crate::message::Message;
 use crate::tool::ToolDefinition;
@@ -10,6 +11,38 @@ pub struct ThinkingConfig {
     pub enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget_tokens: Option<u32>,
+}
+
+impl ThinkingConfig {
+    pub const LEVELS: [&str; 4] = ["off", "low", "medium", "high"];
+
+    /// Map a named thinking level onto a budget. `off` disables thinking;
+    /// other levels pick fixed budgets that callers may clamp to fit the
+    /// request's `max_tokens`.
+    pub fn from_level(level: &str) -> Result<Self, LoomError> {
+        match level.trim().to_ascii_lowercase().as_str() {
+            "off" => Ok(Self {
+                enabled: false,
+                budget_tokens: None,
+            }),
+            "low" => Ok(Self {
+                enabled: true,
+                budget_tokens: Some(1024),
+            }),
+            "medium" => Ok(Self {
+                enabled: true,
+                budget_tokens: Some(4096),
+            }),
+            "high" => Ok(Self {
+                enabled: true,
+                budget_tokens: Some(8192),
+            }),
+            other => Err(LoomError::config(format!(
+                "unknown thinking level `{other}`; expected one of: {}",
+                Self::LEVELS.join(", ")
+            ))),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]

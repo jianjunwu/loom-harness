@@ -40,7 +40,9 @@ pub use event::{
     AgentEndReason, AgentEvent, CompactionOutcome, MessageDelta, ModelEvent, RetryOutcome,
 };
 pub use hooks::{Hook, HookDecision, HookEvent, HookRegistry, ToolCallContext};
-pub use interaction::{InteractionKind, InteractionResolution, PendingInteraction};
+pub use interaction::{
+    InteractionKind, InteractionResolution, PendingInteraction, UserInputBroker,
+};
 pub use memory::{MemoryBackend, MemoryEvent, MemoryItem, MemoryQuery, render_memory_section};
 pub use message::{
     AgentInput, ContentBlock, MediaKind, MediaSource, Message, Role, StopReason, ToolResult, Usage,
