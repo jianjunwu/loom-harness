@@ -21,8 +21,10 @@ pub mod prompt;
 pub mod provider;
 pub mod retry;
 pub mod scheduler;
+mod semaphore;
 mod structured;
 pub mod subagent;
+pub mod subagent_runtime;
 pub mod testing;
 pub mod tool;
 mod tool_exec;
@@ -63,6 +65,10 @@ pub use scheduler::{ScheduledTrigger, Scheduler, TriggerEvent, TriggerKind};
 pub use subagent::{
     AgentMailbox, AgentMessage, ChildSessionHandle, ChildSessionLauncher, ChildSessionMode,
     ChildSessionSpec, ParentChildRecord, SubAgentEvent,
+};
+pub use subagent_runtime::{
+    ChildAgentRunner, ChildRunResult, SubagentLimits, SubagentOutcome, SubagentProgress,
+    SubagentRuntime,
 };
 pub use testing::ScriptedProvider;
 pub use tool::{
