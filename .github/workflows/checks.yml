@@ -1,0 +1,33 @@
+name: Checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # Agent Notes: path/format gate + frozen archive seals. Rules live in
+  # .agents/notes/README.md; the gate checks structure and hashes, not prose.
+  agent-notes:
+    name: Agent Notes structure + archive seals
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Resolve the PR base manifest so the append-only seal check can run.
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+      - name: Verify notes
+        env:
+          # A force-push's `before` SHA is usually unreachable after the
+          # rewrite, so the seal diff has no baseline to compare against.
+          # The gate treats the all-zeros sentinel as "no baseline" and skips
+          # only the baseline comparison, not the structural checks.
+          AGENT_NOTES_ARCHIVE_BASE_REF: ${{ github.event.forced && '0' || github.event.pull_request.base.sha || github.event.before }}
+        run: python tools/verify_agent_notes.py

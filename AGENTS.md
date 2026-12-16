@@ -1,3 +1,10 @@
+## Agent Notes
+
+Durable design records (proposals, decisions, rejected alternatives) live under
+`.agents/notes/`. Read `.agents/notes/AGENTS.md` and `.agents/notes/README.md`
+before creating or moving one. `.claude` is a symlink to `.agents`; `CLAUDE.md`
+is a symlink to this file.
+
 ## Agent skills
 
 ### Issue tracker
