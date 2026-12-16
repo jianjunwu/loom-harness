@@ -2,15 +2,36 @@ use loom_core::{PermissionDecision, PermissionMode, PermissionPolicy, Permission
 use serde::{Deserialize, Serialize};
 
 use crate::danger::dangerous_command_reason;
+use crate::glob::{GlobMode, glob_match};
 
 /// Explicit policy rule. Rules are evaluated in order before mode-based
 /// fallback so hosts can carve out exceptions (for example allow a known-safe
 /// shell command without prompting).
+///
+/// A rule matches a request when `tool` is `"*"` or equals the request's tool
+/// name and *every* specified matcher (`argument_contains`, `command`, `path`)
+/// also matches; unspecified matchers do not constrain the rule.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PermissionRule {
     pub tool: String,
+    /// Substring match against the JSON-serialized request arguments. Kept for
+    /// backward compatibility with rules written before typed matchers existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub argument_contains: Option<String>,
+    /// Glob over the `command` argument of a shell tool. `*` matches any
+    /// sequence including `/` because commands are free-form text, and `?`
+    /// matches one character. A request without a string `command` argument
+    /// never matches a rule that specifies this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    /// Glob over the `path` argument of a file tool, after stripping a leading
+    /// `./`. `*` and `?` stay within one path segment (never crossing `/`);
+    /// `**` matches across segments, and `**/` may match zero segments, so
+    /// `src/**` covers `src/a.rs` and `**/*.lock` covers `Cargo.lock`. A
+    /// request without a string `path` argument never matches a rule that
+    /// specifies this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
     pub decision: PermissionDecision,
 }
 
@@ -19,6 +40,8 @@ impl PermissionRule {
         Self {
             tool: tool.into(),
             argument_contains: None,
+            command: None,
+            path: None,
             decision,
         }
     }
@@ -28,15 +51,44 @@ impl PermissionRule {
         self
     }
 
+    pub fn with_command(mut self, pattern: impl Into<String>) -> Self {
+        self.command = Some(pattern.into());
+        self
+    }
+
+    pub fn with_path(mut self, pattern: impl Into<String>) -> Self {
+        self.path = Some(pattern.into());
+        self
+    }
+
     fn matches(&self, request: &PermissionRequest) -> bool {
         if self.tool != "*" && self.tool != request.tool_name {
             return false;
         }
-        let Some(pattern) = &self.argument_contains else {
-            return true;
-        };
-        let serialized = serde_json::to_string(&request.arguments).unwrap_or_default();
-        serialized.contains(pattern.as_str())
+        if let Some(pattern) = &self.argument_contains {
+            let serialized = serde_json::to_string(&request.arguments).unwrap_or_default();
+            if !serialized.contains(pattern.as_str()) {
+                return false;
+            }
+        }
+        if let Some(pattern) = &self.command {
+            let Some(command) = request.arguments.get("command").and_then(|v| v.as_str()) else {
+                return false;
+            };
+            if !glob_match(pattern, command, GlobMode::Command) {
+                return false;
+            }
+        }
+        if let Some(pattern) = &self.path {
+            let Some(path) = request.arguments.get("path").and_then(|v| v.as_str()) else {
+                return false;
+            };
+            let path = path.strip_prefix("./").unwrap_or(path);
+            if !glob_match(pattern, path, GlobMode::Path) {
+                return false;
+            }
+        }
+        true
     }
 }
 

@@ -1,5 +1,6 @@
 mod danger;
 mod engine;
+mod glob;
 mod guard;
 
 pub use danger::dangerous_command_reason;
