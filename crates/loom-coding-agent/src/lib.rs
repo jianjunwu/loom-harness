@@ -1,3 +1,4 @@
+pub mod app_server;
 pub mod approval;
 pub mod artifacts;
 pub mod attachments;
@@ -12,6 +13,7 @@ pub mod repl;
 pub mod session;
 pub mod tools;
 
+pub use app_server::app_server_factory;
 pub use approval::{ApprovalRequest, ChannelPermissionBroker};
 pub use config::Config;
 pub use permission::{CodingPermissionPolicy, PlanModeState};

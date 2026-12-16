@@ -617,11 +617,11 @@ impl CodingSession {
     }
 
     /// Drive one user turn.
-    pub async fn run_turn(
+    pub async fn run_turn<F: FnMut(&AgentEvent) + ?Sized>(
         &mut self,
         input: impl Into<AgentInput>,
         cancel: CancellationToken,
-        on_event: &mut dyn FnMut(&AgentEvent),
+        on_event: &mut F,
     ) -> Result<AgentEndReason, LoomError> {
         let input: AgentInput = input.into();
 

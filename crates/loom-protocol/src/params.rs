@@ -3,6 +3,8 @@ use serde_json::Value;
 
 use loom_core::{ArtifactRef, InteractionResolution, MediaKind};
 
+use crate::results::AttachmentRef;
+
 /// Protocol version negotiated in `initialize`.
 pub const PROTOCOL_VERSION: u32 = 1;
 
@@ -90,8 +92,8 @@ pub enum StreamingBehavior {
     FollowUp,
 }
 
-/// Prompt content item. Attachment items reference a committed upload; the
-/// wire `ref` field carries the full core [`ArtifactRef`].
+/// Prompt content item. Attachment items carry the committed upload's
+/// [`AttachmentRef`] flattened alongside the `type` tag.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum PromptContent {
@@ -99,8 +101,8 @@ pub enum PromptContent {
         text: String,
     },
     Attachment {
-        #[serde(rename = "ref")]
-        attachment_ref: ArtifactRef,
+        #[serde(flatten)]
+        attachment: AttachmentRef,
     },
 }
 

@@ -1,0 +1,171 @@
+mod common;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use common::{
+    RunBehavior, TestEnv, assistant_with_usage, create_session, prompt_params, spawn_server,
+};
+use loom_core::{AgentEndReason, AgentEvent, Role};
+use loom_protocol::SessionEvent;
+use serde_json::json;
+use tokio::sync::Notify;
+
+fn second_script(text: &str) -> Vec<AgentEvent> {
+    vec![
+        AgentEvent::AgentStart,
+        AgentEvent::TurnStart { turn: 0 },
+        AgentEvent::MessageEnd {
+            message: assistant_with_usage(text, None),
+        },
+        AgentEvent::TurnEnd { turn: 0 },
+        AgentEvent::AgentEnd {
+            reason: AgentEndReason::Completed,
+        },
+    ]
+}
+
+#[tokio::test]
+async fn steer_targets_active_turn_and_follow_ups_queue_in_order() {
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let env = TestEnv::new(vec![
+        RunBehavior::Gated {
+            started: started.clone(),
+            release: release.clone(),
+        },
+        RunBehavior::Script(second_script("second")),
+        RunBehavior::Script(second_script("third")),
+    ]);
+    let (mut client, _handle) = spawn_server(&env);
+    client.initialize().await;
+    let session_id = create_session(&mut client).await;
+
+    let first = client
+        .call(
+            "session/prompt",
+            prompt_params(&session_id, "first", "follow_up"),
+        )
+        .await;
+    assert_eq!(first["queued"], false);
+    let first_turn = first["turn_id"].as_str().unwrap().to_string();
+    started.notified().await;
+
+    // Steer joins the running turn and is delivered through the steer sink.
+    let steer = client
+        .call(
+            "session/prompt",
+            prompt_params(&session_id, "steer me", "steer"),
+        )
+        .await;
+    assert_eq!(steer["queued"], true);
+    assert_eq!(steer["turn_id"].as_str().unwrap(), first_turn);
+    let mut steer_delivered = false;
+    for _ in 0..200 {
+        let steered = env.hooks.steers.lock().unwrap().clone();
+        if steered
+            .iter()
+            .any(|input| format!("{input:?}").contains("steer me"))
+        {
+            steer_delivered = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(steer_delivered, "steer input must reach the steer sink");
+
+    // Follow-ups allocate new turn ids and run after the active turn ends.
+    let follow_one = client
+        .call(
+            "session/prompt",
+            prompt_params(&session_id, "follow one", "follow_up"),
+        )
+        .await;
+    assert_eq!(follow_one["queued"], true);
+    let second_turn = follow_one["turn_id"].as_str().unwrap().to_string();
+    assert_ne!(second_turn, first_turn);
+    let follow_two = client
+        .call(
+            "session/prompt",
+            prompt_params(&session_id, "follow two", "follow_up"),
+        )
+        .await;
+    assert_eq!(follow_two["queued"], true);
+    let third_turn = follow_two["turn_id"].as_str().unwrap().to_string();
+    assert_ne!(third_turn, second_turn);
+    assert_ne!(third_turn, first_turn);
+
+    release.notify_one();
+
+    // Collect through all three agent_end events.
+    let mut events = Vec::new();
+    let mut agent_ends = 0;
+    while agent_ends < 3 {
+        let params = client.next_event().await;
+        if matches!(params.event, SessionEvent::AgentEnd { .. }) {
+            agent_ends += 1;
+        }
+        events.push(params);
+    }
+    for (index, params) in events.iter().enumerate() {
+        assert_eq!(params.seq, index as u64 + 1);
+    }
+
+    let user_starts: Vec<(String, String)> = events
+        .iter()
+        .filter_map(|params| match &params.event {
+            SessionEvent::MessageStart {
+                role: Role::User,
+                turn_id,
+                ..
+            } => Some(turn_id.clone()),
+            _ => None,
+        })
+        .map(|turn| (turn, String::new()))
+        .collect();
+    assert_eq!(user_starts.len(), 3);
+    assert_eq!(user_starts[0].0, first_turn);
+    assert_eq!(user_starts[1].0, second_turn);
+    assert_eq!(user_starts[2].0, third_turn);
+
+    let user_texts: Vec<String> = events
+        .iter()
+        .filter_map(|params| match &params.event {
+            SessionEvent::MessageEnd { message, .. } if message.role == Role::User => {
+                match message.content.first() {
+                    Some(loom_core::ContentBlock::Text { text }) => Some(text.clone()),
+                    _ => None,
+                }
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(user_texts, vec!["first", "follow one", "follow two"]);
+
+    let assistant_texts: Vec<String> = events
+        .iter()
+        .filter_map(|params| match &params.event {
+            SessionEvent::MessageEnd { message, .. } if message.role == Role::Assistant => {
+                match message.content.first() {
+                    Some(loom_core::ContentBlock::Text { text }) => Some(text.clone()),
+                    _ => None,
+                }
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(assistant_texts, vec!["partial", "second", "third"]);
+
+    // Backend saw three turns in queue order; the steer was not a turn.
+    let inputs = env.inputs();
+    assert_eq!(inputs.len(), 3);
+    assert!(format!("{:?}", inputs[0]).contains("first"));
+    assert!(format!("{:?}", inputs[1]).contains("follow one"));
+    assert!(format!("{:?}", inputs[2]).contains("follow two"));
+
+    let load = client
+        .call("session/load", json!({"session_id": session_id}))
+        .await;
+    assert_eq!(load["snapshot"]["status"], "idle");
+    assert_eq!(load["snapshot"]["messages"].as_array().unwrap().len(), 6);
+}

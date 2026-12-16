@@ -64,6 +64,8 @@ fn cli_args_empty() {
         parse(&[]).unwrap(),
         CliArgs {
             resume: None,
+            app_server: false,
+            workspace: None,
             help: false,
             version: false,
         }
@@ -98,6 +100,50 @@ fn cli_args_help_and_version() {
 }
 
 #[test]
+fn cli_args_app_server_and_workspace_forms() {
+    let flag = parse(&["--app-server"]).unwrap();
+    assert!(flag.app_server);
+    assert!(flag.workspace.is_none());
+    assert!(flag.resume.is_none());
+
+    let separate = parse(&["--app-server", "--workspace", "/tmp/ws"]).unwrap();
+    assert!(separate.app_server);
+    assert_eq!(
+        separate.workspace.as_deref(),
+        Some(std::path::Path::new("/tmp/ws"))
+    );
+
+    let equals = parse(&["--workspace=/tmp/other", "--app-server"]).unwrap();
+    assert!(equals.app_server);
+    assert_eq!(
+        equals.workspace.as_deref(),
+        Some(std::path::Path::new("/tmp/other"))
+    );
+
+    let repl = parse(&["--workspace", "/tmp/ws"]).unwrap();
+    assert!(!repl.app_server);
+    assert_eq!(
+        repl.workspace.as_deref(),
+        Some(std::path::Path::new("/tmp/ws"))
+    );
+
+    let conflict = parse(&["--resume", "abc", "--app-server"]).unwrap_err();
+    assert!(
+        conflict.contains("--resume")
+            && conflict.contains("--app-server")
+            && conflict.contains("usage"),
+        "unexpected error: {conflict}"
+    );
+    let missing = parse(&["--app-server", "--workspace"]).unwrap_err();
+    assert!(
+        missing.contains("--workspace") && missing.contains("usage"),
+        "unexpected error: {missing}"
+    );
+    let empty = parse(&["--workspace="]).unwrap_err();
+    assert!(empty.contains("--workspace"), "{empty}");
+}
+
+#[test]
 fn cli_args_errors() {
     let unknown = parse(&["--wat"]).unwrap_err();
     assert!(
@@ -126,6 +172,8 @@ fn usage_mentions_key_pieces() {
     let text = usage();
     for needle in [
         "loom [--resume <id>]",
+        "loom --app-server",
+        "--workspace <dir>",
         "/model",
         "/new",
         "/sessions",

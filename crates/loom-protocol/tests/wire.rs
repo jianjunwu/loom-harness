@@ -120,7 +120,14 @@ fn session_params_roundtrip() {
                     text: "look".into(),
                 },
                 PromptContent::Attachment {
-                    attachment_ref: artifact_ref(),
+                    attachment: AttachmentRef {
+                        artifact_ref: artifact_ref(),
+                        name: "cat.png".into(),
+                        media_type: "image/png".into(),
+                        bytes: 42,
+                        sha256: "abc".into(),
+                        kind: MediaKind::Image,
+                    },
                 },
             ],
             streaming_behavior: StreamingBehavior::Steer,
@@ -182,7 +189,15 @@ fn session_params_roundtrip() {
         "session_id": "s1",
         "content": [
             {"type": "text", "text": "hi"},
-            {"type": "attachment", "ref": {"id": "blob-1", "location": ".loom/blobs/blob-1", "bytes": 42}}
+            {
+                "type": "attachment",
+                "ref": {"id": "blob-1", "location": ".loom/blobs/blob-1", "bytes": 42},
+                "name": "cat.png",
+                "media_type": "image/png",
+                "bytes": 42,
+                "sha256": "abc",
+                "kind": "image"
+            }
         ],
         "streaming_behavior": "follow_up"
     }))
@@ -191,14 +206,45 @@ fn session_params_roundtrip() {
     assert_eq!(
         prompt.content[1],
         PromptContent::Attachment {
-            attachment_ref: ArtifactRef {
+            attachment: AttachmentRef {
+                artifact_ref: ArtifactRef {
+                    id: "blob-1".into(),
+                    location: ".loom/blobs/blob-1".into(),
+                    bytes: 42,
+                    sha256: None,
+                },
+                name: "cat.png".into(),
+                media_type: "image/png".into(),
+                bytes: 42,
+                sha256: "abc".into(),
+                kind: MediaKind::Image,
+            }
+        }
+    );
+    let serialized = serde_json::to_value(PromptContent::Attachment {
+        attachment: AttachmentRef {
+            artifact_ref: ArtifactRef {
                 id: "blob-1".into(),
                 location: ".loom/blobs/blob-1".into(),
                 bytes: 42,
                 sha256: None,
-            }
-        }
-    );
+            },
+            name: "cat.png".into(),
+            media_type: "image/png".into(),
+            bytes: 42,
+            sha256: "abc".into(),
+            kind: MediaKind::Image,
+        },
+    })
+    .unwrap();
+    assert_eq!(serialized["type"], "attachment");
+    assert_eq!(serialized["ref"]["id"], "blob-1");
+    assert_eq!(serialized["name"], "cat.png");
+    assert_eq!(serialized["media_type"], "image/png");
+    assert_eq!(serialized["bytes"], 42);
+    assert_eq!(serialized["sha256"], "abc");
+    assert_eq!(serialized["kind"], "image");
+    assert!(serialized.get("attachment").is_none());
 
     let read: ArtifactReadParams = serde_json::from_value(json!({
         "ref": {"id": "blob-1", "location": "loc", "bytes": 1},
@@ -436,6 +482,7 @@ fn every_session_event_variant_roundtrips_with_wire_type_name() {
                 index: 0,
                 usage: Some(Usage::default()),
                 stop_reason: Some(StopReason::ToolUse),
+                reason: Some(AgentEndReason::Cancelled),
             },
             "turn_end",
         ),
@@ -591,10 +638,39 @@ fn optional_event_fields_are_omitted_when_none() {
         index: 0,
         usage: None,
         stop_reason: None,
+        reason: None,
     }))
     .unwrap();
     assert!(end["event"].get("usage").is_none());
     assert!(end["event"].get("stop_reason").is_none());
+    assert!(end["event"].get("reason").is_none());
+
+    // TurnEnd deserializes without `reason` (older servers) and keeps it when set.
+    let legacy_end: SessionEvent = serde_json::from_value(json!({
+        "type": "turn_end",
+        "turn_id": "t1",
+        "index": 0
+    }))
+    .unwrap();
+    assert_eq!(
+        legacy_end,
+        SessionEvent::TurnEnd {
+            turn_id: "t1".into(),
+            index: 0,
+            usage: None,
+            stop_reason: None,
+            reason: None,
+        }
+    );
+    let cancelled_end = serde_json::to_value(event_params(SessionEvent::TurnEnd {
+        turn_id: "t1".into(),
+        index: 0,
+        usage: None,
+        stop_reason: None,
+        reason: Some(AgentEndReason::Cancelled),
+    }))
+    .unwrap();
+    assert_eq!(cancelled_end["event"]["reason"], "cancelled");
 
     let end_compaction = serde_json::to_value(event_params(SessionEvent::CompactionEnd {
         trigger: CompactionTrigger::Overflow { attempt: 1 },
@@ -826,4 +902,29 @@ fn response_roundtrips_through_line() {
     let line = std::str::from_utf8(&out).unwrap();
     assert!(line.ends_with('\n'));
     assert_eq!(parse_incoming(line), Incoming::Response(response));
+}
+
+#[test]
+fn null_id_error_response_parses_and_roundtrips() {
+    let wire = r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"bad json"}}"#;
+    match parse_incoming(wire) {
+        Incoming::Response(Response::Error { id, error }) => {
+            assert_eq!(id, RequestId::Null);
+            assert_eq!(error.code, error_codes::PARSE_ERROR);
+            assert_eq!(error.message, "bad json");
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+
+    let response = Response::error(RequestId::Null, RpcError::parse_error("invalid JSON"));
+    let line = to_line(&response);
+    let value: serde_json::Value = serde_json::from_str(line.trim_end()).unwrap();
+    assert!(value.get("id").is_some());
+    assert!(value["id"].is_null());
+    assert_eq!(
+        parse_incoming(line.trim_end()),
+        Incoming::Response(response)
+    );
+    assert_eq!(RequestId::Null.to_string(), "null");
+    assert_eq!(serde_json::to_value(RequestId::Null).unwrap(), json!(null));
 }

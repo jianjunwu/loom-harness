@@ -1,0 +1,478 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
+
+use loom_core::{
+    AgentEndReason, AgentEvent, ArtifactRef, ContentBlock, LoomError, StopReason, ToolResult, Usage,
+};
+use loom_protocol::{MessageDelta, SessionEvent, ToolUpdate, TruncatedOutput};
+use uuid::Uuid;
+
+const TRUNCATION_MARKER: &str = "full output stored as artifact ";
+
+/// Hard cap for each text block in a `tool_end` event: large tool output stays
+/// in the session transcript/artifact store, and the event carries at most a
+/// head+tail preview so one tool result cannot overflow the 4 MiB frame limit.
+const TOOL_PREVIEW_BYTES: usize = 32 * 1024;
+
+/// Stateful translation of one turn's core [`AgentEvent`] stream into
+/// protocol [`SessionEvent`]s. Owns the assistant message id across deltas,
+/// tracks tool start times for durations, and closes open turns with a
+/// terminal `turn_end` carrying the end reason.
+pub struct Translator {
+    turn_id: String,
+    index: Arc<AtomicUsize>,
+    turn_open: bool,
+    current_message_id: Option<String>,
+    last_usage: Option<Usage>,
+    last_stop_reason: Option<StopReason>,
+    tool_starts: HashMap<String, Instant>,
+}
+
+impl Translator {
+    pub fn new(turn_id: String, index: Arc<AtomicUsize>) -> Self {
+        Self {
+            turn_id,
+            index,
+            turn_open: false,
+            current_message_id: None,
+            last_usage: None,
+            last_stop_reason: None,
+            tool_starts: HashMap::new(),
+        }
+    }
+
+    pub fn translate(&mut self, event: &AgentEvent) -> Vec<SessionEvent> {
+        match event {
+            AgentEvent::AgentStart => vec![SessionEvent::AgentStart],
+            AgentEvent::TurnStart { turn } => {
+                self.index.store(*turn, Ordering::SeqCst);
+                self.turn_open = true;
+                vec![SessionEvent::TurnStart {
+                    turn_id: self.turn_id.clone(),
+                    index: *turn,
+                }]
+            }
+            AgentEvent::MessageStart { message } => {
+                let message_id = Uuid::new_v4().simple().to_string();
+                self.current_message_id = Some(message_id.clone());
+                vec![SessionEvent::MessageStart {
+                    message_id,
+                    role: message.role,
+                    turn_id: self.turn_id.clone(),
+                }]
+            }
+            AgentEvent::MessageUpdate { delta } => {
+                let message_id = self.ensure_message_id();
+                vec![SessionEvent::MessageDelta {
+                    message_id,
+                    delta: MessageDelta::from(delta.clone()),
+                }]
+            }
+            AgentEvent::MessageEnd { message } => {
+                let message_id = self
+                    .current_message_id
+                    .take()
+                    .unwrap_or_else(|| Uuid::new_v4().simple().to_string());
+                self.last_usage = message.usage;
+                self.last_stop_reason = message.stop_reason.clone();
+                vec![SessionEvent::MessageEnd {
+                    message_id,
+                    message: message.clone(),
+                }]
+            }
+            AgentEvent::ToolExecutionStart {
+                tool_call_id,
+                tool_name,
+                arguments,
+            } => {
+                self.tool_starts
+                    .insert(tool_call_id.clone(), Instant::now());
+                vec![SessionEvent::ToolStart {
+                    tool_call_id: tool_call_id.clone(),
+                    tool_name: tool_name.clone(),
+                    arguments: arguments.clone(),
+                }]
+            }
+            AgentEvent::ToolExecutionUpdate {
+                tool_call_id,
+                tool_name,
+                update,
+            } => {
+                let parsed = parse_tool_update(update);
+                vec![SessionEvent::ToolUpdate {
+                    tool_call_id: tool_call_id.clone(),
+                    tool_name: tool_name.clone(),
+                    update: parsed,
+                }]
+            }
+            AgentEvent::ToolExecutionEnd {
+                tool_call_id,
+                tool_name,
+                result,
+                is_error,
+            } => {
+                let duration_ms = self
+                    .tool_starts
+                    .remove(tool_call_id)
+                    .map(|start| start.elapsed().as_millis() as u64);
+                let truncated = find_truncation(result);
+                let preview = preview_result(result);
+                vec![SessionEvent::ToolEnd {
+                    tool_call_id: tool_call_id.clone(),
+                    tool_name: tool_name.clone(),
+                    result: preview,
+                    is_error: *is_error,
+                    error: result.error.clone(),
+                    duration_ms,
+                    truncated,
+                }]
+            }
+            AgentEvent::RetryStart {
+                attempt,
+                delay_ms,
+                reason,
+            } => vec![SessionEvent::RetryStart {
+                attempt: *attempt,
+                delay_ms: *delay_ms,
+                reason: reason.clone(),
+                status_code: reason.http_status,
+                provider_code: reason.provider_code.clone(),
+            }],
+            AgentEvent::RetryEnd { attempt, outcome } => vec![SessionEvent::RetryEnd {
+                attempt: *attempt,
+                outcome: *outcome,
+            }],
+            AgentEvent::CompactionStart { trigger } => {
+                vec![SessionEvent::CompactionStart {
+                    trigger: trigger.clone(),
+                }]
+            }
+            AgentEvent::CompactionEnd {
+                trigger,
+                outcome,
+                error,
+            } => vec![SessionEvent::CompactionEnd {
+                trigger: trigger.clone(),
+                outcome: *outcome,
+                error: error.clone(),
+            }],
+            AgentEvent::TurnEnd { turn } => {
+                self.turn_open = false;
+                vec![SessionEvent::TurnEnd {
+                    turn_id: self.turn_id.clone(),
+                    index: *turn,
+                    usage: self.last_usage,
+                    stop_reason: self.last_stop_reason.clone(),
+                    reason: None,
+                }]
+            }
+            AgentEvent::AgentEnd { reason } => {
+                let mut events = Vec::new();
+                if self.turn_open {
+                    self.turn_open = false;
+                    let index = self.index.load(Ordering::SeqCst);
+                    events.push(SessionEvent::TurnEnd {
+                        turn_id: self.turn_id.clone(),
+                        index,
+                        usage: self.last_usage,
+                        stop_reason: self.last_stop_reason.clone(),
+                        reason: Some(reason.clone()),
+                    });
+                }
+                events.push(SessionEvent::AgentEnd {
+                    reason: reason.clone(),
+                });
+                events
+            }
+            AgentEvent::Error { error } => vec![SessionEvent::Error {
+                error: error.clone(),
+                turn_id: Some(self.turn_id.clone()),
+            }],
+            AgentEvent::Custom(_) => Vec::new(),
+        }
+    }
+
+    /// Events emitted when `run_turn` itself fails (as opposed to a provider
+    /// error streamed as an event): `error`, a closing `turn_end` with reason
+    /// `error` if a turn is open, and `agent_end`.
+    pub fn fail(&mut self, error: LoomError) -> Vec<SessionEvent> {
+        let mut events = vec![SessionEvent::Error {
+            error,
+            turn_id: Some(self.turn_id.clone()),
+        }];
+        if self.turn_open {
+            self.turn_open = false;
+            let index = self.index.load(Ordering::SeqCst);
+            events.push(SessionEvent::TurnEnd {
+                turn_id: self.turn_id.clone(),
+                index,
+                usage: self.last_usage,
+                stop_reason: self.last_stop_reason.clone(),
+                reason: Some(AgentEndReason::Error),
+            });
+        }
+        events.push(SessionEvent::AgentEnd {
+            reason: AgentEndReason::Error,
+        });
+        events
+    }
+
+    fn ensure_message_id(&mut self) -> String {
+        self.current_message_id.clone().unwrap_or_else(|| {
+            let id = Uuid::new_v4().simple().to_string();
+            self.current_message_id = Some(id.clone());
+            id
+        })
+    }
+}
+
+/// Maps the host's tool progress payload onto the protocol update shape,
+/// falling back to opaque `progress` for unknown payloads.
+fn parse_tool_update(update: &serde_json::Value) -> ToolUpdate {
+    serde_json::from_value(update.clone()).unwrap_or_else(|_| ToolUpdate::Progress {
+        data: update.clone(),
+    })
+}
+
+fn find_truncation(result: &ToolResult) -> Option<TruncatedOutput> {
+    result
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .find_map(parse_truncation_note)
+}
+
+/// Trims overly large text blocks in a tool result to a head+tail preview so
+/// the `tool_end` frame stays well under the protocol frame limit. Smaller
+/// results are returned unchanged.
+fn preview_result(result: &ToolResult) -> ToolResult {
+    fn preview_text(text: &str) -> String {
+        let chars: Vec<char> = text.chars().collect();
+        if chars.len() <= TOOL_PREVIEW_BYTES.saturating_mul(2) {
+            return text.to_string();
+        }
+        let head: String = chars[..TOOL_PREVIEW_BYTES].iter().collect();
+        let tail_start = chars.len() - TOOL_PREVIEW_BYTES;
+        let tail: String = chars[tail_start..].iter().collect();
+        format!(
+            "{head}\n[... output preview truncated: showing first and last {TOOL_PREVIEW_BYTES} characters; full output is in the session transcript ...]\n{tail}"
+        )
+    }
+
+    fn map_blocks(blocks: &[ContentBlock]) -> Vec<ContentBlock> {
+        blocks
+            .iter()
+            .map(|block| match block {
+                ContentBlock::Text { text } => ContentBlock::Text {
+                    text: preview_text(text),
+                },
+                ContentBlock::ToolResult {
+                    tool_call_id,
+                    tool_name,
+                    content,
+                    is_error,
+                } => ContentBlock::ToolResult {
+                    tool_call_id: tool_call_id.clone(),
+                    tool_name: tool_name.clone(),
+                    content: map_blocks(content),
+                    is_error: *is_error,
+                },
+                other => other.clone(),
+            })
+            .collect()
+    }
+
+    ToolResult {
+        content: map_blocks(&result.content),
+        is_error: result.is_error,
+        error: result.error.clone(),
+    }
+}
+
+/// Extracts the artifact reference from the output-budget truncation note:
+/// `full output stored as artifact {id} at {location} ({bytes} bytes)]`.
+fn parse_truncation_note(text: &str) -> Option<TruncatedOutput> {
+    let start = text.find(TRUNCATION_MARKER)? + TRUNCATION_MARKER.len();
+    let rest = &text[start..];
+    let (id, rest) = rest.split_once(" at ")?;
+    let end = rest.rfind(" (")?;
+    let location = &rest[..end];
+    let tail = &rest[end + 2..];
+    let size_part = tail.split(" bytes)").next()?;
+    let total_bytes: usize = size_part.trim().parse().ok()?;
+    Some(TruncatedOutput {
+        total_bytes,
+        artifact_ref: ArtifactRef {
+            id: id.trim().to_string(),
+            location: location.to_string(),
+            bytes: total_bytes,
+            sha256: None,
+        },
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use loom_core::{AgentEvent, Message, Role, ToolResult};
+    use loom_protocol::{MessageDelta as ProtocolDelta, ToolUpdate};
+
+    fn translator() -> Translator {
+        Translator::new("turn-1".into(), Arc::new(AtomicUsize::new(0)))
+    }
+
+    #[test]
+    fn truncation_note_parses_artifact_reference() {
+        let result = ToolResult::text(
+            "head\n\n[output truncated: showing 10 of 99 chars; full output stored as artifact abc123 at /tmp/blobs/abc123 (42 bytes)]",
+        );
+        let truncated = find_truncation(&result).expect("parsed");
+        assert_eq!(truncated.total_bytes, 42);
+        assert_eq!(truncated.artifact_ref.id, "abc123");
+        assert_eq!(truncated.artifact_ref.location, "/tmp/blobs/abc123");
+        assert_eq!(truncated.artifact_ref.bytes, 42);
+
+        let plain = ToolResult::text("no truncation here");
+        assert!(find_truncation(&plain).is_none());
+    }
+
+    #[test]
+    fn oversized_tool_result_is_previewed_head_and_tail() {
+        let huge = "a".repeat(TOOL_PREVIEW_BYTES * 3);
+        let result = ToolResult::text(huge.clone());
+        let preview = preview_result(&result);
+        let ContentBlock::Text { text } = &preview.content[0] else {
+            panic!("expected text block");
+        };
+        assert!(text.len() < huge.len());
+        assert!(text.starts_with(&"a".repeat(TOOL_PREVIEW_BYTES)));
+        assert!(text.ends_with(&"a".repeat(TOOL_PREVIEW_BYTES)));
+        assert!(text.contains("output preview truncated"));
+
+        let small = ToolResult::text("small");
+        assert_eq!(preview_result(&small), small);
+    }
+
+    #[test]
+    fn unknown_tool_update_falls_back_to_progress() {
+        let update = serde_json::json!({"kind": "custom", "x": 1});
+        assert_eq!(
+            parse_tool_update(&update),
+            ToolUpdate::Progress {
+                data: update.clone()
+            }
+        );
+        let stdout = serde_json::json!({"kind": "stdout_delta", "delta": "hi"});
+        assert_eq!(
+            parse_tool_update(&stdout),
+            ToolUpdate::StdoutDelta { delta: "hi".into() }
+        );
+    }
+
+    #[test]
+    fn message_deltas_share_assistant_message_id() {
+        let mut translator = translator();
+        assert!(translator.translate(&AgentEvent::AgentStart).len() == 1);
+        assert_eq!(
+            translator.translate(&AgentEvent::TurnStart { turn: 0 }),
+            vec![SessionEvent::TurnStart {
+                turn_id: "turn-1".into(),
+                index: 0
+            }]
+        );
+        let start = translator.translate(&AgentEvent::MessageStart {
+            message: Message::new(Role::Assistant, vec![]),
+        });
+        let message_id = match &start[0] {
+            SessionEvent::MessageStart { message_id, .. } => message_id.clone(),
+            other => panic!("unexpected: {other:?}"),
+        };
+        let delta = translator.translate(&AgentEvent::MessageUpdate {
+            delta: loom_core::MessageDelta::TextDelta {
+                index: 0,
+                delta: "hi".into(),
+            },
+        });
+        assert_eq!(
+            delta,
+            vec![SessionEvent::MessageDelta {
+                message_id: message_id.clone(),
+                delta: ProtocolDelta::TextDelta {
+                    index: 0,
+                    delta: "hi".into()
+                }
+            }]
+        );
+        let end = translator.translate(&AgentEvent::MessageEnd {
+            message: Message::assistant_text("hi"),
+        });
+        assert!(
+            matches!(&end[0], SessionEvent::MessageEnd { message_id: id, .. } if *id == message_id)
+        );
+        // A second message gets a fresh id.
+        let second = translator.translate(&AgentEvent::MessageStart {
+            message: Message::new(Role::Assistant, vec![]),
+        });
+        assert!(
+            matches!(&second[0], SessionEvent::MessageStart { message_id: id, .. } if *id != message_id)
+        );
+    }
+
+    #[test]
+    fn agent_end_closes_open_turn_with_reason() {
+        let mut translator = translator();
+        translator.translate(&AgentEvent::TurnStart { turn: 2 });
+        let events = translator.translate(&AgentEvent::AgentEnd {
+            reason: AgentEndReason::Cancelled,
+        });
+        assert_eq!(events.len(), 2);
+        assert!(matches!(
+            &events[0],
+            SessionEvent::TurnEnd {
+                index: 2,
+                reason: Some(AgentEndReason::Cancelled),
+                ..
+            }
+        ));
+        assert_eq!(
+            events[1],
+            SessionEvent::AgentEnd {
+                reason: AgentEndReason::Cancelled
+            }
+        );
+        // A turn that was already closed is not closed twice.
+        let events = translator.translate(&AgentEvent::AgentEnd {
+            reason: AgentEndReason::Completed,
+        });
+        assert_eq!(events.len(), 1);
+    }
+
+    #[test]
+    fn fail_closes_open_turn_and_emits_agent_end_error() {
+        let mut translator = translator();
+        translator.translate(&AgentEvent::TurnStart { turn: 0 });
+        let events = translator.fail(LoomError::session("boom"));
+        assert_eq!(events.len(), 3);
+        assert!(
+            matches!(&events[0], SessionEvent::Error { turn_id: Some(id), .. } if id == "turn-1")
+        );
+        assert!(matches!(
+            &events[1],
+            SessionEvent::TurnEnd {
+                reason: Some(AgentEndReason::Error),
+                ..
+            }
+        ));
+        assert_eq!(
+            events[2],
+            SessionEvent::AgentEnd {
+                reason: AgentEndReason::Error
+            }
+        );
+    }
+}

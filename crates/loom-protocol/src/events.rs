@@ -113,6 +113,10 @@ pub enum SessionEvent {
         usage: Option<Usage>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         stop_reason: Option<StopReason>,
+        /// Set only on the terminal `turn_end` synthesized when the agent ends
+        /// without emitting one (cancel, error).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<AgentEndReason>,
     },
     MessageStart {
         message_id: String,

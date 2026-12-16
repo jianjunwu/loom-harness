@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 use std::io::{BufRead, IsTerminal, Write};
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use futures::StreamExt;
@@ -14,17 +15,25 @@ use crate::session::CodingSession;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CliArgs {
     pub resume: Option<String>,
+    pub app_server: bool,
+    pub workspace: Option<PathBuf>,
     pub help: bool,
     pub version: bool,
 }
 
-const MISSING_RESUME_VALUE: &str = "--resume requires a session id\nusage: loom [--resume <id>]";
+const USAGE_LINE: &str = "usage: loom [--resume <id>] [--app-server] [--workspace <dir>]";
+const MISSING_RESUME_VALUE: &str = "--resume requires a session id";
+const MISSING_WORKSPACE_VALUE: &str = "--workspace requires a directory";
+const RESUME_WITH_APP_SERVER: &str = "--resume cannot be combined with --app-server";
 
 /// Parse CLI args (without argv[0]): supports `--resume <id>`, `--resume=<id>`,
-/// `-h`/`--help`, `-V`/`--version`.
+/// `--app-server`, `--workspace <dir>`, `--workspace=<dir>`, `-h`/`--help`,
+/// `-V`/`--version`.
 pub fn parse_cli_args(args: &[String]) -> Result<CliArgs, String> {
     let mut parsed = CliArgs {
         resume: None,
+        app_server: false,
+        workspace: None,
         help: false,
         version: false,
     };
@@ -36,10 +45,10 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliArgs, String> {
             "-V" | "--version" => parsed.version = true,
             "--resume" => {
                 let Some(value) = args.get(index + 1) else {
-                    return Err(MISSING_RESUME_VALUE.to_string());
+                    return Err(format!("{MISSING_RESUME_VALUE}\n{USAGE_LINE}"));
                 };
                 if value.is_empty() || value.starts_with('-') {
-                    return Err(MISSING_RESUME_VALUE.to_string());
+                    return Err(format!("{MISSING_RESUME_VALUE}\n{USAGE_LINE}"));
                 }
                 parsed.resume = Some(value.clone());
                 index += 1;
@@ -47,22 +56,39 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliArgs, String> {
             other if other.starts_with("--resume=") => {
                 let value = &other["--resume=".len()..];
                 if value.is_empty() {
-                    return Err(MISSING_RESUME_VALUE.to_string());
+                    return Err(format!("{MISSING_RESUME_VALUE}\n{USAGE_LINE}"));
                 }
                 parsed.resume = Some(value.to_string());
             }
+            "--app-server" => parsed.app_server = true,
+            "--workspace" => {
+                let Some(value) = args.get(index + 1) else {
+                    return Err(format!("{MISSING_WORKSPACE_VALUE}\n{USAGE_LINE}"));
+                };
+                if value.is_empty() || value.starts_with('-') {
+                    return Err(format!("{MISSING_WORKSPACE_VALUE}\n{USAGE_LINE}"));
+                }
+                parsed.workspace = Some(PathBuf::from(value));
+                index += 1;
+            }
+            other if other.starts_with("--workspace=") => {
+                let value = &other["--workspace=".len()..];
+                if value.is_empty() {
+                    return Err(format!("{MISSING_WORKSPACE_VALUE}\n{USAGE_LINE}"));
+                }
+                parsed.workspace = Some(PathBuf::from(value));
+            }
             other if other.starts_with('-') && other != "-" => {
-                return Err(format!(
-                    "unknown option `{other}`\nusage: loom [--resume <id>]"
-                ));
+                return Err(format!("unknown option `{other}`\n{USAGE_LINE}"));
             }
             other => {
-                return Err(format!(
-                    "unexpected argument `{other}`\nusage: loom [--resume <id>]"
-                ));
+                return Err(format!("unexpected argument `{other}`\n{USAGE_LINE}"));
             }
         }
         index += 1;
+    }
+    if parsed.resume.is_some() && parsed.app_server {
+        return Err(format!("{RESUME_WITH_APP_SERVER}\n{USAGE_LINE}"));
     }
     Ok(parsed)
 }
@@ -71,13 +97,16 @@ pub fn usage() -> String {
     let mut text = String::new();
     text.push_str("loom — line-based coding agent REPL\n\n");
     text.push_str("USAGE:\n");
-    text.push_str("    loom [--resume <id>]\n");
+    text.push_str("    loom [--resume <id>] [--workspace <dir>]\n");
+    text.push_str("    loom --app-server [--workspace <dir>]\n");
     text.push_str("    loom -h | --help\n");
     text.push_str("    loom -V | --version\n\n");
     text.push_str("OPTIONS:\n");
-    text.push_str("    --resume <id>    Resume an existing session by id\n");
-    text.push_str("    -h, --help       Show this help\n");
-    text.push_str("    -V, --version    Show version\n\n");
+    text.push_str("    --resume <id>      Resume an existing session by id (REPL only)\n");
+    text.push_str("    --app-server       Serve the JSON-RPC app-server protocol over stdio\n");
+    text.push_str("    --workspace <dir>  Workspace root (defaults to the current directory)\n");
+    text.push_str("    -h, --help         Show this help\n");
+    text.push_str("    -V, --version      Show version\n\n");
     text.push_str("SLASH COMMANDS:\n");
     text.push_str("    /model [id]      Show or switch the model\n");
     text.push_str("    /new             Start a new session\n");

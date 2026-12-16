@@ -36,6 +36,7 @@ fn ctx() -> ToolContext {
         call_id: "call-1".to_string(),
         tool_name: "skill".to_string(),
         cancel: CancellationToken::new(),
+        updates: None,
     }
 }
 

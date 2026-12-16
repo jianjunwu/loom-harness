@@ -75,6 +75,7 @@ fn context() -> ToolContext {
         call_id: "call-1".to_string(),
         tool_name: "echo".to_string(),
         cancel: CancellationToken::new(),
+        updates: None,
     }
 }
 

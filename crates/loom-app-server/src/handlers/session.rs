@@ -1,0 +1,470 @@
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+
+use loom_core::{
+    AgentInput, CancellationToken, CompactionOutcome, CompactionTrigger, ContentBlock, ErrorKind,
+    MediaSource,
+};
+use loom_protocol::error_codes;
+use loom_protocol::jsonrpc::{Notification, Request, RequestId, RpcError};
+use loom_protocol::methods;
+use loom_protocol::params::{
+    InteractionResolveParams, PromptContent, SessionCancelParams, SessionCompactParams,
+    SessionCreateParams, SessionLoadParams, SessionPromptParams, SessionResumeParams,
+    SessionSubscribeParams, StreamingBehavior,
+};
+use loom_protocol::results::{
+    CancelStatus, CompactStatus, InteractionResolveResult, InteractionResolveStatus,
+    SessionCancelResult, SessionCompactResult, SessionIdResult, SessionLoadResult,
+    SessionPromptResult, SessionSubscribeResult,
+};
+use loom_protocol::{SessionEvent, SessionEventParams};
+use loom_session::SessionStore;
+use serde_json::Value;
+use tokio::sync::Mutex as AsyncMutex;
+use uuid::Uuid;
+
+use super::{parse_params, parse_params_or_default, to_value};
+use crate::backend::{BackendRequest, SessionBackend};
+use crate::broker::{ProtocolPermissionBroker, try_resolve_interaction};
+use crate::error::{internal_error, map_loom_error, map_session_error, storage_error};
+use crate::runtime::{
+    ActiveTurnState, QueuedTurn, RuntimeShared, RuntimeState, SessionRuntime, resolve_stale_pending,
+};
+use crate::server::{ConnectionState, Outbound};
+use crate::turn::{emit_user_message, spawn_turn};
+
+async fn get_registered(
+    state: &Arc<ConnectionState>,
+    session_id: &str,
+) -> Option<Arc<SessionRuntime>> {
+    state.sessions.lock().await.get(session_id).cloned()
+}
+
+/// Builds a runtime around a backend, optionally resolving stale pending
+/// interactions inherited from a previous process before the snapshot is
+/// served (no historical events are emitted for those resolutions).
+fn create_runtime(
+    state: &ConnectionState,
+    mut backend: Box<dyn SessionBackend>,
+    load_stale: bool,
+) -> Result<Arc<SessionRuntime>, loom_core::LoomError> {
+    let session_id = backend.session_id();
+    let store: Arc<dyn SessionStore> = backend.store();
+    let model = backend.model();
+    if load_stale {
+        resolve_stale_pending(store.as_ref(), &session_id)?;
+    }
+    let shared = Arc::new(RuntimeShared::new(
+        session_id,
+        store,
+        state.outbound.clone(),
+        state.config.max_journal_events,
+    ));
+    let broker = Arc::new(ProtocolPermissionBroker::new(shared.clone()));
+    backend.set_permission_broker(Some(broker));
+    Ok(Arc::new(SessionRuntime {
+        shared,
+        backend: AsyncMutex::new(backend),
+        model,
+    }))
+}
+
+/// Returns the registered runtime for `session_id`, loading it through the
+/// backend factory (with stale interaction cleanup) if necessary.
+async fn load_or_get(
+    state: &Arc<ConnectionState>,
+    session_id: &str,
+) -> Result<Arc<SessionRuntime>, RpcError> {
+    let mut sessions = state.sessions.lock().await;
+    if let Some(runtime) = sessions.get(session_id) {
+        return Ok(runtime.clone());
+    }
+    let backend = (state.factory)(BackendRequest {
+        session_id: Some(session_id.to_string()),
+        model: None,
+    })
+    .map_err(map_session_error)?;
+    let runtime = create_runtime(state, backend, true).map_err(map_session_error)?;
+    let actual_id = runtime.shared.session_id.clone();
+    sessions.insert(actual_id, runtime.clone());
+    Ok(runtime)
+}
+
+pub(super) async fn create(
+    state: &Arc<ConnectionState>,
+    request: &Request,
+) -> Result<Value, RpcError> {
+    let params: SessionCreateParams = parse_params_or_default(request)?;
+    let backend = (state.factory)(BackendRequest {
+        session_id: None,
+        model: params.model,
+    })
+    .map_err(|error| map_loom_error(error, error_codes::INTERNAL_ERROR))?;
+    let runtime = create_runtime(state, backend, false).map_err(map_session_error)?;
+    let session_id = runtime.shared.session_id.clone();
+    state
+        .sessions
+        .lock()
+        .await
+        .insert(session_id.clone(), runtime);
+    to_value(SessionIdResult { session_id })
+}
+
+pub(super) async fn load(
+    state: &Arc<ConnectionState>,
+    request: &Request,
+) -> Result<Value, RpcError> {
+    let params: SessionLoadParams = parse_params(request)?;
+    let runtime = load_or_get(state, &params.session_id).await?;
+    let runtime_state = runtime.shared.state.lock().await;
+    let snapshot = runtime
+        .snapshot_locked(&runtime_state)
+        .map_err(map_session_error)?;
+    drop(runtime_state);
+    to_value(SessionLoadResult { snapshot })
+}
+
+/// Replays journaled events after `after_seq` when the caller's epoch matches
+/// and the journal still covers the cursor contiguously; otherwise `None`
+/// signals a fresh snapshot.
+fn replay_events(
+    state: &RuntimeState,
+    log_epoch: Option<u64>,
+    after_seq: Option<u64>,
+) -> Option<Vec<SessionEventParams>> {
+    let (Some(epoch), Some(after_seq)) = (log_epoch, after_seq) else {
+        return None;
+    };
+    if epoch != state.log_epoch {
+        return None;
+    }
+    if after_seq > state.seq {
+        return None;
+    }
+    let needed = after_seq.saturating_add(1);
+    if needed > state.seq {
+        return Some(Vec::new());
+    }
+    let front_seq = state.journal.front().map(|params| params.seq)?;
+    let back_seq = state.journal.back().map(|params| params.seq)?;
+    if front_seq > needed || back_seq != state.seq {
+        return None;
+    }
+    Some(
+        state
+            .journal
+            .iter()
+            .filter(|params| params.seq > after_seq)
+            .cloned()
+            .collect(),
+    )
+}
+
+pub(super) async fn subscribe(
+    state: &Arc<ConnectionState>,
+    request: &Request,
+    request_id: RequestId,
+    resume: bool,
+) {
+    if let Err(error) = try_subscribe(state, request, &request_id, resume).await {
+        state.send_error(request_id, error).await;
+    }
+}
+
+async fn try_subscribe(
+    state: &Arc<ConnectionState>,
+    request: &Request,
+    request_id: &RequestId,
+    resume: bool,
+) -> Result<(), RpcError> {
+    let (session_id, after_seq, log_epoch) = if resume {
+        let params: SessionResumeParams = parse_params(request)?;
+        (
+            params.session_id,
+            Some(params.after_seq),
+            Some(params.log_epoch),
+        )
+    } else {
+        let params: SessionSubscribeParams = parse_params(request)?;
+        (params.session_id, params.after_seq, params.log_epoch)
+    };
+    let runtime = load_or_get(state, &session_id).await?;
+    let shared = runtime.shared.clone();
+    // Hold the emit lock until the response and any replayed events are
+    // enqueued so a live event cannot interleave with the replay.
+    let runtime_state = shared.state.lock().await;
+    let snapshot = runtime
+        .snapshot_locked(&runtime_state)
+        .map_err(map_session_error)?;
+    let replay = replay_events(&runtime_state, log_epoch, after_seq);
+    let replayed = replay.is_some();
+    let replay_params = replay.unwrap_or_default();
+    let response_value = serde_json::to_value(SessionSubscribeResult { snapshot, replayed })
+        .map_err(|error| {
+            internal_error(format!("failed to serialize subscribe result: {error}"))
+        })?;
+    let mut notifications = Vec::with_capacity(replay_params.len());
+    for params in &replay_params {
+        let value = serde_json::to_value(params)
+            .map_err(|error| internal_error(format!("failed to serialize event: {error}")))?;
+        notifications.push(Outbound::Notification(
+            Notification::new(methods::SESSION_EVENT).with_params(value),
+        ));
+    }
+    state.send_result(request_id.clone(), response_value).await;
+    for notification in notifications {
+        state.send_outbound(notification).await;
+    }
+    drop(runtime_state);
+    Ok(())
+}
+
+enum PromptAction {
+    Start {
+        turn_id: String,
+        cancel: CancellationToken,
+        index: Arc<AtomicUsize>,
+        input: AgentInput,
+    },
+    Respond {
+        turn_id: String,
+        queued: bool,
+    },
+}
+
+pub(super) async fn prompt(state: &Arc<ConnectionState>, request: &Request, request_id: RequestId) {
+    if let Err(error) = try_prompt(state, request, &request_id).await {
+        state.send_error(request_id, error).await;
+    }
+}
+
+async fn try_prompt(
+    state: &Arc<ConnectionState>,
+    request: &Request,
+    request_id: &RequestId,
+) -> Result<(), RpcError> {
+    let params: SessionPromptParams = parse_params(request)?;
+    if params.content.is_empty() {
+        return Err(RpcError::invalid_params("content must not be empty"));
+    }
+    let mut blocks = Vec::with_capacity(params.content.len());
+    for item in &params.content {
+        match item {
+            PromptContent::Text { text } => blocks.push(ContentBlock::Text { text: text.clone() }),
+            PromptContent::Attachment { attachment } => {
+                state
+                    .config
+                    .blob_store
+                    .read(&attachment.artifact_ref, 0, 0)
+                    .await
+                    .map_err(|error| match error.kind {
+                        ErrorKind::NotFound => RpcError::attachment_error(format!(
+                            "attachment blob not found: {}",
+                            attachment.artifact_ref.id
+                        )),
+                        _ => RpcError::attachment_error(format!(
+                            "failed to read attachment blob: {}",
+                            error.message
+                        )),
+                    })?;
+                blocks.push(ContentBlock::Media {
+                    kind: attachment.kind,
+                    media_type: attachment.media_type.clone(),
+                    source: MediaSource::Artifact(attachment.artifact_ref.clone()),
+                    name: Some(attachment.name.clone()),
+                });
+            }
+        }
+    }
+    let input = AgentInput::new(blocks);
+    let runtime = get_registered(state, &params.session_id)
+        .await
+        .ok_or_else(|| RpcError::session_not_found(&params.session_id))?;
+    let shared = runtime.shared.clone();
+    let action = {
+        let mut runtime_state = shared.state.lock().await;
+        if runtime_state.compacting {
+            return Err(RpcError::invalid_state(
+                "cannot prompt while compaction is in progress",
+            ));
+        }
+        if runtime_state.active.is_none() {
+            let turn_id = Uuid::new_v4().simple().to_string();
+            let active = ActiveTurnState::new(turn_id.clone());
+            let cancel = active.cancel.clone();
+            let index = active.index.clone();
+            runtime_state.active = Some(active);
+            PromptAction::Start {
+                turn_id,
+                cancel,
+                index,
+                input,
+            }
+        } else if params.streaming_behavior == StreamingBehavior::Steer {
+            let active = runtime_state.active.as_mut().expect("active turn checked");
+            let turn_id = active.turn_id.clone();
+            match active.steer.as_ref() {
+                Some(steer) => steer.steer(input),
+                None => active.pending_steers.push(input),
+            }
+            PromptAction::Respond {
+                turn_id,
+                queued: true,
+            }
+        } else {
+            let turn_id = Uuid::new_v4().simple().to_string();
+            runtime_state.follow_ups.push_back(QueuedTurn {
+                turn_id: turn_id.clone(),
+                input,
+            });
+            PromptAction::Respond {
+                turn_id,
+                queued: true,
+            }
+        }
+    };
+    match action {
+        PromptAction::Start {
+            turn_id,
+            cancel,
+            index,
+            input,
+        } => {
+            let value = serde_json::to_value(SessionPromptResult {
+                turn_id: Some(turn_id.clone()),
+                queued: false,
+            })
+            .expect("session prompt result serializes");
+            state.send_result(request_id.clone(), value).await;
+            emit_user_message(&shared, &turn_id, &input).await;
+            spawn_turn(runtime, turn_id, input, cancel, index);
+        }
+        PromptAction::Respond { turn_id, queued } => {
+            let value = serde_json::to_value(SessionPromptResult {
+                turn_id: Some(turn_id),
+                queued,
+            })
+            .expect("session prompt result serializes");
+            state.send_result(request_id.clone(), value).await;
+        }
+    }
+    Ok(())
+}
+
+pub(super) async fn cancel(
+    state: &Arc<ConnectionState>,
+    request: &Request,
+) -> Result<Value, RpcError> {
+    let params: SessionCancelParams = parse_params(request)?;
+    let runtime = get_registered(state, &params.session_id)
+        .await
+        .ok_or_else(|| RpcError::session_not_found(&params.session_id))?;
+    let status = {
+        let mut runtime_state = runtime.shared.state.lock().await;
+        match runtime_state.active.as_mut() {
+            Some(active) => {
+                active.cancel.cancel();
+                CancelStatus::Cancelling
+            }
+            None => CancelStatus::NoActiveTurn,
+        }
+    };
+    if status == CancelStatus::Cancelling {
+        let _ = crate::broker::resolve_all_pending(&runtime.shared, "cancelled").await;
+    }
+    to_value(SessionCancelResult { status })
+}
+
+pub(super) async fn compact(
+    state: &Arc<ConnectionState>,
+    request: &Request,
+) -> Result<Value, RpcError> {
+    let params: SessionCompactParams = parse_params(request)?;
+    let runtime = get_registered(state, &params.session_id)
+        .await
+        .ok_or_else(|| RpcError::session_not_found(&params.session_id))?;
+    let shared = runtime.shared.clone();
+    {
+        let mut runtime_state = shared.state.lock().await;
+        if runtime_state.active.is_some() {
+            return Err(RpcError::invalid_state(
+                "cannot compact while a turn is running",
+            ));
+        }
+        if runtime_state.compacting {
+            return Err(RpcError::invalid_state("compaction already in progress"));
+        }
+        runtime_state.compacting = true;
+    }
+    let outcome: Result<CompactStatus, RpcError> = async {
+        let mut backend = runtime.backend.lock().await;
+        shared
+            .emit(SessionEvent::CompactionStart {
+                trigger: CompactionTrigger::Manual,
+            })
+            .await;
+        match backend.compact().await {
+            Ok(compacted) => {
+                let (status, outcome) = if compacted {
+                    (CompactStatus::Compacted, CompactionOutcome::Compacted)
+                } else {
+                    (CompactStatus::Skipped, CompactionOutcome::Skipped)
+                };
+                shared
+                    .emit(SessionEvent::CompactionEnd {
+                        trigger: CompactionTrigger::Manual,
+                        outcome,
+                        error: None,
+                    })
+                    .await;
+                Ok(status)
+            }
+            Err(error) => {
+                shared
+                    .emit(SessionEvent::CompactionEnd {
+                        trigger: CompactionTrigger::Manual,
+                        outcome: CompactionOutcome::Failed,
+                        error: Some(error.clone()),
+                    })
+                    .await;
+                Err(map_loom_error(error, error_codes::INTERNAL_ERROR))
+            }
+        }
+    }
+    .await;
+    shared.state.lock().await.compacting = false;
+    let status = outcome?;
+    to_value(SessionCompactResult { status })
+}
+
+pub(super) async fn resolve_interaction(
+    state: &Arc<ConnectionState>,
+    request: &Request,
+) -> Result<Value, RpcError> {
+    let params: InteractionResolveParams = parse_params(request)?;
+    let runtimes: Vec<Arc<SessionRuntime>> =
+        state.sessions.lock().await.values().cloned().collect();
+    for runtime in runtimes {
+        match try_resolve_interaction(
+            &runtime.shared,
+            &params.interaction_id,
+            params.resolution.clone(),
+        )
+        .await
+        {
+            Ok(Some(status)) => {
+                return to_value(InteractionResolveResult {
+                    interaction_id: params.interaction_id,
+                    status,
+                });
+            }
+            Ok(None) => {}
+            Err(error) => return Err(storage_error(error)),
+        }
+    }
+    to_value(InteractionResolveResult {
+        interaction_id: params.interaction_id,
+        status: InteractionResolveStatus::Unknown,
+    })
+}

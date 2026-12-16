@@ -1,0 +1,40 @@
+use loom_core::{ErrorKind, LoomError};
+use loom_protocol::error_codes;
+use loom_protocol::jsonrpc::RpcError;
+
+/// True when a backend/store error means "no such session", which maps to the
+/// domain `session_not_found` code instead of a generic internal error.
+pub fn is_session_not_found(error: &LoomError) -> bool {
+    error.kind == ErrorKind::NotFound
+        || (error.kind == ErrorKind::Session && error.message.starts_with("session not found"))
+}
+
+pub fn map_session_error(error: LoomError) -> RpcError {
+    if is_session_not_found(&error) {
+        RpcError::with_error_info(error_codes::SESSION_NOT_FOUND, error)
+    } else {
+        map_loom_error(error, error_codes::INTERNAL_ERROR)
+    }
+}
+
+/// Maps a classified core error onto a JSON-RPC error, preserving the full
+/// `LoomError` in `data` so clients can branch on `kind`.
+pub fn map_loom_error(error: LoomError, default_code: i64) -> RpcError {
+    let code = match error.kind {
+        ErrorKind::NotFound => error_codes::SESSION_NOT_FOUND,
+        ErrorKind::UnsupportedMedia => error_codes::UNSUPPORTED_MEDIA,
+        ErrorKind::Cancelled => error_codes::CANCELLED,
+        ErrorKind::Timeout => error_codes::TIMED_OUT,
+        ErrorKind::InvalidRequest => error_codes::INVALID_PARAMS,
+        _ => default_code,
+    };
+    RpcError::with_error_info(code, error)
+}
+
+pub fn storage_error(error: LoomError) -> RpcError {
+    RpcError::with_error_info(error_codes::STORAGE_ERROR, error)
+}
+
+pub fn internal_error(message: impl Into<String>) -> RpcError {
+    RpcError::new(error_codes::INTERNAL_ERROR, message)
+}

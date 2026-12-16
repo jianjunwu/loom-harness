@@ -1,0 +1,125 @@
+mod files;
+mod session;
+
+use std::sync::Arc;
+
+use loom_core::{ErrorKind, LoomError, MediaKind};
+use loom_protocol::error_codes;
+use loom_protocol::jsonrpc::{Request, RpcError};
+use loom_protocol::methods;
+use loom_protocol::params::{
+    InitializeParams, InitializeResult, PROTOCOL_VERSION, ServerCapabilities, ServerInfo,
+    StreamingCapabilities,
+};
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+
+use crate::server::ConnectionState;
+
+pub(super) fn parse_params<T: DeserializeOwned>(request: &Request) -> Result<T, RpcError> {
+    let value = request.params.clone().unwrap_or(Value::Null);
+    serde_json::from_value(value)
+        .map_err(|error| RpcError::invalid_params(format!("invalid params: {error}")))
+}
+
+pub(super) fn parse_params_or_default<T: DeserializeOwned + Default>(
+    request: &Request,
+) -> Result<T, RpcError> {
+    match &request.params {
+        None => Ok(T::default()),
+        Some(value) => serde_json::from_value(value.clone())
+            .map_err(|error| RpcError::invalid_params(format!("invalid params: {error}"))),
+    }
+}
+
+pub(super) fn to_value<T: serde::Serialize>(value: T) -> Result<Value, RpcError> {
+    serde_json::to_value(value)
+        .map_err(|error| RpcError::internal_error(format!("failed to serialize result: {error}")))
+}
+
+/// Handles the `initialize` handshake: must be the first request, only once,
+/// and with a supported protocol version.
+pub async fn initialize(state: &ConnectionState, request: &Request) -> Result<Value, RpcError> {
+    if state.is_initialized() {
+        return Err(RpcError::invalid_state("already initialized"));
+    }
+    let params: InitializeParams = parse_params(request)?;
+    if params.protocol_version != PROTOCOL_VERSION {
+        let error = LoomError::new(
+            ErrorKind::InvalidRequest,
+            format!(
+                "unsupported protocol_version {}; supported: [{PROTOCOL_VERSION}]",
+                params.protocol_version
+            ),
+        )
+        .with_details(serde_json::json!({
+            "supported_protocol_versions": [PROTOCOL_VERSION]
+        }));
+        return Err(RpcError::with_error_info(
+            error_codes::INVALID_REQUEST,
+            error,
+        ));
+    }
+    state.mark_initialized();
+    let result = InitializeResult {
+        server_info: ServerInfo {
+            name: state.config.server_name.clone(),
+            version: state.config.server_version.clone(),
+        },
+        protocol_version: PROTOCOL_VERSION,
+        capabilities: ServerCapabilities {
+            attachments: true,
+            streaming: StreamingCapabilities {
+                text: true,
+                thinking: true,
+                tool_input: true,
+                tool_output: true,
+            },
+            media: vec![
+                MediaKind::Image,
+                MediaKind::Audio,
+                MediaKind::Video,
+                MediaKind::File,
+            ],
+            steering: vec!["steer".to_string(), "follow_up".to_string()],
+            compaction_events: true,
+            retry_events: true,
+        },
+    };
+    to_value(result)
+}
+
+/// Routes a post-handshake request. Handlers that need custom response ordering
+/// (prompt, subscribe/resume) send their own response and return.
+pub async fn dispatch(state: Arc<ConnectionState>, request: Request) {
+    let id = request.id.clone();
+    let result = match request.method.as_str() {
+        methods::SESSION_CREATE => session::create(&state, &request).await,
+        methods::SESSION_LOAD => session::load(&state, &request).await,
+        methods::SESSION_SUBSCRIBE => {
+            session::subscribe(&state, &request, id, false).await;
+            return;
+        }
+        methods::SESSION_RESUME => {
+            session::subscribe(&state, &request, id, true).await;
+            return;
+        }
+        methods::SESSION_PROMPT => {
+            session::prompt(&state, &request, id).await;
+            return;
+        }
+        methods::SESSION_CANCEL => session::cancel(&state, &request).await,
+        methods::SESSION_COMPACT => session::compact(&state, &request).await,
+        methods::INTERACTION_RESOLVE => session::resolve_interaction(&state, &request).await,
+        methods::ATTACHMENT_BEGIN => files::attachment_begin(&state, &request).await,
+        methods::ATTACHMENT_CHUNK => files::attachment_chunk(&state, &request).await,
+        methods::ATTACHMENT_COMMIT => files::attachment_commit(&state, &request).await,
+        methods::ATTACHMENT_ABORT => files::attachment_abort(&state, &request).await,
+        methods::ARTIFACT_READ => files::artifact_read(&state, &request).await,
+        other => Err(RpcError::method_not_found(other)),
+    };
+    match result {
+        Ok(value) => state.send_result(id, value).await,
+        Err(error) => state.send_error(id, error).await,
+    }
+}

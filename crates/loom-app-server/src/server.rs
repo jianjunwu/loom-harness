@@ -1,0 +1,244 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use loom_core::{BlobStore, ErrorKind, ErrorPhase, LoomError};
+use loom_protocol::jsonrpc::{Incoming, Notification, Request, RequestId, Response, RpcError};
+use loom_protocol::methods;
+use serde_json::Value;
+use tokio::io::{AsyncRead, AsyncWrite, BufReader};
+use tokio::sync::mpsc;
+
+use crate::attachments::Upload;
+use crate::backend::BackendFactory;
+use crate::handlers;
+use crate::runtime::SessionRuntime;
+
+/// Server runtime configuration. Defaults are chosen for a single local
+/// client; tests may override capacities and limits.
+#[derive(Clone)]
+pub struct ServerConfig {
+    pub blob_store: Arc<dyn BlobStore>,
+    pub max_frame_bytes: usize,
+    pub outbound_capacity: usize,
+    pub max_artifact_read_bytes: usize,
+    pub max_journal_events: usize,
+    pub server_name: String,
+    pub server_version: String,
+}
+
+impl ServerConfig {
+    pub fn new(blob_store: Arc<dyn BlobStore>) -> Self {
+        Self {
+            blob_store,
+            max_frame_bytes: loom_protocol::DEFAULT_MAX_FRAME_BYTES,
+            outbound_capacity: 1024,
+            max_artifact_read_bytes: 1024 * 1024,
+            max_journal_events: 4096,
+            server_name: "loom-app-server".to_string(),
+            server_version: env!("CARGO_PKG_VERSION").to_string(),
+        }
+    }
+}
+
+/// One outbound JSON line. Responses and notifications share one ordered queue
+/// so protocol ordering and backpressure apply uniformly.
+#[derive(Debug, Clone)]
+pub enum Outbound {
+    Response(Response),
+    Notification(Notification),
+}
+
+impl Outbound {
+    pub fn to_json(&self) -> String {
+        match self {
+            Outbound::Response(response) => serde_json::to_string(response),
+            Outbound::Notification(notification) => serde_json::to_string(notification),
+        }
+        .expect("outbound protocol messages are serializable")
+    }
+}
+
+pub struct ConnectionState {
+    pub config: ServerConfig,
+    pub factory: BackendFactory,
+    pub outbound: mpsc::Sender<Outbound>,
+    pub sessions: tokio::sync::Mutex<HashMap<String, Arc<SessionRuntime>>>,
+    pub uploads: tokio::sync::Mutex<HashMap<String, Upload>>,
+    initialized: AtomicBool,
+}
+
+impl ConnectionState {
+    pub fn new(
+        config: ServerConfig,
+        factory: BackendFactory,
+        outbound: mpsc::Sender<Outbound>,
+    ) -> Self {
+        Self {
+            config,
+            factory,
+            outbound,
+            sessions: tokio::sync::Mutex::new(HashMap::new()),
+            uploads: tokio::sync::Mutex::new(HashMap::new()),
+            initialized: AtomicBool::new(false),
+        }
+    }
+
+    pub fn is_initialized(&self) -> bool {
+        self.initialized.load(Ordering::SeqCst)
+    }
+
+    pub fn mark_initialized(&self) {
+        self.initialized.store(true, Ordering::SeqCst);
+    }
+
+    pub async fn send_outbound(&self, message: Outbound) {
+        let _ = self.outbound.send(message).await;
+    }
+
+    pub async fn send_result(&self, id: RequestId, result: Value) {
+        self.send_outbound(Outbound::Response(Response::success(id, result)))
+            .await;
+    }
+
+    pub async fn send_error(&self, id: RequestId, error: RpcError) {
+        self.send_outbound(Outbound::Response(Response::error(id, error)))
+            .await;
+    }
+}
+
+/// Serves one JSON-RPC connection until the reader reaches EOF or an oversize
+/// frame forces a close. The writer task drains the bounded outbound queue;
+/// producers await channel capacity so no event is dropped under a slow
+/// client.
+pub async fn serve<R, W>(
+    reader: R,
+    writer: W,
+    config: ServerConfig,
+    factory: BackendFactory,
+) -> Result<(), LoomError>
+where
+    R: AsyncRead + Unpin + Send,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    let max_frame_bytes = config.max_frame_bytes;
+    let outbound_capacity = config.outbound_capacity.max(1);
+    let (outbound_tx, mut outbound_rx) = mpsc::channel::<Outbound>(outbound_capacity);
+    let state = Arc::new(ConnectionState::new(config, factory, outbound_tx));
+    let mut writer = writer;
+    let writer_task = tokio::spawn(async move {
+        while let Some(message) = outbound_rx.recv().await {
+            let line = message.to_json();
+            if loom_protocol::write_frame(&mut writer, &line)
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+
+    let mut reader = BufReader::new(reader);
+    loop {
+        match loom_protocol::read_frame(&mut reader, max_frame_bytes).await {
+            Ok(None) => break,
+            Ok(Some(frame)) => {
+                let line = match std::str::from_utf8(&frame) {
+                    Ok(line) => line,
+                    Err(_) => {
+                        state
+                            .send_error(
+                                RequestId::Null,
+                                RpcError::parse_error("frame is not valid UTF-8"),
+                            )
+                            .await;
+                        continue;
+                    }
+                };
+                match loom_protocol::parse_incoming(line) {
+                    Incoming::Request(request) => {
+                        // Handshake requests (and anything before initialize)
+                        // run inline so ordering against later requests is
+                        // deterministic; everything after is concurrent.
+                        if request.method == methods::INITIALIZE || !state.is_initialized() {
+                            handle_incoming_request(state.clone(), request).await;
+                        } else {
+                            let state = state.clone();
+                            tokio::spawn(async move {
+                                handle_incoming_request(state, request).await;
+                            });
+                        }
+                    }
+                    Incoming::Notification(_) => {}
+                    Incoming::Response(_) => {}
+                    Incoming::Invalid { id, error } => {
+                        state.send_error(id.unwrap_or(RequestId::Null), error).await;
+                    }
+                }
+            }
+            Err(loom_protocol::FrameError::InvalidUtf8) => {
+                state
+                    .send_error(
+                        RequestId::Null,
+                        RpcError::parse_error("frame is not valid UTF-8"),
+                    )
+                    .await;
+            }
+            Err(loom_protocol::FrameError::TooLarge { limit }) => {
+                state
+                    .send_error(
+                        RequestId::Null,
+                        RpcError::invalid_request(format!(
+                            "frame exceeds maximum size of {limit} bytes"
+                        )),
+                    )
+                    .await;
+                break;
+            }
+            Err(loom_protocol::FrameError::Io(error)) => {
+                return Err(LoomError::new(
+                    ErrorKind::Internal,
+                    format!("transport read error: {error}"),
+                )
+                .with_phase(ErrorPhase::Transport));
+            }
+        }
+    }
+    shutdown(&state).await;
+    drop(state);
+    // Give the writer task a bounded window to flush queued frames (e.g. the
+    // oversize-frame error) before returning; a stuck request handler must not
+    // hold connection shutdown open forever.
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(1), writer_task).await;
+    Ok(())
+}
+
+async fn handle_incoming_request(state: Arc<ConnectionState>, request: Request) {
+    let id = request.id.clone();
+    if request.method == methods::INITIALIZE {
+        match handlers::initialize(&state, &request).await {
+            Ok(result) => state.send_result(id, result).await,
+            Err(error) => state.send_error(id, error).await,
+        }
+        return;
+    }
+    if !state.is_initialized() {
+        state.send_error(id, RpcError::not_initialized()).await;
+        return;
+    }
+    handlers::dispatch(state, request).await;
+}
+
+async fn shutdown(state: &Arc<ConnectionState>) {
+    let runtimes: Vec<Arc<SessionRuntime>> =
+        state.sessions.lock().await.values().cloned().collect();
+    for runtime in runtimes {
+        {
+            let mut runtime_state = runtime.shared.state.lock().await;
+            if let Some(active) = runtime_state.active.as_mut() {
+                active.cancel.cancel();
+            }
+        }
+        let _ = crate::broker::resolve_all_pending(&runtime.shared, "cancelled").await;
+    }
+}

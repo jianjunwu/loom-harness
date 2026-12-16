@@ -1,0 +1,147 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use loom_app_server::{BackendFactory, BackendRequest, SessionBackend, SteerSink};
+use loom_core::{
+    AgentEndReason, AgentEvent, AgentInput, CancellationToken, ErrorKind, LoomError, ModelProvider,
+    PermissionBroker,
+};
+use loom_session::SessionStore;
+
+use crate::config::{self, Config};
+use crate::session::{CodingSession, SteerHandle};
+
+struct SessionSteerSink(SteerHandle);
+
+impl SteerSink for SessionSteerSink {
+    fn steer(&self, input: AgentInput) {
+        self.0.steer(input);
+    }
+}
+
+/// Adapts [`CodingSession`] to the app-server's [`SessionBackend`] contract.
+struct CodingSessionBackend {
+    session: CodingSession,
+}
+
+#[async_trait]
+impl SessionBackend for CodingSessionBackend {
+    fn session_id(&self) -> String {
+        self.session.session_id().to_string()
+    }
+
+    fn model(&self) -> Option<String> {
+        Some(self.session.model().to_string())
+    }
+
+    fn store(&self) -> Arc<dyn SessionStore> {
+        self.session.store()
+    }
+
+    fn set_permission_broker(&mut self, broker: Option<Arc<dyn PermissionBroker>>) {
+        self.session.set_permission_broker(broker);
+    }
+
+    fn steering_handle(&self) -> Box<dyn SteerSink> {
+        Box::new(SessionSteerSink(self.session.steering_handle()))
+    }
+
+    async fn run_turn(
+        &mut self,
+        input: AgentInput,
+        cancel: CancellationToken,
+        on_event: &mut (dyn for<'a> FnMut(&'a AgentEvent) + Send),
+    ) -> Result<AgentEndReason, LoomError> {
+        // `CodingSession::run_turn` takes a plain `&mut dyn FnMut(&AgentEvent)`;
+        // the wrapper re-borrows each event for the HRTB callback so lifetimes
+        // stay local to this call.
+        let mut forward = |event: &AgentEvent| on_event(event);
+        self.session.run_turn(input, cancel, &mut forward).await
+    }
+
+    async fn compact(&mut self) -> Result<bool, LoomError> {
+        self.session
+            .compact(true)
+            .await
+            .map(|entry| entry.is_some())
+    }
+}
+
+/// Resolves the model/provider for a session request and normalizes the
+/// config so `CodingSession`'s own resolution picks the same model.
+fn resolve_provider(
+    config: &mut Config,
+    catalog: &loom_providers::ModelCatalog,
+    requested_model: Option<String>,
+) -> Result<Arc<dyn ModelProvider>, LoomError> {
+    if let Some(model) = requested_model {
+        if catalog.get(&model).is_none() {
+            return Err(LoomError::new(
+                ErrorKind::InvalidRequest,
+                format!("unknown model: {model}"),
+            ));
+        }
+        config.model = Some(model);
+        let resolved = config::resolve_model_with_env(config, catalog, &|_| None)?;
+        return config::build_provider(&resolved);
+    }
+    let resolved = config::resolve_model_with_env(config, catalog, &|key| std::env::var(key).ok())?;
+    config.model = Some(resolved.model.clone());
+    config::build_provider(&resolved)
+}
+
+/// Builds the backend factory used by `serve`: creates new sessions or
+/// resumes persisted ones in `workspace` under the layered config.
+pub fn app_server_factory(
+    workspace: PathBuf,
+    config: Config,
+    provider_override: Option<Arc<dyn ModelProvider>>,
+) -> BackendFactory {
+    Arc::new(move |request: BackendRequest| {
+        let mut session_config = config.clone();
+        let catalog = config::build_catalog(&session_config);
+        let provider = match &provider_override {
+            Some(provider) => {
+                if let Some(model) = &request.model
+                    && catalog.get(model).is_none()
+                {
+                    return Err(LoomError::new(
+                        ErrorKind::InvalidRequest,
+                        format!("unknown model: {model}"),
+                    ));
+                }
+                if let Some(model) = &request.model {
+                    session_config.model = Some(model.clone());
+                }
+                provider.clone()
+            }
+            None => resolve_provider(&mut session_config, &catalog, request.model.clone())?,
+        };
+        match request.session_id {
+            Some(session_id) => {
+                let session = CodingSession::resume_with_provider(
+                    workspace.clone(),
+                    session_config,
+                    &session_id,
+                    provider,
+                )
+                .map_err(map_missing_session)?;
+                Ok(Box::new(CodingSessionBackend { session }))
+            }
+            None => {
+                let session =
+                    CodingSession::new_with_provider(workspace.clone(), session_config, provider)?;
+                Ok(Box::new(CodingSessionBackend { session }))
+            }
+        }
+    })
+}
+
+fn map_missing_session(error: LoomError) -> LoomError {
+    if error.kind == ErrorKind::Session && error.message.starts_with("session not found") {
+        LoomError::new(ErrorKind::NotFound, error.message)
+    } else {
+        error
+    }
+}

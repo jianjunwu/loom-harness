@@ -692,6 +692,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
+name = "loom-app-server"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "futures",
+ "loom-core",
+ "loom-protocol",
+ "loom-session",
+ "ring",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "loom-coding-agent"
 version = "0.1.0"
 dependencies = [
@@ -700,8 +719,10 @@ dependencies = [
  "futures",
  "futures-timer",
  "glob",
+ "loom-app-server",
  "loom-core",
  "loom-policy",
+ "loom-protocol",
  "loom-providers",
  "loom-resources",
  "loom-script",

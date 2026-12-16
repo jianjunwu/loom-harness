@@ -1,0 +1,25 @@
+//! Host runtime for the loom app-server protocol.
+//!
+//! [`serve`] owns one JSON-RPC connection over a bidirectional byte stream,
+//! translates host-provided [`SessionBackend`] events into protocol
+//! `session/event` notifications, and implements resume/replay, approvals,
+//! uploads, and artifact reads. Apps plug in a [`BackendFactory`] so this
+//! crate stays independent of concrete tools and providers.
+
+// Protocol handlers return `Result<_, RpcError>`, and `RpcError` embeds the
+// full `LoomError` payload by design; boxing every error would ripple through
+// the protocol surface for no practical gain.
+#![allow(clippy::result_large_err)]
+
+pub mod attachments;
+pub mod backend;
+pub mod broker;
+pub mod error;
+pub mod handlers;
+pub mod runtime;
+pub mod server;
+pub mod translate;
+pub mod turn;
+
+pub use backend::{BackendFactory, BackendRequest, SessionBackend, SteerSink};
+pub use server::{ServerConfig, serve};

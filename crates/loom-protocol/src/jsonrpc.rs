@@ -14,12 +14,14 @@ fn jsonrpc_version() -> String {
     JSONRPC_VERSION.to_string()
 }
 
-/// JSON-RPC request identifier: a number or a string, echoed back verbatim.
+/// JSON-RPC request identifier: a number, a string, or `Null` for error
+/// responses to requests whose id could not be recovered.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum RequestId {
     Number(i64),
     String(String),
+    Null,
 }
 
 impl fmt::Display for RequestId {
@@ -27,6 +29,7 @@ impl fmt::Display for RequestId {
         match self {
             RequestId::Number(n) => write!(f, "{n}"),
             RequestId::String(s) => write!(f, "{s}"),
+            RequestId::Null => write!(f, "null"),
         }
     }
 }
@@ -302,6 +305,9 @@ fn extract_id(map: &Map<String, Value>) -> Result<Option<RequestId>, &'static st
             None => Err("request id must be an integer"),
         },
         Some(Value::String(id)) => Ok(Some(RequestId::String(id.clone()))),
+        // A null id appears on error replies to unparseable requests; keeping
+        // it as `Some(Null)` lets those responses round-trip.
+        Some(Value::Null) => Ok(Some(RequestId::Null)),
         Some(_) => Err("request id must be an integer or string"),
     }
 }
