@@ -160,6 +160,9 @@ pub(crate) fn classify_http_error(
         429 => (ErrorKind::RateLimit, true),
         408 => (ErrorKind::Timeout, true),
         404 => (ErrorKind::NotFound, false),
+        // HTTP 413 means the request payload is too large for the provider;
+        // classify it as context overflow so compaction can recover.
+        413 => (ErrorKind::ContextOverflow, false),
         // Includes 409 conflict: the request itself is wrong, retrying the
         // same payload will not fix it.
         400..=499 => (ErrorKind::InvalidRequest, false),

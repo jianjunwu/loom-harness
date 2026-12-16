@@ -354,6 +354,19 @@ async fn stream_error_frames_classify_rate_limits() {
 }
 
 #[tokio::test]
+async fn http_413_request_too_large_is_context_overflow() {
+    let (err, _) = anthropic_error_for(
+        413,
+        &[],
+        anthropic_body("request_too_large", "Request exceeds the maximum size"),
+    )
+    .await;
+    assert_eq!(err.kind, ErrorKind::ContextOverflow, "error: {err:?}");
+    assert!(!err.retryable);
+    assert_eq!(loom_providers::http_status_of(&err), Some(413));
+}
+
+#[tokio::test]
 async fn invalid_tool_arguments_json_is_non_retryable_stream_error() {
     let server = MockServer::start().await;
     let body = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"read\",\"arguments\":\"{bad\"}}]}}]}\n\ndata: [DONE]\n\n";

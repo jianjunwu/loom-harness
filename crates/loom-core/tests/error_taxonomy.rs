@@ -178,6 +178,10 @@ fn context_overflow_heuristic_matches_kinds_and_indicators() {
         "prompt is too long: 250000 tokens",
         "input length and `max_tokens` exceed context limit",
         "Request too large for model",
+        "request_too_large: Request exceeds the maximum size",
+        "Please reduce the length of the messages or completion",
+        "This model's maximum prompt length is 131072 but input has more",
+        "decoded body exceeds 50331648 bytes",
     ] {
         assert!(
             LoomError::provider(message).is_context_overflow(),

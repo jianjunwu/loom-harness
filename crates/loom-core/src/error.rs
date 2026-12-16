@@ -12,6 +12,17 @@ const CONTEXT_OVERFLOW_INDICATORS: &[&str] = &[
     "prompt is too long",
     "input length and `max_tokens` exceed context limit",
     "request too large",
+    "request_too_large",
+    "exceeds the maximum size",
+    "reduce the length of the messages",
+    "maximum prompt length",
+    "prompt exceeds max length",
+    "decoded body exceeds",
+    "exceeds the context window",
+    "input is too long for requested model",
+    "exceeds the maximum allowed input length",
+    "context window exceeds limit",
+    "exceeded model token limit",
 ];
 
 /// Machine-readable classification of a [`LoomError`]. Serialized in
