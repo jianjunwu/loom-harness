@@ -25,18 +25,20 @@ pub use jsonrpc::{
 };
 pub use params::{
     ArtifactReadParams, AttachmentAbortParams, AttachmentBeginParams, AttachmentChunkParams,
-    AttachmentCommitParams, ClientInfo, InitializeParams, InitializeResult,
-    InteractionResolveParams, ModelListParams, PROTOCOL_VERSION, PromptContent, ServerCapabilities,
-    ServerInfo, SessionCancelParams, SessionCompactParams, SessionCreateParams,
-    SessionDeleteParams, SessionForkParams, SessionListParams, SessionLoadParams,
-    SessionPlanParams, SessionPromptParams, SessionResumeParams, SessionSetModelParams,
-    SessionSetNameParams, SessionSetPermissionModeParams, SessionSubscribeParams,
-    StreamingBehavior, StreamingCapabilities,
+    AttachmentCommitParams, ClientInfo, CommandListParams, CommandRunParams, EXTENSION_API_VERSION,
+    ExtensionListParams, InitializeParams, InitializeResult, InteractionResolveParams,
+    ModelListParams, PROTOCOL_VERSION, PromptContent, ServerCapabilities, ServerInfo,
+    SessionCancelParams, SessionCompactParams, SessionCreateParams, SessionDeleteParams,
+    SessionForkParams, SessionListParams, SessionLoadParams, SessionPlanParams,
+    SessionPromptParams, SessionResumeParams, SessionSetModelParams, SessionSetNameParams,
+    SessionSetPermissionModeParams, SessionSubscribeParams, StreamingBehavior,
+    StreamingCapabilities,
 };
 pub use results::{
     ActiveTurn, ArtifactReadResult, AttachmentAbortResult, AttachmentBeginResult,
     AttachmentBeginState, AttachmentChunkResult, AttachmentCommitResult, AttachmentRef,
-    CancelStatus, CompactStatus, InteractionResolveResult, InteractionResolveStatus,
+    CancelStatus, CommandInfo, CommandKind, CommandListResult, CommandRunResult, CompactStatus,
+    ExtensionInfo, ExtensionListResult, InteractionResolveResult, InteractionResolveStatus,
     ModelListResult, ModelSummary, SessionCancelResult, SessionCompactResult, SessionDeleteResult,
     SessionForkResult, SessionIdResult, SessionListEntry, SessionListResult, SessionLoadResult,
     SessionPlanResult, SessionPromptResult, SessionSetModelResult, SessionSetNameResult,

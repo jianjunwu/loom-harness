@@ -41,6 +41,7 @@ async fn initialize_handshake_sequence_and_capabilities() {
     // A valid initialize succeeds after the rejected attempt.
     let result = client.initialize().await;
     assert_eq!(result["protocol_version"], 1);
+    assert_eq!(result["api_version"], 1);
     assert_eq!(result["server_info"]["name"], "loom-app-server-test");
     assert_eq!(result["server_info"]["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(result["capabilities"]["attachments"], true);
@@ -86,6 +87,9 @@ async fn initialize_handshake_sequence_and_capabilities() {
         "attachment/commit",
         "attachment/abort",
         "artifact/read",
+        "command/list",
+        "command/run",
+        "extension/list",
     ] {
         assert!(
             method_names.contains(&expected),

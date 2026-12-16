@@ -54,7 +54,7 @@ Responses are `{"jsonrpc":"2.0","id":1,"result":{...}}` or
 | `-32602` | invalid params | Params fail deserialization or validation (`parse_params`) |
 | `-32603` | internal error | Unexpected server or backend failure |
 | `-32001` | not initialized | Any non-`initialize` request before the handshake |
-| `-32002` | session not found | Unknown session id, or session not registered on this connection |
+| `-32002` | session not found | Unknown session id, unregistered session, or missing resource such as an unknown command |
 | `-32003` | invalid state | Duplicate `initialize`, mutation during a running turn, prompt during compaction |
 | `-32004` | cancelled | Operation was cancelled |
 | `-32005` | timed out | Operation timed out |
@@ -84,7 +84,10 @@ Params:
 }
 ```
 
-`capabilities` is optional and opaque to the server. `PROTOCOL_VERSION` is `1`.
+`capabilities` is optional and opaque to the server. `protocol_version` is
+optional for the client and defaults to the current `PROTOCOL_VERSION` (`1`).
+Any other value fails with `-32600` invalid request and
+`details.supported_protocol_versions: [1]`.
 
 Result:
 
@@ -92,6 +95,7 @@ Result:
 {
   "server_info": {"name": "loom-app-server", "version": "0.1.0"},
   "protocol_version": 1,
+  "api_version": 1,
   "capabilities": {
     "attachments": true,
     "streaming": {"text": true, "thinking": true, "tool_input": true, "tool_output": true},
@@ -105,12 +109,17 @@ Result:
 }
 ```
 
+- `protocol_version` reports the accepted wire protocol version
+  (`loom_protocol::PROTOCOL_VERSION`). `api_version` reports the extension host
+  API version the server implements (`loom_protocol::EXTENSION_API_VERSION`,
+  currently `1`); older servers that omit it deserialize as `0`.
 - `server_info.name` defaults to `loom-app-server` and is configurable on
   `ServerConfig`; `server_info.version` is the crate version.
 - `media` lists `MediaKind` values accepted by the host; `steering` lists the
   accepted `streaming_behavior` values.
 - `methods` enumerates every request method in `loom_protocol::methods::ALL`
-  for feature detection.
+  for feature detection, including `command/list`, `command/run`, and
+  `extension/list`.
 - `durable_journal` is true only when the host configured a journal directory
   (`ServerConfig::with_journal_dir`). The reference CLI `--app-server` enables
   it under `<workspace>/.loom/sessions/journal` together with the file session
@@ -121,10 +130,10 @@ Result:
 A session must be registered on the connection before prompting, cancelling, or
 compacting it: `session/create`, `session/load`, `session/subscribe`, or
 `session/resume` register it. `session/set_model`,
-`session/set_permission_mode`, `session/fork`, and `session/plan` load the
-session on demand through the backend factory. `session/prompt`,
-`session/cancel`, and `session/compact` do not and return `-32002` for an
-unregistered session.
+`session/set_permission_mode`, `session/fork`, `session/plan`, `command/list`,
+`command/run`, and `extension/list` load the session on demand through the
+backend factory. `session/prompt`, `session/cancel`, and `session/compact` do
+not and return `-32002` for an unregistered session.
 
 ### `session/create`
 
@@ -300,6 +309,79 @@ Result: `{"models": [{"id": "...", "provider": "...", "context_window": 200000, 
 With `session_id`, lists the models of that session's backend. Without it, uses
 the host's configured model source (`ServerConfig::with_models`), then the
 first registered runtime's backend, then an empty list.
+
+## Commands and extensions
+
+Command discovery and invocation are session-scoped and load the session on
+demand through the backend factory (an unknown session fails with `-32002`).
+`command/list` and `extension/list` are read-only and do not require an idle
+session; `command/run` is a mutation and requires the session to be idle
+(`-32003` while a turn is running). Backends return protocol `CommandInfo` and
+`ExtensionInfo` values through the `SessionBackend` hooks; the default hooks
+return empty listings and treat every command as unknown.
+
+### `command/list`
+
+Params: `{"session_id": "<id>"}`.
+
+Result:
+
+```json
+{
+  "commands": [
+    {"name": "review", "description": "Review the diff", "kind": "extension",
+     "source": "review-ext"},
+    {"name": "init", "description": "Initialize the workspace", "kind": "template",
+     "argument_hint": "$1"},
+    {"name": "rust-skill", "description": "Rust helper", "kind": "skill",
+     "source": "skills/rust"},
+    {"name": "help", "description": "Built-in", "kind": "builtin"}
+  ]
+}
+```
+
+- `kind` is one of `extension` (extension-provided command), `skill` (skill
+  trigger), `template` (prompt template), or `builtin` (host built-in).
+- `description` defaults to the empty string; `source` and `argument_hint` are
+  optional and omitted when absent.
+
+### `command/run`
+
+Params: `{"session_id": "<id>", "name": "<command>", "arguments": "<tail>"}`.
+`arguments` is optional and defaults to the empty string.
+
+Result: `{"output": "<text>"}`.
+
+- An empty or whitespace-only `name` fails with `-32602`.
+- Unknown commands map the backend's `LoomError` kind `not_found` to `-32002`
+  (with `error.data` carrying the structured error); backend
+  `invalid_request` errors map to `-32602`.
+- Running a command while a turn is active fails with `-32003`.
+
+### `extension/list`
+
+Params: `{"session_id": "<id>"}`.
+
+Result:
+
+```json
+{
+  "generation": 4,
+  "extensions": [
+    {"name": "review-ext", "version": "0.2.0",
+     "source": "review-ext/manifest.toml", "api_version": "1",
+     "capabilities": ["tool:review"], "errors": []},
+    {"name": "broken", "version": "", "capabilities": [],
+     "errors": ["missing manifest"]}
+  ]
+}
+```
+
+- `generation` is the host's extension reload generation (monotonic per
+  session; `0` when the backend does not report extensions).
+- `version` defaults to the empty string; `source` and `api_version` are
+  optional declared metadata; `capabilities` and `errors` default to empty
+  arrays. Failed extension loads appear with their `errors` populated.
 
 ## Interactions (approvals and user input)
 
@@ -594,8 +676,10 @@ The host binds the coding agent through the `SessionBackend` trait and
 `BackendFactory`: `SessionBackend` exposes `session_id`, `model`, `store`,
 permission and user-input broker slots, a steering handle, `run_turn`,
 `compact`, and optional control hooks (`set_model`, `set_permission_mode`,
-`fork`, `plan`, `models`, `usage_summary`); the default implementations fail
-with an unsupported-operation error or return empty state. Wire types live in
+`fork`, `plan`, `models`, `usage_summary`, `list_commands`, `run_command`,
+`list_extensions`); the default implementations fail with an
+unsupported-operation error or return empty state (the default `run_command`
+returns a `not_found` error for every command). Wire types live in
 `loom-protocol`; the host runtime, journal, translator, broker bridge, and
 attachment staging live in `loom-app-server`.
 

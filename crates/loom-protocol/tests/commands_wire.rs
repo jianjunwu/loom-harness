@@ -1,0 +1,248 @@
+use loom_core::{ErrorKind, LoomError};
+use loom_protocol::*;
+use serde_json::json;
+
+#[test]
+fn command_and_extension_params_roundtrip() {
+    let cases = [
+        (
+            serde_json::to_value(CommandListParams {
+                session_id: "s1".into(),
+            })
+            .unwrap(),
+            json!({"session_id": "s1"}),
+        ),
+        (
+            serde_json::to_value(CommandRunParams {
+                session_id: "s1".into(),
+                name: "review".into(),
+                arguments: "--staged".into(),
+            })
+            .unwrap(),
+            json!({"session_id": "s1", "name": "review", "arguments": "--staged"}),
+        ),
+        (
+            serde_json::to_value(ExtensionListParams {
+                session_id: "s1".into(),
+            })
+            .unwrap(),
+            json!({"session_id": "s1"}),
+        ),
+    ];
+    for (value, expected) in cases {
+        assert_eq!(value, expected);
+        let text = serde_json::to_string(&value).unwrap();
+        let decoded: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(decoded, value);
+    }
+
+    // `arguments` is optional on the wire and defaults to empty.
+    let run: CommandRunParams =
+        serde_json::from_value(json!({"session_id": "s1", "name": "review"})).unwrap();
+    assert_eq!(run.arguments, "");
+    let list: CommandListParams = serde_json::from_value(json!({"session_id": "s1"})).unwrap();
+    assert_eq!(list.session_id, "s1");
+    let extensions: ExtensionListParams =
+        serde_json::from_value(json!({"session_id": "s1"})).unwrap();
+    assert_eq!(extensions.session_id, "s1");
+    assert!(serde_json::from_value::<CommandRunParams>(json!({})).is_err());
+}
+
+#[test]
+fn command_and_extension_results_roundtrip_with_wire_names() {
+    let commands = vec![
+        CommandInfo {
+            name: "review".into(),
+            description: "Review the diff".into(),
+            kind: CommandKind::Extension,
+            source: Some("review-ext".into()),
+            argument_hint: None,
+        },
+        CommandInfo {
+            name: "rust-helper".into(),
+            description: "Skill trigger".into(),
+            kind: CommandKind::Skill,
+            source: Some("skills/rust".into()),
+            argument_hint: Some("<target>".into()),
+        },
+        CommandInfo {
+            name: "init".into(),
+            description: "Prompt template".into(),
+            kind: CommandKind::Template,
+            source: None,
+            argument_hint: Some("$1".into()),
+        },
+        CommandInfo {
+            name: "help".into(),
+            description: "Built-in".into(),
+            kind: CommandKind::Builtin,
+            source: None,
+            argument_hint: None,
+        },
+    ];
+    let list = CommandListResult {
+        commands: commands.clone(),
+    };
+    let value = serde_json::to_value(&list).unwrap();
+    let kinds: Vec<&str> = value["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|command| command["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, vec!["extension", "skill", "template", "builtin"]);
+    assert!(value["commands"][0].get("argument_hint").is_none());
+    assert!(value["commands"][2].get("source").is_none());
+    assert_eq!(value["commands"][1]["argument_hint"], "<target>");
+    let decoded: CommandListResult = serde_json::from_value(value).unwrap();
+    assert_eq!(decoded, list);
+
+    let run = CommandRunResult {
+        output: "done".into(),
+    };
+    let value = serde_json::to_value(&run).unwrap();
+    assert_eq!(value, json!({"output": "done"}));
+    assert_eq!(
+        serde_json::from_value::<CommandRunResult>(value).unwrap(),
+        run
+    );
+
+    let listing = ExtensionListResult {
+        generation: 7,
+        extensions: vec![
+            ExtensionInfo {
+                name: "review-ext".into(),
+                version: "0.2.0".into(),
+                source: Some("extension.toml".into()),
+                api_version: Some("1".into()),
+                capabilities: vec!["tool:review".into(), "mode:review".into()],
+                errors: vec![],
+            },
+            ExtensionInfo {
+                name: "broken".into(),
+                version: String::new(),
+                source: None,
+                api_version: None,
+                capabilities: vec![],
+                errors: vec!["missing manifest".into()],
+            },
+        ],
+    };
+    let value = serde_json::to_value(&listing).unwrap();
+    assert_eq!(value["generation"], 7);
+    assert_eq!(value["extensions"][0]["name"], "review-ext");
+    assert_eq!(value["extensions"][0]["version"], "0.2.0");
+    assert_eq!(value["extensions"][0]["source"], "extension.toml");
+    assert_eq!(value["extensions"][0]["api_version"], "1");
+    assert_eq!(
+        value["extensions"][0]["capabilities"],
+        json!(["tool:review", "mode:review"])
+    );
+    assert_eq!(value["extensions"][0]["errors"], json!([]));
+    assert!(value["extensions"][1].get("source").is_none());
+    assert!(value["extensions"][1].get("api_version").is_none());
+    let decoded: ExtensionListResult = serde_json::from_value(value).unwrap();
+    assert_eq!(decoded, listing);
+
+    // Sparse extension entries tolerate omitted optional/defaulted fields.
+    let sparse: ExtensionInfo = serde_json::from_value(json!({"name": "minimal"})).unwrap();
+    assert_eq!(sparse.version, "");
+    assert!(sparse.source.is_none());
+    assert!(sparse.api_version.is_none());
+    assert!(sparse.capabilities.is_empty());
+    assert!(sparse.errors.is_empty());
+}
+
+#[test]
+fn initialize_version_fields_and_defaults() {
+    let params: InitializeParams = serde_json::from_value(json!({
+        "client_info": {"name": "client", "version": "1.0"}
+    }))
+    .unwrap();
+    assert_eq!(params.protocol_version, PROTOCOL_VERSION);
+    assert_eq!(params.capabilities, None);
+
+    let value = serde_json::to_value(&params).unwrap();
+    assert_eq!(value["protocol_version"], 1);
+
+    let result = InitializeResult {
+        server_info: ServerInfo {
+            name: "loom".into(),
+            version: "0.1.0".into(),
+        },
+        protocol_version: PROTOCOL_VERSION,
+        api_version: EXTENSION_API_VERSION,
+        capabilities: ServerCapabilities::default(),
+    };
+    let value = serde_json::to_value(&result).unwrap();
+    assert_eq!(value["protocol_version"], 1);
+    assert_eq!(value["api_version"], 1);
+    assert_eq!(
+        serde_json::from_value::<InitializeResult>(value).unwrap(),
+        result
+    );
+
+    // Older servers omitting `api_version` deserialize as zero.
+    let legacy: InitializeResult = serde_json::from_value(json!({
+        "server_info": {"name": "loom", "version": "0.1.0"},
+        "protocol_version": 1,
+        "capabilities": {"attachments": true}
+    }))
+    .unwrap();
+    assert_eq!(legacy.api_version, 0);
+    assert_eq!(legacy.protocol_version, 1);
+}
+
+#[test]
+fn method_names_are_listed_for_feature_detection() {
+    assert_eq!(methods::COMMAND_LIST, "command/list");
+    assert_eq!(methods::COMMAND_RUN, "command/run");
+    assert_eq!(methods::EXTENSION_LIST, "extension/list");
+    for method in [
+        methods::COMMAND_LIST,
+        methods::COMMAND_RUN,
+        methods::EXTENSION_LIST,
+    ] {
+        assert!(
+            methods::ALL.contains(&method),
+            "methods::ALL missing {method}"
+        );
+    }
+    assert_eq!(methods::ALL.len(), 25);
+}
+
+#[test]
+fn error_shapes_carry_structured_loom_error_data() {
+    let not_found = LoomError::new(ErrorKind::NotFound, "unknown command: nope");
+    let error = RpcError::with_error_info(error_codes::SESSION_NOT_FOUND, not_found.clone());
+    let response = Response::error(9, error);
+    let line = to_line(&response);
+    let value: serde_json::Value = serde_json::from_str(line.trim_end()).unwrap();
+    assert_eq!(value["id"], 9);
+    assert_eq!(value["error"]["code"], -32002);
+    assert_eq!(value["error"]["message"], "unknown command: nope");
+    assert_eq!(value["error"]["data"]["kind"], "not_found");
+    assert_eq!(value["error"]["data"]["message"], "unknown command: nope");
+    assert_eq!(value["error"]["data"]["retryable"], false);
+    let parsed = parse_incoming(line.trim_end());
+    assert_eq!(
+        parsed,
+        Incoming::Response(Response::error(
+            9,
+            RpcError::with_error_info(error_codes::SESSION_NOT_FOUND, not_found)
+        ))
+    );
+
+    let invalid = LoomError::new(ErrorKind::InvalidRequest, "name must not be empty");
+    let error = RpcError::with_error_info(error_codes::INVALID_PARAMS, invalid);
+    let value = serde_json::to_value(&error).unwrap();
+    assert_eq!(value["code"], -32602);
+    assert_eq!(value["data"]["kind"], "invalid_request");
+    let roundtrip: RpcError = serde_json::from_value(value).unwrap();
+    assert_eq!(roundtrip, error);
+
+    let plain = RpcError::invalid_params("invalid params: missing field `session_id`");
+    let value = serde_json::to_value(&plain).unwrap();
+    assert_eq!(value["code"], -32602);
+    assert!(value.get("data").is_none());
+}

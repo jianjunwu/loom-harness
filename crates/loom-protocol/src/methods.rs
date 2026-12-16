@@ -28,6 +28,10 @@ pub const ATTACHMENT_ABORT: &str = "attachment/abort";
 
 pub const ARTIFACT_READ: &str = "artifact/read";
 
+pub const COMMAND_LIST: &str = "command/list";
+pub const COMMAND_RUN: &str = "command/run";
+pub const EXTENSION_LIST: &str = "extension/list";
+
 /// Server-to-client notification carrying a [`crate::SessionEventParams`].
 pub const SESSION_EVENT: &str = "session/event";
 
@@ -56,4 +60,7 @@ pub const ALL: &[&str] = &[
     ATTACHMENT_COMMIT,
     ATTACHMENT_ABORT,
     ARTIFACT_READ,
+    COMMAND_LIST,
+    COMMAND_RUN,
+    EXTENSION_LIST,
 ];

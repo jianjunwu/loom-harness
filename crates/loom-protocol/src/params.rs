@@ -8,6 +8,14 @@ use crate::results::AttachmentRef;
 /// Protocol version negotiated in `initialize`.
 pub const PROTOCOL_VERSION: u32 = 1;
 
+/// Extension host API version advertised by an extension-capable server. The
+/// extension crate defines the same value so both sides agree on the contract.
+pub const EXTENSION_API_VERSION: u32 = 1;
+
+fn default_protocol_version() -> u32 {
+    PROTOCOL_VERSION
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientInfo {
     pub name: String,
@@ -53,6 +61,9 @@ pub struct ServerCapabilities {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InitializeParams {
     pub client_info: ClientInfo,
+    /// Optional client protocol version; omitted means the current
+    /// [`PROTOCOL_VERSION`]. Any other value is rejected during the handshake.
+    #[serde(default = "default_protocol_version")]
     pub protocol_version: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<Value>,
@@ -62,6 +73,10 @@ pub struct InitializeParams {
 pub struct InitializeResult {
     pub server_info: ServerInfo,
     pub protocol_version: u32,
+    /// Extension host API version supported by this server; absent or zero
+    /// from older servers that do not host extensions.
+    #[serde(default)]
+    pub api_version: u32,
     pub capabilities: ServerCapabilities,
 }
 
@@ -134,6 +149,25 @@ pub struct SessionCompactParams {
 pub struct ModelListParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandListParams {
+    pub session_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandRunParams {
+    pub session_id: String,
+    pub name: String,
+    /// Argument tail passed to the command; omitted means no arguments.
+    #[serde(default)]
+    pub arguments: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtensionListParams {
+    pub session_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]

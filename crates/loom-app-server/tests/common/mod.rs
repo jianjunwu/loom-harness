@@ -18,6 +18,7 @@ use loom_core::{
     Role, StopReason, ToolResult, Usage, UserInputBroker,
 };
 use loom_protocol::jsonrpc::{Request, RequestId};
+use loom_protocol::results::{CommandInfo, ExtensionInfo};
 use loom_protocol::{
     SessionEvent, SessionEventParams, SessionUsageSummary, read_frame, write_frame,
 };
@@ -98,6 +99,10 @@ pub struct SharedHooks {
     pub compacts: Mutex<VecDeque<Result<bool, LoomError>>>,
     pub compact_calls: Mutex<usize>,
     pub usage_summary: Mutex<Option<SessionUsageSummary>>,
+    pub commands: Mutex<Vec<CommandInfo>>,
+    pub command_results: Mutex<VecDeque<Result<String, LoomError>>>,
+    pub command_runs: Mutex<Vec<(String, String, String)>>,
+    pub extensions: Mutex<(u64, Vec<ExtensionInfo>)>,
 }
 
 struct TestSteerSink(Arc<Mutex<Vec<AgentInput>>>);
@@ -334,6 +339,36 @@ impl SessionBackend for TestBackend {
             .pop_front()
             .unwrap_or(Ok(true))
     }
+
+    async fn list_commands(&mut self, _session_id: &str) -> Result<Vec<CommandInfo>, LoomError> {
+        Ok(self.hooks.commands.lock().unwrap().clone())
+    }
+
+    async fn run_command(
+        &mut self,
+        session_id: &str,
+        name: &str,
+        arguments: &str,
+    ) -> Result<String, LoomError> {
+        self.hooks.command_runs.lock().unwrap().push((
+            session_id.to_string(),
+            name.to_string(),
+            arguments.to_string(),
+        ));
+        self.hooks
+            .command_results
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| Ok(format!("ran {name} {arguments}")))
+    }
+
+    async fn list_extensions(
+        &mut self,
+        _session_id: &str,
+    ) -> Result<(u64, Vec<ExtensionInfo>), LoomError> {
+        Ok(self.hooks.extensions.lock().unwrap().clone())
+    }
 }
 
 pub fn assistant_with_usage(text: &str, usage: Option<Usage>) -> Message {
@@ -366,6 +401,10 @@ impl TestEnv {
             compacts: Mutex::new(VecDeque::new()),
             compact_calls: Mutex::new(0),
             usage_summary: Mutex::new(None),
+            commands: Mutex::new(Vec::new()),
+            command_results: Mutex::new(VecDeque::new()),
+            command_runs: Mutex::new(Vec::new()),
+            extensions: Mutex::new((0, Vec::new())),
         });
         let requests = Arc::new(Mutex::new(Vec::new()));
         let model = Some("test-model".to_string());
@@ -428,6 +467,22 @@ impl TestEnv {
 
     pub fn set_usage_summary(&self, summary: Option<SessionUsageSummary>) {
         *self.hooks.usage_summary.lock().unwrap() = summary;
+    }
+
+    pub fn set_commands(&self, commands: Vec<CommandInfo>) {
+        *self.hooks.commands.lock().unwrap() = commands;
+    }
+
+    pub fn push_command_result(&self, result: Result<String, LoomError>) {
+        self.hooks.command_results.lock().unwrap().push_back(result);
+    }
+
+    pub fn command_runs(&self) -> Vec<(String, String, String)> {
+        self.hooks.command_runs.lock().unwrap().clone()
+    }
+
+    pub fn set_extensions(&self, generation: u64, extensions: Vec<ExtensionInfo>) {
+        *self.hooks.extensions.lock().unwrap() = (generation, extensions);
     }
 }
 

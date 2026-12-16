@@ -6,7 +6,7 @@ use loom_core::{
     PermissionBroker, UserInputBroker,
 };
 use loom_protocol::SessionUsageSummary;
-use loom_protocol::results::ModelSummary;
+use loom_protocol::results::{CommandInfo, ExtensionInfo, ModelSummary};
 use loom_session::SessionStore;
 
 /// Result of a plan-mode query or transition. `contents` is the persisted plan
@@ -98,6 +98,36 @@ pub trait SessionBackend: Send {
     /// Models selectable through `session/set_model` for this backend.
     fn models(&self) -> Vec<ModelSummary> {
         Vec::new()
+    }
+
+    /// Commands, skill triggers, and prompt templates exposed by the session
+    /// for `command/list`.
+    async fn list_commands(&mut self, _session_id: &str) -> Result<Vec<CommandInfo>, LoomError> {
+        Ok(Vec::new())
+    }
+
+    /// Runs a command for `command/run`. Backends report an unknown command as
+    /// [`ErrorKind::NotFound`] and malformed input as
+    /// [`ErrorKind::InvalidRequest`].
+    async fn run_command(
+        &mut self,
+        _session_id: &str,
+        name: &str,
+        _arguments: &str,
+    ) -> Result<String, LoomError> {
+        Err(LoomError::new(
+            ErrorKind::NotFound,
+            format!("unknown command: {name}"),
+        ))
+    }
+
+    /// Loaded extensions for `extension/list`, with the host's reload
+    /// generation. The default returns an empty listing.
+    async fn list_extensions(
+        &mut self,
+        _session_id: &str,
+    ) -> Result<(u64, Vec<ExtensionInfo>), LoomError> {
+        Ok((0, Vec::new()))
     }
 
     /// Aggregate usage included in session snapshots when available. Called at

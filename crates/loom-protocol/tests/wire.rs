@@ -61,6 +61,7 @@ fn initialize_roundtrip_and_capabilities_defaults() {
             version: "0.1.0".into(),
         },
         protocol_version: PROTOCOL_VERSION,
+        api_version: EXTENSION_API_VERSION,
         capabilities: ServerCapabilities {
             attachments: true,
             streaming: StreamingCapabilities {
@@ -985,6 +986,7 @@ fn media_message_end_roundtrip_preserves_media() {
 fn constants_match_protocol_contract() {
     assert_eq!(JSONRPC_VERSION, "2.0");
     assert_eq!(PROTOCOL_VERSION, 1);
+    assert_eq!(EXTENSION_API_VERSION, 1);
     assert_eq!(methods::INITIALIZE, "initialize");
     assert_eq!(methods::SESSION_CREATE, "session/create");
     assert_eq!(methods::SESSION_LOAD, "session/load");
@@ -999,6 +1001,9 @@ fn constants_match_protocol_contract() {
     assert_eq!(methods::ATTACHMENT_COMMIT, "attachment/commit");
     assert_eq!(methods::ATTACHMENT_ABORT, "attachment/abort");
     assert_eq!(methods::ARTIFACT_READ, "artifact/read");
+    assert_eq!(methods::COMMAND_LIST, "command/list");
+    assert_eq!(methods::COMMAND_RUN, "command/run");
+    assert_eq!(methods::EXTENSION_LIST, "extension/list");
     assert_eq!(methods::SESSION_EVENT, "session/event");
     assert_eq!(error_codes::PARSE_ERROR, -32700);
     assert_eq!(error_codes::STORAGE_ERROR, -32008);

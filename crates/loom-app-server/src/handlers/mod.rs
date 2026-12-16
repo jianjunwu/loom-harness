@@ -1,3 +1,4 @@
+mod commands;
 mod control;
 mod files;
 mod session;
@@ -9,8 +10,8 @@ use loom_protocol::error_codes;
 use loom_protocol::jsonrpc::{Request, RpcError};
 use loom_protocol::methods;
 use loom_protocol::params::{
-    InitializeParams, InitializeResult, PROTOCOL_VERSION, ServerCapabilities, ServerInfo,
-    StreamingCapabilities,
+    EXTENSION_API_VERSION, InitializeParams, InitializeResult, PROTOCOL_VERSION,
+    ServerCapabilities, ServerInfo, StreamingCapabilities,
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -68,6 +69,7 @@ pub async fn initialize(state: &ConnectionState, request: &Request) -> Result<Va
             version: state.config.server_version.clone(),
         },
         protocol_version: PROTOCOL_VERSION,
+        api_version: EXTENSION_API_VERSION,
         capabilities: ServerCapabilities {
             attachments: true,
             streaming: StreamingCapabilities {
@@ -132,6 +134,9 @@ pub async fn dispatch(state: Arc<ConnectionState>, request: Request) {
         methods::ATTACHMENT_COMMIT => files::attachment_commit(&state, &request).await,
         methods::ATTACHMENT_ABORT => files::attachment_abort(&state, &request).await,
         methods::ARTIFACT_READ => files::artifact_read(&state, &request).await,
+        methods::COMMAND_LIST => commands::command_list(&state, &request).await,
+        methods::COMMAND_RUN => commands::command_run(&state, &request).await,
+        methods::EXTENSION_LIST => commands::extension_list(&state, &request).await,
         other => Err(RpcError::method_not_found(other)),
     };
     match result {

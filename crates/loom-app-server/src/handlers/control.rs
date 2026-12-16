@@ -29,7 +29,10 @@ fn map_backend_error(error: loom_core::LoomError) -> RpcError {
 
 /// Refuses control mutations while a turn is running so backend state never
 /// changes mid-turn.
-async fn ensure_idle(runtime: &Arc<SessionRuntime>, message: &str) -> Result<(), RpcError> {
+pub(super) async fn ensure_idle(
+    runtime: &Arc<SessionRuntime>,
+    message: &str,
+) -> Result<(), RpcError> {
     if runtime.shared.state.lock().await.active.is_some() {
         return Err(RpcError::invalid_state(message));
     }

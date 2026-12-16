@@ -428,6 +428,34 @@ async fn model_permission_plan_and_fork_control_methods() {
 }
 
 #[tokio::test]
+async fn default_command_and_extension_hooks_return_empty_state() {
+    let env = ControlEnv::new();
+    let (mut client, _handle) = env.spawn(env.config());
+    client.initialize().await;
+    let session_id = create_session(&mut client).await;
+
+    let commands = client
+        .call("command/list", json!({"session_id": session_id}))
+        .await;
+    assert_eq!(commands["commands"], json!([]));
+    let extensions = client
+        .call("extension/list", json!({"session_id": session_id}))
+        .await;
+    assert_eq!(extensions["generation"], 0);
+    assert_eq!(extensions["extensions"], json!([]));
+
+    let unknown = client
+        .call_err(
+            "command/run",
+            json!({"session_id": session_id, "name": "missing"}),
+        )
+        .await;
+    assert_eq!(unknown["code"], -32002);
+    assert_eq!(unknown["message"], "unknown command: missing");
+    assert_eq!(unknown["data"]["kind"], "not_found");
+}
+
+#[tokio::test]
 async fn control_methods_refuse_while_turn_is_active() {
     let env = ControlEnv::new();
     let (mut client, _handle) = env.spawn(env.config());
