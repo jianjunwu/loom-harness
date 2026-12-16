@@ -10,8 +10,18 @@ fn request(
     tools: Vec<ToolDefinition>,
     params: ModelParams,
 ) -> ModelRequest {
+    request_with_system(None, messages, tools, params)
+}
+
+fn request_with_system(
+    system: Option<&str>,
+    messages: Vec<Message>,
+    tools: Vec<ToolDefinition>,
+    params: ModelParams,
+) -> ModelRequest {
     ModelRequest {
         model: "test-model".into(),
+        system: system.map(str::to_string),
         messages,
         tools,
         params,
@@ -85,7 +95,7 @@ fn anthropic_request_mapping_full() {
             budget_tokens: None,
         }),
     };
-    let req = request(messages, tools, params);
+    let req = request_with_system(Some("system one\n\nsystem two"), messages, tools, params);
     let body = build_anthropic_request(&req);
 
     assert_eq!(body["model"], "test-model");
@@ -238,8 +248,9 @@ fn anthropic_thinking_budget_override_and_no_system_when_empty() {
         json!({"type": "enabled", "budget_tokens": 2048})
     );
 
-    let body = build_anthropic_request(&request(
-        vec![Message::system(""), Message::user("hi")],
+    let body = build_anthropic_request(&request_with_system(
+        Some(""),
+        vec![Message::system("legacy system"), Message::user("hi")],
         vec![],
         ModelParams::default(),
     ));
@@ -320,7 +331,8 @@ fn openai_request_mapping_full() {
             budget_tokens: None,
         }),
     };
-    let body = build_openai_request(&request(messages, tools, params));
+    let req = request_with_system(Some("canonical system"), messages, tools, params);
+    let body = build_openai_request(&req);
 
     assert_eq!(body["model"], "test-model");
     assert_eq!(body["stream"], true);
@@ -333,7 +345,7 @@ fn openai_request_mapping_full() {
 
     assert_eq!(
         messages[0],
-        json!({"role": "system", "content": "sys a\nsys b"})
+        json!({"role": "system", "content": "canonical system"})
     );
     assert_eq!(
         messages[1],
@@ -416,4 +428,174 @@ fn openai_request_optional_params_and_plain_user_and_no_tools() {
     assert!(body.get("temperature").is_none());
     assert!(body.get("tools").is_none());
     assert!(body.get("tool_calls").is_none());
+}
+
+#[test]
+fn anthropic_system_only_from_request_system_and_legacy_system_messages_ignored() {
+    let body = build_anthropic_request(&request_with_system(
+        Some("canonical system"),
+        vec![
+            Message::system("legacy one"),
+            Message::system("legacy two"),
+            Message::user("hello"),
+        ],
+        vec![],
+        ModelParams::default(),
+    ));
+    assert_eq!(body["system"], "canonical system");
+    let messages = body["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(
+        messages[0],
+        json!({"role": "user", "content": [{"type": "text", "text": "hello"}]})
+    );
+
+    // With no request.system, legacy Role::System entries are dropped entirely.
+    let body = build_anthropic_request(&request_with_system(
+        None,
+        vec![Message::system("legacy only"), Message::user("hello")],
+        vec![],
+        ModelParams::default(),
+    ));
+    assert!(body.get("system").is_none());
+    assert_eq!(body["messages"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn anthropic_hint_renders_as_text_and_custom_is_skipped() {
+    let messages = vec![
+        Message {
+            role: Role::User,
+            content: vec![
+                ContentBlock::text("user text"),
+                ContentBlock::hint("user hint"),
+                ContentBlock::custom("app-only", json!({"secret": true})),
+            ],
+            stop_reason: None,
+            usage: None,
+        },
+        Message::assistant(vec![
+            ContentBlock::hint("assistant hint"),
+            ContentBlock::custom("app-only", json!({"secret": true})),
+            ContentBlock::text("assistant text"),
+        ]),
+        Message::tool_results(vec![ContentBlock::ToolResult {
+            tool_call_id: "call_1".into(),
+            tool_name: Some("read".into()),
+            content: vec![
+                ContentBlock::text("text "),
+                ContentBlock::hint("hint"),
+                ContentBlock::custom("app-only", json!({})),
+            ],
+            is_error: false,
+        }]),
+    ];
+    let body = build_anthropic_request(&request(messages, vec![], ModelParams::default()));
+
+    let messages = body["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 3);
+    assert_eq!(
+        messages[0]["content"],
+        json!([
+            {"type": "text", "text": "user text"},
+            {"type": "text", "text": "user hint"}
+        ])
+    );
+    assert_eq!(
+        messages[1]["content"],
+        json!([
+            {"type": "text", "text": "assistant hint"},
+            {"type": "text", "text": "assistant text"}
+        ])
+    );
+    assert_eq!(
+        messages[2]["content"],
+        json!([{
+            "type": "tool_result",
+            "tool_use_id": "call_1",
+            "content": [{"type": "text", "text": "text hint"}]
+        }])
+    );
+}
+
+#[test]
+fn openai_system_prepended_legacy_system_ignored_hint_text_and_custom_skipped() {
+    let messages = vec![
+        Message::system("legacy system"),
+        Message {
+            role: Role::User,
+            content: vec![
+                ContentBlock::text("look"),
+                ContentBlock::hint("look hint"),
+                ContentBlock::custom("app-only", json!({"secret": true})),
+                ContentBlock::Image {
+                    media_type: "image/png".into(),
+                    data: "YWJj".into(),
+                },
+            ],
+            stop_reason: None,
+            usage: None,
+        },
+        Message::assistant(vec![
+            ContentBlock::hint("assistant hint"),
+            ContentBlock::custom("app-only", json!({})),
+            ContentBlock::text("assistant text"),
+        ]),
+        Message::tool_results(vec![ContentBlock::ToolResult {
+            tool_call_id: "call_1".into(),
+            tool_name: Some("read".into()),
+            content: vec![
+                ContentBlock::text("text"),
+                ContentBlock::hint("hint"),
+                ContentBlock::custom("app-only", json!({})),
+            ],
+            is_error: false,
+        }]),
+    ];
+    let body = build_openai_request(&request_with_system(
+        Some("canonical system"),
+        messages,
+        vec![],
+        ModelParams::default(),
+    ));
+
+    let messages = body["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 4);
+    assert_eq!(
+        messages[0],
+        json!({"role": "system", "content": "canonical system"})
+    );
+    assert_eq!(
+        messages[1],
+        json!({
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "look"},
+                {"type": "text", "text": "look hint"},
+                {
+                    "type": "image_url",
+                    "image_url": {"url": "data:image/png;base64,YWJj"}
+                }
+            ]
+        })
+    );
+    assert_eq!(messages[2]["role"], "assistant");
+    assert_eq!(messages[2]["content"], "assistant hint\nassistant text");
+    assert_eq!(
+        messages[3],
+        json!({"role": "tool", "tool_call_id": "call_1", "content": "text\nhint"})
+    );
+
+    // With no request.system, no system message is emitted even if legacy
+    // Role::System messages are present.
+    let body = build_openai_request(&request_with_system(
+        None,
+        vec![Message::system("legacy only"), Message::user("hello")],
+        vec![],
+        ModelParams::default(),
+    ));
+    assert_eq!(
+        body["messages"],
+        json!([{"role": "user", "content": "hello"}])
+    );
 }

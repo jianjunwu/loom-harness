@@ -78,7 +78,7 @@ async fn run(session: &mut CodingSession, input: &str) -> (AgentEndReason, Vec<A
 }
 
 #[tokio::test]
-async fn new_with_provider_creates_session_with_system_and_model_change() {
+async fn new_with_provider_creates_session_with_prompt_snapshot_and_model_change() {
     let (_dir, workspace) = make_workspace();
     let provider = Arc::new(ScriptedProvider::new(vec![]));
     let session =
@@ -99,31 +99,62 @@ async fn new_with_provider_creates_session_with_system_and_model_change() {
     let loaded = session.load_session().unwrap();
     assert_eq!(loaded.entries.len(), 2);
     match &loaded.entries[0].kind {
-        EntryKind::Message { message } => {
-            assert_eq!(message.role, Role::System);
-            let prompt = text_of(message);
-            assert!(prompt.contains(&canonical(&workspace).display().to_string()));
-            for tool in ["read", "write", "edit", "bash", "glob", "grep"] {
-                assert!(prompt.contains(&format!("- {tool}: ")), "missing {tool}");
-            }
-        }
-        other => panic!("expected system message, got {other:?}"),
-    }
-    match &loaded.entries[1].kind {
         EntryKind::ModelChange { model, provider } => {
             assert_eq!(model, "test-model");
             assert_eq!(provider.as_deref(), Some("openai"));
         }
         other => panic!("expected model change, got {other:?}"),
     }
-
-    let projected = session.project().unwrap();
-    assert_eq!(projected.len(), 1);
-    assert_eq!(projected[0].role, Role::System);
-    match &loaded.entries[0].kind {
-        EntryKind::Message { message } => assert_eq!(&projected[0], message),
-        other => panic!("expected message, got {other:?}"),
+    match &loaded.entries[1].kind {
+        EntryKind::PromptSnapshot {
+            prompt,
+            sections,
+            tools,
+            changed_sections,
+            tools_changed,
+        } => {
+            assert!(prompt.contains(&canonical(&workspace).display().to_string()));
+            for tool in ["read", "write", "edit", "bash", "glob", "grep"] {
+                assert!(prompt.contains(&format!("- {tool}: ")), "missing {tool}");
+            }
+            let ids: Vec<&str> = sections.iter().map(|s| s.id.as_str()).collect();
+            assert_eq!(ids, vec!["role", "workspace", "tools", "guidelines"]);
+            assert_eq!(sections[0].title, "Role");
+            assert_eq!(
+                sections[0].body,
+                "You are loom, a coding agent working in the user's workspace."
+            );
+            assert_eq!(
+                sections[1].body,
+                canonical(&workspace).display().to_string()
+            );
+            assert!(sections[2].body.contains("- read: "));
+            assert!(sections[3].body.contains("- Report what changed."));
+            let expected_prompt = loom_core::SystemPrompt {
+                sections: sections.clone(),
+            }
+            .render();
+            assert_eq!(prompt, &expected_prompt);
+            assert_eq!(
+                tools.as_slice(),
+                ["read", "write", "edit", "bash", "glob", "grep"]
+                    .map(String::from)
+                    .as_slice()
+            );
+            assert_eq!(changed_sections, &None);
+            assert!(!tools_changed);
+        }
+        other => panic!("expected prompt snapshot, got {other:?}"),
     }
+    assert!(
+        !loaded
+            .entries
+            .iter()
+            .any(|entry| matches!(&entry.kind, EntryKind::Message { .. })),
+        "initial session must not store a system Message entry"
+    );
+
+    assert!(session.project().unwrap().is_empty());
     assert!(provider.requests().is_empty());
     assert_eq!(session.sessions().unwrap().len(), 1);
 }
@@ -177,16 +208,15 @@ async fn run_turn_tool_call_flow_persists_and_projects() {
     )));
 
     let projected = session.project().unwrap();
-    assert_eq!(projected.len(), 5);
-    assert_eq!(projected[0].role, Role::System);
-    assert_eq!(projected[1], Message::user("write hello"));
-    assert_eq!(projected[2].role, Role::Assistant);
+    assert_eq!(projected.len(), 4);
+    assert_eq!(projected[0], Message::user("write hello"));
+    assert_eq!(projected[1].role, Role::Assistant);
     assert!(matches!(
-        &projected[2].content[0],
+        &projected[1].content[0],
         ContentBlock::ToolCall { id, name, .. } if id == "call_1" && name == "write"
     ));
-    assert_eq!(projected[3].role, Role::Tool);
-    match &projected[3].content[0] {
+    assert_eq!(projected[2].role, Role::Tool);
+    match &projected[2].content[0] {
         ContentBlock::ToolResult {
             tool_call_id,
             content,
@@ -199,11 +229,22 @@ async fn run_turn_tool_call_flow_persists_and_projects() {
         }
         other => panic!("expected tool result, got {other:?}"),
     }
-    assert_eq!(projected[4], Message::assistant_text("done"));
+    assert_eq!(projected[3], Message::assistant_text("done"));
 
     let requests = provider.requests();
     assert_eq!(requests.len(), 2);
-    assert_eq!(requests[0].messages[0].role, Role::System);
+    let system = requests[0]
+        .system
+        .as_deref()
+        .expect("request.system carries the rendered prompt");
+    assert!(system.contains(&canonical(&workspace).display().to_string()));
+    assert!(system.contains("- write: "));
+    assert!(
+        requests[0]
+            .messages
+            .iter()
+            .all(|message| message.role != Role::System)
+    );
     let last = requests[0].messages.last().unwrap();
     assert_eq!(last.role, Role::User);
     assert_eq!(text_of(last), "write hello");
@@ -238,11 +279,11 @@ async fn run_turn_drains_steering_at_turn_end() {
     assert_eq!(text_of(last), "steered");
 
     let projected = session.project().unwrap();
-    assert_eq!(projected.len(), 5);
-    assert_eq!(projected[1], Message::user("original"));
-    assert_eq!(projected[2], Message::assistant_text("first"));
-    assert_eq!(projected[3], Message::user("steered"));
-    assert_eq!(projected[4], Message::assistant_text("second"));
+    assert_eq!(projected.len(), 4);
+    assert_eq!(projected[0], Message::user("original"));
+    assert_eq!(projected[1], Message::assistant_text("first"));
+    assert_eq!(projected[2], Message::user("steered"));
+    assert_eq!(projected[3], Message::assistant_text("second"));
 }
 
 #[tokio::test]
@@ -266,8 +307,8 @@ async fn compact_forced_summarizes_and_projects() {
     assert_eq!(run(&mut session, "u2").await.0, AgentEndReason::Completed);
     assert_eq!(
         session.project().unwrap().len(),
-        5,
-        "expected system + 2 turns before compaction"
+        4,
+        "expected 2 turns before compaction"
     );
 
     let entry = session
@@ -281,23 +322,26 @@ async fn compact_forced_summarizes_and_projects() {
     }
 
     let projected = session.project().unwrap();
-    assert_eq!(projected.len(), 4);
-    assert_eq!(projected[0].role, Role::System);
+    assert_eq!(projected.len(), 3);
     assert_eq!(
-        projected[1],
+        projected[0],
         Message::user("[compaction summary]\nsummary text")
     );
-    assert_eq!(projected[2], Message::user("u2"));
-    assert_eq!(projected[3], Message::assistant_text("two"));
+    assert_eq!(projected[1], Message::user("u2"));
+    assert_eq!(projected[2], Message::assistant_text("two"));
 
     let requests = provider.requests();
     assert_eq!(requests.len(), 3);
     let summarizer_request = &requests[2];
     assert_eq!(summarizer_request.model, "test-model");
-    assert_eq!(summarizer_request.messages[0].role, Role::System);
-    assert!(text_of(&summarizer_request.messages[0]).contains("summarize"));
-    assert_eq!(summarizer_request.messages[1].role, Role::User);
-    let transcript = text_of(&summarizer_request.messages[1]);
+    let summary_system = summarizer_request
+        .system
+        .as_deref()
+        .expect("summarizer sets request.system");
+    assert!(summary_system.contains("summarize"));
+    assert_eq!(summarizer_request.messages.len(), 1);
+    assert_eq!(summarizer_request.messages[0].role, Role::User);
+    let transcript = text_of(&summarizer_request.messages[0]);
     assert!(transcript.contains("[user]\nu1"));
     assert!(transcript.contains("[assistant]\none"));
 
@@ -305,15 +349,20 @@ async fn compact_forced_summarizes_and_projects() {
     assert_eq!(reason, AgentEndReason::Completed);
     let requests = provider.requests();
     assert_eq!(requests.len(), 4);
-    assert_eq!(requests[3].messages[0].role, Role::System);
+    assert!(
+        requests[3]
+            .system
+            .as_deref()
+            .is_some_and(|s| s.contains("# Role"))
+    );
     assert_eq!(
-        requests[3].messages[1],
+        requests[3].messages[0],
         Message::user("[compaction summary]\nsummary text")
     );
     assert_eq!(text_of(requests[3].messages.last().unwrap()), "u3");
     let projected = session.project().unwrap();
-    assert_eq!(projected.len(), 6);
-    assert_eq!(projected[5], Message::assistant_text("three"));
+    assert_eq!(projected.len(), 5);
+    assert_eq!(projected[4], Message::assistant_text("three"));
 
     // Nothing left to compact when forced with a single kept turn? There are 3 turns
     // now, so a second forced compaction is still possible; a fresh session with one
@@ -329,7 +378,9 @@ async fn compact_forced_summarizes_and_projects() {
 async fn run_turn_auto_compacts_before_model_request() {
     let (_dir, workspace) = make_workspace();
     let mut config = test_config();
-    config.models.get_mut("test-model").unwrap().context_window = Some(10);
+    // The projected transcript no longer carries the system prompt, so pick a
+    // window small enough that the four seeded messages exceed the threshold.
+    config.models.get_mut("test-model").unwrap().context_window = Some(4);
     config.compaction = Some(CompactionSettings {
         reserve_ratio: None,
         keep_turns: Some(1),
@@ -352,7 +403,7 @@ async fn run_turn_auto_compacts_before_model_request() {
     ] {
         store.append(&id, EntryKind::Message { message }).unwrap();
     }
-    assert_eq!(session.project().unwrap().len(), 5);
+    assert_eq!(session.project().unwrap().len(), 4);
 
     let (reason, _events) = run(&mut session, "u3").await;
     assert_eq!(reason, AgentEndReason::Completed);
@@ -368,25 +419,35 @@ async fn run_turn_auto_compacts_before_model_request() {
 
     let requests = provider.requests();
     assert_eq!(requests.len(), 2);
-    assert_eq!(requests[0].messages[0].role, Role::System);
-    assert!(text_of(&requests[0].messages[0]).contains("summarize"));
-    assert_eq!(requests[1].messages[0].role, Role::System);
+    assert!(
+        requests[0]
+            .system
+            .as_deref()
+            .is_some_and(|s| s.contains("summarize"))
+    );
+    assert_eq!(requests[0].messages.len(), 1);
+    assert!(
+        requests[1]
+            .system
+            .as_deref()
+            .is_some_and(|s| s.contains("# Role"))
+    );
     assert_eq!(
-        requests[1].messages[1],
+        requests[1].messages[0],
         Message::user("[compaction summary]\nsummary text")
     );
     assert_eq!(text_of(requests[1].messages.last().unwrap()), "u3");
 
     let projected = session.project().unwrap();
-    assert_eq!(projected.len(), 6);
+    assert_eq!(projected.len(), 5);
     assert_eq!(
-        projected[1],
+        projected[0],
         Message::user("[compaction summary]\nsummary text")
     );
-    assert_eq!(projected[2], Message::user("u2"));
-    assert_eq!(projected[3], Message::assistant_text("a2"));
-    assert_eq!(projected[4], Message::user("u3"));
-    assert_eq!(projected[5], Message::assistant_text("final answer"));
+    assert_eq!(projected[1], Message::user("u2"));
+    assert_eq!(projected[2], Message::assistant_text("a2"));
+    assert_eq!(projected[3], Message::user("u3"));
+    assert_eq!(projected[4], Message::assistant_text("final answer"));
 }
 
 #[tokio::test]
@@ -476,29 +537,25 @@ async fn fork_switches_leaf_and_branches() {
         Some(first_user_id.as_str())
     );
     let projected = session.project().unwrap();
-    assert_eq!(projected.len(), 2);
-    assert_eq!(projected[0].role, Role::System);
-    assert_eq!(projected[1], Message::user("first"));
+    assert_eq!(projected, vec![Message::user("first")]);
 
     assert_eq!(
         run(&mut session, "branched").await.0,
         AgentEndReason::Completed
     );
     let branched = session.project().unwrap();
-    assert_eq!(branched.len(), 4);
-    assert_eq!(branched[0].role, Role::System);
-    assert_eq!(branched[1], Message::user("first"));
-    assert_eq!(branched[2], Message::user("branched"));
-    assert_eq!(branched[3], Message::assistant_text("branch"));
+    assert_eq!(branched.len(), 3);
+    assert_eq!(branched[0], Message::user("first"));
+    assert_eq!(branched[1], Message::user("branched"));
+    assert_eq!(branched[2], Message::assistant_text("branch"));
 
     let reloaded = session.load_session().unwrap();
     let original = reloaded.project_at(&old_leaf).unwrap();
-    assert_eq!(original.len(), 5);
-    assert_eq!(original[0].role, Role::System);
-    assert_eq!(original[1], Message::user("first"));
-    assert_eq!(original[2], Message::assistant_text("one"));
-    assert_eq!(original[3], Message::user("second"));
-    assert_eq!(original[4], Message::assistant_text("two"));
+    assert_eq!(original.len(), 4);
+    assert_eq!(original[0], Message::user("first"));
+    assert_eq!(original[1], Message::assistant_text("one"));
+    assert_eq!(original[2], Message::user("second"));
+    assert_eq!(original[3], Message::assistant_text("two"));
 }
 
 #[tokio::test]
@@ -528,14 +585,16 @@ async fn new_session_creates_fresh_session_and_keeps_old() {
         .join(format!("{new_id}.jsonl"));
     assert!(new_path.exists());
 
-    let projected = session.project().unwrap();
-    assert_eq!(projected.len(), 1);
-    assert_eq!(projected[0].role, Role::System);
+    assert!(session.project().unwrap().is_empty());
     let loaded_new = session.load_session().unwrap();
     assert_eq!(loaded_new.entries.len(), 2);
     assert!(matches!(
-        loaded_new.entries[1].kind,
+        loaded_new.entries[0].kind,
         EntryKind::ModelChange { .. }
+    ));
+    assert!(matches!(
+        loaded_new.entries[1].kind,
+        EntryKind::PromptSnapshot { .. }
     ));
 
     let sessions = session.sessions().unwrap();
@@ -571,18 +630,23 @@ async fn resume_with_provider_continues_session() {
     );
     let requests = provider2.requests();
     assert_eq!(requests.len(), 1);
+    assert!(
+        requests[0]
+            .system
+            .as_deref()
+            .is_some_and(|s| s.contains("# Role"))
+    );
     let messages = &requests[0].messages;
-    assert_eq!(messages[0].role, Role::System);
-    assert_eq!(messages[1], Message::user("hello"));
-    assert_eq!(messages[2], Message::assistant_text("first"));
-    assert_eq!(messages[3], Message::user("again"));
+    assert_eq!(messages[0], Message::user("hello"));
+    assert_eq!(messages[1], Message::assistant_text("first"));
+    assert_eq!(messages[2], Message::user("again"));
 
     let after = resumed.project().unwrap();
-    assert_eq!(after.len(), 5);
-    assert_eq!(after[1], Message::user("hello"));
-    assert_eq!(after[2], Message::assistant_text("first"));
-    assert_eq!(after[3], Message::user("again"));
-    assert_eq!(after[4], Message::assistant_text("second"));
+    assert_eq!(after.len(), 4);
+    assert_eq!(after[0], Message::user("hello"));
+    assert_eq!(after[1], Message::assistant_text("first"));
+    assert_eq!(after[2], Message::user("again"));
+    assert_eq!(after[3], Message::assistant_text("second"));
 }
 
 #[tokio::test]
@@ -670,9 +734,13 @@ async fn provider_summarizer_sends_transcript_and_collects_text() {
     let requests = provider.requests();
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].model, "test-model");
-    assert_eq!(requests[0].messages[0].role, Role::System);
-    assert!(text_of(&requests[0].messages[0]).contains("summarize"));
-    assert_eq!(requests[0].messages[1], Message::user("[user]\nhi"));
+    assert!(
+        requests[0]
+            .system
+            .as_deref()
+            .is_some_and(|system| system.contains("summarize"))
+    );
+    assert_eq!(requests[0].messages, vec![Message::user("[user]\nhi")]);
     assert!(requests[0].tools.is_empty());
 }
 

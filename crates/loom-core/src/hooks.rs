@@ -1,10 +1,14 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::cancellation::CancellationToken;
 use crate::error::LoomError;
+use crate::event::AgentEndReason;
 use crate::message::{Message, ToolResult};
+use crate::prompt::PromptSection;
 use crate::provider::ModelRequest;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,6 +23,46 @@ pub struct ToolCallContext {
     pub tool_name: String,
     pub arguments: serde_json::Value,
     pub cancel: CancellationToken,
+}
+
+/// Lifecycle notification delivered to hooks via [`HookRegistry::emit`].
+/// `Custom` is a notification-only escape hatch and is never intercepted.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum HookEvent {
+    AgentStart,
+    TurnStart {
+        turn: usize,
+    },
+    TurnEnd {
+        turn: usize,
+    },
+    AgentEnd {
+        reason: AgentEndReason,
+    },
+    ModelCallStart {
+        model: String,
+    },
+    ModelCallEnd {
+        message: Message,
+    },
+    ToolCallStart {
+        tool_call_id: String,
+        tool_name: String,
+        arguments: Value,
+    },
+    ToolCallEnd {
+        tool_call_id: String,
+        tool_name: String,
+        is_error: bool,
+    },
+    SystemPromptAssembled {
+        prompt: String,
+    },
+    Custom {
+        name: String,
+        payload: Value,
+    },
 }
 
 #[async_trait]
@@ -54,6 +98,14 @@ pub trait Hook: Send + Sync {
         _call: &ToolCallContext,
         _result: &mut ToolResult,
     ) -> Result<(), LoomError> {
+        Ok(())
+    }
+
+    async fn on_system_prompt(&self, _sections: &mut Vec<PromptSection>) -> Result<(), LoomError> {
+        Ok(())
+    }
+
+    async fn on_event(&self, _event: &HookEvent) -> Result<(), LoomError> {
         Ok(())
     }
 }
@@ -137,6 +189,23 @@ impl HookRegistry {
     ) -> Result<(), LoomError> {
         for hook in &self.hooks {
             hook.after_tool_call(call, result).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn on_system_prompt(
+        &self,
+        sections: &mut Vec<PromptSection>,
+    ) -> Result<(), LoomError> {
+        for hook in &self.hooks {
+            hook.on_system_prompt(sections).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn emit(&self, event: &HookEvent) -> Result<(), LoomError> {
+        for hook in &self.hooks {
+            hook.on_event(event).await?;
         }
         Ok(())
     }

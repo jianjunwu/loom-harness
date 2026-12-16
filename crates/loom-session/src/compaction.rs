@@ -39,6 +39,11 @@ fn count_block_chars(blocks: &[ContentBlock]) -> usize {
             }
             ContentBlock::ToolResult { content, .. } => count_block_chars(content),
             ContentBlock::Image { .. } => 0,
+            ContentBlock::Hint { hint } => hint.chars().count(),
+            ContentBlock::Custom { kind, data } => {
+                let data = serde_json::to_string(data).unwrap_or_default();
+                kind.chars().count() + data.chars().count()
+            }
         })
         .sum()
 }
@@ -98,10 +103,9 @@ fn plan_compaction_with(
     let path = session.current_path()?;
     let effective = effective_messages(&path)?;
 
-    if effective
-        .iter()
-        .all(|(_, message)| message.role == Role::System)
-    {
+    // v2 projection never contains System messages, so an empty effective
+    // transcript means there is nothing to compact.
+    if effective.is_empty() {
         return Ok(None);
     }
 
@@ -113,13 +117,8 @@ fn plan_compaction_with(
         return Ok(None);
     }
 
-    let first_non_system = effective
-        .iter()
-        .position(|(_, message)| message.role != Role::System)
-        .unwrap_or(effective.len());
-
     let mut turns: Vec<Vec<usize>> = Vec::new();
-    for (idx, (_, message)) in effective.iter().enumerate().skip(first_non_system) {
+    for (idx, (_, message)) in effective.iter().enumerate() {
         if message.role == Role::User || turns.is_empty() {
             turns.push(vec![idx]);
         } else if let Some(last) = turns.last_mut() {
@@ -225,6 +224,8 @@ pub async fn compact_session_with(
         summary,
         replaces_up_to: plan.replaces_up_to,
         tokens_before: Some(tokens_before),
+        // M1 evolves compaction planning to use inclusive first-kept boundaries.
+        first_kept_entry_id: None,
     };
     let entry = store.append(session_id, kind)?;
     Ok(Some(entry))

@@ -5,12 +5,13 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use loom_core::{
     Agent, AgentEndReason, AgentEvent, CancellationToken, ContentBlock, HookRegistry, LoomError,
-    Message, ModelEvent, ModelParams, ModelProvider, ModelRequest, Role, Tool, ToolDefinition,
+    Message, ModelEvent, ModelParams, ModelProvider, ModelRequest, PromptSection, Role,
+    SystemPrompt, Tool, ToolDefinition,
 };
 use loom_providers::ModelCatalog;
 use loom_session::{
     EntryKind, FileSessionStore, Session, SessionEntry, SessionStore, SessionSummary, Summarizer,
-    compact_session, compact_session_forced, needs_compaction,
+    compact_session, compact_session_forced, needs_compaction, record_prompt_snapshot,
 };
 
 use crate::config::{self, Config, ResolvedModel};
@@ -61,28 +62,62 @@ pub fn sessions_dir(workspace: &Path) -> PathBuf {
     workspace.join(SESSIONS_SUBDIR)
 }
 
-/// Sectioned, deterministic system prompt stored as the session's System message.
-pub fn build_system_prompt(workspace: &Path, tools: &[ToolDefinition]) -> String {
+const GUIDELINES: [&str; 5] = [
+    "- Use tools to inspect and modify files in the workspace.",
+    "- Prefer read and edit over bash for file edits.",
+    "- Paths are resolved relative to the workspace.",
+    "- Keep answers concise.",
+    "- Report what changed.",
+];
+
+/// Structured, deterministic system prompt. Sections stay addressable so
+/// snapshots can report per-section changes; the wire prompt is `render()`.
+pub fn build_system_prompt_sections(workspace: &Path, tools: &[ToolDefinition]) -> SystemPrompt {
     let workspace_path = std::fs::canonicalize(workspace)
         .or_else(|_| std::path::absolute(workspace))
         .unwrap_or_else(|_| workspace.to_path_buf());
 
-    let mut prompt = String::new();
-    prompt.push_str("# Role\n");
-    prompt.push_str("You are loom, a coding agent working in the user's workspace.\n\n");
-    prompt.push_str("# Workspace\n");
-    prompt.push_str(&workspace_path.display().to_string());
-    prompt.push_str("\n\n# Tools\n");
-    for tool in tools {
-        prompt.push_str(&format!("- {}: {}\n", tool.name, tool.description));
-    }
-    prompt.push_str("\n# Guidelines\n");
-    prompt.push_str("- Use tools to inspect and modify files in the workspace.\n");
-    prompt.push_str("- Prefer read and edit over bash for file edits.\n");
-    prompt.push_str("- Paths are resolved relative to the workspace.\n");
-    prompt.push_str("- Keep answers concise.\n");
-    prompt.push_str("- Report what changed.\n");
+    let tool_lines = tools
+        .iter()
+        .map(|tool| format!("- {}: {}", tool.name, tool.description))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let mut prompt = SystemPrompt::new();
+    prompt.push(PromptSection::new(
+        "role",
+        "Role",
+        "You are loom, a coding agent working in the user's workspace.",
+    ));
+    prompt.push(PromptSection::new(
+        "workspace",
+        "Workspace",
+        workspace_path.display().to_string(),
+    ));
+    prompt.push(PromptSection::new("tools", "Tools", tool_lines));
+    prompt.push(PromptSection::new(
+        "guidelines",
+        "Guidelines",
+        GUIDELINES.join("\n"),
+    ));
     prompt
+}
+
+/// Rendered system prompt text for backward-compatible callers and snapshots.
+pub fn build_system_prompt(workspace: &Path, tools: &[ToolDefinition]) -> String {
+    build_system_prompt_sections(workspace, tools).render()
+}
+
+fn system_prompt_for(workspace: &Path, tools: &[Arc<dyn Tool>]) -> SystemPrompt {
+    let definitions: Vec<ToolDefinition> = tools
+        .iter()
+        .map(|tool| ToolDefinition::from(&tool.spec()))
+        .collect();
+    build_system_prompt_sections(workspace, &definitions)
+}
+
+fn tool_names(tools: &[Arc<dyn Tool>]) -> Vec<String> {
+    tools.iter().map(|tool| tool.name().to_string()).collect()
 }
 
 const SUMMARIZER_SYSTEM_PROMPT: &str = "You summarize conversations for context compaction. Keep decisions, files changed, commands run, and open tasks; reply with the summary text only.";
@@ -112,10 +147,8 @@ impl Summarizer for ProviderSummarizer {
     async fn summarize(&self, messages: &[Message]) -> Result<String, LoomError> {
         let request = ModelRequest {
             model: self.model.clone(),
-            messages: vec![
-                Message::system(SUMMARIZER_SYSTEM_PROMPT),
-                Message::user(render_transcript(messages)),
-            ],
+            system: Some(SUMMARIZER_SYSTEM_PROMPT.to_string()),
+            messages: vec![Message::user(render_transcript(messages))],
             tools: Vec::new(),
             params: self.params.clone(),
             cancel: CancellationToken::new(),
@@ -200,6 +233,8 @@ fn render_block(block: &ContentBlock) -> String {
             format!("tool_result {tool_call_id}{marker}: {text}")
         }
         ContentBlock::Image { .. } => "[image]".to_string(),
+        ContentBlock::Hint { hint } => format!("[hint] {hint}"),
+        ContentBlock::Custom { kind, .. } => format!("[custom {kind}]"),
     }
 }
 
@@ -312,7 +347,8 @@ impl CodingSession {
             hooks
         };
         append_initial_entries(store.as_ref(), &session_id, &workspace, &tools, &resolved)?;
-        let agent = build_agent(provider.clone(), &tools, &resolved, hooks);
+        let system_prompt = system_prompt_for(&workspace, &tools);
+        let agent = build_agent(provider.clone(), &tools, &resolved, hooks, system_prompt);
         Ok(Self {
             workspace,
             config,
@@ -404,7 +440,8 @@ impl CodingSession {
             }
             hooks
         };
-        let agent = build_agent(provider.clone(), &tools, &resolved, hooks);
+        let system_prompt = system_prompt_for(&workspace, &tools);
+        let agent = build_agent(provider.clone(), &tools, &resolved, hooks, system_prompt);
         Ok(Self {
             workspace,
             config,
@@ -497,7 +534,14 @@ impl CodingSession {
             for hook in set.hooks() {
                 hooks.add(hook);
             }
-            let agent = build_agent(self.provider.clone(), &tools, &self.resolved, hooks);
+            let system_prompt = system_prompt_for(&self.workspace, &tools);
+            let agent = build_agent(
+                self.provider.clone(),
+                &tools,
+                &self.resolved,
+                hooks,
+                system_prompt,
+            );
             self.tools = tools;
             self.agent = agent;
             true
@@ -576,6 +620,15 @@ impl CodingSession {
             self.compact(false).await?;
         }
         let context = self.project()?;
+
+        let sections = system_prompt_for(&self.workspace, &self.tools);
+        record_prompt_snapshot(
+            self.store.as_ref(),
+            &self.session_id,
+            &sections.render(),
+            &sections.sections,
+            &tool_names(&self.tools),
+        )?;
 
         let store = self.store.clone();
         let session_id = self.session_id.clone();
@@ -714,11 +767,13 @@ impl CodingSession {
                 provider: Some(new_resolved.provider.clone()),
             },
         )?;
+        let system_prompt = system_prompt_for(&self.workspace, &self.tools);
         let agent = build_agent(
             new_provider.clone(),
             &self.tools,
             &new_resolved,
             self.extension_hooks(),
+            system_prompt,
         );
         self.resolved = new_resolved;
         self.provider = new_provider;
@@ -737,11 +792,13 @@ impl CodingSession {
             &self.tools,
             &self.resolved,
         )?;
+        let system_prompt = system_prompt_for(&self.workspace, &self.tools);
         let agent = build_agent(
             self.provider.clone(),
             &self.tools,
             &self.resolved,
             self.extension_hooks(),
+            system_prompt,
         );
         self.session_id = new_id.clone();
         self.agent = agent;
@@ -761,11 +818,13 @@ fn build_agent(
     tools: &[Arc<dyn Tool>],
     resolved: &ResolvedModel,
     hooks: HookRegistry,
+    system_prompt: SystemPrompt,
 ) -> Agent {
     Agent::builder(provider, resolved.model.clone())
         .tools(tools.iter().cloned())
         .hooks(hooks)
         .params(resolved.params.clone())
+        .system_prompt(system_prompt)
         .build()
 }
 
@@ -776,17 +835,6 @@ fn append_initial_entries(
     tools: &[Arc<dyn Tool>],
     resolved: &ResolvedModel,
 ) -> Result<(), LoomError> {
-    let definitions: Vec<ToolDefinition> = tools
-        .iter()
-        .map(|tool| ToolDefinition::from(&tool.spec()))
-        .collect();
-    let prompt = build_system_prompt(workspace, &definitions);
-    store.append(
-        session_id,
-        EntryKind::Message {
-            message: Message::system(prompt),
-        },
-    )?;
     store.append(
         session_id,
         EntryKind::ModelChange {
@@ -794,5 +842,9 @@ fn append_initial_entries(
             provider: Some(resolved.provider.clone()),
         },
     )?;
+    let sections = system_prompt_for(workspace, tools);
+    let prompt = sections.render();
+    let names = tool_names(tools);
+    record_prompt_snapshot(store, session_id, &prompt, &sections.sections, &names)?;
     Ok(())
 }

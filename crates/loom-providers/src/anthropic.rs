@@ -7,7 +7,7 @@ use loom_core::{
 use serde_json::{Map, Value, json};
 
 use crate::retry::{RetryConfig, SendOutcome, send_with_retry};
-use crate::shared::{NextOutcome, json_f32, next_stream_or_cancel};
+use crate::shared::{NextOutcome, json_f32, next_stream_or_cancel, text_of_block};
 use crate::sse::SseDecoder;
 
 const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
@@ -74,6 +74,7 @@ impl ModelProvider for AnthropicProvider {
         let retry = self.retry.clone();
         let ModelRequest {
             model,
+            system,
             messages,
             tools,
             params,
@@ -83,6 +84,7 @@ impl ModelProvider for AnthropicProvider {
         Box::pin(async_stream::stream! {
             let request = ModelRequest {
                 model,
+                system,
                 messages,
                 tools,
                 params,
@@ -192,18 +194,13 @@ pub fn build_anthropic_request(request: &ModelRequest) -> Value {
         );
     }
 
-    let mut system_parts: Vec<String> = Vec::new();
     let mut mapped_messages: Vec<(String, Vec<Value>)> = Vec::new();
 
     for message in &request.messages {
         match message.role {
-            Role::System => {
-                for block in &message.content {
-                    if let ContentBlock::Text { text } = block {
-                        system_parts.push(text.clone());
-                    }
-                }
-            }
+            // v2 carries the canonical system prompt in `ModelRequest::system`;
+            // legacy `Role::System` entries are ignored to avoid double-sending it.
+            Role::System => {}
             Role::User => {
                 let mut content = Vec::new();
                 for block in &message.content {
@@ -211,6 +208,10 @@ pub fn build_anthropic_request(request: &ModelRequest) -> Value {
                         ContentBlock::Text { text } => {
                             content.push(json!({"type": "text", "text": text}));
                         }
+                        ContentBlock::Hint { hint } => {
+                            content.push(json!({"type": "text", "text": hint}));
+                        }
+                        ContentBlock::Custom { .. } => {}
                         ContentBlock::Image { media_type, data } => {
                             content.push(json!({
                                 "type": "image",
@@ -256,6 +257,10 @@ pub fn build_anthropic_request(request: &ModelRequest) -> Value {
                         ContentBlock::Text { text } => {
                             content.push(json!({"type": "text", "text": text}));
                         }
+                        ContentBlock::Hint { hint } => {
+                            content.push(json!({"type": "text", "text": hint}));
+                        }
+                        ContentBlock::Custom { .. } => {}
                         ContentBlock::Thinking {
                             thinking,
                             signature: Some(signature),
@@ -286,9 +291,10 @@ pub fn build_anthropic_request(request: &ModelRequest) -> Value {
         }
     }
 
-    let system = system_parts.join("\n\n");
-    if !system.is_empty() {
-        body.insert("system".into(), Value::String(system));
+    if let Some(system) = &request.system
+        && !system.is_empty()
+    {
+        body.insert("system".into(), Value::String(system.clone()));
     }
 
     let messages: Vec<Value> = mapped_messages
@@ -329,13 +335,7 @@ fn push_mapped_message(messages: &mut Vec<(String, Vec<Value>)>, role: &str, con
 }
 
 fn anthropic_tool_result(tool_call_id: &str, content: &[ContentBlock], is_error: bool) -> Value {
-    let text: String = content
-        .iter()
-        .filter_map(|block| match block {
-            ContentBlock::Text { text } => Some(text.as_str()),
-            _ => None,
-        })
-        .collect();
+    let text: String = content.iter().filter_map(text_of_block).collect();
     let mut object = Map::new();
     object.insert("type".into(), json!("tool_result"));
     object.insert("tool_use_id".into(), json!(tool_call_id));

@@ -1,8 +1,18 @@
-use loom_core::{LoomError, Message};
+use loom_core::{
+    ContentBlock, InteractionResolution, LoomError, Message, PendingInteraction, PromptSection,
+    Role, Usage,
+};
 use serde::ser::SerializeStruct;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 pub type EntryId = String;
+
+/// Schema version written by this build. Legacy entries lacking `v` are v1.
+pub const CURRENT_SCHEMA_VERSION: u32 = 2;
+
+fn default_schema_version() -> u32 {
+    1
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -18,13 +28,47 @@ pub enum EntryKind {
     Compaction {
         summary: String,
         /// Last entry (inclusive, ancestor on the path) replaced by this summary.
+        /// v1 semantics: keep entries strictly after this boundary.
         replaces_up_to: EntryId,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tokens_before: Option<usize>,
+        /// v2 semantics: keep entries at-or-after this entry (inclusive).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        first_kept_entry_id: Option<EntryId>,
     },
     Custom {
         #[serde(default)]
         data: serde_json::Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        namespace: Option<String>,
+    },
+    BranchSummary {
+        summary: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_leaf: Option<EntryId>,
+    },
+    Usage {
+        usage: Usage,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+    },
+    PromptSnapshot {
+        prompt: String,
+        #[serde(default)]
+        sections: Vec<PromptSection>,
+        #[serde(default)]
+        tools: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        changed_sections: Option<Vec<String>>,
+        #[serde(default)]
+        tools_changed: bool,
+    },
+    PendingInteraction {
+        interaction: PendingInteraction,
+    },
+    InteractionResolved {
+        interaction_id: String,
+        resolution: InteractionResolution,
     },
 }
 
@@ -33,6 +77,9 @@ pub struct SessionEntry {
     pub id: EntryId,
     #[serde(rename = "parentId", default, skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<EntryId>,
+    /// Schema version; always serialized as `v` so every line self-describes.
+    #[serde(rename = "v", default = "default_schema_version")]
+    pub schema_version: u32,
     #[serde(flatten)]
     pub kind: EntryKind,
 }
@@ -42,6 +89,7 @@ impl SessionEntry {
         Self {
             id: id.into(),
             parent_id,
+            schema_version: CURRENT_SCHEMA_VERSION,
             kind,
         }
     }
@@ -50,6 +98,47 @@ impl SessionEntry {
     pub fn to_json_line(&self) -> String {
         serde_json::to_string(self).expect("session entry is always serializable")
     }
+}
+
+/// Upgrade an entry to the current schema in memory.
+///
+/// Legacy v1 system prompts were stored as `Role::System` messages; v2 keeps
+/// the system prompt request-time and records only change-driven snapshots, so
+/// those messages become a single legacy `PromptSnapshot`.
+pub fn migrate_entry(mut entry: SessionEntry) -> SessionEntry {
+    if entry.schema_version >= CURRENT_SCHEMA_VERSION {
+        entry.schema_version = CURRENT_SCHEMA_VERSION;
+        return entry;
+    }
+    let legacy_prompt = match &entry.kind {
+        EntryKind::Message { message } if message.role == Role::System => Some(
+            message
+                .content
+                .iter()
+                .filter_map(|block| match block {
+                    ContentBlock::Text { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ),
+        _ => None,
+    };
+    if let Some(prompt) = legacy_prompt {
+        entry.kind = EntryKind::PromptSnapshot {
+            sections: vec![PromptSection::new(
+                "legacy-system",
+                "System",
+                prompt.clone(),
+            )],
+            prompt,
+            tools: Vec::new(),
+            changed_sections: None,
+            tools_changed: false,
+        };
+    }
+    entry.schema_version = CURRENT_SCHEMA_VERSION;
+    entry
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -127,18 +216,19 @@ fn parse_trimmed_line(line: &str) -> Result<ParsedLine, String> {
             .map_err(|err| err.to_string())
     } else {
         serde_json::from_value::<SessionEntry>(value)
-            .map(ParsedLine::Entry)
+            .map(|entry| ParsedLine::Entry(migrate_entry(entry)))
             .map_err(|err| err.to_string())
     }
 }
 
-/// Parse one JSONL record line.
+/// Parse one JSONL record line. Entries are migrated to the current schema.
 pub fn parse_entry_line(line: &str) -> Result<ParsedLine, LoomError> {
     parse_trimmed_line(line)
         .map_err(|detail| LoomError::session(format!("invalid session record: {detail}")))
 }
 
 /// Parse one JSONL record line, tagging errors with the 1-based line number.
+/// Entries are migrated to the current schema.
 pub fn parse_entry_line_at(line: &str, line_number: usize) -> Result<ParsedLine, LoomError> {
     parse_trimmed_line(line).map_err(|detail| {
         LoomError::session(format!(

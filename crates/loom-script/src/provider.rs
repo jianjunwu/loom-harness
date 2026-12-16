@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use loom_core::{LoomError, ModelEvent, ModelProvider, ModelRequest, ModelStream};
 use mlua::{Lua, Value};
-use serde_json::{Value as JsonValue, json};
+use serde_json::{Map, Value as JsonValue, json};
 
 use crate::convert::{json_to_lua, lua_to_json};
 use crate::runtime::{LuaRuntime, callback};
@@ -57,12 +57,24 @@ impl ModelProvider for LuaProvider {
         let callback_key = self.callback_key.clone();
         let name = self.name.clone();
         let request_json = (|| -> Result<JsonValue, String> {
-            Ok(json!({
-                "model": request.model,
-                "messages": serde_json::to_value(&request.messages).map_err(|e| e.to_string())?,
-                "tools": serde_json::to_value(&request.tools).map_err(|e| e.to_string())?,
-                "params": serde_json::to_value(&request.params).map_err(|e| e.to_string())?,
-            }))
+            let mut payload = Map::new();
+            payload.insert("model".into(), json!(request.model));
+            if let Some(system) = &request.system {
+                payload.insert("system".into(), json!(system));
+            }
+            payload.insert(
+                "messages".into(),
+                serde_json::to_value(&request.messages).map_err(|e| e.to_string())?,
+            );
+            payload.insert(
+                "tools".into(),
+                serde_json::to_value(&request.tools).map_err(|e| e.to_string())?,
+            );
+            payload.insert(
+                "params".into(),
+                serde_json::to_value(&request.params).map_err(|e| e.to_string())?,
+            );
+            Ok(JsonValue::Object(payload))
         })();
 
         Box::pin(async_stream::stream! {

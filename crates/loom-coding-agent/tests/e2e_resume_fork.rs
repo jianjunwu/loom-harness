@@ -72,12 +72,11 @@ async fn resume_sees_full_transcript_and_fork_branches_in_same_file() {
         AgentEndReason::Completed
     );
     let prior_transcript = session.project().unwrap();
-    assert_eq!(prior_transcript.len(), 5);
-    assert_eq!(prior_transcript[0].role, Role::System);
-    assert_eq!(prior_transcript[1], Message::user("create file"));
-    assert_eq!(prior_transcript[2].role, Role::Assistant);
-    assert_eq!(prior_transcript[3].role, Role::Tool);
-    assert_eq!(prior_transcript[4], Message::assistant_text("created"));
+    assert_eq!(prior_transcript.len(), 4);
+    assert_eq!(prior_transcript[0], Message::user("create file"));
+    assert_eq!(prior_transcript[1].role, Role::Assistant);
+    assert_eq!(prior_transcript[2].role, Role::Tool);
+    assert_eq!(prior_transcript[3], Message::assistant_text("created"));
     drop(session);
 
     // Resume with a fresh scripted provider and run another turn.
@@ -101,28 +100,33 @@ async fn resume_sees_full_transcript_and_fork_branches_in_same_file() {
     );
 
     // The resumed provider's first request carried the full prior transcript
-    // (system first, previous user/assistant/tool messages) and ended with the
+    // at request time (`system` field, no System messages) and ended with the
     // new user message.
     let requests = provider2.requests();
     assert_eq!(requests.len(), 1);
+    assert!(
+        requests[0]
+            .system
+            .as_deref()
+            .is_some_and(|s| s.contains("# Role"))
+    );
     let first_request_messages = &requests[0].messages;
     assert_eq!(first_request_messages.len(), prior_transcript.len() + 1);
     assert_eq!(
         first_request_messages[..prior_transcript.len()],
         prior_transcript[..]
     );
-    assert_eq!(first_request_messages[0].role, Role::System);
-    assert_eq!(first_request_messages[1], Message::user("create file"));
-    assert_eq!(first_request_messages[3].role, Role::Tool);
+    assert_eq!(first_request_messages[0], Message::user("create file"));
+    assert_eq!(first_request_messages[2].role, Role::Tool);
     assert_eq!(
         first_request_messages.last().unwrap(),
         &Message::user("follow up")
     );
 
     let full_transcript = resumed.project().unwrap();
-    assert_eq!(full_transcript.len(), 7);
-    assert_eq!(full_transcript[5], Message::user("follow up"));
-    assert_eq!(full_transcript[6], Message::assistant_text("after resume"));
+    assert_eq!(full_transcript.len(), 6);
+    assert_eq!(full_transcript[4], Message::user("follow up"));
+    assert_eq!(full_transcript[5], Message::assistant_text("after resume"));
 
     let loaded = resumed.load_session().unwrap();
     let old_leaf = loaded.leaf.clone().expect("session has a leaf");
@@ -138,10 +142,7 @@ async fn resume_sees_full_transcript_and_fork_branches_in_same_file() {
     // Fork at the first user message.
     resumed.fork(&first_user_entry_id).unwrap();
     let forked_projection = resumed.project().unwrap();
-    assert_eq!(forked_projection.len(), 2);
-    assert_eq!(forked_projection[0].role, Role::System);
-    assert_eq!(forked_projection[0], prior_transcript[0]);
-    assert_eq!(forked_projection[1], Message::user("create file"));
+    assert_eq!(forked_projection, vec![Message::user("create file")]);
     assert_eq!(
         resumed.load_session().unwrap().leaf.as_deref(),
         Some(first_user_entry_id.as_str())
@@ -156,7 +157,6 @@ async fn resume_sees_full_transcript_and_fork_branches_in_same_file() {
     assert_eq!(
         branch_projection,
         vec![
-            prior_transcript[0].clone(),
             Message::user("create file"),
             Message::user("branch input"),
             Message::assistant_text("branch answer"),

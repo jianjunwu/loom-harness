@@ -321,6 +321,7 @@ fn scripted_provider_contract() {
 
     let request = ModelRequest {
         model: "test-model".into(),
+        system: None,
         messages: vec![Message::user("hello")],
         tools: vec![],
         params: ModelParams::default(),
@@ -336,6 +337,7 @@ fn scripted_provider_contract() {
 
     let request = ModelRequest {
         model: "test-model".into(),
+        system: None,
         messages: vec![],
         tools: vec![],
         params: ModelParams::default(),

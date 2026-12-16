@@ -12,6 +12,7 @@ use loom_core::{
     AgentEndReason, AgentEvent, CancellationToken, ContentBlock, Message, ModelEvent,
     ModelProvider, Role, ScriptedProvider,
 };
+use loom_session::{EntryKind, latest_prompt_snapshot};
 use serde_json::{Value, json};
 use tempfile::tempdir;
 
@@ -330,6 +331,89 @@ async fn hot_reload_swaps_script_behavior_without_restart() {
     assert_eq!(results.len(), 2);
     assert_eq!(results[0].text, "v1");
     assert_eq!(results[1].text, "v2");
+}
+
+#[tokio::test]
+async fn reload_adding_tool_records_prompt_snapshot_and_updates_request_system() {
+    let (_dir, workspace) = make_workspace();
+    write_script(&workspace, "echo.lua", ECHO_TOOL);
+
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        assistant_text("one"),
+        assistant_text("two"),
+    ]));
+    let mut session =
+        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+
+    let (reason, _events) = run(&mut session, "first").await;
+    assert_eq!(reason, AgentEndReason::Completed);
+    assert_eq!(
+        session
+            .load_session()
+            .unwrap()
+            .entries
+            .iter()
+            .filter(|entry| matches!(entry.kind, EntryKind::PromptSnapshot { .. }))
+            .count(),
+        1
+    );
+
+    write_script(
+        &workspace,
+        "extra.lua",
+        r#"
+loom.register_tool{
+  name = "ext_extra",
+  description = "Extra tool",
+  schema = { type = "object", properties = {} },
+  execute = function(args, ctx)
+    return "extra"
+  end,
+}
+"#,
+    );
+    assert!(
+        session.reload_extensions(),
+        "new script should trigger reload"
+    );
+
+    let (reason, _events) = run(&mut session, "second").await;
+    assert_eq!(reason, AgentEndReason::Completed);
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 2);
+    let first_system = requests[0].system.as_deref().unwrap();
+    assert!(first_system.contains("- ext_echo: "));
+    assert!(!first_system.contains("- ext_extra: "));
+    let second_system = requests[1].system.as_deref().unwrap();
+    assert!(second_system.contains("- ext_echo: "));
+    assert!(second_system.contains("- ext_extra: "));
+
+    let loaded = session.load_session().unwrap();
+    let snapshots: Vec<_> = loaded
+        .entries
+        .iter()
+        .filter_map(|entry| match &entry.kind {
+            EntryKind::PromptSnapshot {
+                changed_sections,
+                tools_changed,
+                tools,
+                ..
+            } => Some((changed_sections.clone(), *tools_changed, tools.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(snapshots.len(), 2);
+    let (changed_sections, tools_changed, tools) = &snapshots[1];
+    assert_eq!(
+        changed_sections.as_deref(),
+        Some(&["tools".to_string()][..])
+    );
+    assert!(*tools_changed);
+    assert!(tools.iter().any(|tool| tool == "ext_extra"));
+    let latest = latest_prompt_snapshot(&loaded).unwrap().unwrap();
+    assert_eq!(latest.prompt, second_system);
+    assert_eq!(latest.tools, *tools);
 }
 
 #[tokio::test]

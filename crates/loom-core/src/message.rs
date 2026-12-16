@@ -38,6 +38,13 @@ pub enum ContentBlock {
         /// Base64-encoded image data.
         data: String,
     },
+    Hint {
+        hint: String,
+    },
+    Custom {
+        kind: String,
+        data: serde_json::Value,
+    },
 }
 
 impl ContentBlock {
@@ -75,6 +82,17 @@ impl ContentBlock {
             tool_name,
             content,
             is_error,
+        }
+    }
+
+    pub fn hint(hint: impl Into<String>) -> Self {
+        Self::Hint { hint: hint.into() }
+    }
+
+    pub fn custom(kind: impl Into<String>, data: serde_json::Value) -> Self {
+        Self::Custom {
+            kind: kind.into(),
+            data,
         }
     }
 }

@@ -44,17 +44,6 @@ fn assistant_text(text: &str) -> Vec<ModelEvent> {
     vec![ModelEvent::Message(Message::assistant_text(text))]
 }
 
-fn text_of_message(message: &Message) -> String {
-    message
-        .content
-        .iter()
-        .filter_map(|block| match block {
-            ContentBlock::Text { text } => Some(text.as_str()),
-            _ => None,
-        })
-        .collect()
-}
-
 fn text_of_result(block: &ContentBlock) -> String {
     match block {
         ContentBlock::ToolResult { content, .. } => content
@@ -145,10 +134,15 @@ async fn six_builtin_tools_end_to_end() {
     );
 
     // The system prompt lists all six tools in the same order.
-    let projected_before = session.project().unwrap();
-    assert_eq!(projected_before.len(), 1);
-    assert_eq!(projected_before[0].role, Role::System);
-    let prompt = text_of_message(&projected_before[0]);
+    let prompt = loom_coding_agent::session::build_system_prompt(
+        &workspace,
+        &session
+            .tools()
+            .iter()
+            .map(|tool| loom_core::ToolDefinition::from(&tool.spec()))
+            .collect::<Vec<_>>(),
+    );
+    assert_eq!(session.project().unwrap().len(), 0);
     let mut last_index = 0;
     for tool in &tool_names {
         let needle = format!("- {tool}: ");
@@ -269,20 +263,19 @@ async fn six_builtin_tools_end_to_end() {
         "write result: {write_text}"
     );
 
-    // Projection order and contents.
+    // Projection order and contents (system prompt is not projected).
     let projected = session.project().unwrap();
-    assert_eq!(projected.len(), 9, "projected: {projected:?}");
-    assert_eq!(projected[0].role, Role::System);
-    assert_eq!(projected[1], Message::user("do the work"));
+    assert_eq!(projected.len(), 8, "projected: {projected:?}");
+    assert_eq!(projected[0], Message::user("do the work"));
 
-    assert_eq!(projected[2].role, Role::Assistant);
-    assert_eq!(projected[2].stop_reason, Some(StopReason::ToolUse));
+    assert_eq!(projected[1].role, Role::Assistant);
+    assert_eq!(projected[1].stop_reason, Some(StopReason::ToolUse));
     assert!(matches!(
-        &projected[2].content[0],
+        &projected[1].content[0],
         ContentBlock::ToolCall { id, name, .. } if id == "call_write" && name == "write"
     ));
     assert_eq!(
-        tool_results_of(&projected[3]),
+        tool_results_of(&projected[2]),
         vec![(
             "call_write".to_string(),
             Some("write".to_string()),
@@ -290,8 +283,8 @@ async fn six_builtin_tools_end_to_end() {
         )]
     );
 
-    assert_eq!(projected[4].role, Role::Assistant);
-    let batch_calls: Vec<(String, String)> = projected[4]
+    assert_eq!(projected[3].role, Role::Assistant);
+    let batch_calls: Vec<(String, String)> = projected[3]
         .content
         .iter()
         .map(|block| match block {
@@ -308,7 +301,7 @@ async fn six_builtin_tools_end_to_end() {
         ]
     );
     assert_eq!(
-        tool_results_of(&projected[5]),
+        tool_results_of(&projected[4]),
         vec![
             (
                 "call_edit".to_string(),
@@ -336,8 +329,8 @@ async fn six_builtin_tools_end_to_end() {
         assert_eq!(result_ids[tool_name], expected_id);
     }
 
-    assert_eq!(projected[6].role, Role::Assistant);
-    let batch2_calls: Vec<(String, String)> = projected[6]
+    assert_eq!(projected[5].role, Role::Assistant);
+    let batch2_calls: Vec<(String, String)> = projected[5]
         .content
         .iter()
         .map(|block| match block {
@@ -353,7 +346,7 @@ async fn six_builtin_tools_end_to_end() {
         ]
     );
     assert_eq!(
-        tool_results_of(&projected[7]),
+        tool_results_of(&projected[6]),
         vec![
             (
                 "call_grep".to_string(),
@@ -367,7 +360,7 @@ async fn six_builtin_tools_end_to_end() {
             ),
         ]
     );
-    assert_eq!(projected[8], Message::assistant_text("all done"));
+    assert_eq!(projected[7], Message::assistant_text("all done"));
 
     // Four assistant messages in total.
     assert_eq!(

@@ -188,13 +188,16 @@ impl Hook for LuaHook {
                     continue;
                 }
             };
-            let event_json = json!({
+            let mut event_json = json!({
                 "type": "before_model_call",
                 "model": request.model,
                 "messages": messages_json,
                 "tools": tools_json,
                 "params": params_json,
             });
+            if let Some(system) = &request.system {
+                event_json["system"] = json!(system);
+            }
             let Some(event) = caller.event(EVENT, &event_json) else {
                 continue;
             };
@@ -234,6 +237,20 @@ impl Hook for LuaHook {
                     EVENT,
                     format!(
                         "invalid `model` value: expected string, got {}",
+                        other.type_name()
+                    ),
+                ),
+            }
+
+            // A returned table fully specifies the system prompt: omitting it
+            // (Lua nil) clears request.system to None.
+            match field(&table, "system") {
+                Value::Nil => request.system = None,
+                Value::String(s) => request.system = Some(s.to_string_lossy()),
+                other => caller.record(
+                    EVENT,
+                    format!(
+                        "invalid `system` value: expected string, got {}",
                         other.type_name()
                     ),
                 ),

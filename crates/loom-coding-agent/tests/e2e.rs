@@ -100,21 +100,32 @@ async fn end_to_end_mock_agent_task_resume_and_reload() {
     let (reason, _events) = run(&mut resumed, "continue").await;
     assert_eq!(reason, AgentEndReason::Completed);
 
-    // The resumed provider saw the full transcript.
+    // The resumed provider saw the full transcript at request time.
     let requests = provider2.requests();
     assert_eq!(requests.len(), 1);
+    let system = requests[0]
+        .system
+        .as_deref()
+        .expect("request carries rendered system prompt");
+    assert!(system.contains("# Role"));
+    assert!(system.contains("- write: "));
+    assert!(
+        requests[0]
+            .messages
+            .iter()
+            .all(|message| message.role != Role::System)
+    );
     let messages = &requests[0].messages;
-    assert_eq!(messages.len(), 6);
-    assert_eq!(messages[0].role, Role::System);
-    assert_eq!(messages[1], Message::user("write notes.txt"));
-    assert_eq!(messages[2].role, Role::Assistant);
+    assert_eq!(messages.len(), 5);
+    assert_eq!(messages[0], Message::user("write notes.txt"));
+    assert_eq!(messages[1].role, Role::Assistant);
     assert!(matches!(
-        &messages[2].content[0],
+        &messages[1].content[0],
         ContentBlock::ToolCall { name, .. } if name == "write"
     ));
-    assert_eq!(messages[3].role, Role::Tool);
-    assert_eq!(messages[4], Message::assistant_text("done"));
-    assert_eq!(messages[5].role, Role::User);
+    assert_eq!(messages[2].role, Role::Tool);
+    assert_eq!(messages[3], Message::assistant_text("done"));
+    assert_eq!(messages[4].role, Role::User);
     assert_eq!(text_of(messages.last().unwrap()), "continue");
 
     // Reload the final session JSONL from disk and verify projection.
@@ -122,19 +133,22 @@ async fn end_to_end_mock_agent_task_resume_and_reload() {
     let reloaded = store.load(&id).unwrap();
     let projected = reloaded.project().unwrap();
     assert_eq!(projected, resumed.project().unwrap());
-    assert_eq!(projected.len(), 7);
-    assert_eq!(projected[0].role, Role::System);
-    assert_eq!(projected[1], Message::user("write notes.txt"));
-    assert_eq!(projected[2].role, Role::Assistant);
-    assert_eq!(projected[3].role, Role::Tool);
-    assert_eq!(projected[4], Message::assistant_text("done"));
-    assert_eq!(projected[5], Message::user("continue"));
-    assert_eq!(projected[6], Message::assistant_text("final answer"));
+    assert_eq!(projected.len(), 6);
+    assert_eq!(projected[0], Message::user("write notes.txt"));
+    assert_eq!(projected[1].role, Role::Assistant);
+    assert_eq!(projected[2].role, Role::Tool);
+    assert_eq!(projected[3], Message::assistant_text("done"));
+    assert_eq!(projected[4], Message::user("continue"));
+    assert_eq!(projected[5], Message::assistant_text("final answer"));
 
-    // Session entries include a model change entry near the start.
+    // Session entries: model change first, then the initial prompt snapshot.
+    assert!(matches!(
+        reloaded.entries[0].kind,
+        EntryKind::ModelChange { .. }
+    ));
     assert!(matches!(
         reloaded.entries[1].kind,
-        EntryKind::ModelChange { .. }
+        EntryKind::PromptSnapshot { .. }
     ));
 }
 
@@ -175,10 +189,9 @@ async fn unknown_tool_and_invalid_args_yield_error_results_and_continue() {
     );
 
     let projected = session.project().unwrap();
-    assert_eq!(projected.len(), 7);
-    assert_eq!(projected[0].role, Role::System);
-    assert_eq!(projected[1], Message::user("try bad tools"));
-    for tool_message in [&projected[3], &projected[5]] {
+    assert_eq!(projected.len(), 6);
+    assert_eq!(projected[0], Message::user("try bad tools"));
+    for tool_message in [&projected[2], &projected[4]] {
         assert_eq!(tool_message.role, Role::Tool);
         match &tool_message.content[0] {
             ContentBlock::ToolResult {
@@ -190,7 +203,7 @@ async fn unknown_tool_and_invalid_args_yield_error_results_and_continue() {
             other => panic!("expected tool result, got {other:?}"),
         }
     }
-    assert_eq!(projected[6], Message::assistant_text("recovered"));
+    assert_eq!(projected[5], Message::assistant_text("recovered"));
     assert_eq!(provider.requests().len(), 3);
     assert!(!workspace.join("notes.txt").exists());
     assert!(!workspace.join("123").exists());

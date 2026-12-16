@@ -80,6 +80,16 @@ fn estimate_message_tokens_counts_text_thinking_tool_calls_and_results() {
     );
     assert_eq!(estimate_message_tokens(&image), 0);
 
+    let hint = Message::new(Role::User, vec![ContentBlock::hint("abcdefgh")]);
+    assert_eq!(estimate_message_tokens(&hint), 2);
+
+    // `{"a":1}` is 7 chars, "custom" is 6 chars => 13 chars => 4 tokens.
+    let custom = Message::new(
+        Role::User,
+        vec![ContentBlock::custom("custom", json!({"a": 1}))],
+    );
+    assert_eq!(estimate_message_tokens(&custom), 4);
+
     let messages = vec![
         Message::user("abcd"),
         Message::user("abcdefgh"),
@@ -226,6 +236,7 @@ fn plan_compaction_only_summary_falls_back_to_existing_boundary() {
                 summary: summary_text.clone(),
                 replaces_up_to: "a1".to_string(),
                 tokens_before: Some(5),
+                first_kept_entry_id: None,
             },
         ),
     ];
@@ -387,10 +398,12 @@ fn compact_session_appends_compaction_entry_and_projection_updates() {
             summary,
             replaces_up_to,
             tokens_before: recorded,
+            first_kept_entry_id,
         } => {
             assert_eq!(summary, "CANNED SUMMARY");
             assert_eq!(replaces_up_to, &a2_id);
             assert_eq!(*recorded, Some(tokens_before));
+            assert_eq!(*first_kept_entry_id, None);
         }
         other => panic!("expected compaction entry, got {other:?}"),
     }
@@ -410,7 +423,6 @@ fn compact_session_appends_compaction_entry_and_projection_updates() {
     assert_eq!(
         loaded.project().unwrap(),
         vec![
-            Message::system("sys"),
             Message::user("[compaction summary]\nCANNED SUMMARY"),
             Message::user(padded("u3")),
             Message::assistant_text(padded("a3")),
@@ -497,10 +509,12 @@ fn second_compaction_includes_synthetic_summary() {
             summary,
             replaces_up_to,
             tokens_before,
+            first_kept_entry_id,
         } => {
             assert_eq!(summary, "SECOND");
             assert_eq!(replaces_up_to, &a2_id);
             assert!(tokens_before.is_some());
+            assert_eq!(*first_kept_entry_id, None);
         }
         other => panic!("expected compaction entry, got {other:?}"),
     }
@@ -509,7 +523,6 @@ fn second_compaction_includes_synthetic_summary() {
     assert_eq!(
         loaded.project().unwrap(),
         vec![
-            Message::system("sys"),
             Message::user("[compaction summary]\nSECOND"),
             Message::user(padded("u3")),
             Message::assistant_text(padded("a3")),

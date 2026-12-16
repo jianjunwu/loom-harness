@@ -396,6 +396,7 @@ end)
 
     let mut request = ModelRequest {
         model: "orig".to_string(),
+        system: None,
         messages: vec![Message::user("hi")],
         tools: vec![],
         params: ModelParams::default(),
@@ -412,6 +413,7 @@ end)
 
     let mut deny_request = ModelRequest {
         model: "deny".to_string(),
+        system: None,
         messages: vec![],
         tools: vec![],
         params: ModelParams::default(),
@@ -428,6 +430,7 @@ end)
     );
     let mut skip_request = ModelRequest {
         model: "skip".to_string(),
+        system: None,
         messages: vec![],
         tools: vec![],
         params: ModelParams::default(),
@@ -693,6 +696,7 @@ loom.register_provider{
     }
     let request = || ModelRequest {
         model: "model-x".to_string(),
+        system: None,
         messages: vec![Message::user("there")],
         tools: vec![],
         params: ModelParams::default(),

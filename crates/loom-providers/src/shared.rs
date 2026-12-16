@@ -40,11 +40,22 @@ pub(crate) fn json_f32(value: f32) -> serde_json::Value {
         .unwrap_or_else(|_| serde_json::json!(value))
 }
 
+/// Text carried by a block that providers render as plain text. Hints are
+/// user-facing guidance, so they map to text like `Text`; `Custom` blocks are
+/// app-only and never reach providers.
+pub(crate) fn text_of_block(block: &ContentBlock) -> Option<&str> {
+    match block {
+        ContentBlock::Text { text } => Some(text),
+        ContentBlock::Hint { hint } => Some(hint),
+        _ => None,
+    }
+}
+
 pub(crate) fn join_text_blocks(blocks: &[ContentBlock], separator: &str) -> String {
     let mut out = String::new();
     let mut first = true;
     for block in blocks {
-        if let ContentBlock::Text { text } = block {
+        if let Some(text) = text_of_block(block) {
             if !first {
                 out.push_str(separator);
             }

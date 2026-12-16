@@ -172,13 +172,12 @@ async fn repl_end_to_end_with_mock_model() {
     let store = FileSessionStore::new(sessions_dir(&workspace));
     let reloaded = store.load(&session_id).unwrap();
     let projected = reloaded.project().unwrap();
-    assert_eq!(projected.len(), 7, "projected: {projected:?}");
-    assert_eq!(projected[0].role, Role::System);
-    assert_eq!(projected[1], Message::user("ping"));
-    assert_eq!(projected[2], Message::assistant_text("pong"));
-    assert_eq!(projected[3], Message::user("run echo"));
-    assert_eq!(projected[4].role, Role::Assistant);
-    match &projected[4].content[0] {
+    assert_eq!(projected.len(), 6, "projected: {projected:?}");
+    assert_eq!(projected[0], Message::user("ping"));
+    assert_eq!(projected[1], Message::assistant_text("pong"));
+    assert_eq!(projected[2], Message::user("run echo"));
+    assert_eq!(projected[3].role, Role::Assistant);
+    match &projected[3].content[0] {
         ContentBlock::ToolCall {
             id,
             name,
@@ -191,8 +190,8 @@ async fn repl_end_to_end_with_mock_model() {
         }
         other => panic!("expected tool call, got {other:?}"),
     }
-    assert_eq!(projected[5].role, Role::Tool);
-    let tool_text = match &projected[5].content[0] {
+    assert_eq!(projected[4].role, Role::Tool);
+    let tool_text = match &projected[4].content[0] {
         ContentBlock::ToolResult {
             content, is_error, ..
         } => {
@@ -203,7 +202,7 @@ async fn repl_end_to_end_with_mock_model() {
         other => panic!("expected tool result, got {other:?}"),
     };
     assert!(tool_text.contains("hi"), "tool result: {tool_text}");
-    assert_eq!(projected[6], Message::assistant_text("done"));
+    assert_eq!(projected[5], Message::assistant_text("done"));
 }
 
 #[tokio::test]

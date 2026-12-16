@@ -13,6 +13,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 fn anthropic_request(model: &str) -> ModelRequest {
     ModelRequest {
         model: model.into(),
+        system: Some("stream system prompt".into()),
         messages: vec![Message::user("hello")],
         tools: vec![],
         params: ModelParams::default(),
@@ -23,6 +24,7 @@ fn anthropic_request(model: &str) -> ModelRequest {
 fn openai_request(model: &str) -> ModelRequest {
     ModelRequest {
         model: model.into(),
+        system: Some("stream system prompt".into()),
         messages: vec![Message::user("hello")],
         tools: vec![],
         params: ModelParams::default(),
@@ -166,6 +168,7 @@ data: {"type":"message_stop"}
     let body = request_json(&requests[0]);
     assert_eq!(body["model"], "claude-sonnet-4-5");
     assert_eq!(body["stream"], true);
+    assert_eq!(body["system"], "stream system prompt");
     assert_eq!(body["messages"][0]["content"][0]["text"], "hello");
 }
 
@@ -416,6 +419,14 @@ data: [DONE]
     assert_eq!(body["model"], "gpt-4o");
     assert_eq!(body["stream"], true);
     assert_eq!(body["stream_options"]["include_usage"], true);
+    assert_eq!(
+        body["messages"][0],
+        json!({"role": "system", "content": "stream system prompt"})
+    );
+    assert_eq!(
+        body["messages"][1],
+        json!({"role": "user", "content": "hello"})
+    );
 }
 
 #[tokio::test]

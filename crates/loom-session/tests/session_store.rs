@@ -120,6 +120,7 @@ fn projection_skips_model_change_and_custom_entries() {
             &session.id,
             EntryKind::Custom {
                 data: json!({"x": 1}),
+                namespace: None,
             },
         )
         .unwrap();

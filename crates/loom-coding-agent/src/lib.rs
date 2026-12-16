@@ -5,4 +5,4 @@ pub mod session;
 pub mod tools;
 
 pub use config::Config;
-pub use session::{CodingSession, SteerHandle, build_system_prompt};
+pub use session::{CodingSession, SteerHandle, build_system_prompt, build_system_prompt_sections};

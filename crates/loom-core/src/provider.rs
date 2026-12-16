@@ -25,6 +25,9 @@ pub struct ModelParams {
 #[derive(Debug, Clone)]
 pub struct ModelRequest {
     pub model: String,
+    /// Rendered request-time system prompt; canonical in v2. Legacy callers
+    /// may still carry a `Role::System` message in `messages`.
+    pub system: Option<String>,
     pub messages: Vec<Message>,
     pub tools: Vec<ToolDefinition>,
     pub params: ModelParams,

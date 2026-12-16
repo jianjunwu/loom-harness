@@ -16,7 +16,7 @@ fn message_entry_exact_wire_format() {
     let json = serde_json::to_string(&entry).unwrap();
     assert_eq!(
         json,
-        r#"{"id":"e1","type":"message","message":{"role":"user","content":[{"type":"text","text":"hello"}]}}"#
+        r#"{"id":"e1","v":2,"type":"message","message":{"role":"user","content":[{"type":"text","text":"hello"}]}}"#
     );
     assert_eq!(entry.to_json_line(), json);
     assert!(!json.contains('\n'));
@@ -31,7 +31,7 @@ fn message_entry_exact_wire_format() {
     let child_json = serde_json::to_string(&child).unwrap();
     assert_eq!(
         child_json,
-        r#"{"id":"e2","parentId":"e1","type":"message","message":{"role":"assistant","content":[{"type":"text","text":"hi"}]}}"#
+        r#"{"id":"e2","parentId":"e1","v":2,"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"hi"}]}}"#
     );
 }
 
@@ -47,7 +47,7 @@ fn model_change_entry_exact_wire_format() {
     );
     assert_eq!(
         serde_json::to_string(&with_provider).unwrap(),
-        r#"{"id":"m1","parentId":"e1","type":"model_change","model":"claude-sonnet-4","provider":"anthropic"}"#
+        r#"{"id":"m1","parentId":"e1","v":2,"type":"model_change","model":"claude-sonnet-4","provider":"anthropic"}"#
     );
 
     let without_provider = SessionEntry::new(
@@ -60,7 +60,7 @@ fn model_change_entry_exact_wire_format() {
     );
     assert_eq!(
         serde_json::to_string(&without_provider).unwrap(),
-        r#"{"id":"m2","type":"model_change","model":"gpt-4o"}"#
+        r#"{"id":"m2","v":2,"type":"model_change","model":"gpt-4o"}"#
     );
 }
 
@@ -73,11 +73,12 @@ fn compaction_and_custom_entry_exact_wire_format() {
             summary: "short".to_string(),
             replaces_up_to: "e1".to_string(),
             tokens_before: Some(42),
+            first_kept_entry_id: None,
         },
     );
     assert_eq!(
         serde_json::to_string(&compaction).unwrap(),
-        r#"{"id":"c1","parentId":"e2","type":"compaction","summary":"short","replaces_up_to":"e1","tokens_before":42}"#
+        r#"{"id":"c1","parentId":"e2","v":2,"type":"compaction","summary":"short","replaces_up_to":"e1","tokens_before":42}"#
     );
 
     let compaction_no_tokens = SessionEntry::new(
@@ -87,11 +88,12 @@ fn compaction_and_custom_entry_exact_wire_format() {
             summary: "s".to_string(),
             replaces_up_to: "e1".to_string(),
             tokens_before: None,
+            first_kept_entry_id: None,
         },
     );
     assert_eq!(
         serde_json::to_string(&compaction_no_tokens).unwrap(),
-        r#"{"id":"c2","type":"compaction","summary":"s","replaces_up_to":"e1"}"#
+        r#"{"id":"c2","v":2,"type":"compaction","summary":"s","replaces_up_to":"e1"}"#
     );
 
     let custom = SessionEntry::new(
@@ -99,11 +101,12 @@ fn compaction_and_custom_entry_exact_wire_format() {
         Some("c1".to_string()),
         EntryKind::Custom {
             data: json!({"key": 1}),
+            namespace: None,
         },
     );
     assert_eq!(
         serde_json::to_string(&custom).unwrap(),
-        r#"{"id":"x1","parentId":"c1","type":"custom","data":{"key":1}}"#
+        r#"{"id":"x1","parentId":"c1","v":2,"type":"custom","data":{"key":1}}"#
     );
 }
 
@@ -142,6 +145,7 @@ fn entries_round_trip_through_parse_entry_line() {
                 summary: "summary".to_string(),
                 replaces_up_to: "e2".to_string(),
                 tokens_before: Some(10),
+                first_kept_entry_id: None,
             },
         ),
         SessionEntry::new(
@@ -149,6 +153,7 @@ fn entries_round_trip_through_parse_entry_line() {
             Some("c1".to_string()),
             EntryKind::Custom {
                 data: json!({"anything": [1, 2, 3]}),
+                namespace: None,
             },
         ),
         SessionEntry::new(
@@ -156,6 +161,7 @@ fn entries_round_trip_through_parse_entry_line() {
             None,
             EntryKind::Custom {
                 data: serde_json::Value::Null,
+                namespace: None,
             },
         ),
     ];
@@ -180,7 +186,8 @@ fn custom_entry_default_data_when_missing() {
             assert_eq!(
                 entry.kind,
                 EntryKind::Custom {
-                    data: serde_json::Value::Null
+                    data: serde_json::Value::Null,
+                    namespace: None,
                 }
             );
         }

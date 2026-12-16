@@ -3,7 +3,10 @@ pub mod cancellation;
 pub mod error;
 pub mod event;
 pub mod hooks;
+pub mod interaction;
 pub mod message;
+pub mod middleware;
+pub mod prompt;
 pub mod provider;
 pub mod testing;
 pub mod tool;
@@ -12,8 +15,14 @@ pub use agent::{Agent, AgentBuilder, AgentConfig, AgentRun, SteeringQueue};
 pub use cancellation::CancellationToken;
 pub use error::LoomError;
 pub use event::{AgentEndReason, AgentEvent, MessageDelta, ModelEvent};
-pub use hooks::{Hook, HookDecision, HookRegistry, ToolCallContext};
+pub use hooks::{Hook, HookDecision, HookEvent, HookRegistry, ToolCallContext};
+pub use interaction::{InteractionKind, InteractionResolution, PendingInteraction};
 pub use message::{ContentBlock, Message, Role, StopReason, ToolResult, Usage};
+pub use middleware::{
+    BoxFuture, CompactionNext, Middleware, MiddlewareRegistry, ModelCallNext, SystemPromptNext,
+    ToolCallNext,
+};
+pub use prompt::{PromptDiff, PromptSection, SystemPrompt};
 pub use provider::{ModelParams, ModelProvider, ModelRequest, ModelStream, ThinkingConfig};
 pub use testing::ScriptedProvider;
 pub use tool::{

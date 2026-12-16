@@ -19,7 +19,7 @@ fn session(entries: Vec<SessionEntry>, leaf: Option<&str>) -> Session {
 }
 
 #[test]
-fn system_messages_are_retained_and_come_first() {
+fn system_messages_are_skipped() {
     let entries = vec![
         message_entry("s0", None, Message::system("sys")),
         message_entry("u1", Some("s0"), Message::user("q")),
@@ -29,12 +29,7 @@ fn system_messages_are_retained_and_come_first() {
     let s = session(entries, Some("a1"));
     assert_eq!(
         s.project().unwrap(),
-        vec![
-            Message::system("sys"),
-            Message::system("sys2"),
-            Message::user("q"),
-            Message::assistant_text("a"),
-        ]
+        vec![Message::user("q"), Message::assistant_text("a")]
     );
     assert_eq!(s.get("u1").unwrap().parent_id.as_deref(), Some("s0"));
     assert_eq!(s.children(None).len(), 1);
@@ -59,6 +54,7 @@ fn projection_skips_model_change_and_custom_entries() {
             Some("m1".to_string()),
             EntryKind::Custom {
                 data: json!({"foo": "bar"}),
+                namespace: None,
             },
         ),
         message_entry("a1", Some("x1"), Message::assistant_text("a")),
@@ -76,17 +72,26 @@ fn cycle_and_self_parent_detected() {
         SessionEntry::new(
             "a",
             Some("b".to_string()),
-            EntryKind::Custom { data: json!(null) },
+            EntryKind::Custom {
+                data: json!(null),
+                namespace: None,
+            },
         ),
         SessionEntry::new(
             "b",
             Some("a".to_string()),
-            EntryKind::Custom { data: json!(null) },
+            EntryKind::Custom {
+                data: json!(null),
+                namespace: None,
+            },
         ),
         SessionEntry::new(
             "c",
             Some("c".to_string()),
-            EntryKind::Custom { data: json!(null) },
+            EntryKind::Custom {
+                data: json!(null),
+                namespace: None,
+            },
         ),
     ];
     let s = session(entries, Some("a"));
@@ -103,12 +108,18 @@ fn cycle_and_self_parent_detected() {
     let a = SessionEntry::new(
         "a",
         Some("b".to_string()),
-        EntryKind::Custom { data: json!(null) },
+        EntryKind::Custom {
+            data: json!(null),
+            namespace: None,
+        },
     );
     let b = SessionEntry::new(
         "b",
         Some("a".to_string()),
-        EntryKind::Custom { data: json!(null) },
+        EntryKind::Custom {
+            data: json!(null),
+            namespace: None,
+        },
     );
     let slice = vec![&a, &b];
     match project_messages(&slice).unwrap_err() {
@@ -174,6 +185,7 @@ fn compaction_projection_replaces_prefix_and_keeps_between_boundary_and_compacti
                 summary: "S1".to_string(),
                 replaces_up_to: "a1".to_string(),
                 tokens_before: Some(123),
+                first_kept_entry_id: None,
             },
         ),
         message_entry("u3", Some("c1"), Message::user("new q")),
@@ -184,14 +196,13 @@ fn compaction_projection_replaces_prefix_and_keeps_between_boundary_and_compacti
     assert_eq!(
         projected,
         vec![
-            Message::system("sys"),
             Message::user("[compaction summary]\nS1"),
             Message::user("kept q"),
             Message::user("new q"),
         ]
     );
     assert_eq!(
-        projected[1],
+        projected[0],
         Message::user(format!("[compaction summary]\n{}", "S1"))
     );
 }
@@ -209,6 +220,7 @@ fn latest_compaction_wins() {
                 summary: "S1".to_string(),
                 replaces_up_to: "a1".to_string(),
                 tokens_before: Some(1),
+                first_kept_entry_id: None,
             },
         ),
         message_entry("u2", Some("c1"), Message::user("u2")),
@@ -220,6 +232,7 @@ fn latest_compaction_wins() {
                 summary: "S2".to_string(),
                 replaces_up_to: "a2".to_string(),
                 tokens_before: Some(2),
+                first_kept_entry_id: None,
             },
         ),
         message_entry("u3", Some("c2"), Message::user("u3")),
@@ -228,7 +241,6 @@ fn latest_compaction_wins() {
     assert_eq!(
         s.project().unwrap(),
         vec![
-            Message::system("sys"),
             Message::user("[compaction summary]\nS2"),
             Message::user("u3"),
         ]
@@ -247,6 +259,7 @@ fn compaction_boundary_must_be_on_path() {
                 summary: "S".to_string(),
                 replaces_up_to: "ghost".to_string(),
                 tokens_before: None,
+                first_kept_entry_id: None,
             },
         ),
     ];
@@ -263,7 +276,7 @@ fn compaction_boundary_must_be_on_path() {
 }
 
 #[test]
-fn compaction_excludes_boundary_message_but_keeps_system_before_it() {
+fn compaction_excludes_boundary_message() {
     let entries = vec![
         message_entry("s0", None, Message::system("sys")),
         message_entry("u1", Some("s0"), Message::user("q")),
@@ -274,16 +287,14 @@ fn compaction_excludes_boundary_message_but_keeps_system_before_it() {
                 summary: "S".to_string(),
                 replaces_up_to: "u1".to_string(),
                 tokens_before: None,
+                first_kept_entry_id: None,
             },
         ),
     ];
     let s = session(entries, Some("c1"));
     assert_eq!(
         s.project().unwrap(),
-        vec![
-            Message::system("sys"),
-            Message::user("[compaction summary]\nS")
-        ]
+        vec![Message::user("[compaction summary]\nS")]
     );
 }
 

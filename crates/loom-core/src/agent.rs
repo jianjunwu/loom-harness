@@ -7,8 +7,10 @@ use futures::future::Either;
 use crate::cancellation::CancellationToken;
 use crate::error::LoomError;
 use crate::event::{AgentEndReason, AgentEvent, ModelEvent};
-use crate::hooks::{Hook, HookDecision, HookRegistry, ToolCallContext};
+use crate::hooks::{Hook, HookDecision, HookEvent, HookRegistry, ToolCallContext};
 use crate::message::{ContentBlock, Message, ToolResult};
+use crate::middleware::{Middleware, MiddlewareRegistry};
+use crate::prompt::SystemPrompt;
 use crate::provider::{ModelParams, ModelProvider, ModelRequest, ModelStream};
 use crate::tool::{ExecutionMode, Tool, ToolContext, ToolDefinition};
 
@@ -21,6 +23,7 @@ pub struct AgentConfig {
     pub model: String,
     pub params: ModelParams,
     pub max_turns: Option<usize>,
+    pub system_prompt: SystemPrompt,
 }
 
 /// Queue of user messages injected between turns (pi-style steering).
@@ -56,6 +59,7 @@ pub struct Agent {
     provider: Arc<dyn ModelProvider>,
     tools: Vec<Arc<dyn Tool>>,
     hooks: HookRegistry,
+    middlewares: MiddlewareRegistry,
     config: AgentConfig,
     steering: SteeringQueue,
 }
@@ -67,8 +71,10 @@ pub struct AgentBuilder {
     model: String,
     tools: Vec<Arc<dyn Tool>>,
     hooks: HookRegistry,
+    middlewares: MiddlewareRegistry,
     params: ModelParams,
     max_turns: Option<usize>,
+    system_prompt: SystemPrompt,
 }
 
 impl AgentBuilder {
@@ -92,6 +98,16 @@ impl AgentBuilder {
         self
     }
 
+    pub fn middleware(mut self, middleware: Arc<dyn Middleware>) -> Self {
+        self.middlewares.add(middleware);
+        self
+    }
+
+    pub fn middlewares(mut self, middlewares: MiddlewareRegistry) -> Self {
+        self.middlewares = middlewares;
+        self
+    }
+
     pub fn params(mut self, params: ModelParams) -> Self {
         self.params = params;
         self
@@ -102,15 +118,22 @@ impl AgentBuilder {
         self
     }
 
+    pub fn system_prompt(mut self, system_prompt: SystemPrompt) -> Self {
+        self.system_prompt = system_prompt;
+        self
+    }
+
     pub fn build(self) -> Agent {
         Agent {
             provider: self.provider,
             tools: self.tools,
             hooks: self.hooks,
+            middlewares: self.middlewares,
             config: AgentConfig {
                 model: self.model,
                 params: self.params,
                 max_turns: self.max_turns,
+                system_prompt: self.system_prompt,
             },
             steering: SteeringQueue::new(),
         }
@@ -124,8 +147,10 @@ impl Agent {
             model: model.into(),
             tools: Vec::new(),
             hooks: HookRegistry::new(),
+            middlewares: MiddlewareRegistry::new(),
             params: ModelParams::default(),
             max_turns: None,
+            system_prompt: SystemPrompt::default(),
         }
     }
 
@@ -139,6 +164,7 @@ impl Agent {
             provider,
             tools,
             hooks,
+            middlewares: MiddlewareRegistry::new(),
             config,
             steering: SteeringQueue::new(),
         }
@@ -158,11 +184,28 @@ impl Agent {
         let agent = self.clone();
         let mut input: String = input.into();
         Box::pin(async_stream::stream! {
-            let Agent { provider, tools, hooks, config, steering } = agent;
+            let Agent {
+                provider,
+                tools,
+                hooks,
+                middlewares,
+                config,
+                steering,
+            } = agent;
 
             yield AgentEvent::AgentStart;
+            if let Err(e) = hooks.emit(&HookEvent::AgentStart).await {
+                yield AgentEvent::Error { error: e };
+                yield AgentEvent::AgentEnd { reason: AgentEndReason::Error };
+                return;
+            }
 
             if let Err(e) = hooks.transform_input(&mut input).await {
+                let _ = hooks
+                    .emit(&HookEvent::AgentEnd {
+                        reason: AgentEndReason::Error,
+                    })
+                    .await;
                 yield AgentEvent::Error { error: e };
                 yield AgentEvent::AgentEnd { reason: AgentEndReason::Error };
                 return;
@@ -173,27 +216,50 @@ impl Agent {
 
             let mut turn: usize = 0;
 
-            'run: loop {
+            let end_reason = 'run: loop {
                 if cancel.is_cancelled() {
-                    yield AgentEvent::AgentEnd { reason: AgentEndReason::Cancelled };
-                    break 'run;
+                    break 'run AgentEndReason::Cancelled;
                 }
                 if let Some(max) = config.max_turns
                     && turn >= max
                 {
-                    yield AgentEvent::AgentEnd { reason: AgentEndReason::MaxTurns };
-                    break 'run;
+                    break 'run AgentEndReason::MaxTurns;
                 }
                 turn += 1;
 
                 if let Err(e) = hooks.transform_context(&mut messages).await {
                     yield AgentEvent::Error { error: e };
-                    yield AgentEvent::AgentEnd { reason: AgentEndReason::Error };
-                    break 'run;
+                    break 'run AgentEndReason::Error;
+                }
+
+                // System prompt is assembled fresh per turn: config sections,
+                // hook mutation, middleware wrapping, then rendered for the wire.
+                let mut prompt = config.system_prompt.clone();
+                if let Err(e) = hooks.on_system_prompt(&mut prompt.sections).await {
+                    yield AgentEvent::Error { error: e };
+                    break 'run AgentEndReason::Error;
+                }
+                let prompt = middlewares
+                    .run_system_prompt(prompt, |prompt| Box::pin(async move { prompt }))
+                    .await;
+                let rendered_system = prompt.render();
+                if let Err(e) = hooks
+                    .emit(&HookEvent::SystemPromptAssembled {
+                        prompt: rendered_system.clone(),
+                    })
+                    .await
+                {
+                    yield AgentEvent::Error { error: e };
+                    break 'run AgentEndReason::Error;
                 }
 
                 let mut request = ModelRequest {
                     model: config.model.clone(),
+                    system: if rendered_system.is_empty() {
+                        None
+                    } else {
+                        Some(rendered_system)
+                    },
                     messages: messages.clone(),
                     tools: tools
                         .iter()
@@ -212,46 +278,69 @@ impl Agent {
                         yield AgentEvent::Error {
                             error: LoomError::provider(format!("model call denied: {reason}")),
                         };
-                        yield AgentEvent::AgentEnd { reason: AgentEndReason::Error };
-                        break 'run;
+                        break 'run AgentEndReason::Error;
                     }
                     Err(e) => {
                         yield AgentEvent::Error { error: e };
-                        yield AgentEvent::AgentEnd { reason: AgentEndReason::Error };
-                        break 'run;
+                        break 'run AgentEndReason::Error;
                     }
                 }
 
                 yield AgentEvent::TurnStart { turn };
+                if let Err(e) = hooks.emit(&HookEvent::TurnStart { turn }).await {
+                    yield AgentEvent::Error { error: e };
+                    break 'run AgentEndReason::Error;
+                }
                 yield AgentEvent::MessageStart {
                     message: Message::assistant(Vec::new()),
                 };
+                if let Err(e) = hooks
+                    .emit(&HookEvent::ModelCallStart {
+                        model: request.model.clone(),
+                    })
+                    .await
+                {
+                    yield AgentEvent::Error { error: e };
+                    break 'run AgentEndReason::Error;
+                }
 
-                let mut model_stream = provider.stream(request);
+                let provider_for_call = provider.clone();
+                let call_fut = middlewares.run_model_call(request, move |req| {
+                    Box::pin(async move { provider_for_call.stream(req) })
+                });
+                futures::pin_mut!(call_fut);
+                let cancel_fut = cancel.cancelled();
+                futures::pin_mut!(cancel_fut);
+                let mut model_stream = match futures::future::select(call_fut, cancel_fut).await {
+                    Either::Left((stream, _)) => stream,
+                    Either::Right((_, _)) => break 'run AgentEndReason::Cancelled,
+                };
 
                 let assistant = 'stream: loop {
                     match next_or_cancel(&mut model_stream, &cancel).await {
-                        NextEvent::Cancelled => {
-                            yield AgentEvent::AgentEnd { reason: AgentEndReason::Cancelled };
-                            break 'run;
-                        }
+                        NextEvent::Cancelled => break 'run AgentEndReason::Cancelled,
                         NextEvent::Ended => {
                             yield AgentEvent::Error {
                                 error: LoomError::provider(
                                     "model stream ended without terminal message",
                                 ),
                             };
-                            yield AgentEvent::AgentEnd { reason: AgentEndReason::Error };
-                            break 'run;
+                            break 'run AgentEndReason::Error;
                         }
                         NextEvent::Event(event) => match event {
                             ModelEvent::Message(mut msg) => {
                                 if let Err(e) = hooks.after_model_call(&mut msg).await {
                                     yield AgentEvent::Error { error: e };
-                                    yield AgentEvent::AgentEnd {
-                                        reason: AgentEndReason::Error,
-                                    };
-                                    break 'run;
+                                    break 'run AgentEndReason::Error;
+                                }
+                                if let Err(e) = hooks
+                                    .emit(&HookEvent::ModelCallEnd {
+                                        message: msg.clone(),
+                                    })
+                                    .await
+                                {
+                                    yield AgentEvent::Error { error: e };
+                                    break 'run AgentEndReason::Error;
                                 }
                                 messages.push(msg.clone());
                                 yield AgentEvent::MessageEnd {
@@ -261,10 +350,7 @@ impl Agent {
                             }
                             ModelEvent::Error(error) => {
                                 yield AgentEvent::Error { error };
-                                yield AgentEvent::AgentEnd {
-                                    reason: AgentEndReason::Error,
-                                };
-                                break 'run;
+                                break 'run AgentEndReason::Error;
                             }
                             other => {
                                 if let Some(delta) = other.to_delta() {
@@ -276,8 +362,7 @@ impl Agent {
                 };
 
                 if cancel.is_cancelled() {
-                    yield AgentEvent::AgentEnd { reason: AgentEndReason::Cancelled };
-                    break 'run;
+                    break 'run AgentEndReason::Cancelled;
                 }
 
                 let tool_calls: Vec<(String, String, serde_json::Value)> = assistant
@@ -312,9 +397,21 @@ impl Agent {
                                 tool_name: name.clone(),
                                 arguments: arguments.clone(),
                             };
+                            if let Err(e) = hooks
+                                .emit(&HookEvent::ToolCallStart {
+                                    tool_call_id: id.clone(),
+                                    tool_name: name.clone(),
+                                    arguments: arguments.clone(),
+                                })
+                                .await
+                            {
+                                yield AgentEvent::Error { error: e };
+                                break 'run AgentEndReason::Error;
+                            }
                             let outcome = run_tool_call(
                                 &tools,
                                 &hooks,
+                                &middlewares,
                                 &cancel,
                                 id.clone(),
                                 name.clone(),
@@ -333,15 +430,23 @@ impl Agent {
                                         result: result.clone(),
                                         is_error: result.is_error,
                                     };
+                                    if let Err(e) = hooks
+                                        .emit(&HookEvent::ToolCallEnd {
+                                            tool_call_id: id.clone(),
+                                            tool_name: name.clone(),
+                                            is_error: result.is_error,
+                                        })
+                                        .await
+                                    {
+                                        yield AgentEvent::Error { error: e };
+                                        break 'run AgentEndReason::Error;
+                                    }
                                     results.push((id.clone(), name.clone(), result));
                                 }
                             }
                         }
                         if cancelled {
-                            yield AgentEvent::AgentEnd {
-                                reason: AgentEndReason::Cancelled,
-                            };
-                            break 'run;
+                            break 'run AgentEndReason::Cancelled;
                         }
 
                         let blocks = results
@@ -363,6 +468,17 @@ impl Agent {
                                 tool_name: name.clone(),
                                 arguments: arguments.clone(),
                             };
+                            if let Err(e) = hooks
+                                .emit(&HookEvent::ToolCallStart {
+                                    tool_call_id: id.clone(),
+                                    tool_name: name.clone(),
+                                    arguments: arguments.clone(),
+                                })
+                                .await
+                            {
+                                yield AgentEvent::Error { error: e };
+                                break 'run AgentEndReason::Error;
+                            }
                         }
 
                         let futures: Vec<_> = tool_calls
@@ -371,6 +487,7 @@ impl Agent {
                                 run_tool_call(
                                     &tools,
                                     &hooks,
+                                    &middlewares,
                                     &cancel,
                                     id.clone(),
                                     name.clone(),
@@ -385,10 +502,7 @@ impl Agent {
                                 .iter()
                                 .any(|o| matches!(o, ToolOutcome::Cancelled))
                         {
-                            yield AgentEvent::AgentEnd {
-                                reason: AgentEndReason::Cancelled,
-                            };
-                            break 'run;
+                            break 'run AgentEndReason::Cancelled;
                         }
 
                         let mut blocks = Vec::with_capacity(tool_calls.len());
@@ -396,10 +510,7 @@ impl Agent {
                             let result = match outcome {
                                 ToolOutcome::Done { result } => result,
                                 ToolOutcome::Cancelled => {
-                                    yield AgentEvent::AgentEnd {
-                                        reason: AgentEndReason::Cancelled,
-                                    };
-                                    break 'run;
+                                    break 'run AgentEndReason::Cancelled;
                                 }
                             };
                             yield AgentEvent::ToolExecutionEnd {
@@ -408,6 +519,17 @@ impl Agent {
                                 result: result.clone(),
                                 is_error: result.is_error,
                             };
+                            if let Err(e) = hooks
+                                .emit(&HookEvent::ToolCallEnd {
+                                    tool_call_id: id.clone(),
+                                    tool_name: name.clone(),
+                                    is_error: result.is_error,
+                                })
+                                .await
+                            {
+                                yield AgentEvent::Error { error: e };
+                                break 'run AgentEndReason::Error;
+                            }
                             blocks.push(ContentBlock::tool_result(
                                 id.clone(),
                                 Some(name.clone()),
@@ -424,16 +546,32 @@ impl Agent {
                     messages.push(Message::user(input.clone()));
                 }
 
+                if let Err(e) = hooks.emit(&HookEvent::TurnEnd { turn }).await {
+                    yield AgentEvent::Error { error: e };
+                    break 'run AgentEndReason::Error;
+                }
                 yield AgentEvent::TurnEnd { turn };
 
                 if has_tool_calls || !steered.is_empty() {
                     continue 'run;
                 }
 
-                yield AgentEvent::AgentEnd {
-                    reason: AgentEndReason::Completed,
-                };
-                break 'run;
+                break 'run AgentEndReason::Completed;
+            };
+
+            match hooks
+                .emit(&HookEvent::AgentEnd {
+                    reason: end_reason.clone(),
+                })
+                .await
+            {
+                Ok(()) => yield AgentEvent::AgentEnd { reason: end_reason },
+                Err(e) => {
+                    yield AgentEvent::Error { error: e };
+                    yield AgentEvent::AgentEnd {
+                        reason: AgentEndReason::Error,
+                    };
+                }
             }
         })
     }
@@ -467,6 +605,7 @@ enum ToolOutcome {
 async fn run_tool_call(
     tools: &[Arc<dyn Tool>],
     hooks: &HookRegistry,
+    middlewares: &MiddlewareRegistry,
     cancel: &CancellationToken,
     call_id: String,
     tool_name: String,
@@ -493,12 +632,25 @@ async fn run_tool_call(
         Ok(HookDecision::Continue) => {
             if let Some(tool) = tools.iter().find(|t| t.name() == ctx.tool_name) {
                 let timeout = tool.timeout();
-                let tool_ctx = ToolContext {
+                let tool = tool.clone();
+                let call = ToolCallContext {
                     call_id: ctx.call_id.clone(),
                     tool_name: ctx.tool_name.clone(),
+                    arguments: ctx.arguments.clone(),
                     cancel: tool_cancel.clone(),
                 };
-                let exec = tool.execute(ctx.arguments.clone(), tool_ctx);
+                // Timeout and cancellation race the whole middleware onion,
+                // not just the inner tool call.
+                let exec = middlewares.run_tool_call(call, move |call| {
+                    Box::pin(async move {
+                        let tool_ctx = ToolContext {
+                            call_id: call.call_id,
+                            tool_name: call.tool_name,
+                            cancel: call.cancel,
+                        };
+                        tool.execute(call.arguments, tool_ctx).await
+                    })
+                });
                 futures::pin_mut!(exec);
                 let cancel_fut = cancel.cancelled();
                 futures::pin_mut!(cancel_fut);

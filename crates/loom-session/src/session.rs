@@ -115,42 +115,44 @@ pub(crate) fn effective_messages(
 ) -> Result<Vec<(Option<EntryId>, Message)>, LoomError> {
     let ordered = validated_path(path)?;
 
-    // Find the last compaction entry on the path.
-    let mut compaction: Option<(EntryId, String)> = None;
+    // Find the last compaction entry on the path. v2 boundaries use
+    // `first_kept_entry_id` (inclusive); legacy v1 entries use
+    // `replaces_up_to` (exclusive).
+    let mut compaction: Option<(EntryId, bool, String)> = None;
     for entry in &ordered {
         if let EntryKind::Compaction {
             summary,
             replaces_up_to,
+            first_kept_entry_id,
             ..
         } = &entry.kind
         {
-            compaction = Some((replaces_up_to.clone(), summary.clone()));
+            match first_kept_entry_id {
+                Some(first_kept) => {
+                    compaction = Some((first_kept.clone(), true, summary.clone()));
+                }
+                None => {
+                    compaction = Some((replaces_up_to.clone(), false, summary.clone()));
+                }
+            }
         }
     }
 
-    let (boundary_pos, summary) = match compaction {
-        Some((boundary_id, summary)) => {
+    let (keep_from, summary) = match compaction {
+        Some((boundary_id, inclusive, summary)) => {
             let pos = ordered
                 .iter()
                 .position(|entry| entry.id == boundary_id)
                 .ok_or_else(|| {
                     LoomError::session(format!("compaction boundary {boundary_id} not on path"))
                 })?;
-            (Some(pos), Some(summary))
+            let keep_from = if inclusive { pos } else { pos + 1 };
+            (Some(keep_from), Some(summary))
         }
         None => (None, None),
     };
 
     let mut out = Vec::new();
-
-    // System messages are always retained, in path order.
-    for entry in &ordered {
-        if let EntryKind::Message { message } = &entry.kind
-            && message.role == Role::System
-        {
-            out.push((Some(entry.id.clone()), message.clone()));
-        }
-    }
 
     if let Some(summary) = summary {
         out.push((
@@ -159,18 +161,32 @@ pub(crate) fn effective_messages(
         ));
     }
 
-    // Non-system messages: only those strictly after the compaction boundary
-    // when a compaction is present.
     for (idx, entry) in ordered.iter().enumerate() {
-        if let EntryKind::Message { message } = &entry.kind
-            && message.role != Role::System
-        {
-            if let Some(boundary_pos) = boundary_pos
-                && idx <= boundary_pos
-            {
-                continue;
+        if keep_from.is_some_and(|start| idx < start) {
+            continue;
+        }
+        match &entry.kind {
+            // v2 assembles the system prompt at request time; legacy System
+            // messages are migrated on load, but skip them defensively.
+            EntryKind::Message { message } => {
+                if message.role == Role::System {
+                    continue;
+                }
+                out.push((Some(entry.id.clone()), message.clone()));
             }
-            out.push((Some(entry.id.clone()), message.clone()));
+            EntryKind::BranchSummary { summary, .. } => {
+                out.push((
+                    Some(entry.id.clone()),
+                    Message::user(format!("[branch summary]\n{summary}")),
+                ));
+            }
+            EntryKind::ModelChange { .. }
+            | EntryKind::Compaction { .. }
+            | EntryKind::Custom { .. }
+            | EntryKind::Usage { .. }
+            | EntryKind::PromptSnapshot { .. }
+            | EntryKind::PendingInteraction { .. }
+            | EntryKind::InteractionResolved { .. } => {}
         }
     }
 

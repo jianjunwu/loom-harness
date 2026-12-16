@@ -69,6 +69,7 @@ impl ModelProvider for OpenAiProvider {
         let retry = self.retry.clone();
         let ModelRequest {
             model,
+            system,
             messages,
             tools,
             params,
@@ -78,6 +79,7 @@ impl ModelProvider for OpenAiProvider {
         Box::pin(async_stream::stream! {
             let request = ModelRequest {
                 model,
+                system,
                 messages,
                 tools,
                 params,
@@ -182,12 +184,17 @@ pub fn build_openai_request(request: &ModelRequest) -> Value {
     }
 
     let mut messages: Vec<Value> = Vec::new();
+    // v2 carries the canonical system prompt in `ModelRequest::system`; it is
+    // prepended as the first message, and legacy `Role::System` entries are
+    // ignored to avoid double-sending it.
+    if let Some(system) = &request.system
+        && !system.is_empty()
+    {
+        messages.push(json!({"role": "system", "content": system}));
+    }
     for message in &request.messages {
         match message.role {
-            Role::System => {
-                let content = join_text_blocks(&message.content, "\n");
-                messages.push(json!({"role": "system", "content": content}));
-            }
+            Role::System => {}
             Role::User => {
                 let all_text = message
                     .content
@@ -210,6 +217,10 @@ pub fn build_openai_request(request: &ModelRequest) -> Value {
                             ContentBlock::Text { text } => {
                                 parts.push(json!({"type": "text", "text": text}));
                             }
+                            ContentBlock::Hint { hint } => {
+                                parts.push(json!({"type": "text", "text": hint}));
+                            }
+                            ContentBlock::Custom { .. } => {}
                             ContentBlock::Image { media_type, data } => {
                                 parts.push(json!({
                                     "type": "image_url",
