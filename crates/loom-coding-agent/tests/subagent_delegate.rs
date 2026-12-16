@@ -1,0 +1,508 @@
+use std::path::Path;
+use std::process::Command;
+use std::sync::Arc;
+
+use loom_coding_agent::config::{Config, ModelOverride, SubagentSettings};
+use loom_coding_agent::session::CodingSession;
+use loom_core::{
+    AgentEndReason, CancellationToken, ContentBlock, ErrorKind, LoomError, Message, ModelEvent,
+    Role, ScriptedProvider, StopReason, SubagentLimits, Usage,
+};
+use loom_session::EntryKind;
+use serde_json::{Value, json};
+use tempfile::tempdir;
+
+fn test_config() -> Config {
+    let mut config = Config {
+        model: Some("test-model".to_string()),
+        provider: Some("openai".to_string()),
+        ..Config::default()
+    };
+    config.models.insert(
+        "test-model".to_string(),
+        ModelOverride {
+            provider: Some("openai".to_string()),
+            context_window: None,
+            max_output_tokens: None,
+        },
+    );
+    config
+}
+
+fn assistant_text(text: &str) -> Vec<ModelEvent> {
+    vec![ModelEvent::Message(Message::assistant_text(text))]
+}
+
+fn assistant_calls(calls: Vec<(&str, &str, Value)>) -> Vec<ModelEvent> {
+    let content = calls
+        .into_iter()
+        .map(|(id, name, arguments)| ContentBlock::tool_call(id, name, arguments))
+        .collect();
+    vec![ModelEvent::Message(Message {
+        role: Role::Assistant,
+        content,
+        stop_reason: Some(StopReason::ToolUse),
+        usage: Some(Usage::default()),
+    })]
+}
+
+fn text_of(message: &Message) -> String {
+    message
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn tool_result_text(content: &[ContentBlock]) -> String {
+    content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+struct ToolOutcome {
+    tool_name: Option<String>,
+    text: String,
+    is_error: bool,
+}
+
+fn projected_tool_results(session: &CodingSession) -> Vec<ToolOutcome> {
+    let projected = session.project().unwrap();
+    let mut results = Vec::new();
+    for message in projected
+        .iter()
+        .filter(|message| message.role == Role::Tool)
+    {
+        for block in &message.content {
+            if let ContentBlock::ToolResult {
+                tool_name,
+                content,
+                is_error,
+                ..
+            } = block
+            {
+                results.push(ToolOutcome {
+                    tool_name: tool_name.clone(),
+                    text: tool_result_text(content),
+                    is_error: *is_error,
+                });
+            }
+        }
+    }
+    results
+}
+
+fn child_session_id(result_text: &str) -> String {
+    result_text
+        .lines()
+        .find_map(|line| line.strip_prefix("subagent session: "))
+        .expect("delegate result names the child session")
+        .trim()
+        .to_string()
+}
+
+async fn run(session: &mut CodingSession, input: &str) -> AgentEndReason {
+    session
+        .run_turn(input, CancellationToken::new(), &mut |_| {})
+        .await
+        .unwrap()
+}
+
+fn make_workspace() -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    (dir, workspace)
+}
+
+fn git(workspace: &Path, args: &[&str]) {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(workspace)
+        .args(args)
+        .output()
+        .expect("git runs");
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn subagent_settings_parse_merge_and_resolve() {
+    let parsed: Config = toml::from_str(
+        r#"
+[subagent]
+max_concurrent = 2
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        parsed.subagent,
+        SubagentSettings {
+            max_concurrent: Some(2),
+            max_turns: None,
+        }
+    );
+    assert_eq!(
+        parsed.subagent.resolved(),
+        SubagentLimits {
+            max_concurrent: 2,
+            max_turns: 20,
+        }
+    );
+    assert_eq!(
+        SubagentSettings::default().resolved(),
+        SubagentLimits {
+            max_concurrent: 4,
+            max_turns: 20,
+        }
+    );
+
+    let base = Config {
+        subagent: SubagentSettings {
+            max_concurrent: Some(2),
+            max_turns: Some(5),
+        },
+        ..Config::default()
+    };
+    let overlay = Config {
+        subagent: SubagentSettings {
+            max_concurrent: Some(1),
+            max_turns: None,
+        },
+        ..Config::default()
+    };
+    let merged = base.merged_with(&overlay);
+    assert_eq!(
+        merged.subagent,
+        SubagentSettings {
+            max_concurrent: Some(1),
+            max_turns: Some(5),
+        }
+    );
+    let reverse = overlay.merged_with(&base);
+    assert_eq!(
+        reverse.subagent,
+        SubagentSettings {
+            max_concurrent: Some(2),
+            max_turns: Some(5),
+        }
+    );
+}
+
+#[tokio::test]
+async fn delegate_runs_fresh_child_with_restricted_tools_and_persists_session() {
+    let (_dir, workspace) = make_workspace();
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        assistant_calls(vec![(
+            "call_delegate",
+            "delegate",
+            json!({"prompt": "do X"}),
+        )]),
+        assistant_text("child done"),
+        assistant_text("parent done"),
+    ]));
+    let mut session =
+        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+    let parent_id = session.session_id().to_string();
+
+    assert_eq!(
+        run(&mut session, "please delegate").await,
+        AgentEndReason::Completed
+    );
+    let results = projected_tool_results(&session);
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].tool_name.as_deref(), Some("delegate"));
+    assert!(!results[0].is_error, "{}", results[0].text);
+    assert!(
+        results[0].text.contains("child done"),
+        "{}",
+        results[0].text
+    );
+    assert!(results[0].text.contains("subagent session: "));
+
+    let child_id = child_session_id(&results[0].text);
+    assert_ne!(child_id, parent_id);
+    let projected = session.project().unwrap();
+    let last_assistant = projected
+        .iter()
+        .rev()
+        .find(|message| message.role == Role::Assistant)
+        .expect("parent final assistant message");
+    assert!(text_of(last_assistant).contains("parent done"));
+
+    let child = session.store().load(&child_id).unwrap();
+    let metadata = child
+        .entries
+        .iter()
+        .find_map(|entry| match &entry.kind {
+            EntryKind::Custom {
+                namespace: Some(namespace),
+                data,
+            } if namespace == "subagent" => Some(data),
+            _ => None,
+        })
+        .expect("child session has subagent metadata");
+    assert_eq!(metadata["parent_session_id"], json!(parent_id));
+    assert_eq!(metadata["mode"], json!("fresh"));
+    assert_eq!(metadata["worktree"], json!(false));
+    assert!(
+        child
+            .entries
+            .iter()
+            .any(|entry| matches!(&entry.kind, EntryKind::ModelChange { .. }))
+    );
+    assert!(
+        child
+            .entries
+            .iter()
+            .any(|entry| matches!(&entry.kind, EntryKind::PromptSnapshot { .. }))
+    );
+    let child_messages: Vec<&Message> = child
+        .entries
+        .iter()
+        .filter_map(|entry| match &entry.kind {
+            EntryKind::Message { message } => Some(message),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        child_messages
+            .iter()
+            .any(|message| message.role == Role::User && text_of(message) == "do X")
+    );
+    assert!(child_messages.iter().any(|message| {
+        message.role == Role::Assistant && text_of(message).contains("child done")
+    }));
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 3);
+    let child_tools: Vec<String> = requests[1]
+        .tools
+        .iter()
+        .map(|tool| tool.name.clone())
+        .collect();
+    assert_eq!(
+        child_tools,
+        vec!["read", "write", "edit", "bash", "glob", "grep"]
+    );
+    assert!(!child_tools.contains(&"delegate".to_string()));
+    assert!(!child_tools.contains(&"ask_user".to_string()));
+    assert!(!child_tools.iter().any(|name| name.contains("plan")));
+    let child_system = requests[1].system.as_deref().unwrap_or_default();
+    assert!(
+        child_system.to_lowercase().contains("subagent"),
+        "{child_system}"
+    );
+    assert_eq!(requests[1].model, "test-model");
+}
+
+#[tokio::test]
+async fn delegate_worktree_isolates_writes_and_reports_diff() {
+    let dir = tempdir().unwrap();
+    let workspace = dir.path().join("repo");
+    std::fs::create_dir_all(&workspace).unwrap();
+    git(&workspace, &["init", "-q"]);
+    git(&workspace, &["config", "user.email", "test@example.com"]);
+    git(&workspace, &["config", "user.name", "Test User"]);
+    std::fs::write(workspace.join("README.txt"), "seed").unwrap();
+    git(&workspace, &["add", "README.txt"]);
+    git(&workspace, &["commit", "-q", "-m", "init"]);
+
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        assistant_calls(vec![(
+            "call_delegate",
+            "delegate",
+            json!({"prompt": "write", "worktree": true}),
+        )]),
+        assistant_calls(vec![(
+            "call_write",
+            "write",
+            json!({"path": "new.txt", "content": "hi"}),
+        )]),
+        assistant_text("wrote"),
+        assistant_text("done"),
+    ]));
+    let mut session =
+        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+
+    assert_eq!(
+        run(&mut session, "delegate in worktree").await,
+        AgentEndReason::Completed
+    );
+    let results = projected_tool_results(&session);
+    assert_eq!(results.len(), 1);
+    assert!(!results[0].is_error, "{}", results[0].text);
+    assert!(results[0].text.contains("wrote"), "{}", results[0].text);
+    assert!(results[0].text.contains("worktree:"), "{}", results[0].text);
+    assert!(results[0].text.contains("new.txt"), "{}", results[0].text);
+    assert!(results[0].text.contains("--- subagent diff ---"));
+    assert!(!workspace.join("new.txt").exists());
+
+    let child_id = child_session_id(&results[0].text);
+    let worktree_file = workspace
+        .join(".loom")
+        .join("worktrees")
+        .join(&child_id)
+        .join("new.txt");
+    assert!(worktree_file.exists(), "{}", worktree_file.display());
+    assert_eq!(std::fs::read_to_string(&worktree_file).unwrap(), "hi");
+    assert!(runtime_worktree_registered(&workspace, &child_id));
+}
+
+fn runtime_worktree_registered(workspace: &Path, child_id: &str) -> bool {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(workspace)
+        .args(["worktree", "list", "--porcelain"])
+        .output()
+        .expect("git runs");
+    String::from_utf8_lossy(&output.stdout).contains(child_id)
+}
+
+#[tokio::test]
+async fn delegate_child_error_becomes_tool_error_and_parent_continues() {
+    let (_dir, workspace) = make_workspace();
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        assistant_calls(vec![(
+            "call_delegate",
+            "delegate",
+            json!({"prompt": "fail"}),
+        )]),
+        vec![ModelEvent::Error(LoomError::new(
+            ErrorKind::InvalidRequest,
+            "child boom",
+        ))],
+        assistant_text("recovered"),
+    ]));
+    let mut session =
+        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+
+    assert_eq!(
+        run(&mut session, "delegate failing work").await,
+        AgentEndReason::Completed
+    );
+    let results = projected_tool_results(&session);
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].tool_name.as_deref(), Some("delegate"));
+    assert!(results[0].is_error);
+    assert!(
+        results[0].text.contains("delegation failed:"),
+        "{}",
+        results[0].text
+    );
+    assert!(
+        results[0].text.contains("child boom"),
+        "{}",
+        results[0].text
+    );
+    let projected = session.project().unwrap();
+    let last_assistant = projected
+        .iter()
+        .rev()
+        .find(|message| message.role == Role::Assistant)
+        .expect("parent final assistant message");
+    assert!(text_of(last_assistant).contains("recovered"));
+}
+
+#[tokio::test]
+async fn concurrent_delegations_are_bounded_by_config_limits() {
+    let (_dir, workspace) = make_workspace();
+    let mut config: Config = toml::from_str(
+        r#"
+model = "test-model"
+provider = "openai"
+
+[subagent]
+max_concurrent = 1
+max_turns = 2
+"#,
+    )
+    .unwrap();
+    config.models.insert(
+        "test-model".to_string(),
+        ModelOverride {
+            provider: Some("openai".to_string()),
+            context_window: None,
+            max_output_tokens: None,
+        },
+    );
+    assert_eq!(
+        config.subagent.resolved(),
+        SubagentLimits {
+            max_concurrent: 1,
+            max_turns: 2,
+        }
+    );
+
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        assistant_calls(vec![
+            ("call_one", "delegate", json!({"prompt": "one"})),
+            ("call_two", "delegate", json!({"prompt": "two"})),
+        ]),
+        assistant_text("child one"),
+        assistant_text("child two"),
+        assistant_text("parent done"),
+    ]));
+    let mut session =
+        CodingSession::new_with_provider(&workspace, config, provider.clone()).unwrap();
+
+    assert_eq!(
+        run(&mut session, "delegate twice").await,
+        AgentEndReason::Completed
+    );
+    let results: Vec<ToolOutcome> = projected_tool_results(&session)
+        .into_iter()
+        .filter(|result| result.tool_name.as_deref() == Some("delegate"))
+        .collect();
+    assert_eq!(results.len(), 2);
+    for result in &results {
+        assert!(!result.is_error, "{}", result.text);
+        assert!(
+            result.text.contains("subagent session: "),
+            "{}",
+            result.text
+        );
+    }
+    assert_eq!(provider.requests().len(), 4);
+    assert_eq!(session.sessions().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn empty_delegate_prompt_returns_tool_error_without_child_session() {
+    let (_dir, workspace) = make_workspace();
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        assistant_calls(vec![("call_delegate", "delegate", json!({"prompt": "  "}))]),
+        assistant_text("parent done"),
+    ]));
+    let mut session =
+        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+
+    assert_eq!(
+        run(&mut session, "empty delegation").await,
+        AgentEndReason::Completed
+    );
+    let results = projected_tool_results(&session);
+    assert_eq!(results.len(), 1);
+    assert!(results[0].is_error);
+    assert!(
+        results[0]
+            .text
+            .contains("delegation prompt must not be empty"),
+        "{}",
+        results[0].text
+    );
+    assert_eq!(session.sessions().unwrap().len(), 1);
+    assert_eq!(provider.requests().len(), 2);
+}

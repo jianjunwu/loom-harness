@@ -62,6 +62,7 @@ fn extension_capabilities(resources: &ResourceSet) -> loom_script::ExtensionCapa
         "enter_plan_mode".to_string(),
         "exit_plan_mode".to_string(),
         "ask_user".to_string(),
+        "delegate".to_string(),
         "tool_search".to_string(),
     ];
     if !resources.skills.is_empty() {

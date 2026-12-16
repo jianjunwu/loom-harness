@@ -114,7 +114,15 @@ async fn active_groups_limits_tools_until_tool_search_activates_shell() {
         .collect();
     assert_eq!(
         initial_names,
-        ["read", "write", "edit", "ask_user", "tool_search"].map(String::from)
+        [
+            "read",
+            "write",
+            "edit",
+            "ask_user",
+            "delegate",
+            "tool_search"
+        ]
+        .map(String::from)
     );
     assert!(!initial_names.contains(&"bash".to_string()));
 

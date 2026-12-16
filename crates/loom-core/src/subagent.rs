@@ -23,6 +23,12 @@ pub struct ChildSessionSpec {
     pub mode: ChildSessionMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub worktree: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl ChildSessionSpec {
@@ -32,6 +38,7 @@ impl ChildSessionSpec {
             parent_entry_id: None,
             mode,
             name: None,
+            worktree: false,
         }
     }
 
@@ -42,6 +49,11 @@ impl ChildSessionSpec {
 
     pub fn with_name(mut self, name: impl Into<String>) -> Self {
         self.name = Some(name.into());
+        self
+    }
+
+    pub fn with_worktree(mut self, worktree: bool) -> Self {
+        self.worktree = worktree;
         self
     }
 }

@@ -33,6 +33,7 @@ use crate::session_build::{
     AgentBuild, UserInputSlot, append_initial_entries, assemble_tools, rebuild_agent,
     resolve_session_settings, tool_names_from_definitions,
 };
+use crate::subagent::{SubagentContext, SubagentHost};
 
 pub use crate::compaction::{ProviderSummarizer, render_transcript};
 pub use crate::prompt::{build_system_prompt, build_system_prompt_sections};
@@ -59,6 +60,7 @@ pub struct CodingSession {
     permission_broker: Option<Arc<dyn PermissionBroker>>,
     user_config_path: PathBuf,
     user_input_slot: UserInputSlot,
+    subagent: SubagentHost,
     plan: PlanModeState,
     mcp: McpManager,
     #[cfg_attr(not(feature = "scripting"), allow(dead_code))]
@@ -130,6 +132,16 @@ impl CodingSession {
             Some(provider) => provider,
             None => select_provider(&extensions, &config, &resolved)?,
         };
+        let subagent = SubagentHost::new(SubagentContext {
+            workspace: workspace.clone(),
+            store: store.clone(),
+            provider: provider.clone(),
+            model: resolved.model.clone(),
+            params: resolved.params.clone(),
+            config: config.clone(),
+            session_id: session_id.clone(),
+            permission_rules: permission_rules.clone(),
+        });
         let tools = assemble_tools(
             &workspace,
             &resources,
@@ -137,6 +149,7 @@ impl CodingSession {
             plan.clone(),
             &config,
             user_input_slot.clone(),
+            subagent.clone(),
             mcp.tools(),
         );
         let hooks = extension_hooks(&extensions, &plan, &workspace);
@@ -183,6 +196,7 @@ impl CodingSession {
             permission_broker: None,
             user_config_path,
             user_input_slot,
+            subagent,
             plan,
             mcp,
             extensions,
@@ -256,6 +270,16 @@ impl CodingSession {
             Some(provider) => provider,
             None => select_provider(&extensions, &config, &resolved)?,
         };
+        let subagent = SubagentHost::new(SubagentContext {
+            workspace: workspace.clone(),
+            store: store.clone(),
+            provider: provider.clone(),
+            model: resolved.model.clone(),
+            params: resolved.params.clone(),
+            config: config.clone(),
+            session_id: session_id.to_string(),
+            permission_rules: permission_rules.clone(),
+        });
         let tools = assemble_tools(
             &workspace,
             &resources,
@@ -263,6 +287,7 @@ impl CodingSession {
             plan.clone(),
             &config,
             user_input_slot.clone(),
+            subagent.clone(),
             mcp.tools(),
         );
         let hooks = extension_hooks(&extensions, &plan, &workspace);
@@ -302,6 +327,7 @@ impl CodingSession {
             permission_broker: None,
             user_config_path,
             user_input_slot,
+            subagent,
             plan,
             mcp,
             extensions,
@@ -557,6 +583,7 @@ impl CodingSession {
                 self.plan.clone(),
                 &self.config,
                 self.user_input_slot.clone(),
+                self.subagent.clone(),
                 self.mcp.tools(),
             );
             let hooks = extension_hooks(&self.extensions, &self.plan, &self.workspace);
@@ -579,6 +606,7 @@ impl CodingSession {
             self.tools = tools;
             self.toolkit = toolkit;
             self.agent = agent;
+            self.refresh_subagent_context();
             true
         }
         #[cfg(not(feature = "scripting"))]
@@ -609,6 +637,23 @@ impl CodingSession {
         }
     }
 
+    fn subagent_context(&self) -> SubagentContext {
+        SubagentContext {
+            workspace: self.workspace.clone(),
+            store: self.store.clone(),
+            provider: self.provider.clone(),
+            model: self.resolved.model.clone(),
+            params: self.resolved.params.clone(),
+            config: self.config.clone(),
+            session_id: self.session_id.clone(),
+            permission_rules: self.permission_rules.clone(),
+        }
+    }
+
+    fn refresh_subagent_context(&self) {
+        self.subagent.update_context(self.subagent_context());
+    }
+
     fn rebuild_current_agent(&mut self) {
         let hooks = extension_hooks(&self.extensions, &self.plan, &self.workspace);
         let (agent, toolkit, _system_prompt) = rebuild_agent(AgentBuild {
@@ -629,6 +674,7 @@ impl CodingSession {
         });
         self.toolkit = toolkit;
         self.agent = agent;
+        self.refresh_subagent_context();
     }
 
     fn rebuild_with_mcp_tools(&mut self) {
@@ -639,6 +685,7 @@ impl CodingSession {
             self.plan.clone(),
             &self.config,
             self.user_input_slot.clone(),
+            self.subagent.clone(),
             self.mcp.tools(),
         );
         let hooks = extension_hooks(&self.extensions, &self.plan, &self.workspace);
@@ -661,6 +708,7 @@ impl CodingSession {
         self.tools = tools;
         self.toolkit = toolkit;
         self.agent = agent;
+        self.refresh_subagent_context();
     }
 
     pub fn steering_handle(&self) -> SteerHandle {
@@ -896,6 +944,7 @@ impl CodingSession {
             plan.clone(),
             &self.config,
             self.user_input_slot.clone(),
+            self.subagent.clone(),
             self.mcp.tools(),
         );
         let hooks = extension_hooks(&self.extensions, &self.plan, &self.workspace);
@@ -927,6 +976,7 @@ impl CodingSession {
         self.tools = tools;
         self.toolkit = toolkit;
         self.agent = agent;
+        self.refresh_subagent_context();
         self.pending_steering = Arc::new(Mutex::new(Vec::new()));
         Ok(new_id)
     }

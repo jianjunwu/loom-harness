@@ -62,6 +62,7 @@ struct CallRecord {
     child_session_id: String,
     prompt: String,
     max_turns: usize,
+    worktree: bool,
     saw_progress: bool,
 }
 
@@ -97,6 +98,7 @@ impl ChildAgentRunner for MockRunner {
         child_session_id: &str,
         prompt: &str,
         max_turns: usize,
+        worktree: bool,
         _cancel: CancellationToken,
         progress: Option<SubagentProgress>,
     ) -> Result<ChildRunResult, LoomError> {
@@ -108,6 +110,7 @@ impl ChildAgentRunner for MockRunner {
             child_session_id: child_session_id.to_string(),
             prompt: prompt.to_string(),
             max_turns,
+            worktree,
             saw_progress,
         });
         self.results.lock().unwrap().pop_front().unwrap_or_else(|| {
@@ -181,6 +184,7 @@ fn single_delegation_succeeds_with_events_and_forwarded_inputs() {
     assert_eq!(calls[0].child_session_id, "child-1");
     assert_eq!(calls[0].prompt, "find the bug");
     assert_eq!(calls[0].max_turns, 7);
+    assert!(!calls[0].worktree);
     assert!(calls[0].saw_progress);
     assert_eq!(progress_count.load(Ordering::SeqCst), 1);
 
@@ -191,6 +195,32 @@ fn single_delegation_succeeds_with_events_and_forwarded_inputs() {
             SubAgentEvent::completed("child-1", Some("done".to_string())),
         ]
     );
+}
+
+#[test]
+fn worktree_flag_is_forwarded_and_round_trips() {
+    let spec = fresh_spec().with_worktree(true);
+    assert!(spec.worktree);
+    let json = serde_json::to_value(&spec).unwrap();
+    assert_eq!(json["worktree"], json!(true));
+    let round_trip: ChildSessionSpec = serde_json::from_value(json).unwrap();
+    assert_eq!(round_trip, spec);
+
+    let runtime = SubagentRuntime::new(SubagentLimits::default());
+    let launcher = MockLauncher::new("child-1");
+    let runner = MockRunner::ok(ok_result("done", None));
+    block_on(runtime.delegate(
+        &launcher,
+        &runner,
+        spec.clone(),
+        "work",
+        CancellationToken::new(),
+        None,
+        None,
+    ))
+    .unwrap();
+    assert_eq!(launcher.specs.lock().unwrap()[0], spec);
+    assert!(runner.calls()[0].worktree);
 }
 
 #[test]
@@ -325,6 +355,7 @@ impl ChildAgentRunner for GatedRunner {
         child_session_id: &str,
         prompt: &str,
         max_turns: usize,
+        _worktree: bool,
         _cancel: CancellationToken,
         _progress: Option<SubagentProgress>,
     ) -> Result<ChildRunResult, LoomError> {
@@ -463,6 +494,7 @@ impl ChildAgentRunner for CancelAwareRunner {
         _child_session_id: &str,
         _prompt: &str,
         _max_turns: usize,
+        _worktree: bool,
         cancel: CancellationToken,
         _progress: Option<SubagentProgress>,
     ) -> Result<ChildRunResult, LoomError> {

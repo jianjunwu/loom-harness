@@ -310,6 +310,7 @@ async fn toolkit_exposes_builtin_groups_and_tool_search() {
             "enter_plan_mode",
             "exit_plan_mode",
             "ask_user",
+            "delegate",
             "tool_search"
         ]
     );
@@ -334,6 +335,7 @@ async fn toolkit_exposes_builtin_groups_and_tool_search() {
             "enter_plan_mode",
             "exit_plan_mode",
             "ask_user",
+            "delegate",
             "tool_search"
         ]
     );
@@ -360,6 +362,7 @@ async fn toolkit_exposes_builtin_groups_and_tool_search() {
             "enter_plan_mode",
             "exit_plan_mode",
             "ask_user",
+            "delegate",
             "tool_search"
         ]
         .map(String::from)

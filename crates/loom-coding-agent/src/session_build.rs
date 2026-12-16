@@ -16,6 +16,7 @@ use crate::config::{self, Config, ResolvedModel};
 use crate::media::MediaMiddleware;
 use crate::permission::{CodingPermissionPolicy, PlanModeState};
 use crate::prompt::system_prompt_for;
+use crate::subagent::SubagentHost;
 use crate::tools;
 
 pub const SESSIONS_SUBDIR: &str = ".loom/sessions";
@@ -110,6 +111,7 @@ pub(crate) fn resolve_session_settings(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn assemble_tools(
     workspace: &Path,
     resources: &Arc<ResourceSet>,
@@ -117,6 +119,7 @@ pub(crate) fn assemble_tools(
     plan: PlanModeState,
     config: &Config,
     user_input: UserInputSlot,
+    subagent: SubagentHost,
     mcp_tools: &[Arc<dyn Tool>],
 ) -> Vec<Arc<dyn Tool>> {
     let mut tools = tools::builtin_tools_with_image_limit(
@@ -125,6 +128,7 @@ pub(crate) fn assemble_tools(
         config.media.resolved_read_max_image_bytes(),
     );
     tools.push(Arc::new(tools::AskUserTool::new(user_input)));
+    tools.push(Arc::new(tools::DelegateTool::new(subagent)));
     tools.append(&mut extension_tools);
     if !resources.skills.is_empty() {
         tools.push(Arc::new(SkillTool::new(resources.clone())));

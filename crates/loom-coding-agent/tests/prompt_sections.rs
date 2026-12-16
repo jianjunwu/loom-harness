@@ -148,6 +148,7 @@ async fn new_session_records_prompt_snapshot_and_v2_entries() {
             "enter_plan_mode",
             "exit_plan_mode",
             "ask_user",
+            "delegate",
             "tool_search"
         ]
     );

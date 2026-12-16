@@ -152,6 +152,7 @@ async fn new_with_provider_creates_session_with_prompt_snapshot_and_model_change
                     "enter_plan_mode",
                     "exit_plan_mode",
                     "ask_user",
+                    "delegate",
                     "tool_search"
                 ]
                 .map(String::from)

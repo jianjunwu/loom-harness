@@ -53,6 +53,7 @@ pub trait ChildAgentRunner: Send + Sync {
         child_session_id: &str,
         prompt: &str,
         max_turns: usize,
+        worktree: bool,
         cancel: CancellationToken,
         progress: Option<SubagentProgress>,
     ) -> Result<ChildRunResult, LoomError>;
@@ -105,6 +106,7 @@ impl SubagentRuntime {
             ));
         }
         let permit = acquire_cancellable(&self.semaphore, &cancel).await?;
+        let worktree = spec.worktree;
         let handle = launcher.spawn_child(spec).await?;
         if let Some(emit) = events {
             emit(SubAgentEvent::started(
@@ -117,6 +119,7 @@ impl SubagentRuntime {
                 &handle.child_session_id,
                 prompt,
                 self.limits.max_turns,
+                worktree,
                 cancel.clone(),
                 progress,
             )

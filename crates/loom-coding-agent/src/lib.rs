@@ -15,6 +15,7 @@ pub mod render;
 pub mod repl;
 pub mod session;
 mod session_build;
+pub mod subagent;
 pub mod tools;
 
 pub use app_server::app_server_factory;
@@ -24,3 +25,4 @@ pub use approval::{
 pub use config::Config;
 pub use permission::{CodingPermissionPolicy, PlanModeState};
 pub use session::{CodingSession, SteerHandle, build_system_prompt, build_system_prompt_sections};
+pub use subagent::{SubagentContext, SubagentHost};

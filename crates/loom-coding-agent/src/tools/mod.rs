@@ -9,6 +9,7 @@ use crate::permission::PlanModeState;
 
 pub mod ask_user;
 pub mod bash;
+pub mod delegate;
 pub mod edit;
 pub mod glob_tool;
 pub mod grep;
@@ -19,6 +20,7 @@ pub mod write;
 
 pub use ask_user::AskUserTool;
 pub use bash::BashTool;
+pub use delegate::DelegateTool;
 pub use edit::EditTool;
 pub use glob_tool::GlobTool;
 pub use grep::GrepTool;

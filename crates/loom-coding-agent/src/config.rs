@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use loom_core::{
     LoomError, ModelParams, ModelProvider, PermissionDecision, PermissionMode, RetryConfig,
-    ThinkingConfig,
+    SubagentLimits, ThinkingConfig,
 };
 use loom_policy::PermissionRule;
 use loom_providers::{
@@ -64,6 +64,8 @@ pub struct Config {
     pub tools: ToolsSettings,
     #[serde(default)]
     pub media: MediaSettings,
+    #[serde(default)]
+    pub subagent: SubagentSettings,
 }
 
 /// `[permissions]`: ordered permission rules from the user config layer only.
@@ -184,6 +186,32 @@ impl MediaSettings {
         MediaSettings {
             max_context_images: overlay.max_context_images.or(self.max_context_images),
             read_max_image_bytes: overlay.read_max_image_bytes.or(self.read_max_image_bytes),
+        }
+    }
+}
+
+/// `[subagent]`: bounds for delegated child agents.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SubagentSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrent: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_turns: Option<usize>,
+}
+
+impl SubagentSettings {
+    pub fn resolved(&self) -> SubagentLimits {
+        let defaults = SubagentLimits::default();
+        SubagentLimits::new(
+            self.max_concurrent.unwrap_or(defaults.max_concurrent),
+            self.max_turns.unwrap_or(defaults.max_turns),
+        )
+    }
+
+    fn merged_with(&self, overlay: &SubagentSettings) -> SubagentSettings {
+        SubagentSettings {
+            max_concurrent: overlay.max_concurrent.or(self.max_concurrent),
+            max_turns: overlay.max_turns.or(self.max_turns),
         }
     }
 }
@@ -375,6 +403,7 @@ impl Config {
             retry: self.retry.merged_with(&overlay.retry),
             tools: self.tools.merged_with(&overlay.tools),
             media: self.media.merged_with(&overlay.media),
+            subagent: self.subagent.merged_with(&overlay.subagent),
         }
     }
 
