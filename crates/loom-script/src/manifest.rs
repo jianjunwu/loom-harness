@@ -91,7 +91,39 @@ fn load_package(
     package_dir: &Path,
     host_capabilities: &HostCapabilities,
 ) -> Result<PlannedExtension, ExtensionError> {
+    let dir_meta = std::fs::symlink_metadata(package_dir).map_err(|e| {
+        manifest_error(
+            package_dir,
+            format!("failed to read package directory: {e}"),
+        )
+    })?;
+    if dir_meta.file_type().is_symlink() {
+        return Err(manifest_error(
+            package_dir,
+            "invalid package directory: must not be a symbolic link",
+        ));
+    }
+    if !dir_meta.is_dir() {
+        return Err(manifest_error(
+            package_dir,
+            "invalid package directory: not a directory",
+        ));
+    }
     let manifest_path = package_dir.join("manifest.toml");
+    let manifest_meta = std::fs::symlink_metadata(&manifest_path)
+        .map_err(|e| manifest_error(&manifest_path, format!("failed to read manifest: {e}")))?;
+    if manifest_meta.file_type().is_symlink() {
+        return Err(manifest_error(
+            &manifest_path,
+            "invalid manifest: manifest.toml must not be a symbolic link",
+        ));
+    }
+    if !manifest_meta.is_file() {
+        return Err(manifest_error(
+            &manifest_path,
+            "failed to read manifest: manifest.toml is not a regular file",
+        ));
+    }
     let text = std::fs::read_to_string(&manifest_path)
         .map_err(|e| manifest_error(&manifest_path, format!("failed to read manifest: {e}")))?;
     let manifest =
@@ -191,9 +223,12 @@ fn loose_script(
 
 /// Builds the ordered load plan: per extension directory, top-level `*.lua`
 /// files first (sorted by file name), then packages (sorted by directory name).
+/// Explicit package directories load last in the order given, so installed
+/// packages override loose scripts and project packages override user packages.
 pub(crate) fn discover(
     workspace: &Path,
     config_dir: Option<&Path>,
+    package_dirs: &[PathBuf],
     host_capabilities: &HostCapabilities,
 ) -> Vec<LoadPlanItem> {
     let mut plan = Vec::new();
@@ -241,6 +276,15 @@ pub(crate) fn discover(
             }
         }
     }
+    for package_dir in package_dirs {
+        match load_package(package_dir, host_capabilities) {
+            Ok(mut planned) => {
+                planned.id = unique_id(std::mem::take(&mut planned.id), package_dir, &mut used_ids);
+                plan.push(LoadPlanItem::Extension(planned));
+            }
+            Err(error) => plan.push(LoadPlanItem::Error(error)),
+        }
+    }
     plan
 }
 
@@ -272,11 +316,24 @@ fn collect_fingerprint_files(dir: &Path, out: &mut Vec<PathBuf>, visited: &mut H
     }
 }
 
-/// Every regular file under the extension directories, sorted by path, so
-/// script, manifest, and resource edits trigger reloads.
-pub(crate) fn fingerprint_files(workspace: &Path, config_dir: Option<&Path>) -> Vec<PathBuf> {
+/// Every regular file under the script and explicit package directories,
+/// sorted by path per directory, so script, manifest, and resource edits
+/// trigger reloads. Symbolic links are never followed, including roots.
+pub(crate) fn fingerprint_files(
+    workspace: &Path,
+    config_dir: Option<&Path>,
+    package_dirs: &[PathBuf],
+) -> Vec<PathBuf> {
     let mut files = Vec::new();
-    for dir in extension_dirs(workspace, config_dir) {
+    let roots = extension_dirs(workspace, config_dir)
+        .into_iter()
+        .chain(package_dirs.iter().cloned());
+    for dir in roots {
+        if let Ok(meta) = std::fs::symlink_metadata(&dir)
+            && meta.file_type().is_symlink()
+        {
+            continue;
+        }
         let mut in_dir = Vec::new();
         let mut visited = HashSet::new();
         collect_fingerprint_files(&dir, &mut in_dir, &mut visited);

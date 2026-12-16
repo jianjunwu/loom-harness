@@ -4,12 +4,14 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use futures::StreamExt;
-use loom_core::{CancellationToken, LoomError, PermissionDecision, PermissionMode};
+use loom_core::{CancellationToken, ErrorKind, LoomError, PermissionDecision, PermissionMode};
+use loom_packages::Consent;
 use loom_policy::{PermissionRule, escape_glob};
 use loom_session::EntryKind;
 
 use crate::approval::{ApprovalRequest, UserInputRequest};
 use crate::attachments::build_input;
+use crate::ext_commands::{self, OpOutcome};
 use crate::headless::OutputFormat;
 use crate::render::Renderer;
 use crate::session::CodingSession;
@@ -248,6 +250,7 @@ pub fn usage() -> String {
         "    loom -p|--print <prompt> [--output-format text|json] [--session <id>] [--workspace <dir>] [--model <id>] [--permission-mode <mode>]\n",
     );
     text.push_str("    loom --app-server [--workspace <dir>]\n");
+    text.push_str("    loom ext <list|search|install|remove|update> ... [--workspace <dir>]\n");
     text.push_str("    loom -h | --help\n");
     text.push_str("    loom -V | --version\n\n");
     text.push_str("OPTIONS:\n");
@@ -276,9 +279,10 @@ pub fn usage() -> String {
     );
     text.push_str("    denied and returned as tool errors. Use --permission-mode bypass or\n");
     text.push_str("    --permission-mode accept-edits to run unattended. In json mode stdout\n");
-    text.push_str(
-        "    emits one session event JSON object per line; diagnostics go to stderr.\n\n",
-    );
+    text.push_str("    emits one session event JSON object per line; diagnostics go to stderr.\n");
+    text.push_str("    A prompt starting with `/` runs a session command (extension command,\n");
+    text.push_str("    skill, or prompt template) without a model request; json mode emits\n");
+    text.push_str("    one command_result line.\n\n");
     text.push_str("SLASH COMMANDS:\n");
     text.push_str("    /model [id]      Show or switch the model\n");
     text.push_str("    /new             Start a new session\n");
@@ -292,6 +296,7 @@ pub fn usage() -> String {
     text.push_str("    /mcp [list]      Show MCP server status\n");
     text.push_str("    /mcp add|remove|enable|disable|reload ... Manage MCP servers\n");
     text.push_str("    /init            Ask the model to create or update AGENTS.md\n");
+    text.push_str("    /ext list|search|install|remove|update ... Manage extension packages\n");
     text.push_str("    /quit            Exit the REPL\n");
     text.push_str(
         "    /<name> [args]   Run a prompt template from prompts/ with positional args\n\n",
@@ -346,6 +351,94 @@ fn format_cost_report(report: &crate::cost::CostReport) -> String {
 /// A trimmed line starts with `/`.
 pub fn is_command(line: &str) -> bool {
     line.trim().starts_with('/')
+}
+
+async fn run_ext_direct(session: &mut CodingSession, arg: &str) -> Result<String, LoomError> {
+    let request = ext_commands::parse_repl_request(arg)
+        .map_err(|message| LoomError::new(ErrorKind::InvalidRequest, message))?;
+    let Some(request) = request else {
+        return Ok(ext_commands::repl_usage());
+    };
+    let manager = session.package_manager()?;
+    let is_mutation = request.is_mutation();
+    match ext_commands::execute_request(&manager, request, Consent::new()).await? {
+        OpOutcome::Done(text) => {
+            if is_mutation {
+                session.reload_extensions();
+            }
+            Ok(text)
+        }
+        OpOutcome::ConsentRequired { added, .. } => Err(LoomError::new(
+            ErrorKind::Permission,
+            format!(
+                "new capabilities require consent: {}; run /ext interactively to approve",
+                added.join(", ")
+            ),
+        )),
+    }
+}
+
+async fn run_ext_interactive<W: Write, S: futures::Stream<Item = String> + Unpin>(
+    session: &mut CodingSession,
+    arg: &str,
+    lines: &mut S,
+    out: &Rc<RefCell<W>>,
+) -> Result<(), LoomError> {
+    let request = ext_commands::parse_repl_request(arg)
+        .map_err(|message| LoomError::new(ErrorKind::InvalidRequest, message))?;
+    let Some(request) = request else {
+        writeln_out(out, &ext_commands::repl_usage());
+        return Ok(());
+    };
+    let is_mutation = request.is_mutation();
+    let manager = session.package_manager()?;
+    let (added, request) =
+        match ext_commands::execute_request(&manager, request, Consent::new()).await? {
+            OpOutcome::Done(text) => {
+                writeln_out(out, &text);
+                if is_mutation {
+                    session.reload_extensions();
+                }
+                return Ok(());
+            }
+            OpOutcome::ConsentRequired { added, request } => {
+                writeln_out(
+                    out,
+                    &format!("new capabilities require consent: {}", added.join(", ")),
+                );
+                write_out(out, "approve? [y/N] ");
+                let approved = lines.next().await.is_some_and(|line| {
+                    matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+                });
+                if !approved {
+                    writeln_out(out, "aborted: capability consent declined; nothing changed");
+                    return Ok(());
+                }
+                (added, request)
+            }
+        };
+    match ext_commands::execute_request(
+        &manager,
+        request,
+        Consent::new().approve(added.iter().cloned()),
+    )
+    .await?
+    {
+        OpOutcome::Done(text) => {
+            writeln_out(out, &text);
+            if is_mutation {
+                session.reload_extensions();
+            }
+            Ok(())
+        }
+        OpOutcome::ConsentRequired { added, .. } => Err(LoomError::new(
+            ErrorKind::Permission,
+            format!(
+                "new capabilities still require consent: {}",
+                added.join(", ")
+            ),
+        )),
+    }
 }
 
 /// Handle one slash command line (e.g. "/model gpt-4o").
@@ -471,9 +564,12 @@ pub async fn handle_command(
         }
         "init" => CommandAction::Input(INIT_PROMPT.to_string()),
         "mcp" => CommandAction::Output(session.mcp_command(arg).await?),
+        "ext" => CommandAction::Output(run_ext_direct(session, arg).await?),
         other => {
             if let Some(output) = session.run_extension_command(other, arg).await? {
                 CommandAction::Output(output)
+            } else if let Some(skill) = session.resources().skill(other) {
+                CommandAction::Input(skill.body.clone())
             } else if let Some(template) = session.resources().template(other) {
                 CommandAction::Input(template.render_args(arg))
             } else {
@@ -653,6 +749,16 @@ pub async fn run_repl_with_lines_mode<W: Write>(
         }
         let trimmed = line.trim();
         if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("/ext")
+            && (rest.is_empty() || rest.starts_with(|c: char| c.is_whitespace()))
+        {
+            if let Err(error) =
+                run_ext_interactive(&mut session, rest.trim(), &mut lines, &out).await
+            {
+                writeln_out(&out, &format!("error: {error}"));
+            }
             continue;
         }
         let turn_text = if is_command(trimmed) {

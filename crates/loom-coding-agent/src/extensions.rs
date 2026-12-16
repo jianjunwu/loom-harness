@@ -1,11 +1,9 @@
 //! Extension host loading bound to the session store so Lua scripts can
 //! persist custom entries and see the coding agent's capabilities.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-#[cfg(feature = "scripting")]
-use loom_core::PermissionMode;
 use loom_core::{HookRegistry, LoomError, Middleware, ModelProvider, Tool};
 use loom_protocol::results::{CommandInfo, CommandKind, ExtensionInfo};
 use loom_resources::ResourceSet;
@@ -17,6 +15,7 @@ use loom_session::SessionStore;
 
 use crate::config::{self, Config, ResolvedModel};
 use crate::context_files::ContextPromptHook;
+use crate::packages;
 use crate::permission::PlanModeState;
 use crate::prompt::PlanPromptHook;
 
@@ -53,33 +52,10 @@ impl loom_script::EntrySink for SessionEntrySink {
     }
 }
 
-#[cfg(feature = "scripting")]
-fn extension_capabilities(resources: &ResourceSet) -> loom_script::ExtensionCapabilities {
-    let mut tools = vec![
-        "read".to_string(),
-        "write".to_string(),
-        "edit".to_string(),
-        "bash".to_string(),
-        "glob".to_string(),
-        "grep".to_string(),
-        "enter_plan_mode".to_string(),
-        "exit_plan_mode".to_string(),
-        "ask_user".to_string(),
-        "delegate".to_string(),
-        "tool_search".to_string(),
-    ];
-    if !resources.skills.is_empty() {
-        tools.push("skill".to_string());
-    }
-    let modes = PermissionMode::BUILTIN_MODES
-        .iter()
-        .map(|mode| mode.to_string())
-        .chain(std::iter::once("plan".to_string()));
-    loom_script::ExtensionCapabilities::new()
-        .with_modes(modes)
-        .with_skills(resources.skills.iter().map(|skill| skill.name.clone()))
-        .with_features(["scripting"])
-        .with_tools(tools)
+pub(crate) struct SessionExtensions {
+    pub(crate) extensions: Extensions,
+    pub(crate) resources: Arc<ResourceSet>,
+    pub(crate) package_dirs: Vec<PathBuf>,
 }
 
 pub(crate) fn load_extensions(
@@ -87,12 +63,14 @@ pub(crate) fn load_extensions(
     store: Arc<dyn SessionStore>,
     session_id: Arc<Mutex<String>>,
     resources: &ResourceSet,
+    package_dirs: &[PathBuf],
 ) -> Extensions {
     #[cfg(feature = "scripting")]
     {
         let options = loom_script::ExtensionOptions::default()
             .with_entry_sink(Arc::new(SessionEntrySink { store, session_id }))
-            .with_capabilities(extension_capabilities(resources));
+            .with_host_capabilities(packages::host_capabilities(resources))
+            .with_package_dirs(package_dirs.to_vec());
         Some(Arc::new(loom_script::ExtensionHost::load_with_options(
             workspace.to_path_buf(),
             loom_script::default_config_dir(),
@@ -101,26 +79,55 @@ pub(crate) fn load_extensions(
     }
     #[cfg(not(feature = "scripting"))]
     {
-        let _ = (workspace, store, session_id, resources);
+        let _ = (workspace, store, session_id, resources, package_dirs);
         Extensions
     }
 }
 
-/// Merge extension-registered skills and templates into the resources visible
-/// to the session. Extension entries override same-named resource files; both
-/// lists stay sorted by name for deterministic prompt metadata and command
-/// listings.
+fn merge_bundled_resources(base: &ResourceSet, bundled: &ResourceSet) -> ResourceSet {
+    let mut merged = base.clone();
+    for skill in &bundled.skills {
+        if let Some(existing) = merged
+            .skills
+            .iter_mut()
+            .find(|existing| existing.name == skill.name)
+        {
+            *existing = skill.clone();
+        } else {
+            merged.skills.push(skill.clone());
+        }
+    }
+    for template in &bundled.templates {
+        if let Some(existing) = merged
+            .templates
+            .iter_mut()
+            .find(|existing| existing.name == template.name)
+        {
+            *existing = template.clone();
+        } else {
+            merged.templates.push(template.clone());
+        }
+    }
+    merged.errors.extend(bundled.errors.iter().cloned());
+    merged.skills.sort_by(|a, b| a.name.cmp(&b.name));
+    merged.templates.sort_by(|a, b| a.name.cmp(&b.name));
+    merged
+}
+
+/// Merge package bundled resources and extension-registered skills and
+/// templates into the resources visible to the session. Package entries
+/// override disk resources and extension entries override both; all lists stay
+/// sorted by name for deterministic prompt metadata and command listings.
 pub(crate) fn merge_extension_resources(
     extensions: &Extensions,
+    bundled: &ResourceSet,
     base: &ResourceSet,
 ) -> Arc<ResourceSet> {
+    #[cfg_attr(not(feature = "scripting"), allow(unused_mut))]
+    let mut merged = merge_bundled_resources(base, bundled);
     #[cfg(feature = "scripting")]
-    {
-        let Some(host) = extensions.as_ref() else {
-            return Arc::new(base.clone());
-        };
+    if let Some(host) = extensions.as_ref() {
         let set = host.current();
-        let mut merged = base.clone();
         for skill in set.skills() {
             let entry = Skill {
                 name: skill.name.clone(),
@@ -159,13 +166,89 @@ pub(crate) fn merge_extension_resources(
         }
         merged.skills.sort_by(|a, b| a.name.cmp(&b.name));
         merged.templates.sort_by(|a, b| a.name.cmp(&b.name));
-        Arc::new(merged)
     }
     #[cfg(not(feature = "scripting"))]
-    {
-        let _ = extensions;
-        Arc::new(base.clone())
+    let _ = extensions;
+    Arc::new(merged)
+}
+
+/// Loads installed package resources and the extension host for a session.
+pub(crate) fn load_session_extensions(
+    workspace: &Path,
+    config: &Config,
+    store: Arc<dyn SessionStore>,
+    session_id: Arc<Mutex<String>>,
+    base_resources: &ResourceSet,
+) -> SessionExtensions {
+    let layer = packages::discover_package_layer(workspace, config);
+    let capability_resources = merge_bundled_resources(base_resources, &layer.resources);
+    let extensions = load_extensions(
+        workspace,
+        store,
+        session_id,
+        &capability_resources,
+        &layer.dirs,
+    );
+    let resources = merge_extension_resources(&extensions, &layer.resources, base_resources);
+    SessionExtensions {
+        extensions,
+        resources,
+        package_dirs: layer.dirs,
     }
+}
+
+/// Rebuilds the host when the installed package set changed, or reloads it when
+/// a watched file changed. Returns refreshed resources when a reload happened.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn reload_session_extensions(
+    workspace: &Path,
+    config: &Config,
+    store: Arc<dyn SessionStore>,
+    session_id: Arc<Mutex<String>>,
+    base_resources: &ResourceSet,
+    current_resources: &ResourceSet,
+    extensions: &mut Extensions,
+    package_dirs: &mut Vec<PathBuf>,
+) -> Option<Arc<ResourceSet>> {
+    let layer = packages::discover_package_layer(workspace, config);
+    let dirs_changed = layer.dirs != *package_dirs;
+    let reloaded = {
+        #[cfg(feature = "scripting")]
+        {
+            if dirs_changed {
+                let capability_resources =
+                    merge_bundled_resources(base_resources, &layer.resources);
+                *extensions = load_extensions(
+                    workspace,
+                    store,
+                    session_id,
+                    &capability_resources,
+                    &layer.dirs,
+                );
+                *package_dirs = layer.dirs.clone();
+                true
+            } else if let Some(host) = extensions.as_ref() {
+                host.reload_if_changed()
+            } else {
+                false
+            }
+        }
+        #[cfg(not(feature = "scripting"))]
+        {
+            let _ = (store, session_id);
+            if dirs_changed {
+                *package_dirs = layer.dirs.clone();
+                true
+            } else {
+                false
+            }
+        }
+    };
+    let refreshed = merge_extension_resources(extensions, &layer.resources, base_resources);
+    if !reloaded && refreshed.as_ref() == current_resources {
+        return None;
+    }
+    Some(refreshed)
 }
 
 /// Build protocol command listings from extension commands and session

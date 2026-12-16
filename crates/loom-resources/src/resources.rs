@@ -364,7 +364,10 @@ fn load_skills(
     }
 }
 
-fn required_field(fields: &BTreeMap<String, String>, key: &str) -> Result<String, String> {
+pub(crate) fn required_field(
+    fields: &BTreeMap<String, String>,
+    key: &str,
+) -> Result<String, String> {
     match fields.get(key) {
         Some(value) if !value.trim().is_empty() => Ok(value.clone()),
         Some(_) => Err(format!("frontmatter field `{key}` must not be empty")),
@@ -372,7 +375,7 @@ fn required_field(fields: &BTreeMap<String, String>, key: &str) -> Result<String
     }
 }
 
-fn validate_skill_name(name: &str) -> Result<(), String> {
+pub(crate) fn validate_skill_name(name: &str) -> Result<(), String> {
     if name.is_empty() {
         return Err("skill name must not be empty".to_string());
     }

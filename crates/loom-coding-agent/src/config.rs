@@ -60,6 +60,8 @@ pub struct Config {
     #[serde(default)]
     pub permissions: PermissionsSettings,
     #[serde(default)]
+    pub packages: PackagesSettings,
+    #[serde(default)]
     pub retry: RetrySettings,
     #[serde(default)]
     pub tools: ToolsSettings,
@@ -67,6 +69,15 @@ pub struct Config {
     pub media: MediaSettings,
     #[serde(default)]
     pub subagent: SubagentSettings,
+}
+
+/// `[packages]`: package registry locator from the user config layer only.
+/// The value is `https://...` for a remote index or a path/`file://`/`local:`
+/// locator for a local index file.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PackagesSettings {
+    #[serde(default)]
+    pub registry: Option<String>,
 }
 
 /// `[permissions]`: ordered permission rules from the user config layer only.
@@ -401,6 +412,9 @@ impl Config {
             // Permission rules grant or restrict capabilities and must never be
             // defined by repository-controlled project config.
             permissions: self.permissions.clone(),
+            // Package registry choice is user-controlled; project config must
+            // not redirect package installs to a different source.
+            packages: self.packages.clone(),
             retry: self.retry.merged_with(&overlay.retry),
             tools: self.tools.merged_with(&overlay.tools),
             media: self.media.merged_with(&overlay.media),

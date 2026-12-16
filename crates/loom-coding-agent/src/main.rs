@@ -7,7 +7,28 @@ use loom_coding_agent::config::{self, Config};
 use loom_coding_agent::headless;
 use loom_coding_agent::repl::{self, CliArgs};
 use loom_coding_agent::session::CodingSession;
-use loom_core::{AgentEndReason, ErrorKind, LoomError, ModelProvider};
+use loom_core::{
+    AgentEndReason, ErrorKind, LoomError, ModelEvent, ModelProvider, ModelRequest, ModelStream,
+};
+
+/// Provider used when a headless prompt is a slash command that never calls
+/// the model; it avoids requiring provider credentials or network setup.
+struct CommandOnlyProvider;
+
+impl ModelProvider for CommandOnlyProvider {
+    fn name(&self) -> &str {
+        "command-only"
+    }
+
+    fn stream(&self, _request: ModelRequest) -> ModelStream {
+        Box::pin(futures::stream::iter(vec![ModelEvent::Error(
+            LoomError::new(
+                ErrorKind::InvalidRequest,
+                "model calls are unavailable while running a slash command",
+            ),
+        )]))
+    }
+}
 
 /// Resolves the configured model and builds a provider, mirroring the
 /// app-server's resolution rules: an explicit model must exist in the catalog
@@ -37,6 +58,24 @@ fn resolve_headless_provider(
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("ext") {
+        if let Err(error) = loom_coding_agent::ext_cli::run_ext(&args[1..]).await {
+            match error {
+                loom_coding_agent::ext_cli::ExtCliError::Usage(message) => {
+                    eprintln!(
+                        "error: {message}\n\n{}",
+                        loom_coding_agent::ext_cli::usage()
+                    );
+                    std::process::exit(2);
+                }
+                loom_coding_agent::ext_cli::ExtCliError::Failed(message) => {
+                    eprintln!("error: {message}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        return;
+    }
     let parsed: CliArgs = match repl::parse_cli_args(&args) {
         Ok(parsed) => parsed,
         Err(message) => {
@@ -79,11 +118,16 @@ async fn main() {
         if let Some(mode) = &parsed.permission_mode {
             config.permission_mode = Some(mode.clone());
         }
-        let provider = match resolve_headless_provider(&mut config, parsed.model.as_deref()) {
-            Ok(provider) => provider,
-            Err(error) => {
-                eprintln!("error: {error}");
-                std::process::exit(1);
+        let command_only = prompt.trim_start().starts_with('/');
+        let provider: Arc<dyn ModelProvider> = if command_only {
+            Arc::new(CommandOnlyProvider)
+        } else {
+            match resolve_headless_provider(&mut config, parsed.model.as_deref()) {
+                Ok(provider) => provider,
+                Err(error) => {
+                    eprintln!("error: {error}");
+                    std::process::exit(1);
+                }
             }
         };
         let session = match parsed.session.as_deref() {

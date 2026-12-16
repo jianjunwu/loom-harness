@@ -373,3 +373,104 @@ async fn text_mode_write_failure_propagates_as_error() {
         .unwrap_err();
     assert_eq!(error.kind, loom_core::ErrorKind::Internal, "{error}");
 }
+
+fn trusted_config() -> Config {
+    let mut config = test_config(None);
+    config.trust_project = true;
+    config
+}
+
+fn write_workspace_resource(ws: &std::path::Path, relative: &str, content: &str) {
+    let path = ws.join(".loom").join(relative);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, content).unwrap();
+}
+
+#[tokio::test]
+async fn slash_command_runs_template_and_skill_without_model_request() {
+    let (_dir, ws) = workspace();
+    write_workspace_resource(
+        &ws,
+        "prompts/review.md",
+        "---\ndescription: Review\n---\nReview $1 now.\n",
+    );
+    write_workspace_resource(
+        &ws,
+        "skills/guide/SKILL.md",
+        "---\nname: guide\ndescription: Guide\n---\nGuide body.\n",
+    );
+    let (mut session, provider) = session_with(&ws, trusted_config(), vec![]);
+
+    let mut out = Vec::new();
+    let outcome = run_headless(&mut session, "/review src", OutputFormat::Text, &mut out)
+        .await
+        .unwrap();
+    assert_eq!(outcome.end_reason, AgentEndReason::Completed);
+    assert_eq!(outcome.final_text, "Review src now.");
+    assert_eq!(String::from_utf8(out).unwrap(), "Review src now.\n");
+
+    let mut out = Vec::new();
+    let outcome = run_headless(&mut session, "/guide", OutputFormat::Json, &mut out)
+        .await
+        .unwrap();
+    assert_eq!(outcome.end_reason, AgentEndReason::Completed);
+    assert_eq!(outcome.final_text, "Guide body.");
+    let text = String::from_utf8(out).unwrap();
+    assert_eq!(text.lines().count(), 1, "{text}");
+    let value: Value = serde_json::from_str(text.trim_end()).unwrap();
+    assert_eq!(
+        value,
+        json!({"type": "command_result", "name": "guide", "output": "Guide body."})
+    );
+
+    let mut out = Vec::new();
+    let error = run_headless(&mut session, "/missing", OutputFormat::Text, &mut out)
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, loom_core::ErrorKind::NotFound, "{error}");
+    assert!(
+        error.message.contains("unknown command: missing"),
+        "{error}"
+    );
+    assert!(out.is_empty());
+    assert!(
+        provider.requests().is_empty(),
+        "slash commands must never reach the model"
+    );
+}
+
+#[cfg(feature = "scripting")]
+#[tokio::test]
+async fn slash_command_runs_lua_extension_command_without_model_request() {
+    let (_dir, ws) = workspace();
+    write_workspace_resource(
+        &ws,
+        "extensions/cmd.lua",
+        r#"
+loom.register_command{
+  name = "hello",
+  execute = function(args, ctx) return "hi " .. args end,
+}
+"#,
+    );
+    let (mut session, provider) = session_with(&ws, trusted_config(), vec![]);
+
+    let mut out = Vec::new();
+    let outcome = run_headless(&mut session, "/hello ada", OutputFormat::Text, &mut out)
+        .await
+        .unwrap();
+    assert_eq!(outcome.end_reason, AgentEndReason::Completed);
+    assert_eq!(outcome.final_text, "hi ada");
+    assert_eq!(String::from_utf8(out).unwrap(), "hi ada\n");
+
+    let mut out = Vec::new();
+    run_headless(&mut session, "/hello bob", OutputFormat::Json, &mut out)
+        .await
+        .unwrap();
+    let value: Value = serde_json::from_str(String::from_utf8(out).unwrap().trim_end()).unwrap();
+    assert_eq!(
+        value,
+        json!({"type": "command_result", "name": "hello", "output": "hi bob"})
+    );
+    assert!(provider.requests().is_empty());
+}

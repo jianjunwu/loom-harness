@@ -1004,6 +1004,7 @@ fn constants_match_protocol_contract() {
     assert_eq!(methods::COMMAND_LIST, "command/list");
     assert_eq!(methods::COMMAND_RUN, "command/run");
     assert_eq!(methods::EXTENSION_LIST, "extension/list");
+    assert_eq!(methods::EXTENSION_RELOAD, "extension/reload");
     assert_eq!(methods::SESSION_EVENT, "session/event");
     assert_eq!(error_codes::PARSE_ERROR, -32700);
     assert_eq!(error_codes::STORAGE_ERROR, -32008);

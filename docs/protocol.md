@@ -118,8 +118,8 @@ Result:
 - `media` lists `MediaKind` values accepted by the host; `steering` lists the
   accepted `streaming_behavior` values.
 - `methods` enumerates every request method in `loom_protocol::methods::ALL`
-  for feature detection, including `command/list`, `command/run`, and
-  `extension/list`.
+  for feature detection, including `command/list`, `command/run`,
+  `extension/list`, and `extension/reload`.
 - `durable_journal` is true only when the host configured a journal directory
   (`ServerConfig::with_journal_dir`). The reference CLI `--app-server` enables
   it under `<workspace>/.loom/sessions/journal` together with the file session
@@ -131,8 +131,8 @@ A session must be registered on the connection before prompting, cancelling, or
 compacting it: `session/create`, `session/load`, `session/subscribe`, or
 `session/resume` register it. `session/set_model`,
 `session/set_permission_mode`, `session/fork`, `session/plan`, `command/list`,
-`command/run`, and `extension/list` load the session on demand through the
-backend factory. `session/prompt`, `session/cancel`, and `session/compact` do
+`command/run`, `extension/list`, and `extension/reload` load the session on
+demand through the backend factory. `session/prompt`, `session/cancel`, and `session/compact` do
 not and return `-32002` for an unregistered session.
 
 ### `session/create`
@@ -315,10 +315,11 @@ first registered runtime's backend, then an empty list.
 Command discovery and invocation are session-scoped and load the session on
 demand through the backend factory (an unknown session fails with `-32002`).
 `command/list` and `extension/list` are read-only and do not require an idle
-session; `command/run` is a mutation and requires the session to be idle
-(`-32003` while a turn is running). Backends return protocol `CommandInfo` and
-`ExtensionInfo` values through the `SessionBackend` hooks; the default hooks
-return empty listings and treat every command as unknown.
+session; `command/run` and `extension/reload` are mutations and require the
+session to be idle (`-32003` while a turn is running). Backends return protocol
+`CommandInfo` and `ExtensionInfo` values through the `SessionBackend` hooks; the
+default hooks return empty listings, treat every command as unknown, and report
+`reloaded: false` for reloads.
 
 ### `command/list`
 
@@ -382,6 +383,62 @@ Result:
 - `version` defaults to the empty string; `source` and `api_version` are
   optional declared metadata; `capabilities` and `errors` default to empty
   arrays. Failed extension loads appear with their `errors` populated.
+
+### `extension/reload`
+
+Params: `{"session_id": "<id>"}`.
+
+Result: `{"reloaded": true}`.
+
+- Reloads the session's extension host and bundled package resources after
+  script or installed-package changes. `reloaded` is `true` when a new
+  extension generation was published and `false` when nothing changed.
+- Requires an idle session: reloading while a turn is active fails with
+  `-32003`. An unknown session fails with `-32002`.
+- `command/run` still reloads extensions before executing a command; clients
+  that list commands or extensions after changing scripts or installed packages
+  call `extension/reload` explicitly, then `command/list` or `extension/list`.
+
+### Extension packages
+
+Installed packages are extension packages laid out as
+`<scope_root>/<name>/<version>/manifest.toml`. User packages live under
+`<config_dir>/packages`; project packages live under
+`<workspace>/.loom/packages` and are discovered only when `trust_project` is
+enabled in the user config layer.
+
+- Every installed version directory with a valid `manifest.toml` is loaded as
+  an extension package after the script extension directories, user packages
+  before project packages; later registrations override earlier ones by name.
+- Manifest `skills` and `prompts` paths load into the session resource set as
+  bundled skills and prompt templates. They override same-named disk resources
+  and are refreshed by extension reloads; invalid, missing, or escaping paths
+  are reported as load errors without crashing the session.
+- `[packages] registry = "<locator>"` in the user config layer configures the
+  registry used by search/update. Locators may be `https://`/`http://` URLs,
+  `file://` paths, `local:` paths, or plain filesystem paths to a local index
+  file. Project config cannot set `packages`.
+- The REPL exposes `/ext list|search|install|remove|update [--project]`; the
+  CLI exposes `loom ext <list|search|install|remove|update> ... [--project]
+  [--workspace <dir>]`. Installs/updates that add capabilities require consent:
+  the REPL prompts interactively, while non-interactive `loom ext` fails closed
+  unless `--approve-added-capabilities <comma-separated-tokens>` lists exactly
+  the added tokens.
+- Project-scope operations require `trust_project`; otherwise they fail
+  without mutating state.
+
+### Headless command invocation
+
+`loom -p "<text>"` (or `--print`) treats a prompt starting with `/` as a
+session command instead of model input, resolving extension commands, skills,
+and prompt templates through the same session command path as the REPL. No
+model request is made.
+
+- `--output-format text` prints the command output followed by a newline.
+- `--output-format json` prints one JSON line:
+  `{"type": "command_result", "name": "<name>", "output": "<text>"}`.
+- Successful commands exit `0`; unknown commands exit `1` with an error on
+  stderr.
 
 ## Interactions (approvals and user input)
 
@@ -677,9 +734,10 @@ The host binds the coding agent through the `SessionBackend` trait and
 permission and user-input broker slots, a steering handle, `run_turn`,
 `compact`, and optional control hooks (`set_model`, `set_permission_mode`,
 `fork`, `plan`, `models`, `usage_summary`, `list_commands`, `run_command`,
-`list_extensions`); the default implementations fail with an
-unsupported-operation error or return empty state (the default `run_command`
-returns a `not_found` error for every command). Wire types live in
+`list_extensions`, `reload_extensions`); the default implementations fail with
+an unsupported-operation error or return empty state (the default `run_command`
+returns a `not_found` error for every command and `reload_extensions` returns
+`false`). Wire types live in
 `loom-protocol`; the host runtime, journal, translator, broker bridge, and
 attachment staging live in `loom-app-server`.
 

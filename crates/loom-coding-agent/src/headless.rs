@@ -73,11 +73,30 @@ fn write_error(error: impl std::fmt::Display) -> LoomError {
     )
 }
 
+fn parse_slash_command(prompt: &str) -> Option<(&str, &str)> {
+    let trimmed = prompt.trim();
+    let without_slash = trimmed.strip_prefix('/')?;
+    let (name, args) = match without_slash.split_once(char::is_whitespace) {
+        Some((name, rest)) => (name, rest.trim()),
+        None => (without_slash, ""),
+    };
+    if name.is_empty() {
+        return None;
+    }
+    Some((name, args))
+}
+
 /// Run one headless turn and write its result to `out`.
 ///
-/// In text mode only the final assistant text (plus a newline) is written
-/// after the turn completes. In json mode every translated protocol event is
-/// written as one compact `SessionEventParams` JSON line and flushed
+/// A prompt beginning with `/` runs the session command path instead of a
+/// model turn: extension commands, prompt templates, and skills print their
+/// output and exit without a model request. In text mode output is written
+/// raw (plus a trailing newline); in json mode one line
+/// `{"type":"command_result","name":"...","output":"..."}` is emitted.
+///
+/// Otherwise in text mode only the final assistant text (plus a newline) is
+/// written after the turn completes. In json mode every translated protocol
+/// event is written as one compact `SessionEventParams` JSON line and flushed
 /// immediately. Approvals fail closed because no interactive broker is
 /// installed.
 pub async fn run_headless(
@@ -87,6 +106,37 @@ pub async fn run_headless(
     out: &mut impl Write,
 ) -> Result<HeadlessOutcome, LoomError> {
     let session_id = session.session_id().to_string();
+    if let Some((name, args)) = parse_slash_command(prompt) {
+        let output = session.run_command(name, args).await?;
+        match format {
+            OutputFormat::Text => {
+                if !output.is_empty() {
+                    out.write_all(output.as_bytes()).map_err(write_error)?;
+                    if !output.ends_with('\n') {
+                        out.write_all(b"\n").map_err(write_error)?;
+                    }
+                }
+                out.flush().map_err(write_error)?;
+            }
+            OutputFormat::Json => {
+                let line = serde_json::json!({
+                    "type": "command_result",
+                    "name": name,
+                    "output": output,
+                })
+                .to_string();
+                out.write_all(line.as_bytes())
+                    .and_then(|()| out.write_all(b"\n"))
+                    .and_then(|()| out.flush())
+                    .map_err(write_error)?;
+            }
+        }
+        return Ok(HeadlessOutcome {
+            end_reason: AgentEndReason::Completed,
+            final_text: output,
+            session_id,
+        });
+    }
     let index = Arc::new(AtomicUsize::new(0));
     let turn_id = Uuid::new_v4().simple().to_string();
     let mut translator = Translator::new(turn_id, index);

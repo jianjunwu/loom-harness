@@ -137,6 +137,7 @@ pub async fn dispatch(state: Arc<ConnectionState>, request: Request) {
         methods::COMMAND_LIST => commands::command_list(&state, &request).await,
         methods::COMMAND_RUN => commands::command_run(&state, &request).await,
         methods::EXTENSION_LIST => commands::extension_list(&state, &request).await,
+        methods::EXTENSION_RELOAD => commands::extension_reload(&state, &request).await,
         other => Err(RpcError::method_not_found(other)),
     };
     match result {

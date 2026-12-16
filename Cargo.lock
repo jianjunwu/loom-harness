@@ -938,7 +938,9 @@ dependencies = [
  "loom-artifacts",
  "loom-compaction",
  "loom-core",
+ "loom-ext",
  "loom-mcp",
+ "loom-packages",
  "loom-policy",
  "loom-protocol",
  "loom-providers",
@@ -1097,6 +1099,7 @@ dependencies = [
  "loom-core",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

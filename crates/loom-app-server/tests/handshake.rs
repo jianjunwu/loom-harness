@@ -90,6 +90,7 @@ async fn initialize_handshake_sequence_and_capabilities() {
         "command/list",
         "command/run",
         "extension/list",
+        "extension/reload",
     ] {
         assert!(
             method_names.contains(&expected),

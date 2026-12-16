@@ -79,6 +79,11 @@ pub struct ExtensionListResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtensionReloadResult {
+    pub reloaded: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionListEntry {
     pub session_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]

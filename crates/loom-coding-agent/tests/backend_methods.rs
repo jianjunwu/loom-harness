@@ -11,6 +11,8 @@ use loom_core::{
     AgentEndReason, AgentEvent, AgentInput, CancellationToken, ContentBlock, ErrorKind, LoomError,
     Message, ModelEvent, Role, StopReason, UserInputBroker,
 };
+use loom_packages::{InstallOptions, PackageConfig, PackageManager, PackageScope};
+use loom_protocol::results::CommandKind;
 use loom_session::EntryKind;
 use serde_json::{Value, json};
 use tempfile::tempdir;
@@ -301,4 +303,104 @@ async fn backend_forwards_user_input_broker_to_ask_user_tool() {
     assert_eq!(results.len(), 1);
     assert!(!results[0].0, "{}", results[0].1);
     assert_eq!(results[0].1, "yes");
+}
+
+fn write_backend_file(path: &std::path::Path, content: &str) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, content).unwrap();
+}
+
+#[tokio::test]
+async fn backend_reload_extensions_refreshes_resources_and_installed_packages() {
+    let (_dir, workspace) = make_workspace();
+    let prompt_path = workspace.join(".loom/prompts/live.md");
+    write_backend_file(&prompt_path, "---\ndescription: Live\n---\nLive $1 v1.\n");
+
+    let mut config = test_config(None, None);
+    config.trust_project = true;
+    let provider = Arc::new(ScriptedProvider::new(vec![]));
+    let factory = app_server_factory(workspace.clone(), config, Some(provider));
+    let mut backend = factory(BackendRequest::default()).unwrap();
+    let session_id = backend.session_id();
+
+    assert_eq!(
+        backend.run_command(&session_id, "live", "x").await.unwrap(),
+        "Live x v1."
+    );
+    assert!(
+        !backend.reload_extensions(),
+        "unchanged resources are idempotent"
+    );
+
+    write_backend_file(&prompt_path, "---\ndescription: Live\n---\nLive $1 v2.\n");
+    assert!(backend.reload_extensions());
+    assert!(!backend.reload_extensions());
+    assert_eq!(
+        backend.run_command(&session_id, "live", "x").await.unwrap(),
+        "Live x v2."
+    );
+
+    // command/run refreshes extensions and resources before resolving the
+    // command, so edits are visible without an explicit extension/reload.
+    write_backend_file(&prompt_path, "---\ndescription: Live\n---\nLive $1 v3.\n");
+    assert_eq!(
+        backend.run_command(&session_id, "live", "x").await.unwrap(),
+        "Live x v3."
+    );
+
+    // Installing a package makes its bundled resources visible after reload and
+    // in command listings.
+    let source = workspace.join("pkg-src");
+    write_backend_file(
+        &source.join("manifest.toml"),
+        "name = \"backend-pkg\"\nversion = \"1.0.0\"\nprompts = [\"prompts/packed.md\"]\n",
+    );
+    write_backend_file(&source.join("main.lua"), "");
+    write_backend_file(
+        &source.join("prompts/packed.md"),
+        "---\ndescription: Packed\n---\nPacked $1.\n",
+    );
+    let manager = PackageManager::new(
+        PackageConfig::new(workspace.join("config"), &workspace).with_project_trusted(true),
+    );
+    manager
+        .install(
+            PackageScope::Project,
+            &format!("local:{}", source.display()),
+            &InstallOptions::new(),
+        )
+        .await
+        .unwrap();
+
+    let commands_before = backend.list_commands(&session_id).await.unwrap();
+    assert!(
+        !commands_before.iter().any(|info| info.name == "packed"),
+        "{commands_before:?}"
+    );
+    assert!(backend.reload_extensions());
+    assert_eq!(
+        backend
+            .run_command(&session_id, "packed", "a")
+            .await
+            .unwrap(),
+        "Packed a."
+    );
+    let commands = backend.list_commands(&session_id).await.unwrap();
+    assert!(
+        commands
+            .iter()
+            .any(|info| info.name == "packed" && info.kind == CommandKind::Template),
+        "{commands:?}"
+    );
+    assert!(!backend.reload_extensions());
+
+    manager
+        .remove(PackageScope::Project, "backend-pkg")
+        .unwrap();
+    assert!(backend.reload_extensions());
+    let error = backend
+        .run_command(&session_id, "packed", "a")
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::NotFound);
 }

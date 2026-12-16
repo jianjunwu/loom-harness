@@ -3,8 +3,12 @@ use std::sync::Arc;
 use loom_core::LoomError;
 use loom_protocol::error_codes;
 use loom_protocol::jsonrpc::{Request, RpcError};
-use loom_protocol::params::{CommandListParams, CommandRunParams, ExtensionListParams};
-use loom_protocol::results::{CommandListResult, CommandRunResult, ExtensionListResult};
+use loom_protocol::params::{
+    CommandListParams, CommandRunParams, ExtensionListParams, ExtensionReloadParams,
+};
+use loom_protocol::results::{
+    CommandListResult, CommandRunResult, ExtensionListResult, ExtensionReloadResult,
+};
 use serde_json::Value;
 
 use super::control::ensure_idle;
@@ -71,4 +75,18 @@ pub(super) async fn extension_list(
         generation,
         extensions,
     })
+}
+
+pub(super) async fn extension_reload(
+    state: &Arc<ConnectionState>,
+    request: &Request,
+) -> Result<Value, RpcError> {
+    let params: ExtensionReloadParams = parse_params(request)?;
+    let runtime = load_or_get(state, &params.session_id).await?;
+    ensure_idle(&runtime, "cannot reload extensions while a turn is running").await?;
+    let mut backend = runtime.backend.lock().await;
+    ensure_idle(&runtime, "cannot reload extensions while a turn is running").await?;
+    let reloaded = backend.reload_extensions();
+    drop(backend);
+    to_value(ExtensionReloadResult { reloaded })
 }

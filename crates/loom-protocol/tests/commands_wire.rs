@@ -28,6 +28,13 @@ fn command_and_extension_params_roundtrip() {
             .unwrap(),
             json!({"session_id": "s1"}),
         ),
+        (
+            serde_json::to_value(ExtensionReloadParams {
+                session_id: "s1".into(),
+            })
+            .unwrap(),
+            json!({"session_id": "s1"}),
+        ),
     ];
     for (value, expected) in cases {
         assert_eq!(value, expected);
@@ -45,6 +52,9 @@ fn command_and_extension_params_roundtrip() {
     let extensions: ExtensionListParams =
         serde_json::from_value(json!({"session_id": "s1"})).unwrap();
     assert_eq!(extensions.session_id, "s1");
+    let reload: ExtensionReloadParams =
+        serde_json::from_value(json!({"session_id": "s1"})).unwrap();
+    assert_eq!(reload.session_id, "s1");
     assert!(serde_json::from_value::<CommandRunParams>(json!({})).is_err());
 }
 
@@ -144,6 +154,14 @@ fn command_and_extension_results_roundtrip_with_wire_names() {
     let decoded: ExtensionListResult = serde_json::from_value(value).unwrap();
     assert_eq!(decoded, listing);
 
+    let reload = ExtensionReloadResult { reloaded: true };
+    let value = serde_json::to_value(&reload).unwrap();
+    assert_eq!(value, json!({"reloaded": true}));
+    assert_eq!(
+        serde_json::from_value::<ExtensionReloadResult>(value).unwrap(),
+        reload
+    );
+
     // Sparse extension entries tolerate omitted optional/defaulted fields.
     let sparse: ExtensionInfo = serde_json::from_value(json!({"name": "minimal"})).unwrap();
     assert_eq!(sparse.version, "");
@@ -198,17 +216,19 @@ fn method_names_are_listed_for_feature_detection() {
     assert_eq!(methods::COMMAND_LIST, "command/list");
     assert_eq!(methods::COMMAND_RUN, "command/run");
     assert_eq!(methods::EXTENSION_LIST, "extension/list");
+    assert_eq!(methods::EXTENSION_RELOAD, "extension/reload");
     for method in [
         methods::COMMAND_LIST,
         methods::COMMAND_RUN,
         methods::EXTENSION_LIST,
+        methods::EXTENSION_RELOAD,
     ] {
         assert!(
             methods::ALL.contains(&method),
             "methods::ALL missing {method}"
         );
     }
-    assert_eq!(methods::ALL.len(), 25);
+    assert_eq!(methods::ALL.len(), 26);
 }
 
 #[test]

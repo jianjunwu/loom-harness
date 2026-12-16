@@ -31,6 +31,7 @@ pub const ARTIFACT_READ: &str = "artifact/read";
 pub const COMMAND_LIST: &str = "command/list";
 pub const COMMAND_RUN: &str = "command/run";
 pub const EXTENSION_LIST: &str = "extension/list";
+pub const EXTENSION_RELOAD: &str = "extension/reload";
 
 /// Server-to-client notification carrying a [`crate::SessionEventParams`].
 pub const SESSION_EVENT: &str = "session/event";
@@ -63,4 +64,5 @@ pub const ALL: &[&str] = &[
     COMMAND_LIST,
     COMMAND_RUN,
     EXTENSION_LIST,
+    EXTENSION_RELOAD,
 ];

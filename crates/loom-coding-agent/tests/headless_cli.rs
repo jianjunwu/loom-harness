@@ -217,3 +217,142 @@ fn binary_invalid_args_exit_code_2() {
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(stderr.contains("usage"), "stderr missing usage:\n{stderr}");
 }
+
+struct CliEnv {
+    _dir: tempfile::TempDir,
+    home: std::path::PathBuf,
+    config_dir: std::path::PathBuf,
+    workspace: std::path::PathBuf,
+}
+
+impl CliEnv {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let home = root.join("home");
+        let config_dir = home.join(".config").join("loom");
+        let workspace = root.join("ws");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        // Project resources load only for a trusted project; configure trust in
+        // the user layer so the workspace needs no provider credentials.
+        std::fs::write(config_dir.join("config.toml"), "trust_project = true\n").unwrap();
+        Self {
+            _dir: dir,
+            home,
+            config_dir,
+            workspace,
+        }
+    }
+
+    fn write_resource(&self, relative: &str, content: &str) {
+        let path = self.workspace.join(".loom").join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+
+    fn run(&self, args: &[&str]) -> std::process::Output {
+        Command::new(env!("CARGO_BIN_EXE_loom"))
+            .args(args)
+            .current_dir(&self.workspace)
+            .env("HOME", &self.home)
+            .env("LOOM_CONFIG_DIR", &self.config_dir)
+            .env_remove("ANTHROPIC_API_KEY")
+            .env_remove("OPENAI_API_KEY")
+            .env_remove("LOOM_MODEL")
+            .env_remove("LOOM_PROVIDER")
+            .env_remove("LOOM_BASE_URL")
+            .output()
+            .unwrap()
+    }
+}
+
+#[test]
+fn binary_headless_slash_commands_run_without_provider_credentials() {
+    let env = CliEnv::new();
+    env.write_resource(
+        "prompts/review.md",
+        "---\ndescription: Review\n---\nReview $1 now.\n",
+    );
+    env.write_resource(
+        "skills/guide/SKILL.md",
+        "---\nname: guide\ndescription: Guide\n---\nGuide body.\n",
+    );
+
+    let text = env.run(&[
+        "-p",
+        "/review src",
+        "--workspace",
+        env.workspace.to_str().unwrap(),
+    ]);
+    assert!(
+        text.status.success(),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&text.stdout),
+        String::from_utf8_lossy(&text.stderr)
+    );
+    assert_eq!(String::from_utf8(text.stdout).unwrap(), "Review src now.\n");
+
+    let json = env.run(&["--print", "/guide", "--output-format", "json"]);
+    assert!(
+        json.status.success(),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&json.stdout),
+        String::from_utf8_lossy(&json.stderr)
+    );
+    let stdout = String::from_utf8(json.stdout).unwrap();
+    assert_eq!(stdout.lines().count(), 1, "{stdout}");
+    let value: serde_json::Value = serde_json::from_str(stdout.trim_end()).unwrap();
+    assert_eq!(
+        value,
+        serde_json::json!({
+            "type": "command_result",
+            "name": "guide",
+            "output": "Guide body."
+        })
+    );
+
+    let unknown = env.run(&["-p", "/missing"]);
+    assert_eq!(unknown.status.code(), Some(1));
+    assert!(unknown.stdout.is_empty());
+    let stderr = String::from_utf8(unknown.stderr).unwrap();
+    assert!(stderr.contains("unknown command: missing"), "{stderr}");
+}
+
+#[cfg(feature = "scripting")]
+#[test]
+fn binary_headless_slash_command_runs_lua_extension_command() {
+    let env = CliEnv::new();
+    env.write_resource(
+        "extensions/cmd.lua",
+        r#"
+loom.register_command{
+  name = "hello",
+  execute = function(args, ctx) return "hi " .. args end,
+}
+"#,
+    );
+
+    let text = env.run(&["-p", "/hello ada"]);
+    assert!(
+        text.status.success(),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&text.stdout),
+        String::from_utf8_lossy(&text.stderr)
+    );
+    assert_eq!(String::from_utf8(text.stdout).unwrap(), "hi ada\n");
+
+    let json = env.run(&["-p", "/hello bob", "--output-format=json"]);
+    assert!(
+        json.status.success(),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&json.stdout),
+        String::from_utf8_lossy(&json.stderr)
+    );
+    let stdout = String::from_utf8(json.stdout).unwrap();
+    let value: serde_json::Value = serde_json::from_str(stdout.trim_end()).unwrap();
+    assert_eq!(
+        value,
+        serde_json::json!({"type": "command_result", "name": "hello", "output": "hi bob"})
+    );
+}

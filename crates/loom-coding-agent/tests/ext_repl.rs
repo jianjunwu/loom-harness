@@ -1,0 +1,382 @@
+use std::cell::RefCell;
+use std::fs;
+use std::io::Write;
+use std::path::Path;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use futures::stream;
+use loom_coding_agent::config::{Config, ModelOverride, PackagesSettings};
+use loom_coding_agent::repl::{CommandAction, handle_command, run_repl_with_lines_mode};
+use loom_coding_agent::session::CodingSession;
+use loom_core::{ErrorKind, Message, ModelEvent};
+use loom_packages::{InstallOptions, PackageConfig, PackageManager, PackageScope};
+use loom_testing::ScriptedProvider;
+use serde_json::json;
+use tempfile::tempdir;
+
+#[derive(Clone)]
+struct SharedBuf(Rc<RefCell<Vec<u8>>>);
+
+impl SharedBuf {
+    fn new() -> Self {
+        Self(Rc::new(RefCell::new(Vec::new())))
+    }
+
+    fn contents(&self) -> String {
+        String::from_utf8_lossy(&self.0.borrow()).into_owned()
+    }
+}
+
+impl Write for SharedBuf {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.borrow_mut().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn write_file(path: &Path, content: &str) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(path, content).unwrap();
+}
+
+fn toml_list(items: &[&str]) -> String {
+    let quoted: Vec<String> = items.iter().map(|item| format!("\"{item}\"")).collect();
+    format!("[{}]", quoted.join(", "))
+}
+
+fn write_package_source(
+    dir: &Path,
+    name: &str,
+    version: &str,
+    requires: &[&str],
+    skills: &[&str],
+    main_lua: &str,
+) {
+    let mut manifest = format!("name = \"{name}\"\nversion = \"{version}\"\n");
+    if !requires.is_empty() {
+        manifest.push_str(&format!("requires = {}\n", toml_list(requires)));
+    }
+    if !skills.is_empty() {
+        manifest.push_str(&format!("skills = {}\n", toml_list(skills)));
+    }
+    write_file(&dir.join("manifest.toml"), &manifest);
+    write_file(&dir.join("main.lua"), main_lua);
+}
+
+fn test_config(trust_project: bool, registry: Option<String>) -> Config {
+    let mut config = Config {
+        model: Some("test-model".to_string()),
+        provider: Some("openai".to_string()),
+        trust_project,
+        ..Config::default()
+    };
+    config.models.insert(
+        "test-model".to_string(),
+        ModelOverride {
+            provider: Some("openai".to_string()),
+            context_window: None,
+            max_output_tokens: None,
+        },
+    );
+    config.packages = PackagesSettings { registry };
+    config
+}
+
+fn session_with(
+    workspace: &Path,
+    config: Config,
+    responses: Vec<Vec<ModelEvent>>,
+) -> (CodingSession, Arc<ScriptedProvider>) {
+    let provider = Arc::new(ScriptedProvider::new(responses));
+    let session = CodingSession::new_with_provider(workspace, config, provider.clone()).unwrap();
+    (session, provider)
+}
+
+fn text_response(text: &str) -> Vec<ModelEvent> {
+    vec![
+        ModelEvent::TextDelta {
+            index: 0,
+            delta: text.to_string(),
+        },
+        ModelEvent::Message(Message::assistant_text(text)),
+    ]
+}
+
+async fn run_repl(session: CodingSession, inputs: &[&str]) -> String {
+    let out = SharedBuf::new();
+    let lines: Vec<String> = inputs.iter().map(|line| (*line).to_string()).collect();
+    run_repl_with_lines_mode(session, stream::iter(lines), out.clone(), false)
+        .await
+        .unwrap();
+    out.contents()
+}
+
+fn project_manager(workspace: &Path) -> PackageManager {
+    PackageManager::new(
+        PackageConfig::new(workspace.join("config"), workspace).with_project_trusted(true),
+    )
+}
+
+#[tokio::test]
+async fn repl_ext_installs_lists_runs_bundled_skill_and_removes() {
+    let dir = tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    fs::create_dir_all(&workspace).unwrap();
+    let source = dir.path().join("source/repl-pkg");
+    write_package_source(
+        &source,
+        "repl-pkg",
+        "1.0.0",
+        &[],
+        &["skills/repl-skill.md"],
+        "",
+    );
+    write_file(
+        &source.join("skills/repl-skill.md"),
+        "---\nname: repl-skill\ndescription: Repl skill\n---\nREPL skill body.\n",
+    );
+
+    let (session, provider) = session_with(
+        &workspace,
+        test_config(true, None),
+        vec![text_response("after-skill")],
+    );
+    let install = format!("/ext install local:{} --project", source.display());
+    let output = run_repl(
+        session,
+        &[
+            install.as_str(),
+            "/ext list --project",
+            "/repl-skill",
+            "/ext remove repl-pkg --project",
+            "/ext list --project",
+            "/quit",
+        ],
+    )
+    .await;
+    assert!(
+        output.contains("installed repl-pkg 1.0.0 (project) at"),
+        "{output}"
+    );
+    assert!(
+        output.contains("project repl-pkg 1.0.0 capabilities=none path="),
+        "{output}"
+    );
+    assert!(
+        output.contains("after-skill"),
+        "bundled skill must be runnable right after install: {output}"
+    );
+    assert_eq!(provider.requests().len(), 1);
+    let request_text = format!("{:?}", provider.requests()[0].messages);
+    assert!(
+        request_text.contains("REPL skill body."),
+        "skill body should be sent to the model: {request_text}"
+    );
+    assert!(output.contains("removed repl-pkg (project)"), "{output}");
+    assert!(output.contains("no packages installed"), "{output}");
+    assert!(!workspace.join(".loom/packages/repl-pkg").exists());
+}
+
+#[tokio::test]
+async fn repl_ext_consent_decline_and_accept_on_install() {
+    let dir = tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    fs::create_dir_all(&workspace).unwrap();
+    let v1 = dir.path().join("source/consent-v1");
+    write_package_source(&v1, "consent-pkg", "1.0.0", &["tool:register"], &[], "");
+    let v2 = dir.path().join("source/consent-v2");
+    write_package_source(
+        &v2,
+        "consent-pkg",
+        "1.1.0",
+        &["tool:register", "session:write"],
+        &[],
+        "",
+    );
+    let v1_arg = format!("/ext install local:{} --project", v1.display());
+    let v2_arg = format!("/ext install local:{} --project", v2.display());
+
+    let (session, _provider) = session_with(&workspace, test_config(true, None), vec![]);
+    let output = run_repl(
+        session,
+        &[
+            v1_arg.as_str(),
+            v2_arg.as_str(),
+            "n",
+            v2_arg.as_str(),
+            "yes",
+            "/ext list --project",
+            "/quit",
+        ],
+    )
+    .await;
+
+    assert!(
+        output.contains("installed consent-pkg 1.0.0 (project) at"),
+        "{output}"
+    );
+    assert!(
+        output.contains("new capabilities require consent: session:write"),
+        "{output}"
+    );
+    assert!(
+        output.contains("aborted: capability consent declined; nothing changed"),
+        "{output}"
+    );
+    assert!(
+        output.contains("installed consent-pkg 1.1.0 (project) at"),
+        "{output}"
+    );
+    assert!(
+        output.contains("session:write") && output.contains("tool:register"),
+        "{output}"
+    );
+    let lock = fs::read_to_string(workspace.join(".loom/packages.lock")).unwrap();
+    assert!(lock.contains("\"1.1.0\""), "{lock}");
+    assert!(lock.contains("session:write"), "{lock}");
+    let installed = workspace.join(".loom/packages/consent-pkg");
+    assert!(installed.join("1.1.0").is_dir());
+    assert!(!installed.join("1.0.0").exists());
+}
+
+#[tokio::test]
+async fn direct_ext_command_fails_closed_on_added_capabilities() {
+    let dir = tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    fs::create_dir_all(&workspace).unwrap();
+    let source = dir.path().join("source/direct-pkg");
+    write_package_source(&source, "direct-pkg", "1.0.0", &["tool:register"], &[], "");
+    project_manager(&workspace)
+        .install(
+            PackageScope::Project,
+            &format!("local:{}", source.display()),
+            &InstallOptions::new(),
+        )
+        .await
+        .unwrap();
+
+    // Publish a new version that adds a capability and update from the same
+    // locked local source directory.
+    write_package_source(
+        &source,
+        "direct-pkg",
+        "1.1.0",
+        &["tool:register", "command:register"],
+        &[],
+        "",
+    );
+    let (mut session, _provider) = session_with(&workspace, test_config(true, None), vec![]);
+    let error = handle_command(&mut session, "/ext update direct-pkg --project")
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Permission);
+    assert!(
+        error
+            .message
+            .contains("new capabilities require consent: command:register"),
+        "{error}"
+    );
+    let installed = workspace.join(".loom/packages/direct-pkg");
+    assert!(installed.join("1.0.0").is_dir());
+    assert!(!installed.join("1.1.0").exists());
+    let lock = fs::read_to_string(workspace.join(".loom/packages.lock")).unwrap();
+    assert!(lock.contains("\"1.0.0\""), "{lock}");
+    assert!(!lock.contains("command:register"), "{lock}");
+
+    let output = handle_command(&mut session, "/ext").await.unwrap();
+    match output {
+        CommandAction::Output(text) => {
+            assert!(text.contains("/ext install"), "{text}");
+            assert!(text.contains("/ext update"), "{text}");
+        }
+        other => panic!("expected usage output, got {other:?}"),
+    }
+    let error = handle_command(&mut session, "/ext bogus")
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::InvalidRequest);
+}
+
+#[tokio::test]
+async fn repl_ext_search_install_update_remove_with_local_registry() {
+    let dir = tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    fs::create_dir_all(&workspace).unwrap();
+    let v1 = dir.path().join("source/reg-v1");
+    write_package_source(&v1, "regpkg", "1.0.0", &["tool:register"], &[], "");
+    let v2 = dir.path().join("source/reg-v2");
+    write_package_source(&v2, "regpkg", "1.1.0", &["tool:register"], &[], "");
+    let index_path = dir.path().join("index.json");
+    let index = json!({
+        "packages": [{
+            "name": "regpkg",
+            "description": "Registry package",
+            "versions": [
+                {"version": "1.0.0", "source": format!("local:{}", v1.display()), "description": "first"},
+                {"version": "1.1.0", "source": format!("local:{}", v2.display())}
+            ]
+        }]
+    });
+    write_file(&index_path, &index.to_string());
+    let registry = format!("file://{}", index_path.display());
+
+    let (session, _provider) = session_with(&workspace, test_config(true, Some(registry)), vec![]);
+    let output = run_repl(
+        session,
+        &[
+            "/ext search regpkg --project",
+            "/ext search absent --project",
+            "/ext install regpkg@1.0.0 --project",
+            "/ext list --project",
+            "/ext update --project",
+            "/ext list --project",
+            "/ext remove regpkg --project",
+            "/ext list --project",
+            "/quit",
+        ],
+    )
+    .await;
+    assert!(
+        output.contains("regpkg (1.0.0, 1.1.0) - Registry package"),
+        "{output}"
+    );
+    assert!(output.contains("no packages match `absent`"), "{output}");
+    assert!(
+        output.contains("installed regpkg 1.0.0 (project) at"),
+        "{output}"
+    );
+    assert!(
+        output.contains("updated regpkg 1.1.0 (project) at"),
+        "{output}"
+    );
+    assert!(output.contains("removed regpkg (project)"), "{output}");
+    assert!(output.contains("project regpkg 1.1.0"), "{output}");
+    assert!(!workspace.join(".loom/packages/regpkg").exists());
+}
+
+#[tokio::test]
+async fn project_scope_requires_trust_in_repl_commands() {
+    let dir = tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    fs::create_dir_all(&workspace).unwrap();
+    let (mut session, _provider) = session_with(&workspace, test_config(false, None), vec![]);
+
+    for line in [
+        "/ext list --project",
+        "/ext search anything --project",
+        "/ext install local:/tmp/whatever --project",
+        "/ext remove somebody --project",
+        "/ext update --project",
+    ] {
+        let error = handle_command(&mut session, line).await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Permission, "{line}: {error}");
+        assert!(error.message.contains("trusted project"), "{line}: {error}");
+    }
+}

@@ -26,7 +26,7 @@ use crate::config::{self, Config, ResolvedModel};
 use crate::cost::{CostReport, cost_report_for};
 use crate::extensions::{
     Extensions, extension_command_infos, extension_hooks, extension_infos, extension_middlewares,
-    extension_tools, load_extensions, merge_extension_resources, select_provider,
+    extension_tools, load_session_extensions, reload_session_extensions, select_provider,
 };
 use crate::mcp::{McpManager, McpServerStatus};
 use crate::permission::PlanModeState;
@@ -69,6 +69,8 @@ pub struct CodingSession {
     extensions: Extensions,
     #[cfg_attr(not(feature = "scripting"), allow(dead_code))]
     extension_generation_reported: u64,
+    package_dirs: Vec<PathBuf>,
+    reported_resource_errors: Vec<String>,
 }
 
 impl CodingSession {
@@ -124,13 +126,16 @@ impl CodingSession {
         ));
         let mcp = McpManager::new(&workspace, &user_config_dir, config.trust_project)?;
         let plan = PlanModeState::new(&workspace, &session_id);
-        let extensions = load_extensions(
+        let loaded = load_session_extensions(
             &workspace,
+            &config,
             store.clone(),
             session_id_shared.clone(),
             &base_resources,
         );
-        let resources = merge_extension_resources(&extensions, &base_resources);
+        let extensions = loaded.extensions;
+        let resources = loaded.resources;
+        let package_dirs = loaded.package_dirs;
         let provider = match explicit_provider {
             Some(provider) => provider,
             None => select_provider(&extensions, &config, &resolved)?,
@@ -206,6 +211,8 @@ impl CodingSession {
             mcp,
             extensions,
             extension_generation_reported: 0,
+            package_dirs,
+            reported_resource_errors: Vec::new(),
         })
     }
 
@@ -265,13 +272,16 @@ impl CodingSession {
         // Resuming starts outside plan mode; an existing plan file still shows up
         // in the system prompt via `PlanModeState::plan_contents`.
         let plan = PlanModeState::new(&workspace, session_id);
-        let extensions = load_extensions(
+        let loaded = load_session_extensions(
             &workspace,
+            &config,
             store.clone(),
             session_id_shared.clone(),
             &base_resources,
         );
-        let resources = merge_extension_resources(&extensions, &base_resources);
+        let extensions = loaded.extensions;
+        let resources = loaded.resources;
+        let package_dirs = loaded.package_dirs;
         let provider = match explicit_provider {
             Some(provider) => provider,
             None => select_provider(&extensions, &config, &resolved)?,
@@ -340,11 +350,21 @@ impl CodingSession {
             mcp,
             extensions,
             extension_generation_reported: 0,
+            package_dirs,
+            reported_resource_errors: Vec::new(),
         })
     }
 
     pub fn workspace(&self) -> &Path {
         &self.workspace
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    pub(crate) fn package_manager(&self) -> Result<loom_packages::PackageManager, LoomError> {
+        crate::packages::build_package_manager_for_workspace(&self.workspace, &self.config)
     }
 
     pub fn session_id(&self) -> &str {
@@ -537,16 +557,13 @@ impl CodingSession {
     }
 
     /// Drain extension diagnostics as formatted strings "source: message".
-    /// Reports current extension set load errors once per generation, plus
-    /// drained runtime errors.
+    /// Reports current extension set load errors once per generation, drained
+    /// runtime errors, and resource load errors not yet reported.
     pub fn take_extension_errors(&mut self) -> Vec<String> {
+        let mut errors = Vec::new();
         #[cfg(feature = "scripting")]
-        {
-            let Some(host) = self.extensions.clone() else {
-                return Vec::new();
-            };
+        if let Some(host) = self.extensions.clone() {
             let set = host.current();
-            let mut errors = Vec::new();
             if set.generation() != self.extension_generation_reported {
                 for error in set.load_errors() {
                     errors.push(error.to_string());
@@ -556,79 +573,79 @@ impl CodingSession {
             for error in set.take_runtime_errors() {
                 errors.push(error.to_string());
             }
-            errors
         }
-        #[cfg(not(feature = "scripting"))]
-        {
-            Vec::new()
+        for error in &self.resources.errors {
+            let formatted = error.to_string();
+            if !self.reported_resource_errors.contains(&formatted) {
+                self.reported_resource_errors.push(formatted.clone());
+                errors.push(formatted);
+            }
         }
+        errors
     }
 
-    /// Reload extensions if any script file changed, rebuilding the tool list,
-    /// hooks, and agent when a new extension set is available.
+    /// Reload extensions when watched files or installed packages changed,
+    /// rebuilding resources, the tool list, hooks, and agent.
     pub fn reload_extensions(&mut self) -> bool {
-        #[cfg(feature = "scripting")]
+        let base_resources = load_resources(
+            &self.workspace,
+            &config_dir(&self.workspace),
+            self.config.trust_project,
+        );
+        let Some(resources) = reload_session_extensions(
+            &self.workspace,
+            &self.config,
+            self.store.clone(),
+            self.session_id_shared.clone(),
+            &base_resources,
+            &self.resources,
+            &mut self.extensions,
+            &mut self.package_dirs,
+        ) else {
+            return false;
+        };
+        self.resources = resources;
+        // An extension-provided provider may have changed with the reload;
+        // only explicit overrides pin the provider across reloads.
+        if self.provider_override.is_none()
+            && let Ok(provider) = select_provider(&self.extensions, &self.config, &self.resolved)
         {
-            let Some(host) = self.extensions.clone() else {
-                return false;
-            };
-            if !host.reload_if_changed() {
-                return false;
-            }
-            let base_resources = load_resources(
-                &self.workspace,
-                &config_dir(&self.workspace),
-                self.config.trust_project,
-            );
-            self.resources = merge_extension_resources(&self.extensions, &base_resources);
-            // An extension-provided provider may have changed with the reload;
-            // only explicit overrides pin the provider across reloads.
-            if self.provider_override.is_none()
-                && let Ok(provider) =
-                    select_provider(&self.extensions, &self.config, &self.resolved)
-            {
-                self.provider = provider;
-            }
-            let set = host.current();
-            let tools = assemble_tools(
-                &self.workspace,
-                &self.resources,
-                set.tools(),
-                self.plan.clone(),
-                &self.config,
-                self.user_input_slot.clone(),
-                self.subagent.clone(),
-                self.mcp.tools(),
-            );
-            let hooks = extension_hooks(&self.extensions, &self.plan, &self.workspace);
-            let extension_middlewares = extension_middlewares(&self.extensions);
-            let (agent, toolkit, _system_prompt) = rebuild_agent(AgentBuild {
-                workspace: &self.workspace,
-                provider: &self.provider,
-                resolved: &self.resolved,
-                store: &self.store,
-                session_id: &self.session_id,
-                tools: &tools,
-                extra_groups: self.mcp.groups(),
-                resources: &self.resources,
-                hooks,
-                extension_middlewares: &extension_middlewares,
-                config: &self.config,
-                permission_mode: &self.permission_mode,
-                permission_rules: &self.permission_rules,
-                permission_broker: self.permission_broker.as_ref(),
-                plan: &self.plan,
-            });
-            self.tools = tools;
-            self.toolkit = toolkit;
-            self.agent = agent;
-            self.refresh_subagent_context();
-            true
+            self.provider = provider;
         }
-        #[cfg(not(feature = "scripting"))]
-        {
-            false
-        }
+        let tools = assemble_tools(
+            &self.workspace,
+            &self.resources,
+            extension_tools(&self.extensions),
+            self.plan.clone(),
+            &self.config,
+            self.user_input_slot.clone(),
+            self.subagent.clone(),
+            self.mcp.tools(),
+        );
+        let hooks = extension_hooks(&self.extensions, &self.plan, &self.workspace);
+        let extension_middlewares = extension_middlewares(&self.extensions);
+        let (agent, toolkit, _system_prompt) = rebuild_agent(AgentBuild {
+            workspace: &self.workspace,
+            provider: &self.provider,
+            resolved: &self.resolved,
+            store: &self.store,
+            session_id: &self.session_id,
+            tools: &tools,
+            extra_groups: self.mcp.groups(),
+            resources: &self.resources,
+            hooks,
+            extension_middlewares: &extension_middlewares,
+            config: &self.config,
+            permission_mode: &self.permission_mode,
+            permission_rules: &self.permission_rules,
+            permission_broker: self.permission_broker.as_ref(),
+            plan: &self.plan,
+        });
+        self.tools = tools;
+        self.toolkit = toolkit;
+        self.agent = agent;
+        self.refresh_subagent_context();
+        true
     }
 
     /// Reload extensions if changed, then run a registered Lua command.
@@ -666,8 +683,14 @@ impl CodingSession {
     /// Run an extension command or render a prompt template, mapping unknown
     /// names to `ErrorKind::NotFound`.
     pub async fn run_command(&mut self, name: &str, args: &str) -> Result<String, LoomError> {
+        // Refresh extensions and bundled package resources before resolving any
+        // command so script edits and installed package changes take effect.
+        self.reload_extensions();
         if let Some(output) = self.run_extension_command(name, args).await? {
             return Ok(output);
+        }
+        if let Some(skill) = self.resources.skill(name) {
+            return Ok(skill.body.clone());
         }
         if let Some(template) = self.resources.template(name) {
             return Ok(template.render_args(args));

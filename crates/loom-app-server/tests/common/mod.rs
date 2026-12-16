@@ -103,6 +103,8 @@ pub struct SharedHooks {
     pub command_results: Mutex<VecDeque<Result<String, LoomError>>>,
     pub command_runs: Mutex<Vec<(String, String, String)>>,
     pub extensions: Mutex<(u64, Vec<ExtensionInfo>)>,
+    pub extension_reload_result: Mutex<bool>,
+    pub extension_reloads: Mutex<usize>,
 }
 
 struct TestSteerSink(Arc<Mutex<Vec<AgentInput>>>);
@@ -369,6 +371,11 @@ impl SessionBackend for TestBackend {
     ) -> Result<(u64, Vec<ExtensionInfo>), LoomError> {
         Ok(self.hooks.extensions.lock().unwrap().clone())
     }
+
+    fn reload_extensions(&mut self) -> bool {
+        *self.hooks.extension_reloads.lock().unwrap() += 1;
+        *self.hooks.extension_reload_result.lock().unwrap()
+    }
 }
 
 pub fn assistant_with_usage(text: &str, usage: Option<Usage>) -> Message {
@@ -405,6 +412,8 @@ impl TestEnv {
             command_results: Mutex::new(VecDeque::new()),
             command_runs: Mutex::new(Vec::new()),
             extensions: Mutex::new((0, Vec::new())),
+            extension_reload_result: Mutex::new(false),
+            extension_reloads: Mutex::new(0),
         });
         let requests = Arc::new(Mutex::new(Vec::new()));
         let model = Some("test-model".to_string());
@@ -483,6 +492,14 @@ impl TestEnv {
 
     pub fn set_extensions(&self, generation: u64, extensions: Vec<ExtensionInfo>) {
         *self.hooks.extensions.lock().unwrap() = (generation, extensions);
+    }
+
+    pub fn set_extension_reload_result(&self, reloaded: bool) {
+        *self.hooks.extension_reload_result.lock().unwrap() = reloaded;
+    }
+
+    pub fn extension_reloads(&self) -> usize {
+        *self.hooks.extension_reloads.lock().unwrap()
     }
 }
 

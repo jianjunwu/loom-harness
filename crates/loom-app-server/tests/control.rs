@@ -480,6 +480,7 @@ async fn control_methods_refuse_while_turn_is_active() {
             json!({"session_id": session_id, "mode": "default"}),
         ),
         ("session/fork", json!({"session_id": session_id})),
+        ("extension/reload", json!({"session_id": session_id})),
     ] {
         let error = client.call_err(method, params).await;
         assert_eq!(error["code"], -32003, "{method}");

@@ -294,3 +294,52 @@ async fn empty_command_and_extension_listings_serialize_stably() {
     let bad_extensions = client.call_err("extension/list", json!({})).await;
     assert_eq!(bad_extensions["code"], -32602);
 }
+
+#[tokio::test]
+async fn extension_reload_calls_backend_and_requires_idle_session() {
+    let env = TestEnv::new(vec![]);
+    env.set_extension_reload_result(true);
+    let (mut client, _handle) = spawn_server(&env);
+    client.initialize().await;
+    let session_id = create_session(&mut client).await;
+
+    let reloaded = client
+        .call("extension/reload", json!({"session_id": session_id}))
+        .await;
+    assert_eq!(reloaded, json!({"reloaded": true}));
+    assert_eq!(env.extension_reloads(), 1);
+
+    env.set_extension_reload_result(false);
+    env.push_behavior(RunBehavior::WaitCancel);
+    client
+        .call(
+            "session/prompt",
+            prompt_params(&session_id, "wait", "follow_up"),
+        )
+        .await;
+    let _ = client.next_event().await;
+    let busy = client
+        .call_err("extension/reload", json!({"session_id": session_id}))
+        .await;
+    assert_eq!(busy["code"], -32003);
+    assert_eq!(env.extension_reloads(), 1);
+
+    let cancel = client
+        .call("session/cancel", json!({"session_id": session_id}))
+        .await;
+    assert_eq!(cancel["status"], "cancelling");
+    client.until_agent_end().await;
+
+    let reloaded = client
+        .call("extension/reload", json!({"session_id": session_id}))
+        .await;
+    assert_eq!(reloaded, json!({"reloaded": false}));
+    assert_eq!(env.extension_reloads(), 2);
+
+    let missing = client
+        .call_err("extension/reload", json!({"session_id": "missing"}))
+        .await;
+    assert_eq!(missing["code"], -32002);
+    let bad = client.call_err("extension/reload", json!({})).await;
+    assert_eq!(bad["code"], -32602);
+}

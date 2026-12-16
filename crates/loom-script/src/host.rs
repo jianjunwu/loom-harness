@@ -109,6 +109,9 @@ pub struct ExtensionOptions {
     pub capabilities: ExtensionCapabilities,
     pub host_capabilities: Option<HostCapabilities>,
     pub callback_timeout: Duration,
+    /// Explicit installed package directories loaded after the default script
+    /// directories, in order. Later registrations override earlier ones.
+    pub package_dirs: Vec<PathBuf>,
 }
 
 impl Default for ExtensionOptions {
@@ -118,6 +121,7 @@ impl Default for ExtensionOptions {
             capabilities: ExtensionCapabilities::default(),
             host_capabilities: None,
             callback_timeout: DEFAULT_CALLBACK_TIMEOUT,
+            package_dirs: Vec::new(),
         }
     }
 }
@@ -140,6 +144,11 @@ impl ExtensionOptions {
 
     pub fn with_host_capabilities(mut self, capabilities: HostCapabilities) -> Self {
         self.host_capabilities = Some(capabilities);
+        self
+    }
+
+    pub fn with_package_dirs(mut self, package_dirs: Vec<PathBuf>) -> Self {
+        self.package_dirs = package_dirs;
         self
     }
 }
@@ -567,6 +576,7 @@ struct HostState {
 pub struct ExtensionHost {
     workspace: PathBuf,
     config_dir: Option<PathBuf>,
+    package_dirs: Vec<PathBuf>,
     host_capabilities: HostCapabilities,
     callback_timeout: Duration,
     loom_host: LoomExtensionHost,
@@ -598,8 +608,17 @@ impl ExtensionHost {
         if let Some(sink) = &options.entry_sink {
             loom_host = loom_host.with_entry_sink(Arc::clone(sink));
         }
-        let plan = discover(&workspace, config_dir.as_deref(), &host_capabilities);
-        let fingerprint = fingerprint(&fingerprint_files(&workspace, config_dir.as_deref()));
+        let plan = discover(
+            &workspace,
+            config_dir.as_deref(),
+            &options.package_dirs,
+            &host_capabilities,
+        );
+        let fingerprint = fingerprint(&fingerprint_files(
+            &workspace,
+            config_dir.as_deref(),
+            &options.package_dirs,
+        ));
         let built = build_generation(
             &loom_host,
             &workspace,
@@ -619,6 +638,7 @@ impl ExtensionHost {
         Self {
             workspace,
             config_dir,
+            package_dirs: options.package_dirs,
             host_capabilities,
             callback_timeout: options.callback_timeout,
             loom_host,
@@ -659,11 +679,13 @@ impl ExtensionHost {
         let plan = discover(
             &self.workspace,
             self.config_dir.as_deref(),
+            &self.package_dirs,
             &self.host_capabilities,
         );
         let fingerprint = fingerprint(&fingerprint_files(
             &self.workspace,
             self.config_dir.as_deref(),
+            &self.package_dirs,
         ));
         let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
         if state.fingerprint == fingerprint {
@@ -678,11 +700,13 @@ impl ExtensionHost {
         let plan = discover(
             &self.workspace,
             self.config_dir.as_deref(),
+            &self.package_dirs,
             &self.host_capabilities,
         );
         let fingerprint = fingerprint(&fingerprint_files(
             &self.workspace,
             self.config_dir.as_deref(),
+            &self.package_dirs,
         ));
         let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
         self.swap_locked(&mut state, plan, fingerprint)
