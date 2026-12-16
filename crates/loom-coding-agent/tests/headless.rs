@@ -1,0 +1,373 @@
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use loom_coding_agent::config::{Config, ModelOverride};
+use loom_coding_agent::headless::{HeadlessOutcome, OutputFormat, run_headless};
+use loom_coding_agent::session::CodingSession;
+use loom_core::{
+    AgentEndReason, ContentBlock, Message, ModelEvent, ModelProvider, Role, ScriptedProvider,
+    StopReason,
+};
+use loom_protocol::{SessionEvent, SessionEventParams};
+use serde_json::{Value, json};
+use tempfile::tempdir;
+
+fn test_config(permission_mode: Option<&str>) -> Config {
+    let mut config = Config {
+        model: Some("test-model".to_string()),
+        provider: Some("openai".to_string()),
+        permission_mode: permission_mode.map(str::to_string),
+        ..Config::default()
+    };
+    config.models.insert(
+        "test-model".to_string(),
+        ModelOverride {
+            provider: Some("openai".to_string()),
+            context_window: None,
+            max_output_tokens: None,
+        },
+    );
+    config
+}
+
+fn workspace() -> (tempfile::TempDir, PathBuf) {
+    let dir = tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    (dir, ws)
+}
+
+fn assistant_text(text: &str) -> Vec<ModelEvent> {
+    vec![
+        ModelEvent::TextDelta {
+            index: 0,
+            delta: text.to_string(),
+        },
+        ModelEvent::Message(Message::assistant_text(text)),
+    ]
+}
+
+fn assistant_tool_call(id: &str, name: &str, arguments: Value) -> Vec<ModelEvent> {
+    vec![ModelEvent::Message(Message {
+        role: Role::Assistant,
+        content: vec![ContentBlock::tool_call(id, name, arguments)],
+        stop_reason: Some(StopReason::ToolUse),
+        usage: None,
+    })]
+}
+
+fn session_with(
+    ws: &std::path::Path,
+    config: Config,
+    responses: Vec<Vec<ModelEvent>>,
+) -> (CodingSession, Arc<ScriptedProvider>) {
+    let provider = Arc::new(ScriptedProvider::new(responses));
+    let session = CodingSession::new_with_provider(ws, config, provider.clone()).unwrap();
+    (session, provider)
+}
+
+fn tool_result_texts(session: &CodingSession) -> Vec<(bool, String)> {
+    let mut results = Vec::new();
+    for message in session.project().unwrap() {
+        if message.role != Role::Tool {
+            continue;
+        }
+        for block in message.content {
+            if let ContentBlock::ToolResult {
+                content, is_error, ..
+            } = block
+            {
+                let text = content
+                    .iter()
+                    .filter_map(|inner| match inner {
+                        ContentBlock::Text { text } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                results.push((is_error, text));
+            }
+        }
+    }
+    results
+}
+
+#[tokio::test]
+async fn text_mode_prints_only_final_assistant_text() {
+    let (_dir, ws) = workspace();
+    let (mut session, _provider) =
+        session_with(&ws, test_config(None), vec![assistant_text("hello")]);
+    let session_id = session.session_id().to_string();
+    let mut out = Vec::new();
+
+    let outcome: HeadlessOutcome = run_headless(&mut session, "hi", OutputFormat::Text, &mut out)
+        .await
+        .unwrap();
+
+    assert_eq!(outcome.end_reason, AgentEndReason::Completed);
+    assert_eq!(outcome.final_text, "hello");
+    assert_eq!(outcome.session_id, session_id);
+    assert_eq!(String::from_utf8(out).unwrap(), "hello\n");
+}
+
+#[tokio::test]
+async fn text_mode_prints_nothing_when_final_text_is_empty() {
+    let (_dir, ws) = workspace();
+    let responses = vec![vec![ModelEvent::Message(Message::assistant(vec![
+        ContentBlock::thinking("only thinking"),
+    ]))]];
+    let (mut session, _provider) = session_with(&ws, test_config(None), responses);
+    let mut out = Vec::new();
+
+    let outcome = run_headless(&mut session, "hi", OutputFormat::Text, &mut out)
+        .await
+        .unwrap();
+
+    assert_eq!(outcome.final_text, "");
+    assert!(out.is_empty(), "expected no text output, got {out:?}");
+}
+
+#[tokio::test]
+async fn json_mode_streams_translated_session_events_per_line() {
+    let (_dir, ws) = workspace();
+    std::fs::write(ws.join("notes.txt"), "file data\n").unwrap();
+    let (mut session, _provider) = session_with(
+        &ws,
+        test_config(None),
+        vec![
+            assistant_tool_call("call-read", "read", json!({"path": "notes.txt"})),
+            assistant_text("done"),
+        ],
+    );
+    let session_id = session.session_id().to_string();
+    let mut out = Vec::new();
+
+    let outcome = run_headless(&mut session, "read it", OutputFormat::Json, &mut out)
+        .await
+        .unwrap();
+
+    assert_eq!(outcome.end_reason, AgentEndReason::Completed);
+    assert_eq!(outcome.final_text, "done");
+    let text = String::from_utf8(out).unwrap();
+    assert!(
+        text.ends_with('\n'),
+        "json lines must be newline terminated"
+    );
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(lines.len() > 3, "expected several events, got {lines:?}");
+
+    let events: Vec<SessionEventParams> = lines
+        .iter()
+        .map(|line| serde_json::from_str::<SessionEventParams>(line).unwrap())
+        .collect();
+    let seqs: Vec<u64> = events.iter().map(|params| params.seq).collect();
+    assert_eq!(seqs, (1..=events.len() as u64).collect::<Vec<_>>());
+    let ids: std::collections::HashSet<&str> = events
+        .iter()
+        .map(|params| params.event_id.as_str())
+        .collect();
+    assert_eq!(ids.len(), events.len());
+    for params in &events {
+        assert_eq!(params.session_id, session_id);
+        assert!(!params.event_id.is_empty());
+        assert!(params.timestamp > 0);
+    }
+
+    assert_eq!(events[0].event, SessionEvent::AgentStart);
+    assert_eq!(
+        events.last().unwrap().event,
+        SessionEvent::AgentEnd {
+            reason: AgentEndReason::Completed
+        }
+    );
+    let tool_start = events.iter().find_map(|params| match &params.event {
+        SessionEvent::ToolStart {
+            tool_call_id,
+            tool_name,
+            ..
+        } => Some((tool_call_id.clone(), tool_name.clone())),
+        _ => None,
+    });
+    assert_eq!(
+        tool_start,
+        Some(("call-read".to_string(), "read".to_string()))
+    );
+    let tool_end = events
+        .iter()
+        .find_map(|params| match &params.event {
+            SessionEvent::ToolEnd {
+                tool_call_id,
+                is_error,
+                result,
+                ..
+            } => Some((tool_call_id.clone(), *is_error, result.clone())),
+            _ => None,
+        })
+        .expect("tool_end event");
+    assert_eq!(tool_end.0, "call-read");
+    assert!(!tool_end.1);
+    let tool_output = tool_end
+        .2
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(tool_output.contains("file data"), "{tool_output}");
+    let final_message = events
+        .iter()
+        .filter_map(|params| match &params.event {
+            SessionEvent::MessageEnd { message, .. } if message.role == Role::Assistant => {
+                Some(message.clone())
+            }
+            _ => None,
+        })
+        .next_back()
+        .expect("assistant message_end");
+    assert_eq!(final_message.content, vec![ContentBlock::text("done")]);
+}
+
+#[tokio::test]
+async fn ask_approval_fails_closed_without_broker() {
+    let (_dir, ws) = workspace();
+    let (mut session, _provider) = session_with(
+        &ws,
+        test_config(Some("default")),
+        vec![
+            assistant_tool_call(
+                "call-write",
+                "write",
+                json!({"path": "out.txt", "content": "data"}),
+            ),
+            assistant_text("after denial"),
+        ],
+    );
+    let mut out = Vec::new();
+
+    let outcome = run_headless(&mut session, "write a file", OutputFormat::Text, &mut out)
+        .await
+        .unwrap();
+
+    assert_eq!(outcome.end_reason, AgentEndReason::Completed);
+    assert_eq!(outcome.final_text, "after denial");
+    assert!(!ws.join("out.txt").exists());
+    let results = tool_result_texts(&session);
+    assert_eq!(results.len(), 1);
+    assert!(results[0].0, "write tool result must be an error");
+    assert!(
+        results[0].1.contains("approval required"),
+        "unexpected denial text: {}",
+        results[0].1
+    );
+    assert_eq!(String::from_utf8(out).unwrap(), "after denial\n");
+}
+
+#[tokio::test]
+async fn bypass_mode_allows_write_without_broker() {
+    let (_dir, ws) = workspace();
+    let (mut session, _provider) = session_with(
+        &ws,
+        test_config(Some("bypass")),
+        vec![
+            assistant_tool_call(
+                "call-write",
+                "write",
+                json!({"path": "out.txt", "content": "data"}),
+            ),
+            assistant_text("written"),
+        ],
+    );
+    let mut out = Vec::new();
+
+    let outcome = run_headless(&mut session, "write a file", OutputFormat::Text, &mut out)
+        .await
+        .unwrap();
+
+    assert_eq!(outcome.end_reason, AgentEndReason::Completed);
+    assert_eq!(outcome.final_text, "written");
+    assert_eq!(std::fs::read_to_string(ws.join("out.txt")).unwrap(), "data");
+    let results = tool_result_texts(&session);
+    assert_eq!(results.len(), 1);
+    assert!(
+        !results[0].0,
+        "write tool result must succeed: {}",
+        results[0].1
+    );
+}
+
+#[tokio::test]
+async fn headless_resumes_existing_session() {
+    let (_dir, ws) = workspace();
+    let (mut first_session, _provider) =
+        session_with(&ws, test_config(None), vec![assistant_text("one")]);
+    let session_id = first_session.session_id().to_string();
+    let mut out = Vec::new();
+    let first = run_headless(&mut first_session, "first", OutputFormat::Text, &mut out)
+        .await
+        .unwrap();
+    assert_eq!(first.session_id, session_id);
+    assert_eq!(String::from_utf8(out).unwrap(), "one\n");
+    drop(first_session);
+
+    let provider2 = Arc::new(ScriptedProvider::new(vec![assistant_text("two")]));
+    let mut resumed =
+        CodingSession::resume_with_provider(&ws, test_config(None), &session_id, provider2.clone())
+            .unwrap();
+    let mut out = Vec::new();
+    let second = run_headless(&mut resumed, "second", OutputFormat::Text, &mut out)
+        .await
+        .unwrap();
+    assert_eq!(second.session_id, session_id);
+    assert_eq!(second.final_text, "two");
+    assert_eq!(String::from_utf8(out).unwrap(), "two\n");
+    let requests = provider2.requests();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].messages.iter().any(|message| {
+        message.role == Role::User && message.content == vec![ContentBlock::text("first")]
+    }));
+    assert!(requests[0].messages.iter().any(|message| {
+        message.role == Role::Assistant && message.content == vec![ContentBlock::text("one")]
+    }));
+}
+
+#[tokio::test]
+async fn resume_unknown_session_returns_session_error() {
+    let (_dir, ws) = workspace();
+    let provider: Arc<dyn ModelProvider> = Arc::new(ScriptedProvider::new(vec![]));
+    let error =
+        match CodingSession::resume_with_provider(&ws, test_config(None), "missing", provider) {
+            Ok(_) => panic!("resuming a missing session must fail"),
+            Err(error) => error,
+        };
+    assert!(error.message.contains("session not found"), "{error}");
+}
+
+struct FailingWriter;
+
+impl Write for FailingWriter {
+    fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "closed",
+        ))
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn text_mode_write_failure_propagates_as_error() {
+    let (_dir, ws) = workspace();
+    let (mut session, _provider) =
+        session_with(&ws, test_config(None), vec![assistant_text("hello")]);
+    let error = run_headless(&mut session, "hi", OutputFormat::Text, &mut FailingWriter)
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, loom_core::ErrorKind::Internal, "{error}");
+}

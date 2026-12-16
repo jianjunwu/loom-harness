@@ -3,9 +3,36 @@ use std::sync::Arc;
 use loom_app_server::ServerConfig;
 use loom_coding_agent::app_server::app_server_factory;
 use loom_coding_agent::artifacts::FileBlobStore;
-use loom_coding_agent::config::Config;
+use loom_coding_agent::config::{self, Config};
+use loom_coding_agent::headless;
 use loom_coding_agent::repl::{self, CliArgs};
 use loom_coding_agent::session::CodingSession;
+use loom_core::{AgentEndReason, ErrorKind, LoomError, ModelProvider};
+
+/// Resolves the configured model and builds a provider, mirroring the
+/// app-server's resolution rules: an explicit model must exist in the catalog
+/// and ignores `LOOM_MODEL`; otherwise environment overrides apply.
+fn resolve_headless_provider(
+    config: &mut Config,
+    requested_model: Option<&str>,
+) -> Result<Arc<dyn ModelProvider>, LoomError> {
+    let catalog = config::build_catalog(config);
+    if let Some(model) = requested_model {
+        if catalog.get(model).is_none() {
+            return Err(LoomError::new(
+                ErrorKind::InvalidRequest,
+                format!("unknown model: {model}"),
+            ));
+        }
+        config.model = Some(model.to_string());
+        let resolved = config::resolve_model_with_env(config, &catalog, &|_| None)?;
+        return config::build_provider_with_config(config, &resolved);
+    }
+    let resolved =
+        config::resolve_model_with_env(config, &catalog, &|key| std::env::var(key).ok())?;
+    config.model = Some(resolved.model.clone());
+    config::build_provider_with_config(config, &resolved)
+}
 
 #[tokio::main]
 async fn main() {
@@ -37,6 +64,58 @@ async fn main() {
             }
         },
     };
+
+    if let Some(prompt) = parsed.print.clone() {
+        let mut config = match Config::load(&workspace) {
+            Ok(config) => config,
+            Err(error) => {
+                eprintln!("error: {error}");
+                std::process::exit(1);
+            }
+        };
+        if let Some(model) = &parsed.model {
+            config.model = Some(model.clone());
+        }
+        if let Some(mode) = &parsed.permission_mode {
+            config.permission_mode = Some(mode.clone());
+        }
+        let provider = match resolve_headless_provider(&mut config, parsed.model.as_deref()) {
+            Ok(provider) => provider,
+            Err(error) => {
+                eprintln!("error: {error}");
+                std::process::exit(1);
+            }
+        };
+        let session = match parsed.session.as_deref() {
+            Some(id) => CodingSession::resume_with_provider(&workspace, config, id, provider),
+            None => CodingSession::new_with_provider(&workspace, config, provider),
+        };
+        let mut session = match session {
+            Ok(session) => session,
+            Err(error) => {
+                eprintln!("error: {error}");
+                std::process::exit(1);
+            }
+        };
+        let outcome = match headless::run_headless(
+            &mut session,
+            &prompt,
+            parsed.output_format,
+            &mut std::io::stdout(),
+        )
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                eprintln!("error: {error}");
+                std::process::exit(1);
+            }
+        };
+        if outcome.end_reason == AgentEndReason::Completed {
+            return;
+        }
+        std::process::exit(1);
+    }
 
     if parsed.app_server {
         let config = match Config::load(&workspace) {

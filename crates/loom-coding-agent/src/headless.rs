@@ -1,0 +1,157 @@
+use std::io::Write;
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use loom_app_server::translate::Translator;
+use loom_core::{AgentEndReason, AgentEvent, CancellationToken, ContentBlock, LoomError, Role};
+use loom_protocol::SessionEventParams;
+use uuid::Uuid;
+
+use crate::session::CodingSession;
+
+/// Output format for one headless turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OutputFormat {
+    #[default]
+    Text,
+    Json,
+}
+
+impl OutputFormat {
+    /// Parse a CLI output format name.
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "text" => Ok(Self::Text),
+            "json" => Ok(Self::Json),
+            other => Err(format!(
+                "unknown output format `{other}`; expected `text` or `json`"
+            )),
+        }
+    }
+}
+
+impl std::str::FromStr for OutputFormat {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::parse(value)
+    }
+}
+
+/// Result of one headless turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeadlessOutcome {
+    pub end_reason: AgentEndReason,
+    pub final_text: String,
+    pub session_id: String,
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn assistant_text(message: &loom_core::Message) -> String {
+    message
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } if !text.is_empty() => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn write_error(error: impl std::fmt::Display) -> LoomError {
+    LoomError::new(
+        loom_core::ErrorKind::Internal,
+        format!("failed to write headless output: {error}"),
+    )
+}
+
+/// Run one headless turn and write its result to `out`.
+///
+/// In text mode only the final assistant text (plus a newline) is written
+/// after the turn completes. In json mode every translated protocol event is
+/// written as one compact `SessionEventParams` JSON line and flushed
+/// immediately. Approvals fail closed because no interactive broker is
+/// installed.
+pub async fn run_headless(
+    session: &mut CodingSession,
+    prompt: &str,
+    format: OutputFormat,
+    out: &mut impl Write,
+) -> Result<HeadlessOutcome, LoomError> {
+    let session_id = session.session_id().to_string();
+    let index = Arc::new(AtomicUsize::new(0));
+    let turn_id = Uuid::new_v4().simple().to_string();
+    let mut translator = Translator::new(turn_id, index);
+    let mut seq: u64 = 0;
+    let mut final_text = String::new();
+    let mut write_failure: Option<LoomError> = None;
+    let cancel = CancellationToken::new();
+    let cancel_on_write_error = cancel.clone();
+
+    let result = {
+        let mut on_event = |event: &AgentEvent| {
+            if let AgentEvent::MessageEnd { message } = event
+                && message.role == Role::Assistant
+            {
+                let text = assistant_text(message);
+                if !text.is_empty() {
+                    final_text = text;
+                }
+            }
+            if format != OutputFormat::Json || write_failure.is_some() {
+                return;
+            }
+            for protocol_event in translator.translate(event) {
+                seq += 1;
+                let params = SessionEventParams {
+                    session_id: session_id.clone(),
+                    seq,
+                    event_id: Uuid::new_v4().simple().to_string(),
+                    timestamp: now_unix_ms(),
+                    event: protocol_event,
+                };
+                let line = match serde_json::to_string(&params) {
+                    Ok(line) => line,
+                    Err(error) => {
+                        write_failure = Some(write_error(error));
+                        cancel_on_write_error.cancel();
+                        return;
+                    }
+                };
+                if let Err(error) = out
+                    .write_all(line.as_bytes())
+                    .and_then(|()| out.write_all(b"\n"))
+                    .and_then(|()| out.flush())
+                {
+                    write_failure = Some(write_error(error));
+                    cancel_on_write_error.cancel();
+                    return;
+                }
+            }
+        };
+        session.run_turn(prompt, cancel, &mut on_event).await
+    };
+    let end_reason = result?;
+    if let Some(error) = write_failure {
+        return Err(error);
+    }
+    if format == OutputFormat::Text && !final_text.is_empty() {
+        out.write_all(final_text.as_bytes())
+            .and_then(|()| out.write_all(b"\n"))
+            .and_then(|()| out.flush())
+            .map_err(write_error)?;
+    }
+    Ok(HeadlessOutcome {
+        end_reason,
+        final_text,
+        session_id,
+    })
+}

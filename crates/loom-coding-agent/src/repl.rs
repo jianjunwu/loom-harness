@@ -10,6 +10,7 @@ use loom_session::EntryKind;
 
 use crate::approval::{ApprovalRequest, UserInputRequest};
 use crate::attachments::build_input;
+use crate::headless::OutputFormat;
 use crate::render::Renderer;
 use crate::session::CodingSession;
 
@@ -20,16 +21,63 @@ pub struct CliArgs {
     pub workspace: Option<PathBuf>,
     pub help: bool,
     pub version: bool,
+    pub print: Option<String>,
+    pub output_format: OutputFormat,
+    pub model: Option<String>,
+    pub permission_mode: Option<String>,
+    pub session: Option<String>,
 }
 
-const USAGE_LINE: &str = "usage: loom [--resume <id>] [--app-server] [--workspace <dir>]";
+const USAGE_LINE: &str = "usage: loom [--resume <id>] [--workspace <dir>] [--model <id>] [--permission-mode <mode>]\n       loom --print <prompt> [--output-format text|json] [--session <id>] [--workspace <dir>] [--model <id>] [--permission-mode <mode>]\n       loom --app-server [--workspace <dir>]";
 const MISSING_RESUME_VALUE: &str = "--resume requires a session id";
 const MISSING_WORKSPACE_VALUE: &str = "--workspace requires a directory";
+const MISSING_PRINT_VALUE: &str = "-p/--print requires a prompt";
+const MISSING_OUTPUT_FORMAT_VALUE: &str = "--output-format requires a value (text or json)";
+const MISSING_MODEL_VALUE: &str = "--model requires a model id";
+const MISSING_PERMISSION_MODE_VALUE: &str = "--permission-mode requires a mode";
+const MISSING_SESSION_VALUE: &str = "--session requires a session id";
 const RESUME_WITH_APP_SERVER: &str = "--resume cannot be combined with --app-server";
+const PRINT_WITH_APP_SERVER: &str = "--print cannot be combined with --app-server";
+const PRINT_WITH_RESUME: &str = "--print cannot be combined with --resume";
+const OUTPUT_FORMAT_NEEDS_PRINT: &str = "--output-format requires --print";
+const SESSION_NEEDS_PRINT: &str = "--session requires --print";
+const MODEL_WITH_APP_SERVER: &str = "--model cannot be combined with --app-server";
+const PERMISSION_MODE_WITH_APP_SERVER: &str =
+    "--permission-mode cannot be combined with --app-server";
+
+fn usage_error(message: &str) -> String {
+    format!("{message}\n{USAGE_LINE}")
+}
+
+fn option_value(value: &str, missing: &str) -> Result<String, String> {
+    if value.trim().is_empty() || value.starts_with('-') {
+        return Err(usage_error(missing));
+    }
+    Ok(value.to_string())
+}
+
+fn parse_output_format(value: &str) -> Result<OutputFormat, String> {
+    OutputFormat::parse(value).map_err(|message| usage_error(&message))
+}
+
+fn parse_permission_mode(value: &str) -> Result<String, String> {
+    let trimmed = value.trim();
+    if PermissionMode::BUILTIN_MODES.contains(&trimmed) {
+        Ok(trimmed.to_string())
+    } else {
+        Err(usage_error(&format!(
+            "unknown permission mode `{trimmed}`; expected one of: {}",
+            PermissionMode::BUILTIN_MODES.join(", ")
+        )))
+    }
+}
 
 /// Parse CLI args (without argv[0]): supports `--resume <id>`, `--resume=<id>`,
 /// `--app-server`, `--workspace <dir>`, `--workspace=<dir>`, `-h`/`--help`,
-/// `-V`/`--version`.
+/// `-V`/`--version`, `-p`/`--print <prompt>`, `--print=<prompt>`,
+/// `--output-format <text|json>`, `--output-format=<format>`, `--model <id>`,
+/// `--model=<id>`, `--permission-mode <mode>`, `--permission-mode=<mode>`,
+/// `--session <id>`, and `--session=<id>`.
 pub fn parse_cli_args(args: &[String]) -> Result<CliArgs, String> {
     let mut parsed = CliArgs {
         resume: None,
@@ -37,7 +85,13 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliArgs, String> {
         workspace: None,
         help: false,
         version: false,
+        print: None,
+        output_format: OutputFormat::Text,
+        model: None,
+        permission_mode: None,
+        session: None,
     };
+    let mut output_format_set = false;
     let mut index = 0;
     while index < args.len() {
         let arg = &args[index];
@@ -60,6 +114,77 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliArgs, String> {
                     return Err(format!("{MISSING_RESUME_VALUE}\n{USAGE_LINE}"));
                 }
                 parsed.resume = Some(value.to_string());
+            }
+            "-p" | "--print" => {
+                let Some(value) = args.get(index + 1) else {
+                    return Err(usage_error(MISSING_PRINT_VALUE));
+                };
+                if value.is_empty() || value.starts_with('-') {
+                    return Err(usage_error(MISSING_PRINT_VALUE));
+                }
+                parsed.print = Some(value.clone());
+                index += 1;
+            }
+            other if other.starts_with("--print=") => {
+                let value = &other["--print=".len()..];
+                if value.is_empty() || value.starts_with('-') {
+                    return Err(usage_error(MISSING_PRINT_VALUE));
+                }
+                parsed.print = Some(value.to_string());
+            }
+            "--output-format" => {
+                let Some(value) = args.get(index + 1) else {
+                    return Err(usage_error(MISSING_OUTPUT_FORMAT_VALUE));
+                };
+                let value = option_value(value, MISSING_OUTPUT_FORMAT_VALUE)?;
+                parsed.output_format = parse_output_format(&value)?;
+                output_format_set = true;
+                index += 1;
+            }
+            other if other.starts_with("--output-format=") => {
+                let value = &other["--output-format=".len()..];
+                let value = option_value(value, MISSING_OUTPUT_FORMAT_VALUE)?;
+                parsed.output_format = parse_output_format(&value)?;
+                output_format_set = true;
+            }
+            "--model" => {
+                let Some(value) = args.get(index + 1) else {
+                    return Err(usage_error(MISSING_MODEL_VALUE));
+                };
+                parsed.model = Some(option_value(value, MISSING_MODEL_VALUE)?);
+                index += 1;
+            }
+            other if other.starts_with("--model=") => {
+                let value = &other["--model=".len()..];
+                parsed.model = Some(option_value(value, MISSING_MODEL_VALUE)?);
+            }
+            "--permission-mode" => {
+                let Some(value) = args.get(index + 1) else {
+                    return Err(usage_error(MISSING_PERMISSION_MODE_VALUE));
+                };
+                if value.trim().is_empty() || value.starts_with('-') {
+                    return Err(usage_error(MISSING_PERMISSION_MODE_VALUE));
+                }
+                parsed.permission_mode = Some(parse_permission_mode(value)?);
+                index += 1;
+            }
+            other if other.starts_with("--permission-mode=") => {
+                let value = &other["--permission-mode=".len()..];
+                if value.trim().is_empty() || value.starts_with('-') {
+                    return Err(usage_error(MISSING_PERMISSION_MODE_VALUE));
+                }
+                parsed.permission_mode = Some(parse_permission_mode(value)?);
+            }
+            "--session" => {
+                let Some(value) = args.get(index + 1) else {
+                    return Err(usage_error(MISSING_SESSION_VALUE));
+                };
+                parsed.session = Some(option_value(value, MISSING_SESSION_VALUE)?);
+                index += 1;
+            }
+            other if other.starts_with("--session=") => {
+                let value = &other["--session=".len()..];
+                parsed.session = Some(option_value(value, MISSING_SESSION_VALUE)?);
             }
             "--app-server" => parsed.app_server = true,
             "--workspace" => {
@@ -88,8 +213,26 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliArgs, String> {
         }
         index += 1;
     }
+    if parsed.print.is_some() && parsed.app_server {
+        return Err(usage_error(PRINT_WITH_APP_SERVER));
+    }
+    if parsed.print.is_some() && parsed.resume.is_some() {
+        return Err(usage_error(PRINT_WITH_RESUME));
+    }
+    if output_format_set && parsed.print.is_none() {
+        return Err(usage_error(OUTPUT_FORMAT_NEEDS_PRINT));
+    }
+    if parsed.session.is_some() && parsed.print.is_none() {
+        return Err(usage_error(SESSION_NEEDS_PRINT));
+    }
     if parsed.resume.is_some() && parsed.app_server {
         return Err(format!("{RESUME_WITH_APP_SERVER}\n{USAGE_LINE}"));
+    }
+    if parsed.app_server && parsed.model.is_some() {
+        return Err(usage_error(MODEL_WITH_APP_SERVER));
+    }
+    if parsed.app_server && parsed.permission_mode.is_some() {
+        return Err(usage_error(PERMISSION_MODE_WITH_APP_SERVER));
     }
     Ok(parsed)
 }
@@ -98,16 +241,44 @@ pub fn usage() -> String {
     let mut text = String::new();
     text.push_str("loom — line-based coding agent REPL\n\n");
     text.push_str("USAGE:\n");
-    text.push_str("    loom [--resume <id>] [--workspace <dir>]\n");
+    text.push_str(
+        "    loom [--resume <id>] [--workspace <dir>] [--model <id>] [--permission-mode <mode>]\n",
+    );
+    text.push_str(
+        "    loom -p|--print <prompt> [--output-format text|json] [--session <id>] [--workspace <dir>] [--model <id>] [--permission-mode <mode>]\n",
+    );
     text.push_str("    loom --app-server [--workspace <dir>]\n");
     text.push_str("    loom -h | --help\n");
     text.push_str("    loom -V | --version\n\n");
     text.push_str("OPTIONS:\n");
-    text.push_str("    --resume <id>      Resume an existing session by id (REPL only)\n");
-    text.push_str("    --app-server       Serve the JSON-RPC app-server protocol over stdio\n");
-    text.push_str("    --workspace <dir>  Workspace root (defaults to the current directory)\n");
-    text.push_str("    -h, --help         Show this help\n");
-    text.push_str("    -V, --version      Show version\n\n");
+    text.push_str("    -p, --print <prompt>      Run one headless turn with the prompt and exit\n");
+    text.push_str(
+        "    --output-format <fmt>     Headless output: text (default) or json (with --print)\n",
+    );
+    text.push_str("    --session <id>            Resume an existing session id (with --print)\n");
+    text.push_str("    --model <id>              Override the configured model for this process\n");
+    text.push_str("    --permission-mode <mode>  Override the configured permission mode\n");
+    text.push_str("    --resume <id>             Resume an existing session by id (REPL only)\n");
+    text.push_str(
+        "    --app-server              Serve the JSON-RPC app-server protocol over stdio\n",
+    );
+    text.push_str(
+        "    --workspace <dir>         Workspace root (defaults to the current directory)\n",
+    );
+    text.push_str("    -h, --help                Show this help\n");
+    text.push_str("    -V, --version             Show version\n\n");
+    text.push_str("HEADLESS:\n");
+    text.push_str(
+        "    --print runs one turn without interactive prompts. Approvals fail closed:\n",
+    );
+    text.push_str(
+        "    without an interactive broker, tool calls that require approval (Ask) are\n",
+    );
+    text.push_str("    denied and returned as tool errors. Use --permission-mode bypass or\n");
+    text.push_str("    --permission-mode accept-edits to run unattended. In json mode stdout\n");
+    text.push_str(
+        "    emits one session event JSON object per line; diagnostics go to stderr.\n\n",
+    );
     text.push_str("SLASH COMMANDS:\n");
     text.push_str("    /model [id]      Show or switch the model\n");
     text.push_str("    /new             Start a new session\n");

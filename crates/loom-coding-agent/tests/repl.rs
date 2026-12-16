@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use futures::stream;
 use loom_coding_agent::config::Config;
+use loom_coding_agent::headless::OutputFormat;
 use loom_coding_agent::render::Renderer;
 use loom_coding_agent::repl::{
     CliArgs, CommandAction, handle_command, is_command, parse_cli_args, run_repl_with_lines, usage,
@@ -68,6 +69,11 @@ fn cli_args_empty() {
             workspace: None,
             help: false,
             version: false,
+            print: None,
+            output_format: OutputFormat::Text,
+            model: None,
+            permission_mode: None,
+            session: None,
         }
     );
 }
