@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use loom_core::{InteractionResolution, LoomError, Message, PendingInteraction};
+use loom_core::{ErrorKind, InteractionResolution, LoomError, Message, PendingInteraction};
 use loom_session::{
     EntryKind, FileSessionStore, SessionStore, pending_interactions, resolve_interaction,
 };
@@ -153,7 +153,11 @@ fn resolving_unknown_or_already_resolved_interaction_errors() {
         "ghost",
         InteractionResolution::approved(),
     ) {
-        Err(LoomError::Session(msg)) => assert!(msg.contains("ghost"), "{msg}"),
+        Err(LoomError {
+            kind: ErrorKind::Session,
+            message: msg,
+            ..
+        }) => assert!(msg.contains("ghost"), "{msg}"),
         other => panic!("expected session error, got {other:?}"),
     }
     assert_eq!(
@@ -175,7 +179,11 @@ fn resolving_unknown_or_already_resolved_interaction_errors() {
         "int-1",
         InteractionResolution::approved(),
     ) {
-        Err(LoomError::Session(msg)) => assert!(msg.contains("int-1"), "{msg}"),
+        Err(LoomError {
+            kind: ErrorKind::Session,
+            message: msg,
+            ..
+        }) => assert!(msg.contains("int-1"), "{msg}"),
         other => panic!("expected session error, got {other:?}"),
     }
     assert_eq!(
@@ -231,7 +239,11 @@ fn interactions_are_scoped_to_the_current_path() {
         "int-a",
         InteractionResolution::approved(),
     ) {
-        Err(LoomError::Session(msg)) => assert!(msg.contains("not pending"), "{msg}"),
+        Err(LoomError {
+            kind: ErrorKind::Session,
+            message: msg,
+            ..
+        }) => assert!(msg.contains("not pending"), "{msg}"),
         other => panic!("expected session error, got {other:?}"),
     }
 

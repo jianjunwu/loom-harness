@@ -1,6 +1,6 @@
 use loom_core::{
-    ContentBlock, InteractionResolution, LoomError, Message, PendingInteraction, PromptSection,
-    Usage,
+    ContentBlock, ErrorKind, InteractionResolution, LoomError, Message, PendingInteraction,
+    PromptSection, Usage,
 };
 use loom_session::{EntryKind, Session, SessionEntry, project_messages};
 use serde_json::json;
@@ -246,7 +246,11 @@ fn compaction_first_kept_boundary_must_be_on_path() {
     ];
     let s = session(entries, Some("c1"));
     match s.project().unwrap_err() {
-        LoomError::Session(msg) => {
+        LoomError {
+            kind: ErrorKind::Session,
+            message: msg,
+            ..
+        } => {
             assert!(msg.contains("not on path"), "{msg}");
             assert!(msg.contains("ghost"), "{msg}");
         }
@@ -326,11 +330,29 @@ fn project_messages_accepts_any_order_but_rejects_detached_entries() {
     detached.push(message_entry("x1", Some("missing"), Message::user("stray")));
     let refs: Vec<&SessionEntry> = detached.iter().collect();
     let err = project_messages(&refs).unwrap_err();
-    assert!(matches!(err, LoomError::Session(_)), "unexpected: {err:?}");
+    assert!(
+        matches!(
+            err,
+            LoomError {
+                kind: ErrorKind::Session,
+                ..
+            }
+        ),
+        "unexpected: {err:?}"
+    );
 
     let mut two_chains = entries.clone();
     two_chains.push(message_entry("z1", None, Message::user("other root")));
     let refs: Vec<&SessionEntry> = two_chains.iter().collect();
     let err = project_messages(&refs).unwrap_err();
-    assert!(matches!(err, LoomError::Session(_)), "unexpected: {err:?}");
+    assert!(
+        matches!(
+            err,
+            LoomError {
+                kind: ErrorKind::Session,
+                ..
+            }
+        ),
+        "unexpected: {err:?}"
+    );
 }

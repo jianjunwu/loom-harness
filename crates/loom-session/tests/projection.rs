@@ -1,4 +1,4 @@
-use loom_core::{LoomError, Message};
+use loom_core::{ErrorKind, LoomError, Message};
 use loom_session::{EntryKind, Session, SessionEntry, project_messages};
 use serde_json::json;
 
@@ -96,11 +96,19 @@ fn cycle_and_self_parent_detected() {
     ];
     let s = session(entries, Some("a"));
     match s.project().unwrap_err() {
-        LoomError::Session(msg) => assert!(msg.contains("branch cycle detected"), "{msg}"),
+        LoomError {
+            kind: ErrorKind::Session,
+            message: msg,
+            ..
+        } => assert!(msg.contains("branch cycle detected"), "{msg}"),
         other => panic!("expected session error, got {other:?}"),
     }
     match s.path("c").unwrap_err() {
-        LoomError::Session(msg) => assert!(msg.contains("branch cycle detected"), "{msg}"),
+        LoomError {
+            kind: ErrorKind::Session,
+            message: msg,
+            ..
+        } => assert!(msg.contains("branch cycle detected"), "{msg}"),
         other => panic!("expected session error, got {other:?}"),
     }
 
@@ -123,7 +131,11 @@ fn cycle_and_self_parent_detected() {
     );
     let slice = vec![&a, &b];
     match project_messages(&slice).unwrap_err() {
-        LoomError::Session(msg) => assert!(msg.contains("branch cycle detected"), "{msg}"),
+        LoomError {
+            kind: ErrorKind::Session,
+            message: msg,
+            ..
+        } => assert!(msg.contains("branch cycle detected"), "{msg}"),
         other => panic!("expected session error, got {other:?}"),
     }
 }
@@ -133,14 +145,22 @@ fn dangling_parent_detected() {
     let entries = vec![message_entry("child", Some("ghost"), Message::user("q"))];
     let s = session(entries, Some("child"));
     match s.project().unwrap_err() {
-        LoomError::Session(msg) => assert!(msg.contains("dangling parentId ghost"), "{msg}"),
+        LoomError {
+            kind: ErrorKind::Session,
+            message: msg,
+            ..
+        } => assert!(msg.contains("dangling parentId ghost"), "{msg}"),
         other => panic!("expected session error, got {other:?}"),
     }
 
     let child = message_entry("child", Some("ghost"), Message::user("q"));
     let slice = vec![&child];
     match project_messages(&slice).unwrap_err() {
-        LoomError::Session(msg) => assert!(msg.contains("dangling parentId ghost"), "{msg}"),
+        LoomError {
+            kind: ErrorKind::Session,
+            message: msg,
+            ..
+        } => assert!(msg.contains("dangling parentId ghost"), "{msg}"),
         other => panic!("expected session error, got {other:?}"),
     }
 }
@@ -150,15 +170,27 @@ fn unknown_leaf_errors() {
     let entries = vec![message_entry("u1", None, Message::user("q"))];
     let s = session(entries, Some("missing"));
     match s.project().unwrap_err() {
-        LoomError::Session(msg) => assert!(msg.contains("unknown leaf"), "{msg}"),
+        LoomError {
+            kind: ErrorKind::Session,
+            message: msg,
+            ..
+        } => assert!(msg.contains("unknown leaf"), "{msg}"),
         other => panic!("expected session error, got {other:?}"),
     }
     match s.path("nope").unwrap_err() {
-        LoomError::Session(msg) => assert!(msg.contains("unknown leaf"), "{msg}"),
+        LoomError {
+            kind: ErrorKind::Session,
+            message: msg,
+            ..
+        } => assert!(msg.contains("unknown leaf"), "{msg}"),
         other => panic!("expected session error, got {other:?}"),
     }
     match s.project_at("nope").unwrap_err() {
-        LoomError::Session(msg) => assert!(msg.contains("unknown leaf"), "{msg}"),
+        LoomError {
+            kind: ErrorKind::Session,
+            message: msg,
+            ..
+        } => assert!(msg.contains("unknown leaf"), "{msg}"),
         other => panic!("expected session error, got {other:?}"),
     }
 }
@@ -265,7 +297,11 @@ fn compaction_boundary_must_be_on_path() {
     ];
     let s = session(entries, Some("c1"));
     match s.project().unwrap_err() {
-        LoomError::Session(msg) => {
+        LoomError {
+            kind: ErrorKind::Session,
+            message: msg,
+            ..
+        } => {
             assert!(
                 msg.contains("compaction boundary ghost not on path"),
                 "{msg}"

@@ -3,7 +3,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use loom_core::{LoomError, Message};
+use loom_core::{ErrorKind, LoomError, Message};
 use loom_session::{EntryKind, FileSessionStore, Session, SessionStore};
 use serde_json::json;
 
@@ -47,7 +47,11 @@ fn assistant(text: &str) -> EntryKind {
 
 fn assert_session_error_contains(result: Result<impl std::fmt::Debug, LoomError>, needle: &str) {
     match result {
-        Err(LoomError::Session(msg)) => {
+        Err(LoomError {
+            kind: ErrorKind::Session,
+            message: msg,
+            ..
+        }) => {
             assert!(msg.contains(needle), "expected {needle:?} in {msg:?}");
         }
         other => panic!("expected session error containing {needle:?}, got {other:?}"),

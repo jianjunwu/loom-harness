@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use loom_core::{
-    InteractionResolution, LoomError, Message, PendingInteraction, PromptSection, Usage,
+    ErrorKind, InteractionResolution, Message, PendingInteraction, PromptSection, Usage,
 };
 use loom_session::{
     CURRENT_SCHEMA_VERSION, EntryKind, FileSessionStore, ParsedLine, Session, SessionEntry,
@@ -377,7 +377,8 @@ fn migrate_entry_unit_behavior() {
     future.schema_version = CURRENT_SCHEMA_VERSION + 5;
     let err = migrate_entry(future).unwrap_err();
     assert!(
-        matches!(err, LoomError::Session(ref msg) if msg.contains("unsupported session schema version")),
+        err.kind == ErrorKind::Session
+            && err.message.contains("unsupported session schema version"),
         "unexpected error: {err:?}"
     );
 
@@ -474,7 +475,8 @@ fn parse_rejects_newer_schema_version() {
     let line = r#"{"id":"e1","v":999,"type":"message","message":{"role":"user","content":[{"type":"text","text":"hi"}]}}"#;
     let err = parse_entry_line(line).unwrap_err();
     assert!(
-        matches!(err, LoomError::Session(ref msg) if msg.contains("unsupported session schema version")),
+        err.kind == ErrorKind::Session
+            && err.message.contains("unsupported session schema version"),
         "unexpected error: {err:?}"
     );
 }

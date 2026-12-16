@@ -36,6 +36,16 @@ fn collect_text(blocks: &[ContentBlock], out: &mut String) {
     }
 }
 
+fn collect_media(blocks: &[ContentBlock], out: &mut Vec<ContentBlock>) {
+    for block in blocks {
+        match block {
+            ContentBlock::Media { .. } => out.push(block.clone()),
+            ContentBlock::ToolResult { content, .. } => collect_media(content, out),
+            _ => {}
+        }
+    }
+}
+
 fn truncate_blocks(blocks: &[ContentBlock], max_chars: usize) -> Vec<ContentBlock> {
     blocks
         .iter()
@@ -50,9 +60,13 @@ fn truncate_blocks(blocks: &[ContentBlock], max_chars: usize) -> Vec<ContentBloc
                     let mut text = String::new();
                     collect_text(content, &mut text);
                     let truncated: String = text.chars().take(max_chars).collect();
-                    vec![ContentBlock::Text {
+                    let mut kept = vec![ContentBlock::Text {
                         text: format!("{truncated}\n[truncated]"),
-                    }]
+                    }];
+                    // Media are attachments rather than verbose text: truncation
+                    // shortens the textual part and keeps the media payloads.
+                    collect_media(content, &mut kept);
+                    kept
                 } else {
                     // Recurse so ToolResults nested inside content are walked too.
                     truncate_blocks(content, max_chars)

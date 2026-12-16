@@ -4,7 +4,7 @@ use std::sync::Mutex;
 
 use async_trait::async_trait;
 use futures::executor::block_on;
-use loom_core::{LoomError, Message};
+use loom_core::{ErrorKind, LoomError, Message};
 use loom_session::{
     EntryKind, FileSessionStore, Session, SessionEntry, SessionStore, Summarizer,
     append_branch_summary, branch_since, summarize_branch,
@@ -113,7 +113,11 @@ fn branch_since_errors_for_unknown_or_off_path_ancestor() {
 
     for ancestor in ["ghost", "u3"] {
         match branch_since(&session, ancestor) {
-            Err(LoomError::Session(msg)) => {
+            Err(LoomError {
+                kind: ErrorKind::Session,
+                message: msg,
+                ..
+            }) => {
                 assert!(msg.contains(ancestor), "{msg}");
                 assert!(msg.contains("not on path"), "{msg}");
             }
@@ -200,7 +204,11 @@ fn summarize_branch_uses_branch_messages_and_rejects_empty() {
     // Ancestor is the leaf: no branch messages.
     let summarizer = MockSummarizer::new("UNUSED");
     match block_on(summarize_branch(&store, &id, &a1.id, &summarizer)) {
-        Err(LoomError::Session(msg)) => assert_eq!(msg, "no branch messages to summarize"),
+        Err(LoomError {
+            kind: ErrorKind::Session,
+            message: msg,
+            ..
+        }) => assert_eq!(msg, "no branch messages to summarize"),
         other => panic!("expected empty branch error, got {other:?}"),
     }
     assert!(summarizer.seen.lock().unwrap().is_empty());
@@ -208,7 +216,11 @@ fn summarize_branch_uses_branch_messages_and_rejects_empty() {
     // Empty summary is rejected.
     let empty = MockSummarizer::new("   ");
     match block_on(summarize_branch(&store, &id, &u1.id, &empty)) {
-        Err(LoomError::Session(msg)) => assert_eq!(msg, "summarizer returned an empty summary"),
+        Err(LoomError {
+            kind: ErrorKind::Session,
+            message: msg,
+            ..
+        }) => assert_eq!(msg, "summarizer returned an empty summary"),
         other => panic!("expected empty summary error, got {other:?}"),
     }
 }
@@ -250,7 +262,11 @@ fn append_branch_summary_verifies_from_leaf_and_appends() {
 
     let before = store.load(&id).unwrap().entries.len();
     match append_branch_summary(&store, &id, "bad", Some("ghost")) {
-        Err(LoomError::Session(msg)) => assert!(msg.contains("ghost"), "{msg}"),
+        Err(LoomError {
+            kind: ErrorKind::Session,
+            message: msg,
+            ..
+        }) => assert!(msg.contains("ghost"), "{msg}"),
         other => panic!("expected session error, got {other:?}"),
     }
     assert_eq!(store.load(&id).unwrap().entries.len(), before);

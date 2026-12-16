@@ -2,6 +2,7 @@ pub mod branch;
 pub mod compaction;
 pub mod entry;
 pub mod interaction;
+pub mod media;
 pub mod microcompact;
 pub mod prompt;
 pub mod session;
@@ -20,6 +21,7 @@ pub use entry::{
     migrate_entry, parse_entry_line, parse_entry_line_at,
 };
 pub use interaction::{pending_interactions, resolve_interaction};
+pub use media::{count_context_media, limit_context_media};
 pub use microcompact::{MicroCompactionConfig, microcompact_messages};
 pub use prompt::{PromptSnapshotRecord, latest_prompt_snapshot, record_prompt_snapshot};
 pub use session::{Session, project_messages};

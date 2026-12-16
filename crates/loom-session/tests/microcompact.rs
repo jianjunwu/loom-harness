@@ -71,10 +71,7 @@ fn small_tool_results_and_other_blocks_are_unchanged() {
             None,
             vec![
                 ContentBlock::text(text.clone()),
-                ContentBlock::Image {
-                    media_type: "image/png".to_string(),
-                    data: "AAAA".to_string(),
-                },
+                ContentBlock::image("image/png", "AAAA"),
             ],
             true,
         )),
@@ -131,6 +128,54 @@ fn truncation_counts_chars_not_bytes_and_preserves_error_fields() {
         true,
     );
     assert_eq!(out[1].content, vec![expected]);
+}
+
+#[test]
+fn oversized_tool_result_truncates_text_but_keeps_media_blocks() {
+    use loom_core::{MediaKind, MediaSource};
+
+    let image = ContentBlock::image("image/png", "AAAA");
+    let audio = ContentBlock::media(
+        MediaKind::Audio,
+        "audio/wav",
+        MediaSource::Base64 {
+            data: "BBBB".to_string(),
+        },
+    );
+    let nested = ContentBlock::tool_result(
+        "inner",
+        None,
+        vec![ContentBlock::text("nested text"), audio.clone()],
+        false,
+    );
+    let messages = vec![
+        Message::user("old"),
+        tool_message(ContentBlock::tool_result(
+            "call-1",
+            Some("read".to_string()),
+            vec![ContentBlock::text("abcdefghij"), image.clone(), nested],
+            false,
+        )),
+        Message::user("new"),
+    ];
+    let config = MicroCompactionConfig {
+        keep_turns: 1,
+        max_tool_result_chars: 4,
+    };
+    let out = microcompact_messages(&messages, &config);
+    assert_eq!(
+        out[1].content,
+        vec![ContentBlock::tool_result(
+            "call-1",
+            Some("read".to_string()),
+            vec![
+                ContentBlock::text("abcd\n[truncated]".to_string()),
+                image,
+                audio,
+            ],
+            false,
+        )]
+    );
 }
 
 #[test]

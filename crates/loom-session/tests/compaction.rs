@@ -4,7 +4,7 @@ use std::sync::Mutex;
 
 use async_trait::async_trait;
 use futures::executor::block_on;
-use loom_core::{ContentBlock, LoomError, Message, Role};
+use loom_core::{ContentBlock, ErrorKind, LoomError, Message, Role};
 use loom_session::{
     CompactionConfig, EntryKind, FileSessionStore, Session, SessionEntry, SessionStore, Summarizer,
     compact_session, compact_session_forced, estimate_message_tokens, estimate_tokens,
@@ -71,14 +71,8 @@ fn estimate_message_tokens_counts_text_thinking_tool_calls_and_results() {
     )]);
     assert_eq!(estimate_message_tokens(&nested_result), 3);
 
-    let image = Message::new(
-        Role::User,
-        vec![ContentBlock::Image {
-            media_type: "image/png".to_string(),
-            data: "AAAA".to_string(),
-        }],
-    );
-    assert_eq!(estimate_message_tokens(&image), 0);
+    let image = Message::new(Role::User, vec![ContentBlock::image("image/png", "AAAA")]);
+    assert_eq!(estimate_message_tokens(&image), 1200);
 
     let hint = Message::new(Role::User, vec![ContentBlock::hint("abcdefgh")]);
     assert_eq!(estimate_message_tokens(&hint), 2);
@@ -97,6 +91,48 @@ fn estimate_message_tokens_counts_text_thinking_tool_calls_and_results() {
     ];
     assert_eq!(estimate_tokens(&messages), 3);
     assert_eq!(estimate_tokens(&[]), 0);
+}
+
+#[test]
+fn media_blocks_estimate_flat_per_kind_tokens_including_nested_tool_results() {
+    use loom_core::{MediaKind, MediaSource};
+
+    let media = |kind: MediaKind| {
+        ContentBlock::media(
+            kind,
+            "application/octet-stream",
+            MediaSource::Base64 {
+                data: "AAAA".to_string(),
+            },
+        )
+    };
+    let cases = [
+        (MediaKind::Image, 1200),
+        (MediaKind::Audio, 2000),
+        (MediaKind::Video, 4000),
+        (MediaKind::File, 1000),
+    ];
+    for (kind, tokens) in cases {
+        let message = Message::new(Role::User, vec![media(kind)]);
+        assert_eq!(estimate_message_tokens(&message), tokens, "{kind:?}");
+    }
+
+    // Media nested in a tool result contributes alongside its text.
+    let nested = Message::tool_results(vec![ContentBlock::tool_result(
+        "call-1",
+        None,
+        vec![
+            ContentBlock::text("abcd"),
+            media(MediaKind::Image),
+            ContentBlock::tool_result("nested", None, vec![media(MediaKind::Audio)], false),
+        ],
+        false,
+    )]);
+    assert_eq!(
+        estimate_message_tokens(&nested),
+        1 + 1200 + 2000,
+        "text 1 token + image + audio"
+    );
 }
 
 #[test]
@@ -446,7 +482,11 @@ fn compact_session_rejects_empty_summary_without_appending() {
     };
     let summarizer = MockSummarizer::new("   \n ");
     match block_on(compact_session(&store, &id, &config, &summarizer)) {
-        Err(LoomError::Session(msg)) => {
+        Err(LoomError {
+            kind: ErrorKind::Session,
+            message: msg,
+            ..
+        }) => {
             assert_eq!(msg, "summarizer returned an empty summary");
         }
         other => panic!("expected empty summary error, got {other:?}"),

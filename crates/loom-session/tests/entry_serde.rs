@@ -1,4 +1,4 @@
-use loom_core::{ContentBlock, LoomError, Message};
+use loom_core::{ContentBlock, ErrorKind, LoomError, Message};
 use loom_session::{
     EntryKind, LeafRecord, ParsedLine, SessionEntry, parse_entry_line, parse_entry_line_at,
 };
@@ -218,7 +218,11 @@ fn leaf_record_wire_format_and_round_trip() {
 #[test]
 fn parse_errors_report_line_numbers() {
     match parse_entry_line_at("not json", 4).unwrap_err() {
-        LoomError::Session(msg) => {
+        LoomError {
+            kind: ErrorKind::Session,
+            message: msg,
+            ..
+        } => {
             assert!(msg.contains("invalid session record"), "{msg}");
             assert!(msg.contains("line 4"), "{msg}");
         }
@@ -226,35 +230,55 @@ fn parse_errors_report_line_numbers() {
     }
 
     match parse_entry_line_at(r#"{"id":"e1"}"#, 2).unwrap_err() {
-        LoomError::Session(msg) => {
+        LoomError {
+            kind: ErrorKind::Session,
+            message: msg,
+            ..
+        } => {
             assert!(msg.contains("line 2"), "{msg}");
         }
         other => panic!("expected session error, got {other:?}"),
     }
 
     match parse_entry_line_at(r#"{"id":"e1","type":"bogus"}"#, 5).unwrap_err() {
-        LoomError::Session(msg) => {
+        LoomError {
+            kind: ErrorKind::Session,
+            message: msg,
+            ..
+        } => {
             assert!(msg.contains("line 5"), "{msg}");
         }
         other => panic!("expected session error, got {other:?}"),
     }
 
     match parse_entry_line_at(r#"{"type":"leaf"}"#, 6).unwrap_err() {
-        LoomError::Session(msg) => {
+        LoomError {
+            kind: ErrorKind::Session,
+            message: msg,
+            ..
+        } => {
             assert!(msg.contains("line 6"), "{msg}");
         }
         other => panic!("expected session error, got {other:?}"),
     }
 
     match parse_entry_line_at(r#"["not","an","object"]"#, 7).unwrap_err() {
-        LoomError::Session(msg) => {
+        LoomError {
+            kind: ErrorKind::Session,
+            message: msg,
+            ..
+        } => {
             assert!(msg.contains("line 7"), "{msg}");
         }
         other => panic!("expected session error, got {other:?}"),
     }
 
     match parse_entry_line("not json").unwrap_err() {
-        LoomError::Session(msg) => {
+        LoomError {
+            kind: ErrorKind::Session,
+            message: msg,
+            ..
+        } => {
             assert!(msg.contains("invalid session record"), "{msg}");
         }
         other => panic!("expected session error, got {other:?}"),

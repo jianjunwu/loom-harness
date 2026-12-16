@@ -1,5 +1,7 @@
 use async_trait::async_trait;
-use loom_core::{ContentBlock, LoomError, Message, Role};
+use loom_core::{
+    CHARS_PER_TOKEN_ESTIMATE, ContentBlock, LoomError, Message, Role, media_token_estimate,
+};
 
 use crate::entry::{EntryId, EntryKind, SessionEntry};
 use crate::session::{Session, effective_messages};
@@ -38,7 +40,11 @@ fn count_block_chars(blocks: &[ContentBlock]) -> usize {
                 name.chars().count() + args.chars().count()
             }
             ContentBlock::ToolResult { content, .. } => count_block_chars(content),
-            ContentBlock::Image { .. } => 0,
+            // Media payloads are base64 and wildly overstate token usage; use
+            // the same flat per-kind token budget as core's request estimator.
+            ContentBlock::Media { kind, .. } => {
+                media_token_estimate(kind).saturating_mul(CHARS_PER_TOKEN_ESTIMATE)
+            }
             ContentBlock::Hint { hint } => hint.chars().count(),
             ContentBlock::Custom { kind, data } => {
                 let data = serde_json::to_string(data).unwrap_or_default();
