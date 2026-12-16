@@ -126,7 +126,26 @@ async fn main() {
             }
         };
         // stdout carries only protocol frames in app-server mode.
-        let server_config = ServerConfig::new(Arc::new(FileBlobStore::for_workspace(&workspace)));
+        let catalog = config::build_catalog(&config);
+        let models: loom_app_server::server::ModelListSource = Arc::new(move || {
+            catalog
+                .iter()
+                .map(|info| loom_protocol::results::ModelSummary {
+                    id: info.id.clone(),
+                    provider: info.provider.clone(),
+                    context_window: info.effective.context_window,
+                    max_output_tokens: info.effective.max_output_tokens,
+                })
+                .collect()
+        });
+        let sessions_dir = loom_coding_agent::session::sessions_dir(&workspace);
+        let journal_dir = sessions_dir.join("journal");
+        let store: Arc<dyn loom_session::SessionStore> =
+            Arc::new(loom_session::FileSessionStore::new(sessions_dir));
+        let server_config = ServerConfig::new(Arc::new(FileBlobStore::for_workspace(&workspace)))
+            .with_journal_dir(journal_dir)
+            .with_store(store)
+            .with_models(models);
         let factory = app_server_factory(workspace, config, None);
         if let Err(error) = loom_app_server::serve(
             tokio::io::stdin(),
