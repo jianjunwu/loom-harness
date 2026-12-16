@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::io::{BufRead, Write};
+use std::io::{BufRead, IsTerminal, Write};
 use std::rc::Rc;
 
 use futures::StreamExt;
@@ -213,6 +213,9 @@ fn writeln_out<W: Write>(out: &Rc<RefCell<W>>, text: &str) {
 
 /// Interactive line REPL reading from stdin.
 pub async fn run_repl(session: CodingSession) -> Result<(), LoomError> {
+    // Only an interactive terminal treats typed lines as steering input during a
+    // turn; piped scripts must run their lines strictly in order.
+    let steer_during_turn = std::io::stdin().is_terminal();
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     std::thread::spawn(move || {
         let stdin = std::io::stdin();
@@ -230,14 +233,25 @@ pub async fn run_repl(session: CodingSession) -> Result<(), LoomError> {
     let lines = futures::stream::unfold(rx, |mut rx| async move {
         rx.recv().await.map(|line| (line, rx))
     });
-    run_repl_with_lines(session, lines, std::io::stdout()).await
+    run_repl_with_lines_mode(session, lines, std::io::stdout(), steer_during_turn).await
 }
 
 /// Testable REPL loop driven by a stream of input lines and a writer.
 pub async fn run_repl_with_lines<W: Write>(
+    session: CodingSession,
+    lines: impl futures::Stream<Item = String>,
+    out: W,
+) -> Result<(), LoomError> {
+    run_repl_with_lines_mode(session, lines, out, true).await
+}
+
+/// Like [`run_repl_with_lines`], with explicit control over whether lines
+/// arriving during a running turn are treated as steering input.
+pub async fn run_repl_with_lines_mode<W: Write>(
     mut session: CodingSession,
     lines: impl futures::Stream<Item = String>,
     out: W,
+    steer_during_turn: bool,
 ) -> Result<(), LoomError> {
     let mut lines = std::pin::pin!(lines);
     let out = Rc::new(RefCell::new(out));
@@ -281,7 +295,7 @@ pub async fn run_repl_with_lines<W: Write>(
         let input = trimmed.to_string();
         let turn_result = {
             let cancel = CancellationToken::new();
-            let steer = session.steering_handle();
+            let steer = steer_during_turn.then(|| session.steering_handle());
             let mut renderer = Renderer::new(SharedWriter(Rc::clone(&out)));
             let mut on_event = |event: &loom_core::AgentEvent| renderer.render(event);
             let turn_fut = session.run_turn(input, cancel.clone(), &mut on_event);
@@ -290,14 +304,16 @@ pub async fn run_repl_with_lines<W: Write>(
             loop {
                 tokio::select! {
                     result = &mut turn_fut => break result,
-                    maybe_line = lines.next(), if lines_open => {
+                    maybe_line = lines.next(), if steer_during_turn && lines_open => {
                         match maybe_line {
                             Some(line) => {
                                 let trimmed = line.trim();
                                 if trimmed == "/quit" {
                                     cancel.cancel();
                                 } else if !trimmed.is_empty() {
-                                    steer.steer(trimmed);
+                                    if let Some(steer) = &steer {
+                                        steer.steer(trimmed);
+                                    }
                                     writeln_out(&out, "(queued steering input)");
                                 }
                             }

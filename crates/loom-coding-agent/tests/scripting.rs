@@ -520,3 +520,147 @@ loom.register_command{
     assert!(output.contains("hi bob"), "{output}");
     assert!(output.contains("> "), "{output}");
 }
+
+const LUA_PROVIDER: &str = r#"
+loom.register_provider{
+  name = "lua_mock",
+  stream = function(request)
+    return {
+      {
+        type = "message",
+        role = "assistant",
+        content = { { type = "text", text = "served:" .. request.model } },
+      },
+    }
+  end,
+}
+loom.register_tool{
+  name = "lua_echo",
+  description = "Echo text from Lua",
+  schema = { type = "object", properties = { text = { type = "string" } } },
+  execute = function(args, ctx)
+    return "lua:" .. args.text
+  end,
+}
+"#;
+
+fn write_project_config(workspace: &Path, contents: &str) {
+    let dir = workspace.join(".loom");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("config.toml"), contents).unwrap();
+}
+
+fn message_text(message: &Message) -> String {
+    message
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[tokio::test]
+async fn extension_provider_serves_turns() {
+    let (_dir, workspace) = make_workspace();
+    write_project_config(
+        &workspace,
+        r#"
+model = "lua-model"
+provider = "lua_mock"
+"#,
+    );
+    write_script(&workspace, "provider.lua", LUA_PROVIDER);
+
+    let mut session = CodingSession::new(&workspace).unwrap();
+    assert_eq!(session.provider_name(), "lua_mock");
+    assert!(
+        session.tools().iter().any(|tool| tool.name() == "lua_echo"),
+        "expected extension tool alongside Lua provider"
+    );
+
+    let (reason, events) = run(&mut session, "hi").await;
+    assert_eq!(reason, AgentEndReason::Completed);
+    let assistant_messages: Vec<&Message> = events
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::MessageEnd { message } => Some(message),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        assistant_messages
+            .iter()
+            .any(|message| message_text(message).contains("served:lua-model")),
+        "expected assistant message served:lua-model in events: {events:?}"
+    );
+    let projected = session.project().unwrap();
+    let last = projected.last().expect("projected session has messages");
+    assert_eq!(last.role, Role::Assistant);
+    assert!(
+        message_text(last).contains("served:lua-model"),
+        "unexpected last message: {:?}",
+        last.content
+    );
+}
+
+#[tokio::test]
+async fn extension_provider_switch_model() {
+    let (_dir, workspace) = make_workspace();
+    write_project_config(
+        &workspace,
+        r#"
+model = "lua-model"
+provider = "lua_mock"
+"#,
+    );
+    write_script(&workspace, "provider.lua", LUA_PROVIDER);
+
+    let mut session = CodingSession::new(&workspace).unwrap();
+    let (reason, _events) = run(&mut session, "hi").await;
+    assert_eq!(reason, AgentEndReason::Completed);
+
+    session.switch_model("lua-model-2").unwrap();
+    assert_eq!(session.model(), "lua-model-2");
+    assert_eq!(session.provider_name(), "lua_mock");
+
+    let (reason, events) = run(&mut session, "again").await;
+    assert_eq!(reason, AgentEndReason::Completed);
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AgentEvent::MessageEnd { message }
+            if message_text(message).contains("served:lua-model-2")
+    )));
+    let projected = session.project().unwrap();
+    let last = projected.last().expect("projected session has messages");
+    assert_eq!(last.role, Role::Assistant);
+    assert!(
+        message_text(last).contains("served:lua-model-2"),
+        "unexpected last message: {:?}",
+        last.content
+    );
+}
+
+#[tokio::test]
+async fn unknown_provider_without_extension_errors() {
+    let (_dir, workspace) = make_workspace();
+    write_project_config(
+        &workspace,
+        r#"
+model = "m"
+provider = "no_such_provider"
+"#,
+    );
+
+    let err = CodingSession::new(&workspace).err().expect("should fail");
+    assert!(
+        matches!(err, loom_core::LoomError::Config(_)),
+        "expected Config error, got {err:?}"
+    );
+    assert!(
+        err.to_string().contains("unknown provider"),
+        "unexpected error: {err}"
+    );
+}

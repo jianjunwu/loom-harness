@@ -18,6 +18,45 @@ use crate::tools;
 
 pub const SESSIONS_SUBDIR: &str = ".loom/sessions";
 
+#[cfg(feature = "scripting")]
+type Extensions = Option<Arc<loom_script::ExtensionHost>>;
+#[cfg(not(feature = "scripting"))]
+struct Extensions;
+
+fn load_extensions(workspace: &Path) -> Extensions {
+    #[cfg(feature = "scripting")]
+    {
+        Some(Arc::new(loom_script::ExtensionHost::load(
+            workspace.to_path_buf(),
+            loom_script::default_config_dir(),
+        )))
+    }
+    #[cfg(not(feature = "scripting"))]
+    {
+        let _ = workspace;
+        Extensions
+    }
+}
+
+fn select_provider(
+    #[cfg_attr(not(feature = "scripting"), allow(unused_variables))] extensions: &Extensions,
+    resolved: &ResolvedModel,
+) -> Result<Arc<dyn ModelProvider>, LoomError> {
+    #[cfg(feature = "scripting")]
+    {
+        if let Some(host) = extensions.as_ref()
+            && let Some((_, provider)) = host
+                .current()
+                .providers()
+                .into_iter()
+                .find(|(name, _)| name == &resolved.provider)
+        {
+            return Ok(provider);
+        }
+    }
+    config::build_provider(resolved)
+}
+
 pub fn sessions_dir(workspace: &Path) -> PathBuf {
     workspace.join(SESSIONS_SUBDIR)
 }
@@ -206,8 +245,11 @@ impl CodingSession {
         let config = Config::load(&workspace)?;
         let catalog = config::build_catalog(&config);
         let resolved = config::resolve_model(&config, &catalog)?;
-        let provider = config::build_provider(&resolved)?;
-        Self::create_with(workspace, config, catalog, resolved, provider, None)
+        let extensions = load_extensions(&workspace);
+        let provider = select_provider(&extensions, &resolved)?;
+        Self::create_with(
+            workspace, config, catalog, resolved, provider, None, extensions,
+        )
     }
 
     pub fn new_with_provider(
@@ -218,6 +260,7 @@ impl CodingSession {
         let workspace = workspace.into();
         let catalog = config::build_catalog(&config);
         let resolved = config::resolve_model_with_env(&config, &catalog, &|_| None)?;
+        let extensions = load_extensions(&workspace);
         Self::create_with(
             workspace,
             config,
@@ -225,9 +268,11 @@ impl CodingSession {
             resolved,
             provider.clone(),
             Some(provider),
+            extensions,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn create_with(
         workspace: PathBuf,
         config: Config,
@@ -235,16 +280,12 @@ impl CodingSession {
         resolved: ResolvedModel,
         provider: Arc<dyn ModelProvider>,
         provider_override: Option<Arc<dyn ModelProvider>>,
+        #[cfg_attr(not(feature = "scripting"), allow(unused_variables))] extensions: Extensions,
     ) -> Result<Self, LoomError> {
         let store: Arc<dyn SessionStore> =
             Arc::new(FileSessionStore::new(sessions_dir(&workspace)));
         let session = store.create()?;
         let session_id = session.id;
-        #[cfg(feature = "scripting")]
-        let extensions = Some(Arc::new(loom_script::ExtensionHost::load(
-            workspace.clone(),
-            loom_script::default_config_dir(),
-        )));
         let tools = {
             #[cfg(feature = "scripting")]
             {
@@ -295,9 +336,10 @@ impl CodingSession {
         let config = Config::load(&workspace)?;
         let catalog = config::build_catalog(&config);
         let resolved = config::resolve_model(&config, &catalog)?;
-        let provider = config::build_provider(&resolved)?;
+        let extensions = load_extensions(&workspace);
+        let provider = select_provider(&extensions, &resolved)?;
         Self::resume_with(
-            workspace, config, catalog, session_id, resolved, provider, None,
+            workspace, config, catalog, session_id, resolved, provider, None, extensions,
         )
     }
 
@@ -310,6 +352,7 @@ impl CodingSession {
         let workspace = workspace.into();
         let catalog = config::build_catalog(&config);
         let resolved = config::resolve_model_with_env(&config, &catalog, &|_| None)?;
+        let extensions = load_extensions(&workspace);
         Self::resume_with(
             workspace,
             config,
@@ -318,6 +361,7 @@ impl CodingSession {
             resolved,
             provider.clone(),
             Some(provider),
+            extensions,
         )
     }
 
@@ -330,15 +374,11 @@ impl CodingSession {
         resolved: ResolvedModel,
         provider: Arc<dyn ModelProvider>,
         provider_override: Option<Arc<dyn ModelProvider>>,
+        #[cfg_attr(not(feature = "scripting"), allow(unused_variables))] extensions: Extensions,
     ) -> Result<Self, LoomError> {
         let store: Arc<dyn SessionStore> =
             Arc::new(FileSessionStore::new(sessions_dir(&workspace)));
         store.load(session_id)?;
-        #[cfg(feature = "scripting")]
-        let extensions = Some(Arc::new(loom_script::ExtensionHost::load(
-            workspace.clone(),
-            loom_script::default_config_dir(),
-        )));
         let tools = {
             #[cfg(feature = "scripting")]
             {
@@ -635,6 +675,20 @@ impl CodingSession {
         }
     }
 
+    fn select_provider_for(
+        &self,
+        resolved: &ResolvedModel,
+    ) -> Result<Arc<dyn ModelProvider>, LoomError> {
+        #[cfg(feature = "scripting")]
+        {
+            select_provider(&self.extensions, resolved)
+        }
+        #[cfg(not(feature = "scripting"))]
+        {
+            config::build_provider(resolved)
+        }
+    }
+
     pub fn switch_model(&mut self, model: &str) -> Result<(), LoomError> {
         let temp_config = Config {
             model: Some(model.to_string()),
@@ -651,7 +705,7 @@ impl CodingSession {
         })?;
         let new_provider = match &self.provider_override {
             Some(provider) => provider.clone(),
-            None => config::build_provider(&new_resolved)?,
+            None => self.select_provider_for(&new_resolved)?,
         };
         self.store.append(
             &self.session_id,
