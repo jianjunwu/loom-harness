@@ -2,8 +2,8 @@
 //! reads, and tool calls.
 
 use std::collections::HashSet;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use loom_core::ContentBlock;
@@ -11,22 +11,24 @@ use loom_core::LoomError;
 use loom_core::error::{ErrorKind, ErrorPhase};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::http::{HttpConfig, HttpTransport};
 use crate::stdio::{StdioConfig, StdioTransport};
-use crate::transport::{DEFAULT_REQUEST_TIMEOUT_MS, ProgressSink, Transport};
+use crate::transport::{
+    DEFAULT_REQUEST_TIMEOUT_MS, ProgressSink, ServerNotification, Transport, initialize_params,
+};
 use crate::types::{
     McpCallResult, McpResource, McpServerInfo, McpTool, parse_call_result,
     parse_resource_read_result,
 };
-
-const PROTOCOL_VERSION: &str = "2025-06-18";
 
 pub struct McpClient {
     transport: Arc<dyn Transport>,
     server_info: McpServerInfo,
     request_timeout: Duration,
     next_progress_token: AtomicU64,
+    notifications: Mutex<Option<UnboundedReceiver<ServerNotification>>>,
 }
 
 #[derive(Deserialize)]
@@ -99,28 +101,22 @@ impl McpClient {
         transport: Arc<dyn Transport>,
         request_timeout: Duration,
     ) -> Result<Self, LoomError> {
-        let params = json!({
-            "protocolVersion": PROTOCOL_VERSION,
-            "capabilities": {},
-            "clientInfo": {
-                "name": "loom-mcp",
-                "version": env!("CARGO_PKG_VERSION"),
-            },
-        });
         let result = request_with_timeout(
             transport.as_ref(),
             "initialize",
-            params,
+            initialize_params(),
             None,
             request_timeout,
         )
         .await?;
         let server_info = McpServerInfo::from_initialize_result(&result);
+        let notifications = transport.take_notifications();
         let client = Self {
             transport,
             server_info,
             request_timeout,
             next_progress_token: AtomicU64::new(1),
+            notifications: Mutex::new(notifications),
         };
         client.notify("notifications/initialized", None).await?;
         Ok(client)
@@ -128,6 +124,17 @@ impl McpClient {
 
     pub fn server_info(&self) -> &McpServerInfo {
         &self.server_info
+    }
+
+    /// Take the receiver for server-initiated notifications forwarded by the
+    /// transport. Returns `None` when the transport does not expose a
+    /// notification stream (the HTTP transport does not) or the receiver was
+    /// already taken.
+    pub fn take_notifications(&self) -> Option<UnboundedReceiver<ServerNotification>> {
+        self.notifications
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
     }
 
     /// Per-request timeout applied to every request and exposed to the agent

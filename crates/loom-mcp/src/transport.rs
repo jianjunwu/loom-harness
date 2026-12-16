@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use loom_core::LoomError;
 use loom_core::error::{ErrorKind, ErrorPhase};
 use serde_json::{Map, Value, json};
+use tokio::sync::mpsc::UnboundedReceiver;
 
 pub use crate::http::{HttpConfig, HttpTransport, OAuthConfig, OAuthToken, OAuthTokenStore};
 pub use crate::stdio::{StdioConfig, StdioTransport};
@@ -14,9 +15,31 @@ pub use crate::stdio::{StdioConfig, StdioTransport};
 /// and surfaced through [`loom_core::Tool::timeout`] by the tool adapter.
 pub const DEFAULT_REQUEST_TIMEOUT_MS: u64 = 120_000;
 
+pub(crate) const PROTOCOL_VERSION: &str = "2025-06-18";
+
+/// Initialize request parameters shared by the initial handshake and HTTP
+/// transport reconnection.
+pub(crate) fn initialize_params() -> Value {
+    json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "capabilities": {},
+        "clientInfo": {
+            "name": "loom-mcp",
+            "version": env!("CARGO_PKG_VERSION"),
+        },
+    })
+}
+
 /// Callback invoked with the `params` object of each `notifications/progress`
 /// message whose `progressToken` matches the outstanding request.
 pub type ProgressSink = Arc<dyn Fn(Value) + Send + Sync>;
+
+/// A server-initiated JSON-RPC notification (no `id`, has `method`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ServerNotification {
+    pub method: String,
+    pub params: Value,
+}
 
 #[async_trait]
 pub trait Transport: Send + Sync {
@@ -38,6 +61,26 @@ pub trait Transport: Send + Sync {
 
     /// Send a JSON-RPC notification (no id, no response expected).
     async fn notify(&self, method: &str, params: Option<Value>) -> Result<(), LoomError>;
+
+    /// Take the stream of server-initiated JSON-RPC notifications when the
+    /// transport can deliver them; returns `None` (or `None` again once taken)
+    /// otherwise.
+    fn take_notifications(&self) -> Option<UnboundedReceiver<ServerNotification>> {
+        None
+    }
+}
+
+/// Recognize a server-initiated notification: no `id`, string `method`.
+pub(crate) fn parse_server_notification(value: &Value) -> Option<ServerNotification> {
+    if value.get("id").is_some() {
+        return None;
+    }
+    let method = value.get("method").and_then(Value::as_str)?;
+    let params = value.get("params").cloned().unwrap_or(Value::Null);
+    Some(ServerNotification {
+        method: method.to_string(),
+        params,
+    })
 }
 
 pub fn rpc_request(id: u64, method: &str, params: Value) -> Value {

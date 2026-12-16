@@ -1,6 +1,7 @@
 //! MCP stdio transport: newline-delimited JSON-RPC over a child process.
 
 use std::process::Stdio;
+use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -11,10 +12,12 @@ use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::transport::{
-    DEFAULT_REQUEST_TIMEOUT_MS, ProgressSink, Transport, dispatch_progress, parse_response,
-    progress_token, response_matches, rpc_notification, rpc_request,
+    DEFAULT_REQUEST_TIMEOUT_MS, ProgressSink, ServerNotification, Transport, dispatch_progress,
+    parse_response, parse_server_notification, progress_token, response_matches, rpc_notification,
+    rpc_request,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,6 +89,8 @@ impl Inner {
 pub struct StdioTransport {
     inner: Mutex<Inner>,
     next_id: AtomicU64,
+    notifications: UnboundedSender<ServerNotification>,
+    notification_rx: StdMutex<Option<UnboundedReceiver<ServerNotification>>>,
 }
 
 impl StdioTransport {
@@ -113,6 +118,7 @@ impl StdioTransport {
             .stdout
             .take()
             .ok_or_else(|| transport_error("mcp stdio server has no stdout pipe"))?;
+        let (notifications, notification_rx) = unbounded_channel();
         Ok(Self {
             inner: Mutex::new(Inner {
                 _child: child,
@@ -120,6 +126,8 @@ impl StdioTransport {
                 stdout: BufReader::new(stdout),
             }),
             next_id: AtomicU64::new(1),
+            notifications,
+            notification_rx: StdMutex::new(Some(notification_rx)),
         })
     }
 }
@@ -165,9 +173,17 @@ impl Transport for StdioTransport {
             if response_matches(&value, id) {
                 return parse_response(id, value);
             }
-            // Progress for this request is forwarded; other notifications and
+            // Progress for this request is forwarded to its sink; other
+            // server notifications go to the notification stream, and
             // responses to other ids are ignored while waiting for the reply.
-            dispatch_progress(&value, token.as_ref(), sink.as_ref());
+            if dispatch_progress(&value, token.as_ref(), sink.as_ref()) {
+                continue;
+            }
+            if let Some(notification) = parse_server_notification(&value)
+                && notification.method != "notifications/progress"
+            {
+                let _ = self.notifications.send(notification);
+            }
         }
     }
 
@@ -175,5 +191,12 @@ impl Transport for StdioTransport {
         let message = rpc_notification(method, params);
         let mut inner = self.inner.lock().await;
         inner.write_message(&message).await
+    }
+
+    fn take_notifications(&self) -> Option<UnboundedReceiver<ServerNotification>> {
+        self.notification_rx
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
     }
 }

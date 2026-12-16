@@ -56,6 +56,10 @@ for raw in sys.stdin:
             sys.stdout.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/progress", "params": {"progressToken": token, "progress": 2, "total": 2}}) + "\n")
             sys.stdout.flush()
             result = {"content": [{"type": "text", "text": "done"}], "isError": False}
+        elif name == "notify":
+            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/tools/list_changed", "params": {"reason": "test"}}) + "\n")
+            sys.stdout.flush()
+            result = {"content": [{"type": "text", "text": "notified"}], "isError": False}
         elif name == "sleepy":
             time.sleep(5)
             result = {"content": [{"type": "text", "text": "finally"}], "isError": False}
@@ -178,6 +182,41 @@ async fn stdio_request_timeout_returns_timeout_without_hanging() {
         started.elapsed() < Duration::from_secs(2),
         "timeout should fire promptly, took {:?}",
         started.elapsed()
+    );
+    drop(client);
+    drop(dir);
+}
+
+#[tokio::test]
+async fn stdio_forwards_server_notifications_to_receiver() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_server(&dir);
+    let client = McpClient::connect_stdio(config).await.unwrap();
+    let mut notifications = client
+        .take_notifications()
+        .expect("stdio transport exposes notification stream");
+    assert!(
+        client.take_notifications().is_none(),
+        "notification receiver is handed out once"
+    );
+    let result = client.call_tool("notify", json!({})).await.unwrap();
+    assert_eq!(result.content, vec![ContentBlock::text("notified")]);
+
+    let mut methods = Vec::new();
+    loop {
+        let notification = tokio::time::timeout(Duration::from_millis(500), notifications.recv())
+            .await
+            .expect("notification should arrive")
+            .expect("notification channel open");
+        methods.push(notification.method.clone());
+        if notification.method == "notifications/tools/list_changed" {
+            assert_eq!(notification.params, json!({"reason": "test"}));
+            break;
+        }
+    }
+    assert!(
+        methods.contains(&"notifications/tools/list_changed".to_string()),
+        "{methods:?}"
     );
     drop(client);
     drop(dir);

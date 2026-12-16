@@ -420,6 +420,77 @@ async fn mcp_command_reports_status_and_edits_user_config() {
 }
 
 #[tokio::test]
+async fn session_picks_up_notification_driven_tool_refresh_on_next_turn() {
+    let f = fixture();
+    write_json(
+        &user_mcp_config_path(&f.user_dir),
+        &json!({
+            "mcpServers": {
+                "fake": {
+                    "command": "python3",
+                    "args": [f.script],
+                    "env": {"MCP_DYNAMIC_TOOLS": "1"}
+                }
+            }
+        }),
+    );
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        assistant_tool_call("call_search", "tool_search", json!({"query": "mcp"})),
+        assistant_tool_call("call_trigger", "mcp__fake__trigger_refresh", json!({})),
+        assistant_text("first turn done"),
+        assistant_tool_call("call_search2", "tool_search", json!({"query": "dynamic"})),
+        assistant_text("second turn done"),
+    ]));
+    let mut session =
+        CodingSession::new_with_provider(&f.workspace, test_config(), provider.clone()).unwrap();
+    session.set_user_config_dir(f.user_dir.clone()).unwrap();
+
+    assert_eq!(
+        run_turn(&mut session, "trigger refresh").await,
+        AgentEndReason::Completed
+    );
+    let group = session
+        .toolkit()
+        .groups()
+        .iter()
+        .find(|group| group.name == "mcp:fake")
+        .unwrap()
+        .clone();
+    assert!(
+        group
+            .tools
+            .contains(&"mcp__fake__trigger_refresh".to_string())
+    );
+    assert!(!group.tools.contains(&"mcp__fake__dynamic_tool".to_string()));
+
+    assert_eq!(
+        run_turn(&mut session, "use refreshed tool").await,
+        AgentEndReason::Completed
+    );
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 5);
+    let search = requests[3]
+        .tools
+        .iter()
+        .find(|tool| tool.name == "tool_search")
+        .expect("tool_search present on next turn");
+    assert!(
+        search.description.contains("mcp__fake__dynamic_tool"),
+        "{}",
+        search.description
+    );
+    let tools: Vec<String> = requests[4]
+        .tools
+        .iter()
+        .map(|tool| tool.name.clone())
+        .collect();
+    assert!(
+        tools.contains(&"mcp__fake__dynamic_tool".to_string()),
+        "{tools:?}"
+    );
+}
+
+#[tokio::test]
 async fn mcp_command_remove_project_only_server_reports_nothing_removed() {
     let f = fixture();
     let mut trusted = test_config();

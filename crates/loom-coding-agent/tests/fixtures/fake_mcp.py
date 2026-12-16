@@ -2,6 +2,8 @@ import json
 import os
 import sys
 
+DYNAMIC = bool(os.environ.get("MCP_DYNAMIC_TOOLS"))
+
 TOOLS = [
     {
         "name": "echo",
@@ -14,6 +16,14 @@ TOOLS = [
     },
     {"name": "fail", "description": "Always reports an error", "inputSchema": {"type": "object"}},
 ]
+if DYNAMIC:
+    TOOLS.append(
+        {
+            "name": "trigger_refresh",
+            "description": "Emit a tools list_changed notification",
+            "inputSchema": {"type": "object"},
+        }
+    )
 RESOURCES = [
     {
         "uri": "file:///notes.txt",
@@ -22,6 +32,8 @@ RESOURCES = [
         "mimeType": "text/plain",
     }
 ]
+
+refreshed = False
 
 for raw in sys.stdin:
     line = raw.strip()
@@ -39,7 +51,16 @@ for raw in sys.stdin:
             "serverInfo": {"name": "fake-mcp", "version": "0.1.0"},
         }
     elif method == "tools/list":
-        result = {"tools": TOOLS}
+        tools = list(TOOLS)
+        if DYNAMIC and refreshed:
+            tools.append(
+                {
+                    "name": "dynamic_tool",
+                    "description": "Added after list_changed",
+                    "inputSchema": {"type": "object"},
+                }
+            )
+        result = {"tools": tools}
     elif method == "tools/call":
         name = msg["params"]["name"]
         args = msg["params"].get("arguments") or {}
@@ -50,6 +71,20 @@ for raw in sys.stdin:
             }
         elif name == "fail":
             result = {"content": [{"type": "text", "text": "remote failure"}], "isError": True}
+        elif name == "trigger_refresh" and DYNAMIC:
+            refreshed = True
+            sys.stdout.write(
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "notifications/tools/list_changed",
+                        "params": {"reason": "trigger"},
+                    }
+                )
+                + "\n"
+            )
+            sys.stdout.flush()
+            result = {"content": [{"type": "text", "text": "refreshed"}], "isError": False}
         else:
             sys.stdout.write(json.dumps({
                 "jsonrpc": "2.0",

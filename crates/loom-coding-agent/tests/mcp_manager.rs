@@ -335,6 +335,228 @@ async fn failing_server_is_recorded_without_breaking_healthy_server() {
 }
 
 #[tokio::test]
+async fn tools_list_changed_notification_refreshes_tools_before_next_turn() {
+    let f = fixture();
+    write_json(
+        &user_mcp_config_path(&f.user_dir),
+        &json!({
+            "mcpServers": {
+                "fake": {
+                    "command": "python3",
+                    "args": [f.script],
+                    "env": {"MCP_DYNAMIC_TOOLS": "1"}
+                }
+            }
+        }),
+    );
+    let mut manager =
+        McpManager::new_with_timeout(&f.workspace, &f.user_dir, false, Duration::from_secs(5))
+            .unwrap();
+    assert!(manager.ensure_ready().await);
+    let names: Vec<String> = manager
+        .tools()
+        .iter()
+        .map(|tool| tool.name().to_string())
+        .collect();
+    assert!(
+        names.contains(&"mcp__fake__trigger_refresh".to_string()),
+        "{names:?}"
+    );
+    assert!(
+        !names.contains(&"mcp__fake__dynamic_tool".to_string()),
+        "{names:?}"
+    );
+    assert_eq!(
+        manager.statuses()[0].state,
+        McpServerState::Connected {
+            tools: 3,
+            resources: 1
+        }
+    );
+
+    let trigger = manager
+        .tools()
+        .iter()
+        .find(|tool| tool.name() == "mcp__fake__trigger_refresh")
+        .unwrap()
+        .clone();
+    let result = trigger
+        .execute(json!({}), ctx("mcp__fake__trigger_refresh"))
+        .await;
+    assert!(!result.is_error, "{:?}", result.content);
+
+    assert!(
+        manager.ensure_ready().await,
+        "pending notification refresh must report changed"
+    );
+    let names: Vec<String> = manager
+        .tools()
+        .iter()
+        .map(|tool| tool.name().to_string())
+        .collect();
+    assert!(
+        names.contains(&"mcp__fake__dynamic_tool".to_string()),
+        "{names:?}"
+    );
+    let group = manager
+        .groups()
+        .iter()
+        .find(|group| group.name == "mcp:fake")
+        .unwrap();
+    assert!(
+        group.tools.contains(&"mcp__fake__dynamic_tool".to_string()),
+        "{:?}",
+        group.tools
+    );
+    assert_eq!(
+        manager.statuses()[0].state,
+        McpServerState::Connected {
+            tools: 4,
+            resources: 1
+        }
+    );
+    assert!(!manager.ensure_ready().await);
+}
+
+#[tokio::test]
+async fn refresh_failure_keeps_previous_tools_and_surfaces_last_error_in_status() {
+    let f = fixture();
+    let flaky = f.user_dir.join("flaky_mcp.py");
+    std::fs::write(
+        &flaky,
+        r#"
+import json
+import sys
+
+list_calls = 0
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    mid = msg.get("id")
+    if mid is None:
+        continue
+    if method == "initialize":
+        result = {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "flaky", "version": "1"},
+        }
+    elif method == "tools/list":
+        list_calls += 1
+        if list_calls == 1:
+            result = {
+                "tools": [
+                    {"name": "alpha", "description": "Alpha", "inputSchema": {"type": "object"}},
+                    {"name": "trigger", "description": "Trigger", "inputSchema": {"type": "object"}},
+                ]
+            }
+        else:
+            sys.stdout.write(json.dumps({
+                "jsonrpc": "2.0",
+                "id": mid,
+                "error": {"code": -32603, "message": "refresh failed"},
+            }) + "\n")
+            sys.stdout.flush()
+            continue
+    elif method == "resources/list":
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "id": mid,
+            "error": {"code": -32601, "message": "resources not supported"},
+        }) + "\n")
+        sys.stdout.flush()
+        continue
+    elif method == "tools/call":
+        if msg["params"]["name"] == "trigger":
+            sys.stdout.write(json.dumps({
+                "jsonrpc": "2.0",
+                "method": "notifications/tools/list_changed",
+            }) + "\n")
+            sys.stdout.flush()
+            result = {"content": [{"type": "text", "text": "triggered"}], "isError": False}
+        else:
+            sys.stdout.write(json.dumps({
+                "jsonrpc": "2.0",
+                "id": mid,
+                "error": {"code": -32602, "message": "unknown tool"},
+            }) + "\n")
+            sys.stdout.flush()
+            continue
+    else:
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "id": mid,
+            "error": {"code": -32601, "message": "method not found"},
+        }) + "\n")
+        sys.stdout.flush()
+        continue
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": result}) + "\n")
+    sys.stdout.flush()
+"#,
+    )
+    .unwrap();
+    write_json(
+        &user_mcp_config_path(&f.user_dir),
+        &json!({
+            "mcpServers": {
+                "flaky": {
+                    "command": "python3",
+                    "args": [flaky.to_string_lossy()]
+                }
+            }
+        }),
+    );
+    let mut manager =
+        McpManager::new_with_timeout(&f.workspace, &f.user_dir, false, Duration::from_secs(5))
+            .unwrap();
+    assert!(manager.ensure_ready().await);
+    let trigger = manager
+        .tools()
+        .iter()
+        .find(|tool| tool.name() == "mcp__flaky__trigger")
+        .unwrap()
+        .clone();
+    let result = trigger.execute(json!({}), ctx("mcp__flaky__trigger")).await;
+    assert!(!result.is_error, "{:?}", result.content);
+
+    assert!(!manager.ensure_ready().await);
+    let names: Vec<String> = manager
+        .tools()
+        .iter()
+        .map(|tool| tool.name().to_string())
+        .collect();
+    assert!(
+        names.contains(&"mcp__flaky__alpha".to_string()),
+        "{names:?}"
+    );
+    let status = &manager.statuses()[0];
+    assert_eq!(
+        status.state,
+        McpServerState::Connected {
+            tools: 2,
+            resources: 0
+        }
+    );
+    assert_eq!(
+        status.last_error.as_deref(),
+        Some("mcp error -32603: refresh failed")
+    );
+    let text = manager.status_text();
+    assert!(
+        text.contains("flaky: connected (tools: 2, resources: 0)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("last error: mcp error -32603: refresh failed"),
+        "{text}"
+    );
+    assert!(!manager.ensure_ready().await);
+}
+
+#[tokio::test]
 async fn hung_server_connect_is_bounded_by_timeout_constant() {
     let f = fixture();
     let sleeper = f.user_dir.join("sleepy_mcp.py");

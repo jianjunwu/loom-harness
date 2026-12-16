@@ -1,6 +1,6 @@
 //! MCP streamable HTTP transport with OAuth token persistence hooks.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::transport::{
-    DEFAULT_REQUEST_TIMEOUT_MS, ProgressSink, Transport, dispatch_progress, parse_response,
-    progress_token, response_matches, rpc_notification, rpc_request, truncate,
+    DEFAULT_REQUEST_TIMEOUT_MS, ProgressSink, Transport, dispatch_progress, initialize_params,
+    parse_response, progress_token, response_matches, rpc_notification, rpc_request, truncate,
 };
 
 const SESSION_HEADER: &str = "mcp-session-id";
@@ -60,6 +60,35 @@ impl OAuthConfig {
     }
 }
 
+/// Bounded reconnect/retry policy for the streamable HTTP transport.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReconnectConfig {
+    /// Maximum attempts, including the first, for one safe request or for the
+    /// re-initialize handshake.
+    pub max_attempts: u32,
+    pub initial_backoff: Duration,
+    pub max_backoff: Duration,
+}
+
+impl Default for ReconnectConfig {
+    fn default() -> Self {
+        Self {
+            max_attempts: 3,
+            initial_backoff: Duration::from_millis(150),
+            max_backoff: Duration::from_secs(2),
+        }
+    }
+}
+
+impl ReconnectConfig {
+    /// Delay before retry number `attempt` (1-based), exponential and capped.
+    fn delay(&self, attempt: u32) -> Duration {
+        let shift = attempt.saturating_sub(1).min(16);
+        let delay = self.initial_backoff.saturating_mul(1u32 << shift);
+        delay.min(self.max_backoff)
+    }
+}
+
 #[derive(Clone)]
 pub struct HttpConfig {
     pub url: String,
@@ -67,6 +96,8 @@ pub struct HttpConfig {
     pub headers: Vec<(String, String)>,
     /// Per-request timeout for both the HTTP client and the MCP client layer.
     pub request_timeout: Duration,
+    /// Reconnect/retry policy used after the initialize handshake succeeded.
+    pub reconnect: ReconnectConfig,
 }
 
 impl HttpConfig {
@@ -76,6 +107,7 @@ impl HttpConfig {
             oauth: None,
             headers: Vec::new(),
             request_timeout: Duration::from_millis(DEFAULT_REQUEST_TIMEOUT_MS),
+            reconnect: ReconnectConfig::default(),
         }
     }
 
@@ -98,6 +130,11 @@ impl HttpConfig {
 
     pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
         self.request_timeout = timeout;
+        self
+    }
+
+    pub fn with_reconnect(mut self, reconnect: ReconnectConfig) -> Self {
+        self.reconnect = reconnect;
         self
     }
 }
@@ -149,6 +186,13 @@ fn status_error(status: u16, retry_after: Option<&str>, body: &str) -> LoomError
     error
 }
 
+/// MCP streamable HTTP transport.
+///
+/// Server-initiated list-change notifications are not exposed: streamable HTTP
+/// would need a separate GET SSE notification stream that this transport does
+/// not open. Callers rely on reconnect/re-list instead. Notifications
+/// multiplexed into a POST response SSE stream are skipped unless they are
+/// progress for that request.
 pub struct HttpTransport {
     endpoint: String,
     client: Client,
@@ -156,6 +200,8 @@ pub struct HttpTransport {
     headers: Vec<(String, String)>,
     session_id: Mutex<Option<String>>,
     next_id: AtomicU64,
+    reconnect: ReconnectConfig,
+    initialized: AtomicBool,
 }
 
 impl HttpTransport {
@@ -171,6 +217,8 @@ impl HttpTransport {
             headers: config.headers,
             session_id: Mutex::new(None),
             next_id: AtomicU64::new(1),
+            reconnect: config.reconnect,
+            initialized: AtomicBool::new(false),
         }
     }
 
@@ -186,6 +234,13 @@ impl HttpTransport {
             .session_id
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(session_id);
+    }
+
+    fn clear_session_id(&self) {
+        *self
+            .session_id
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     }
 
     fn build_headers(&self) -> Result<Vec<(HeaderName, HeaderValue)>, LoomError> {
@@ -260,6 +315,100 @@ impl HttpTransport {
         }
         Ok(response)
     }
+
+    async fn send_rpc_request(
+        &self,
+        id: u64,
+        method: &str,
+        params: &Value,
+        sink: Option<ProgressSink>,
+    ) -> Result<Value, LoomError> {
+        let token = progress_token(params);
+        let payload = rpc_request(id, method, params.clone());
+        let response = self.send(&payload).await?;
+
+        let is_sse = response
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.to_ascii_lowercase().contains("text/event-stream"));
+
+        let result = if is_sse {
+            let bytes = response
+                .bytes()
+                .await
+                .map_err(|e| transport_error("mcp http stream read failed", &e))?;
+            let body = String::from_utf8_lossy(&bytes);
+            parse_sse_response(&body, id, token.as_ref(), sink.as_ref())?
+        } else {
+            let body = response
+                .text()
+                .await
+                .map_err(|e| transport_error("mcp http body read failed", &e))?;
+            let value: Value = serde_json::from_str(&body)
+                .map_err(|e| malformed_json(format!("invalid JSON from mcp http server: {e}")))?;
+            parse_response(id, value)?
+        };
+        if method == "initialize" {
+            self.initialized.store(true, Ordering::SeqCst);
+        }
+        Ok(result)
+    }
+
+    fn is_session_not_found(&self, error: &LoomError) -> bool {
+        error.http_status == Some(404)
+            && error.kind == ErrorKind::NotFound
+            && self.session_id().is_some()
+    }
+
+    async fn reinitialize(&self) -> Result<(), LoomError> {
+        let attempts = self.reconnect.max_attempts.max(1);
+        let mut last_error = None;
+        for attempt in 1..=attempts {
+            match self.reinitialize_once().await {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    last_error = Some(error);
+                    if attempt < attempts {
+                        tokio::time::sleep(self.reconnect.delay(attempt)).await;
+                    }
+                }
+            }
+        }
+        Err(last_error.unwrap_or_else(|| {
+            LoomError::new(ErrorKind::Internal, "mcp http reconnect failed")
+                .with_phase(ErrorPhase::Transport)
+        }))
+    }
+
+    async fn reinitialize_once(&self) -> Result<(), LoomError> {
+        // The old session is gone; drop its header so initialize starts a new
+        // session instead of being rejected with the stale id.
+        self.clear_session_id();
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let params = initialize_params();
+        self.send_rpc_request(id, "initialize", &params, None)
+            .await?;
+        let payload = rpc_notification("notifications/initialized", None);
+        self.send(&payload).await?;
+        Ok(())
+    }
+}
+
+/// Requests that are safe to retry after a post-send transport failure.
+/// `tools/call` is deliberately excluded: it may mutate server state, so a
+/// transport error after the request was sent is surfaced at most once (only
+/// a 404 session-not-found rejection, which the server did not execute, is
+/// retried after re-initialization).
+fn is_safe_to_retry(method: &str) -> bool {
+    matches!(method, "tools/list" | "resources/list" | "resources/read")
+}
+
+fn is_retryable_transport(error: &LoomError) -> bool {
+    matches!(
+        error.kind,
+        ErrorKind::Network | ErrorKind::Timeout | ErrorKind::Upstream
+    ) && error.retryable
 }
 
 #[async_trait]
@@ -274,32 +423,35 @@ impl Transport for HttpTransport {
         params: Value,
         sink: Option<ProgressSink>,
     ) -> Result<Value, LoomError> {
-        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
-        let token = progress_token(&params);
-        let payload = rpc_request(id, method, params);
-        let response = self.send(&payload).await?;
-
-        let is_sse = response
-            .headers()
-            .get(CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| value.to_ascii_lowercase().contains("text/event-stream"));
-
-        if is_sse {
-            let bytes = response
-                .bytes()
-                .await
-                .map_err(|e| transport_error("mcp http stream read failed", &e))?;
-            let body = String::from_utf8_lossy(&bytes);
-            parse_sse_response(&body, id, token.as_ref(), sink.as_ref())
+        let initialized = self.initialized.load(Ordering::SeqCst);
+        let max_attempts = if initialized && is_safe_to_retry(method) {
+            self.reconnect.max_attempts.max(1)
         } else {
-            let body = response
-                .text()
+            1
+        };
+        let mut attempt = 0u32;
+        let mut reinitialized = false;
+        loop {
+            attempt += 1;
+            let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+            match self
+                .send_rpc_request(id, method, &params, sink.clone())
                 .await
-                .map_err(|e| transport_error("mcp http body read failed", &e))?;
-            let value: Value = serde_json::from_str(&body)
-                .map_err(|e| malformed_json(format!("invalid JSON from mcp http server: {e}")))?;
-            parse_response(id, value)
+            {
+                Ok(value) => return Ok(value),
+                Err(error) => {
+                    if initialized && !reinitialized && self.is_session_not_found(&error) {
+                        self.reinitialize().await?;
+                        reinitialized = true;
+                        continue;
+                    }
+                    if attempt < max_attempts && is_retryable_transport(&error) {
+                        tokio::time::sleep(self.reconnect.delay(attempt)).await;
+                        continue;
+                    }
+                    return Err(error);
+                }
+            }
         }
     }
 
