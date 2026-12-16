@@ -35,9 +35,11 @@ reference CLI is `loom-coding-agent`.
 Multiple sessions may share this working tree, each modifying different files.
 Do not destroy work outside your own changes.
 
-- Never commit unless the user asks.
+- Never commit or push unless the user asks.
 - Only commit files YOU changed in THIS session. Stage explicit paths (`git add <path1> <path2>`); never `git add -A` or `git add .`. Run `git status` before committing and verify only your files are staged.
-- Commit messages: concise imperative English, no prefix or emoji. Do not list Claude as collaborator or co-author.
+- Commit message format: `{feat,fix,docs,refactor,test}[(<scope>)]: <subject>`, optionally followed by body lines. Scope is the crate or area touched (for example `loom-core`, `loom-providers`, `coding-agent`); omit it for cross-crate changes. Subject is concise imperative English, no emoji. Do not list Claude as collaborator or co-author.
+- Before committing, run the checks that match the changed surface (see Commands), including `cargo fmt --all -- --check` and clippy for Rust changes.
+- When a commit closes an issue, include `fixes #<number>` or `closes #<number>` in the message, repeating the keyword per issue (`closes #1, closes #2` closes only the first).
 - Never run `git reset --hard`, `git checkout .`, `git clean -fd`, `git stash`, `git commit --no-verify`; never force push.
 - On rebase conflicts, resolve only files you modified; if a conflict is in a file you did not modify, abort and ask the user.
 
