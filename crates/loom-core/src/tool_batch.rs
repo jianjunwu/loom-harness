@@ -176,6 +176,11 @@ pub(crate) fn run_tool_batch(
                     });
                 }
                 PreflightOutcome::Result { result } => {
+                    // Preflight failures are already final. Record them now so
+                    // a later cancellation or hook failure in preflight still
+                    // closes this call with its real diagnostic instead of a
+                    // synthetic batch-level error.
+                    results[index] = Some(result.clone());
                     prepared.push(PreparedCall {
                         index,
                         state: PreparedState::Result(result),

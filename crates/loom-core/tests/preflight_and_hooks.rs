@@ -786,6 +786,78 @@ fn cancel_from_before_tool_call_hook_prevents_sync_tool_execution() {
     assert!(events.contains(&AgentEvent::TurnEnd { turn: 1 }));
 }
 
+struct CancelOnNamedToolStart {
+    tool_name: &'static str,
+    cancel: CancellationToken,
+}
+
+#[async_trait]
+impl Hook for CancelOnNamedToolStart {
+    async fn on_event(&self, event: &HookEvent) -> Result<(), LoomError> {
+        if let HookEvent::ToolCallStart { tool_name, .. } = event
+            && tool_name == self.tool_name
+        {
+            self.cancel.cancel();
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn preflight_failure_result_is_preserved_when_later_call_cancels() {
+    let (calc, calc_executed) = SchemaTool::new("calc", calc_schema());
+    let (b, b_executed) = SchemaTool::new("b", json!({"type": "object"}));
+    let provider = Arc::new(ScriptedProvider::new(vec![vec![ModelEvent::Message(
+        Message::assistant(vec![
+            ContentBlock::tool_call("c1", "calc", json!({})),
+            ContentBlock::tool_call("c2", "b", json!({})),
+        ]),
+    )]]));
+    let cancel = CancellationToken::new();
+    let agent = Agent::builder(provider, "m")
+        .tool(calc)
+        .tool(b)
+        .hook(Arc::new(CancelOnNamedToolStart {
+            tool_name: "b",
+            cancel: cancel.clone(),
+        }))
+        .build();
+
+    let events = block_on(agent.run(vec![], "go", cancel).collect::<Vec<_>>());
+
+    assert!(calc_executed.lock().unwrap().is_empty());
+    assert!(b_executed.lock().unwrap().is_empty());
+    let first = tool_result(&events, "c1");
+    assert_eq!(first.error_kind_of(), Some(ErrorKind::InvalidRequest));
+    assert!(block_text(&first.content).starts_with("invalid arguments for tool `calc`: "));
+    assert_eq!(
+        tool_result(&events, "c2").error_kind_of(),
+        Some(ErrorKind::Cancelled)
+    );
+    let tool_message = events
+        .iter()
+        .find_map(|event| match event {
+            AgentEvent::MessageEnd { message } if message.role == loom_core::Role::Tool => {
+                Some(message)
+            }
+            _ => None,
+        })
+        .expect("tool result message");
+    match &tool_message.content[0] {
+        ContentBlock::ToolResult {
+            tool_call_id,
+            content,
+            is_error,
+            ..
+        } => {
+            assert_eq!(tool_call_id, "c1");
+            assert!(*is_error);
+            assert!(block_text(content).starts_with("invalid arguments for tool `calc`: "));
+        }
+        other => panic!("expected tool result, got {other:?}"),
+    }
+}
+
 #[test]
 fn sequential_batch_stops_execution_after_cancellation_but_closes_started_calls() {
     let (a, a_executed) = SchemaTool::new("a", json!({"type": "object"}));
