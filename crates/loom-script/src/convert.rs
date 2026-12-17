@@ -10,6 +10,25 @@ use mlua::{Lua, Table, Value};
 use serde_json::{Map, Number};
 
 const MAX_DEPTH: usize = 64;
+const JSON_NULL_METAFIELD: &str = "__loom_json_null";
+
+/// Lua tables cannot hold `nil` values, so JSON `null` crosses the boundary as
+/// a marked table that converts back to `null` instead of vanishing from
+/// arrays/objects.
+fn json_null_sentinel(lua: &Lua) -> mlua::Result<Table> {
+    let table = lua.create_table()?;
+    let meta = lua.create_table()?;
+    meta.set(JSON_NULL_METAFIELD, true)?;
+    table.set_metatable(Some(meta));
+    Ok(table)
+}
+
+fn is_json_null_sentinel(table: &Table) -> bool {
+    table
+        .metatable()
+        .and_then(|meta| meta.get::<Option<bool>>(JSON_NULL_METAFIELD).ok().flatten())
+        .unwrap_or(false)
+}
 
 /// Owned, JSON-safe representation of a Lua callback reply.
 ///
@@ -71,6 +90,9 @@ pub(crate) fn lua_to_json(value: Value) -> Result<serde_json::Value, String> {
 }
 
 fn lua_table_to_json(table: Table) -> Result<serde_json::Value, String> {
+    if is_json_null_sentinel(&table) {
+        return Ok(serde_json::Value::Null);
+    }
     table_to_json(table, 1)
 }
 
@@ -84,7 +106,13 @@ fn lua_to_json_at(value: Value, depth: usize) -> Result<serde_json::Value, Strin
         Value::Integer(i) => Ok(serde_json::Value::Number(Number::from(i))),
         Value::Number(n) => number_to_json(n),
         Value::String(s) => Ok(serde_json::Value::String(s.to_string_lossy())),
-        Value::Table(table) => table_to_json(table, depth + 1),
+        Value::Table(table) => {
+            if is_json_null_sentinel(&table) {
+                Ok(serde_json::Value::Null)
+            } else {
+                table_to_json(table, depth + 1)
+            }
+        }
         other => Err(format!("cannot convert Lua {} to JSON", other.type_name())),
     }
 }
@@ -172,7 +200,7 @@ fn table_to_json(table: Table, depth: usize) -> Result<serde_json::Value, String
 /// Converts JSON into a plain Lua value (no metatables).
 pub(crate) fn json_to_lua(lua: &Lua, value: &serde_json::Value) -> mlua::Result<Value> {
     match value {
-        serde_json::Value::Null => Ok(Value::Nil),
+        serde_json::Value::Null => Ok(Value::Table(json_null_sentinel(lua)?)),
         serde_json::Value::Bool(b) => Ok(Value::Boolean(*b)),
         serde_json::Value::Number(n) => {
             if let Some(i) = n.as_i64() {
@@ -188,9 +216,7 @@ pub(crate) fn json_to_lua(lua: &Lua, value: &serde_json::Value) -> mlua::Result<
             let table = lua.create_table_with_capacity(items.len(), 0)?;
             for (i, item) in items.iter().enumerate() {
                 let value = json_to_lua(lua, item)?;
-                if !matches!(value, Value::Nil) {
-                    table.set(i + 1, value)?;
-                }
+                table.set(i + 1, value)?;
             }
             Ok(Value::Table(table))
         }
@@ -198,9 +224,7 @@ pub(crate) fn json_to_lua(lua: &Lua, value: &serde_json::Value) -> mlua::Result<
             let table = lua.create_table_with_capacity(0, map.len())?;
             for (key, item) in map {
                 let value = json_to_lua(lua, item)?;
-                if !matches!(value, Value::Nil) {
-                    table.set(key.as_str(), value)?;
-                }
+                table.set(key.as_str(), value)?;
             }
             Ok(Value::Table(table))
         }
@@ -233,5 +257,24 @@ pub(crate) fn json_type_name(value: &serde_json::Value) -> &'static str {
         serde_json::Value::Number(_) => "number",
         serde_json::Value::String(_) => "string",
         serde_json::Value::Array(_) | serde_json::Value::Object(_) => "table",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_null_round_trips_in_arrays_and_objects() {
+        let lua = Lua::new();
+        for json in [
+            serde_json::json!([null, "a", null]),
+            serde_json::json!({"a": null, "b": 1, "c": [null, true]}),
+            serde_json::json!(null),
+        ] {
+            let value = json_to_lua(&lua, &json).unwrap();
+            let back = lua_to_json(value).unwrap();
+            assert_eq!(back, json);
+        }
     }
 }
