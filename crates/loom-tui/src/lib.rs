@@ -18,11 +18,13 @@ pub mod frame;
 pub mod highlight;
 pub mod input;
 pub mod markdown;
+pub mod run;
 pub mod slash;
 pub mod term;
 pub mod theme;
 pub mod tool;
 pub mod transcript;
+pub mod view;
 pub mod width;
 
 pub use app::{
@@ -40,6 +42,7 @@ pub use frame::FrameCoalescer;
 pub use highlight::highlight_code;
 pub use input::{KeyAction, KeyStroke, TermInput, TermKey, convert_event, default_action};
 pub use markdown::{MarkdownCache, render_markdown};
+pub use run::{RunOptions, mime_for_path, run_tui};
 pub use slash::{
     SlashCommand, SlashInvocation, SlashPalette, builtin_commands, merge_commands, parse_slash,
 };
@@ -50,6 +53,7 @@ pub use theme::{
 };
 pub use tool::{ToolStatus, ToolView, render_tool, render_tool_call, render_tool_output};
 pub use transcript::{AssistantPart, Cell, CellKind, NoticeLevel, RenderOptions, Transcript};
+pub use view::render_frame;
 pub use width::{
     display_width, sanitize_text, truncate_to_width, truncate_with_ellipsis, wrap_line, wrap_text,
 };

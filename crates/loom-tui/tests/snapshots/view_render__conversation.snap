@@ -1,0 +1,32 @@
+---
+source: crates/loom-tui/tests/view_render.rs
+expression: default_text
+---
+› Fix the parser bug
+
+Summary
+
+• bold plan
+• code step
+
+✓ $ echo hi
+  hi
+  there
+
+✓ read src/lib.rs
+  line 1
+  line 2
+  line 3
+  line 4
+  … 5 more lines (Ctrl+O to expand)
+
+
+
+
+
+
+
+┌──────────────────────────────────────────────────────────────────────────────┐
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+demo · claude-sonnet · default · thinking: off          ctx 100/1k 10% · $0.0123

@@ -1,0 +1,28 @@
+---
+source: crates/loom-tui/tests/view_render.rs
+expression: text
+---
+
+  ┌Approve tool call─────────────────────────────────────────────────────────┐
+  │ tool: bash                                                               │
+  │ reason: needs network access                                             │
+  │ arguments:                                                               │
+  │ {                                                                        │
+  │   "key01": "value 1",                                                    │
+  │   "key02": "value 2",                                                    │
+  │   "key03": "value 3",                                                    │
+  │   "key04": "value 4",                                                    │
+  │   "key05": "value 5",                                                    │
+  │   "key06": "value 6",                                                    │
+  │   "key07": "value 7",                                                    │
+  │   "key08": "value 8",                                                    │
+  │   "key09": "value 9",                                                    │
+  │   "key10": "value 10",                                                   │
+  │   "key11": "value 11",                                                   │
+  │ … (6 more lines)                                                         │
+  │                                                                          │
+  │ [ Approve ]  [ Always allow ]  [ Deny ]                                  │
+┌─│ y approve · a always · n deny · ←/→ select · Enter confirm · Esc deny    │─┐
+│ └──────────────────────────────────────────────────────────────────────────┘ │
+└──────────────────────────────────────────────────────────────────────────────┘
+demo · claude-sonnet · default · thinking: off          ctx 100/1k 10% · $0.0123

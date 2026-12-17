@@ -1,0 +1,325 @@
+//! Modal views for the session, model, thinking, permission, and fork pickers.
+
+use loom_app_client::{ModelSummary, SessionListEntry};
+use ratatui::style::Style;
+use ratatui::text::{Line, Span};
+
+use crate::app::{ForkChoice, PickerMode, THINKING_LEVELS, filter_models, filter_sessions};
+use crate::editor::Composer;
+use crate::theme::Theme;
+use crate::width::{display_width, truncate_with_ellipsis, wrap_text};
+
+use super::composer::composer_window;
+use super::format::{
+    compact_tokens, format_timestamp, sanitize_inline, styled_row, truncate_spans,
+};
+use super::modal::{CursorSpec, ModalView};
+
+const HINTS_SESSION_PICKER: &str = "Enter resume · n new · r rename · d delete · Esc close";
+const HINTS_MODEL_PICKER: &str = "Enter select · Esc close";
+const HINTS_THINKING_PICKER: &str = "↑/↓ select · Enter confirm · Esc close";
+const HINTS_PERMISSION_PICKER: &str = "↑/↓ select · Enter confirm · Esc close";
+const HINTS_FORK_PICKER: &str = "Enter fork · Esc close";
+
+/// Shared layout parameters for picker views.
+#[derive(Clone, Copy)]
+pub(crate) struct PickerArea<'a> {
+    pub width: usize,
+    pub body_cap: usize,
+    pub theme: &'a Theme,
+}
+
+/// Render the single-line `filter:` / `rename:` input and its cursor column.
+fn single_line_input(
+    prefix: &str,
+    composer: &Composer,
+    width: usize,
+    theme: &Theme,
+) -> (Line<'static>, usize) {
+    let prefix = sanitize_inline(prefix);
+    let prefix_width = display_width(&prefix);
+    let text = sanitize_inline(&composer.display_text());
+    let shown = if prefix_width >= width {
+        String::new()
+    } else {
+        truncate_with_ellipsis(&text, width - prefix_width)
+    };
+    let spans = vec![
+        Span::styled(prefix, theme.dim),
+        Span::styled(shown, theme.base),
+    ];
+    let line = Line::from(truncate_spans(&spans, width));
+    let (_, raw_col) = composer.cursor_position(usize::MAX);
+    let cursor_col = if width == 0 {
+        0
+    } else {
+        (prefix_width + raw_col).min(width - 1)
+    };
+    (line, cursor_col)
+}
+
+fn placeholder_line(text: &str, width: usize, theme: &Theme) -> Line<'static> {
+    Line::from(Span::styled(truncate_with_ellipsis(text, width), theme.dim))
+}
+
+fn wrap_text_line(text: &str, width: usize, style: Style) -> Vec<Line<'static>> {
+    wrap_text(&sanitize_inline(text), width.max(1))
+        .into_iter()
+        .map(|row| Line::from(Span::styled(row, style)))
+        .collect()
+}
+
+fn session_row_text(entry: &SessionListEntry, is_current: bool) -> String {
+    let star = if is_current { "*" } else { " " };
+    let name = entry
+        .name
+        .as_deref()
+        .map(sanitize_inline)
+        .map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "(unnamed)".to_string());
+    let mut parts = vec![
+        format!("{star} {name}"),
+        sanitize_inline(&entry.session_id),
+        format!("msgs {}", entry.message_count),
+    ];
+    if let Some(model) = entry
+        .model
+        .as_deref()
+        .map(sanitize_inline)
+        .map(|model| model.trim().to_string())
+        .filter(|model| !model.is_empty())
+    {
+        parts.push(model);
+    }
+    if let Some(updated_at) = entry.updated_at {
+        parts.push(format_timestamp(updated_at));
+    }
+    parts.join(" · ")
+}
+
+pub(crate) fn session_picker_view(
+    entries: &[SessionListEntry],
+    filter: &Composer,
+    selected: usize,
+    mode: &PickerMode,
+    current_session: Option<&str>,
+    area: PickerArea<'_>,
+) -> ModalView {
+    let PickerArea {
+        width,
+        body_cap,
+        theme,
+    } = area;
+    let mut header_lines = Vec::new();
+    let mut cursor = None;
+    match mode {
+        PickerMode::Browse => {
+            let (line, col) = single_line_input("filter: ", filter, width, theme);
+            cursor = Some(CursorSpec { row: 0, col });
+            header_lines.push(line);
+        }
+        PickerMode::Rename {
+            session_id: _,
+            name,
+        } => {
+            let (line, col) = single_line_input("rename: ", name, width, theme);
+            cursor = Some(CursorSpec { row: 0, col });
+            header_lines.push(line);
+        }
+        PickerMode::ConfirmDelete { session_id } => {
+            let text = format!("Delete session {}? (y/N)", sanitize_inline(session_id));
+            header_lines.extend(wrap_text_line(&text, width, theme.warning));
+        }
+    }
+
+    let list_capacity = body_cap.saturating_sub(header_lines.len());
+    let mut list_lines = Vec::new();
+    if list_capacity > 0 {
+        if entries.is_empty() {
+            list_lines.push(placeholder_line("loading...", width, theme));
+        } else {
+            let filtered = filter_sessions(entries, &filter.expanded_text());
+            if filtered.is_empty() {
+                list_lines.push(placeholder_line("no matches", width, theme));
+            } else {
+                let selected = selected.min(filtered.len() - 1);
+                let (offset, rows) = composer_window(filtered.len(), selected, list_capacity);
+                for (index, entry) in filtered.iter().enumerate().skip(offset).take(rows) {
+                    let is_current = current_session == Some(entry.session_id.as_str());
+                    let text = session_row_text(entry, is_current);
+                    list_lines.push(styled_row(&text, index == selected, width, theme));
+                }
+            }
+        }
+    }
+
+    let mut lines = header_lines;
+    lines.extend(list_lines);
+    lines.truncate(body_cap);
+    ModalView {
+        title: "Sessions".to_string(),
+        lines,
+        hints: HINTS_SESSION_PICKER,
+        cursor,
+    }
+}
+
+pub(crate) fn model_picker_view(
+    models: &[ModelSummary],
+    selected: usize,
+    filter: &Composer,
+    current: Option<&str>,
+    area: PickerArea<'_>,
+) -> ModalView {
+    let PickerArea {
+        width,
+        body_cap,
+        theme,
+    } = area;
+    let (header, col) = single_line_input("filter: ", filter, width, theme);
+    let mut lines = vec![header];
+    let list_capacity = body_cap.saturating_sub(1);
+    if list_capacity > 0 {
+        if models.is_empty() {
+            lines.push(placeholder_line("no models", width, theme));
+        } else {
+            let filtered = filter_models(models, &filter.expanded_text());
+            if filtered.is_empty() {
+                lines.push(placeholder_line("no matches", width, theme));
+            } else {
+                let selected = selected.min(filtered.len() - 1);
+                let (offset, rows) = composer_window(filtered.len(), selected, list_capacity);
+                for (index, model) in filtered.iter().enumerate().skip(offset).take(rows) {
+                    let star = if current == Some(model.id.as_str()) {
+                        "*"
+                    } else {
+                        " "
+                    };
+                    let text = format!(
+                        "{star} {} ({}) · ctx {}",
+                        sanitize_inline(&model.id),
+                        sanitize_inline(&model.provider),
+                        compact_tokens(model.context_window as u64)
+                    );
+                    lines.push(styled_row(&text, index == selected, width, theme));
+                }
+            }
+        }
+    }
+    lines.truncate(body_cap);
+    ModalView {
+        title: "Model".to_string(),
+        lines,
+        hints: HINTS_MODEL_PICKER,
+        cursor: Some(CursorSpec { row: 0, col }),
+    }
+}
+
+pub(crate) fn thinking_picker_view(
+    current: Option<&str>,
+    selected: usize,
+    area: PickerArea<'_>,
+) -> ModalView {
+    let PickerArea {
+        width,
+        body_cap,
+        theme,
+    } = area;
+    let total = THINKING_LEVELS.len();
+    let selected = selected.min(total.saturating_sub(1));
+    let (offset, rows) = composer_window(total, selected, body_cap);
+    let mut lines = Vec::with_capacity(rows);
+    for (index, level) in THINKING_LEVELS.iter().enumerate().skip(offset).take(rows) {
+        let level = *level;
+        let marker = if current.is_some_and(|value| value.eq_ignore_ascii_case(level)) {
+            "*"
+        } else {
+            " "
+        };
+        lines.push(styled_row(
+            &format!("{marker} {level}"),
+            index == selected,
+            width,
+            theme,
+        ));
+    }
+    ModalView {
+        title: "Thinking".to_string(),
+        lines,
+        hints: HINTS_THINKING_PICKER,
+        cursor: None,
+    }
+}
+
+pub(crate) fn permission_mode_picker_view(
+    modes: &[String],
+    current: Option<&str>,
+    selected: usize,
+    area: PickerArea<'_>,
+) -> ModalView {
+    let PickerArea {
+        width,
+        body_cap,
+        theme,
+    } = area;
+    let mut lines = Vec::new();
+    if body_cap > 0 {
+        if modes.is_empty() {
+            lines.push(placeholder_line("no modes", width, theme));
+        } else {
+            let selected = selected.min(modes.len() - 1);
+            let (offset, rows) = composer_window(modes.len(), selected, body_cap);
+            for (index, mode) in modes.iter().enumerate().skip(offset).take(rows) {
+                let marker = if current == Some(mode.as_str()) {
+                    "*"
+                } else {
+                    " "
+                };
+                lines.push(styled_row(
+                    &format!("{marker} {mode}"),
+                    index == selected,
+                    width,
+                    theme,
+                ));
+            }
+        }
+    }
+    ModalView {
+        title: "Permission mode".to_string(),
+        lines,
+        hints: HINTS_PERMISSION_PICKER,
+        cursor: None,
+    }
+}
+
+pub(crate) fn fork_picker_view(
+    choices: &[ForkChoice],
+    selected: usize,
+    area: PickerArea<'_>,
+) -> ModalView {
+    let PickerArea {
+        width,
+        body_cap,
+        theme,
+    } = area;
+    let mut lines = Vec::new();
+    if body_cap > 0 {
+        if choices.is_empty() {
+            lines.push(placeholder_line("no fork points", width, theme));
+        } else {
+            let selected = selected.min(choices.len() - 1);
+            let (offset, rows) = composer_window(choices.len(), selected, body_cap);
+            for (index, choice) in choices.iter().enumerate().skip(offset).take(rows) {
+                let text = format!("{}. {}", index + 1, sanitize_inline(&choice.label));
+                lines.push(styled_row(&text, index == selected, width, theme));
+            }
+        }
+    }
+    ModalView {
+        title: "Fork at message".to_string(),
+        lines,
+        hints: HINTS_FORK_PICKER,
+        cursor: None,
+    }
+}

@@ -1,0 +1,180 @@
+//! Effect execution against an [`AppClient`] and MIME inference for attachments.
+
+use std::path::{Path, PathBuf};
+
+use loom_app_client::{AppClient, ClientError};
+
+use crate::app::{Effect, OpenedSession, RpcOutcome, SessionTarget};
+
+/// Open a session for [`SessionTarget`].
+///
+/// New sessions are created with `session/create` and then subscribed with
+/// `session/subscribe`; resumed sessions are subscribed directly. Both paths
+/// read the initial snapshot from the subscribe response, then fetch the
+/// session's command list and model list.
+pub(crate) async fn open_session(
+    client: &AppClient,
+    target: &SessionTarget,
+) -> Result<OpenedSession, ClientError> {
+    let subscribed = match target {
+        SessionTarget::New { model } => {
+            let created = client.session_create(model.clone()).await?;
+            client.session_subscribe(&created.session_id, None).await?
+        }
+        SessionTarget::Resume(session_id) => client.session_subscribe(session_id, None).await?,
+    };
+    let snapshot = subscribed.snapshot;
+    let session_id = snapshot.session_id.clone();
+    let commands = client.command_list(&session_id).await?.commands;
+    let models = client.model_list(Some(&session_id)).await?.models;
+    Ok(OpenedSession {
+        session_id,
+        snapshot: Box::new(snapshot),
+        commands,
+        models,
+    })
+}
+
+/// Execute one app-server effect and return its typed outcome.
+///
+/// `session_id` is the session current when the effect was queued. Requests
+/// targeting an explicit session id (`Rename`, `DeleteSession`, `OpenSession`)
+/// use that id instead. `Suspend` and `Quit` are terminal lifecycle effects
+/// owned by the runner and are reported as an error if passed here.
+pub(crate) async fn execute_effect(
+    effect: Effect,
+    client: &AppClient,
+    session_id: &str,
+) -> RpcOutcome {
+    match effect {
+        Effect::OpenSession { target } => RpcOutcome::Opened(open_session(client, &target).await),
+        Effect::ReloadTranscript => RpcOutcome::Reloaded(client.session_load(session_id).await),
+        Effect::RefreshSnapshot => RpcOutcome::Refreshed(client.session_load(session_id).await),
+        Effect::Prompt { content, behavior } => {
+            RpcOutcome::Prompt(client.session_prompt(session_id, content, behavior).await)
+        }
+        Effect::Cancel => RpcOutcome::Mutation {
+            label: "cancel",
+            result: client.session_cancel(session_id).await.map(|_| ()),
+        },
+        Effect::Compact => RpcOutcome::Mutation {
+            label: "compact",
+            result: client.session_compact(session_id).await.map(|_| ()),
+        },
+        Effect::SetModel(model) => RpcOutcome::Mutation {
+            label: "set model",
+            result: client
+                .session_set_model(session_id, &model)
+                .await
+                .map(|_| ()),
+        },
+        Effect::SetThinking(level) => RpcOutcome::Mutation {
+            label: "set thinking",
+            result: client
+                .session_set_thinking(session_id, &level)
+                .await
+                .map(|_| ()),
+        },
+        Effect::SetPermissionMode(mode) => RpcOutcome::Mutation {
+            label: "set permission mode",
+            result: client
+                .session_set_permission_mode(session_id, &mode)
+                .await
+                .map(|_| ()),
+        },
+        Effect::SetPlan(active) => RpcOutcome::Mutation {
+            label: "set plan",
+            result: client.session_plan(session_id, active).await.map(|_| ()),
+        },
+        Effect::Rename {
+            session_id: target,
+            name,
+        } => RpcOutcome::Mutation {
+            label: "rename",
+            result: client.session_set_name(&target, &name).await.map(|_| ()),
+        },
+        Effect::Fork(from) => {
+            RpcOutcome::Fork(client.session_fork(session_id, from.as_deref()).await)
+        }
+        Effect::DeleteSession(target) => RpcOutcome::Deleted {
+            session_id: target.clone(),
+            result: client.session_delete(&target).await,
+        },
+        Effect::LoadSessions => RpcOutcome::Sessions(client.session_list().await),
+        Effect::LoadModels => RpcOutcome::Models(client.model_list(Some(session_id)).await),
+        Effect::ResolveInteraction {
+            interaction_id,
+            resolution,
+        } => RpcOutcome::Resolved {
+            interaction_id: interaction_id.clone(),
+            result: client
+                .interaction_resolve(&interaction_id, resolution)
+                .await,
+        },
+        Effect::RunCommand { name, arguments } => RpcOutcome::CommandRun {
+            name: name.clone(),
+            result: client.command_run(session_id, &name, &arguments).await,
+        },
+        Effect::ListExtensions => RpcOutcome::Extensions(client.extension_list(session_id).await),
+        Effect::ReloadExtensions => {
+            RpcOutcome::ExtensionsReloaded(client.extension_reload(session_id).await)
+        }
+        Effect::AttachFile { path } => attach_file(client, session_id, path).await,
+        Effect::Suspend | Effect::Quit => RpcOutcome::Error {
+            context: "effect",
+            error: ClientError::Protocol(
+                "lifecycle effect must be handled by the runner".to_string(),
+            ),
+        },
+    }
+}
+
+async fn attach_file(client: &AppClient, session_id: &str, path: PathBuf) -> RpcOutcome {
+    let name = attachment_name(&path);
+    let mime = mime_for_path(&path);
+    let bytes = match tokio::fs::read(&path).await {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            return RpcOutcome::Attachment {
+                name,
+                result: Err(ClientError::Transport(format!(
+                    "read {}: {error}",
+                    path.display()
+                ))),
+            };
+        }
+    };
+    let result = client
+        .upload_attachment(session_id, &name, mime, &bytes)
+        .await;
+    RpcOutcome::Attachment { name, result }
+}
+
+fn attachment_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "attachment".to_string())
+}
+
+/// Infer a media type from a file path's extension.
+///
+/// Unknown or missing extensions map to `application/octet-stream`. Matching
+/// is case-insensitive.
+pub fn mime_for_path(path: &Path) -> &'static str {
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase);
+    match extension.as_deref() {
+        Some("png") => "image/png",
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("pdf") => "application/pdf",
+        Some("txt") => "text/plain",
+        Some("md") => "text/markdown",
+        Some("json") => "application/json",
+        _ => "application/octet-stream",
+    }
+}

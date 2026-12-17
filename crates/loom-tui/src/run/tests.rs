@@ -1,0 +1,103 @@
+use std::path::Path;
+
+use loom_app_client::{ClientConfig, ClientError, connect_stream};
+
+use super::effects::{execute_effect, mime_for_path};
+use super::{RunOptions, model_override_needed};
+use crate::app::{Effect, RpcOutcome, SessionTarget};
+use crate::theme::ThemeMode;
+
+#[test]
+fn model_override_is_needed_only_when_snapshot_model_differs() {
+    assert!(!model_override_needed(
+        Some("claude-sonnet"),
+        "claude-sonnet"
+    ));
+    assert!(model_override_needed(Some("claude-sonnet"), "claude-opus"));
+    assert!(model_override_needed(None, "claude-sonnet"));
+    assert!(model_override_needed(Some(""), "claude-sonnet"));
+}
+
+#[test]
+fn run_options_defaults_and_builders() {
+    let options = RunOptions::new("/work", SessionTarget::New { model: None });
+    assert_eq!(options.workspace, "/work");
+    assert_eq!(options.theme_mode, ThemeMode::Auto);
+    assert_eq!(options.model_override, None);
+
+    let options = options
+        .with_theme_mode(ThemeMode::Light)
+        .with_model_override("claude-opus");
+    assert_eq!(options.theme_mode, ThemeMode::Light);
+    assert_eq!(options.model_override.as_deref(), Some("claude-opus"));
+}
+
+#[test]
+fn mime_for_path_maps_known_extensions_case_insensitively() {
+    assert_eq!(mime_for_path(Path::new("a.png")), "image/png");
+    assert_eq!(mime_for_path(Path::new("a.jpg")), "image/jpeg");
+    assert_eq!(mime_for_path(Path::new("a.JPEG")), "image/jpeg");
+    assert_eq!(mime_for_path(Path::new("a.gif")), "image/gif");
+    assert_eq!(mime_for_path(Path::new("a.webp")), "image/webp");
+    assert_eq!(mime_for_path(Path::new("a.pdf")), "application/pdf");
+    assert_eq!(mime_for_path(Path::new("a.txt")), "text/plain");
+    assert_eq!(mime_for_path(Path::new("a.MD")), "text/markdown");
+    assert_eq!(mime_for_path(Path::new("a.json")), "application/json");
+    assert_eq!(
+        mime_for_path(Path::new("a.unknown")),
+        "application/octet-stream"
+    );
+    assert_eq!(
+        mime_for_path(Path::new("README")),
+        "application/octet-stream"
+    );
+    assert_eq!(
+        mime_for_path(Path::new("dir.with.dot/file")),
+        "application/octet-stream"
+    );
+}
+
+#[tokio::test]
+async fn attach_file_read_failure_reports_transport_error_without_server_call() {
+    let (client_io, _peer_io) = tokio::io::duplex(64 * 1024);
+    let (client, _events) = connect_stream(client_io, ClientConfig::new("test", "0.0.0"))
+        .await
+        .expect("connect");
+    let missing = std::env::temp_dir().join(format!(
+        "loom-tui-missing-{}-attachment.txt",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&missing);
+
+    let outcome = execute_effect(
+        Effect::AttachFile {
+            path: missing.clone(),
+        },
+        &client,
+        "session-1",
+    )
+    .await;
+    match outcome {
+        RpcOutcome::Attachment { name, result } => {
+            assert_eq!(
+                name,
+                missing
+                    .file_name()
+                    .expect("file name")
+                    .to_string_lossy()
+                    .into_owned()
+            );
+            match result {
+                Err(ClientError::Transport(message)) => {
+                    assert!(message.starts_with("read "), "{message}");
+                    assert!(
+                        message.contains(&missing.display().to_string()),
+                        "{message}"
+                    );
+                }
+                other => panic!("expected transport error, got {other:?}"),
+            }
+        }
+        other => panic!("expected attachment outcome, got {other:?}"),
+    }
+}

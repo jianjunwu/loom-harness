@@ -1,0 +1,24 @@
+---
+source: crates/loom-tui/tests/view_render.rs
+expression: text
+---
+
+
+
+
+
+
+
+    ┌Commands──────────────────────────────────────────────────────────────┐
+    │   /model  Show or switch the model                                   │
+    │   /new  Start a new session                                          │
+    │ › /sessions  List, resume, rename, or delete sessions                │
+    │   /rename  Rename the current session                                │
+    │   /fork  Fork the session at an entry                                │
+    │   /compact  Compact the conversation context                         │
+    │   /mode  Show or set the permission mode                             │
+    └──────────────────────────────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────────────────────────┐
+│ /                                                                            │
+└──────────────────────────────────────────────────────────────────────────────┘
+demo · claude-sonnet · default · thinking: off          ctx 100/1k 10% · $0.0123

@@ -1,0 +1,182 @@
+//! Footer status line composition.
+
+use ratatui::style::Style;
+use ratatui::text::{Line, Span};
+
+use crate::app::AppState;
+use crate::theme::Theme;
+use crate::width::truncate_with_ellipsis;
+
+use super::format::{
+    activity_label, format_context_usage, format_cost, sanitize_inline, spans_width, spinner_frame,
+    truncate_spans,
+};
+
+/// Build the footer line for the current state, fitting exactly `width` cells.
+pub(crate) fn footer_line(state: &AppState, width: usize, theme: &Theme) -> Line<'static> {
+    let left = footer_left_spans(state, theme);
+    let right = footer_right_spans(state, theme);
+    Line::from(compose_footer(left, right, width))
+}
+
+/// Left-aligned footer segments: hint, session, model, mode, plan, thinking.
+pub(crate) fn footer_left_spans(state: &AppState, theme: &Theme) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    if let Some(hint) = state.status_hint.as_deref() {
+        let hint = sanitize_inline(hint);
+        let hint = hint.trim();
+        if !hint.is_empty() {
+            spans.push(Span::styled(hint.to_string(), theme.warning));
+        }
+    }
+    push_segment(&mut spans, &session_label(state), theme.footer, theme);
+    if let Some(model) = trimmed_field(state.info.model.as_deref()) {
+        push_segment(&mut spans, &model, theme.footer, theme);
+    }
+    if let Some(mode) = trimmed_field(state.info.permission_mode.as_deref()) {
+        push_segment(&mut spans, &mode, theme.footer, theme);
+    }
+    if state.info.plan.active {
+        push_segment(&mut spans, "plan", theme.accent, theme);
+    }
+    if let Some(level) = trimmed_field(state.info.thinking_level.as_deref()) {
+        push_segment(
+            &mut spans,
+            &format!("thinking: {level}"),
+            theme.footer,
+            theme,
+        );
+    }
+    spans
+}
+
+/// Right-aligned footer segments: context, cost, activity, unseen output.
+pub(crate) fn footer_right_spans(state: &AppState, theme: &Theme) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    let dim_activity = state.status_hint.is_some();
+    if let Some(context) = &state.context {
+        push_segment(
+            &mut spans,
+            &format_context_usage(context),
+            theme.footer,
+            theme,
+        );
+    }
+    if let Some(cost) = state.usage.as_ref().and_then(|usage| usage.cost_usd) {
+        push_segment(&mut spans, &format_cost(cost), theme.footer, theme);
+    }
+    if state.activity.is_busy()
+        && let Some(label) = activity_label(state.activity)
+    {
+        push_separator(&mut spans, theme);
+        let spinner_style = if dim_activity {
+            theme.dim
+        } else {
+            theme.status
+        };
+        let label_style = if dim_activity {
+            theme.dim
+        } else {
+            theme.footer
+        };
+        spans.push(Span::styled(
+            spinner_frame(state.spinner_tick).to_string(),
+            spinner_style,
+        ));
+        spans.push(Span::styled(format!(" {label}"), label_style));
+    }
+    if state.transcript.has_unseen_output() {
+        push_segment(&mut spans, "↓ new output", theme.warning, theme);
+    }
+    spans
+}
+
+fn trimmed_field(value: Option<&str>) -> Option<String> {
+    let value = sanitize_inline(value?);
+    let value = value.trim();
+    (!value.is_empty()).then(|| value.to_string())
+}
+
+fn session_label(state: &AppState) -> String {
+    if let Some(name) = trimmed_field(state.info.name.as_deref()) {
+        return name;
+    }
+    let id = sanitize_inline(&state.session_id);
+    let id = id.trim();
+    if id.is_empty() {
+        "(session)".to_string()
+    } else {
+        truncate_with_ellipsis(id, 12)
+    }
+}
+
+fn push_separator(spans: &mut Vec<Span<'static>>, theme: &Theme) {
+    if !spans.is_empty() {
+        spans.push(Span::styled(" · ", theme.footer));
+    }
+}
+
+fn push_segment(spans: &mut Vec<Span<'static>>, text: &str, style: Style, theme: &Theme) {
+    push_separator(spans, theme);
+    spans.push(Span::styled(text.to_string(), style));
+}
+
+/// Place left and right spans on one row of `width` cells.
+///
+/// The right side is kept intact when it fits; the left side is truncated
+/// first. Very narrow widths truncate both sides so the result never exceeds
+/// `width`.
+pub(crate) fn compose_footer(
+    left: Vec<Span<'static>>,
+    right: Vec<Span<'static>>,
+    width: usize,
+) -> Vec<Span<'static>> {
+    if width == 0 {
+        return Vec::new();
+    }
+    if right.is_empty() {
+        return truncate_spans(&left, width);
+    }
+    if left.is_empty() {
+        let right = truncate_spans(&right, width);
+        let used = spans_width(&right);
+        let mut out = Vec::new();
+        let pad = width.saturating_sub(used);
+        if pad > 0 {
+            out.push(Span::raw(" ".repeat(pad)));
+        }
+        out.extend(right);
+        return out;
+    }
+
+    let left_width = spans_width(&left);
+    let right_width = spans_width(&right);
+    if left_width + right_width < width {
+        let mut out = left;
+        out.push(Span::raw(" ".repeat(width - left_width - right_width)));
+        out.extend(right);
+        return out;
+    }
+    if right_width < width {
+        let left_budget = width - right_width - 1;
+        let mut out = truncate_spans(&left, left_budget);
+        let used = spans_width(&out);
+        let gap = width.saturating_sub(used + right_width).max(1);
+        out.push(Span::raw(" ".repeat(gap)));
+        out.extend(right);
+        return out;
+    }
+
+    let right_budget = width / 2;
+    let left_budget = width.saturating_sub(right_budget + 1);
+    let left = truncate_spans(&left, left_budget);
+    let right = truncate_spans(&right, right_budget);
+    let used = spans_width(&left) + spans_width(&right);
+    let mut out = left;
+    let gap = width.saturating_sub(used);
+    if gap > 0 {
+        out.push(Span::raw(" ".repeat(gap)));
+    }
+    out.extend(right);
+    out
+}
