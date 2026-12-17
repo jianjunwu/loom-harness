@@ -460,3 +460,32 @@ fn ignores_benign_lookalikes() {
         assert_eq!(reason_for(command), None, "command: {command}");
     }
 }
+
+#[test]
+fn flags_env_split_string_payloads() {
+    for command in [
+        "env -S 'rm -rf /'",
+        "env --split-string 'rm -rf /'",
+        "env --split-string='rm -rf /'",
+    ] {
+        assert_eq!(
+            reason_for(command).as_deref(),
+            Some("recursive removal of root or home"),
+            "command: {command}"
+        );
+    }
+    for command in [
+        "env -S 'sudo id'",
+        "env --split-string 'sudo id'",
+        "env --split-string='sudo id'",
+    ] {
+        assert_eq!(
+            reason_for(command).as_deref(),
+            Some("privilege escalation via sudo"),
+            "command: {command}"
+        );
+    }
+    for command in ["env FOO=1 bash", "echo \"env -S 'rm -rf /'\""] {
+        assert_eq!(reason_for(command), None, "command: {command}");
+    }
+}

@@ -6,6 +6,10 @@ use serde_json::Value;
 /// deterministic.
 pub fn dangerous_command_reason(arguments: &Value) -> Option<String> {
     let command = extract_command(arguments)?;
+    analyze_command(command, 4)
+}
+
+fn analyze_command(command: &str, depth: usize) -> Option<String> {
     let lower = command.to_lowercase();
     let cleaned = strip_quotes(&lower);
     let tokens = shell_tokens(&cleaned);
@@ -16,6 +20,15 @@ pub fn dangerous_command_reason(arguments: &Value) -> Option<String> {
     let items = shell_items(&lower);
     let plain_items = shell_items(&cleaned);
     let segments = command_segments(&plain_items);
+    if depth > 0 {
+        for segment in command_segments(&shell_items(&lower)) {
+            for payload in env_split_string_payloads(&segment) {
+                if let Some(reason) = analyze_command(&payload, depth - 1) {
+                    return Some(reason);
+                }
+            }
+        }
+    }
 
     if is_recursive_rm_matching(&segments, is_root_or_home_target) {
         return Some("recursive removal of root or home".to_string());
@@ -702,6 +715,42 @@ fn is_recursive_chmod_777_root(segments: &[Vec<&str>]) -> bool {
         }
     }
     false
+}
+
+/// `env -S`/`--split-string` values carry a nested shell command as one
+/// quoted word. Quotes must still be intact when extracting the payload, so
+/// this runs on quote-aware items before quote stripping merges the tokens.
+fn env_split_string_payloads(segment: &[&str]) -> Vec<String> {
+    let mut payloads = Vec::new();
+    let mut index = 0;
+    while index < segment.len() && is_env_assignment(segment[index]) {
+        index += 1;
+    }
+    let Some(token) = segment.get(index) else {
+        return payloads;
+    };
+    if basename(token) != "env" {
+        return payloads;
+    }
+    index += 1;
+    while index < segment.len() && segment[index].starts_with('-') {
+        let option = segment[index];
+        index += 1;
+        if option == "--" {
+            break;
+        }
+        if let Some(payload) = option.strip_prefix("--split-string=") {
+            payloads.push(payload.to_string());
+        } else if option == "-s" || option == "--split-string" {
+            if let Some(payload) = segment.get(index) {
+                payloads.push((*payload).to_string());
+                index += 1;
+            }
+        } else if matches!(option, "-u" | "-c" | "--unset" | "--chdir") {
+            index += 1;
+        }
+    }
+    payloads
 }
 
 fn is_mode_777(token: &str) -> bool {
