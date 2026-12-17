@@ -498,10 +498,8 @@ impl PackageManager {
             || trimmed.starts_with("git+")
             || trimmed.starts_with("http://")
             || trimmed.starts_with("https://");
-        if !has_source_prefix
-            && !looks_like_path(trimmed)
-            && let Ok(reference) = parse_registry_reference(trimmed)
-        {
+        if !has_source_prefix && !looks_like_path(trimmed) {
+            let reference = parse_registry_reference(trimmed)?;
             return self.resolve_registry_target(reference).await;
         }
         let spec = SourceSpec::parse(trimmed)?;

@@ -649,6 +649,57 @@ async fn local_file_registry_supports_offline_installs() {
     assert_eq!(error.kind(), ErrorKind::InvalidRequest);
 }
 
+#[tokio::test]
+async fn malformed_bare_registry_references_are_rejected_as_invalid_references() {
+    let temp = TempDir::new().unwrap();
+    let manager = PackageManager::new(test_config(temp.path()));
+    for input in ["name@", "a@b@c"] {
+        let error = manager
+            .install(PackageScope::User, input, &InstallOptions::new())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.kind(),
+            ErrorKind::InvalidRequest,
+            "{input}: {error:?}"
+        );
+        assert!(
+            error.to_string().contains("invalid registry reference"),
+            "{input}: {error}"
+        );
+        assert!(error.to_string().contains(input), "{input}: {error}");
+    }
+
+    // Valid local path forms still resolve as local sources.
+    let missing = temp.path().join("missing-dir");
+    let error = manager
+        .install(
+            PackageScope::User,
+            missing.to_str().unwrap(),
+            &InstallOptions::new(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::NotFound, "{error:?}");
+    assert!(
+        error.to_string().contains("local package source"),
+        "{error:?}"
+    );
+    let error = manager
+        .install(
+            PackageScope::User,
+            &local_spec(&missing),
+            &InstallOptions::new(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::NotFound, "{error:?}");
+    assert!(
+        error.to_string().contains("local package source"),
+        "{error:?}"
+    );
+}
+
 #[test]
 fn registry_resolve_skips_invalid_semver_versions() {
     let index = RegistryIndex::parse(
