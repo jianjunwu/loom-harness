@@ -106,13 +106,10 @@ fn apply_text_input(
                     return apply_legacy_input(hook, reg, &value, input);
                 }
             }
-            Err(hook.fail(
-                reg,
-                format!(
-                    "invalid return from {} hook: expected string, table, or nil, got table",
-                    reg.event_name
-                ),
-            ))
+            let blocks = parse_content_blocks_json(json)
+                .map_err(|e| hook.fail(reg, format!("invalid transform_input return: {e}")))?;
+            *input = AgentInput::new(blocks);
+            Ok(())
         }
         other => Err(hook.invalid_return(reg, "string or nil", &other)),
     }

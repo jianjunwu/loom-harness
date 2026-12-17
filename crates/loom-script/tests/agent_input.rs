@@ -146,6 +146,38 @@ end)
 }
 
 #[tokio::test]
+async fn transform_input_accepts_content_block_array_for_text_input() {
+    let (_dir, host) = host_with_script(
+        r#"
+loom.on("transform_input", function(ev)
+  if ev.input == "hello" then
+    return {
+      { type = "text", text = "a" },
+      { type = "text", text = "b" },
+    }
+  end
+  if ev.input == "bad" then return { bogus = "x" } end
+end)
+"#,
+    );
+    let set = host.current();
+    let hook = hook_of(&set);
+
+    let mut input = AgentInput::text("hello");
+    hook.transform_input(&mut input).await.unwrap();
+    assert_eq!(
+        input.content,
+        vec![ContentBlock::text("a"), ContentBlock::text("b")]
+    );
+    assert!(set.take_runtime_errors().is_empty());
+
+    let mut input = AgentInput::text("bad");
+    hook.transform_input(&mut input).await.unwrap_err();
+    assert_eq!(input, AgentInput::text("bad"));
+    assert_eq!(set.take_runtime_errors().len(), 1);
+}
+
+#[tokio::test]
 async fn transform_input_accepts_legacy_input_wrapper_for_text_and_blocks() {
     let (_dir, host) = host_with_script(
         r#"
