@@ -5,9 +5,10 @@
 //! into `<root>/<name>/<version>` atomically after validation, trust checks,
 //! host capability checks, and update-consent checks have all passed.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use loom_ext::HostCapabilities;
 use semver::Version;
@@ -157,7 +158,6 @@ struct PreparedInstall {
     /// Previously granted capabilities used for consent, derived from the
     /// installed package manifest rather than the editable lockfile.
     consent_baseline: Option<Vec<String>>,
-    previous: Option<LockedPackage>,
     staging: StagingDir,
 }
 
@@ -228,6 +228,24 @@ fn installed_consent_baseline(
         }
         None => installed_previous_package(root, name, host).map(|pkg| pkg.capabilities),
     }
+}
+
+/// Process-wide per-scope mutation locks. Commit and remove re-read the
+/// lockfile and swap directories using read-modify-write sequences, so they
+/// must not interleave with another operation on the same lockfile.
+static SCOPE_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+
+fn with_scope_lock<T>(lockfile_path: &Path, f: impl FnOnce() -> T) -> T {
+    let key = crate::fsutil::absolute_path(lockfile_path);
+    let lock = SCOPE_LOCKS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .entry(key)
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone();
+    let _guard = lock.lock().unwrap_or_else(|error| error.into_inner());
+    f()
 }
 
 struct RegistryReference {
@@ -343,35 +361,40 @@ impl PackageManager {
         self.ensure_scope(scope)?;
         let root = self.root_path(scope).to_path_buf();
         let lockfile_path = self.lockfile_path(scope).to_path_buf();
-        let mut lockfile = Lockfile::load(&lockfile_path)?;
-        if lockfile.get(name).is_none() {
-            return Err(not_found(format!(
-                "package `{name}` is not installed in the {} scope",
-                scope.as_str()
-            )));
-        }
-        let name_dir = root.join(name);
-        let backup = match fs::symlink_metadata(&name_dir) {
-            Ok(_) => {
-                let backup_path = unique_sibling(&root, "backup")?;
-                fs::rename(&name_dir, &backup_path)
-                    .map_err(|error| io_error("move package directory aside", &name_dir, error))?;
-                Some(backup_path)
+        with_scope_lock(&lockfile_path, || {
+            let mut lockfile = Lockfile::load(&lockfile_path)?;
+            if lockfile.get(name).is_none() {
+                return Err(not_found(format!(
+                    "package `{name}` is not installed in the {} scope",
+                    scope.as_str()
+                )));
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => return Err(io_error("inspect package directory", &name_dir, error)),
-        };
-        let removed = lockfile.remove(name).expect("lockfile entry checked above");
-        if let Err(error) = lockfile.save(&lockfile_path) {
+            let name_dir = root.join(name);
+            let backup = match fs::symlink_metadata(&name_dir) {
+                Ok(_) => {
+                    let backup_path = unique_sibling(&root, "backup")?;
+                    fs::rename(&name_dir, &backup_path).map_err(|error| {
+                        io_error("move package directory aside", &name_dir, error)
+                    })?;
+                    Some(backup_path)
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => {
+                    return Err(io_error("inspect package directory", &name_dir, error));
+                }
+            };
+            let removed = lockfile.remove(name).expect("lockfile entry checked above");
+            if let Err(error) = lockfile.save(&lockfile_path) {
+                if let Some(backup_path) = backup {
+                    let _ = fs::rename(&backup_path, &name_dir);
+                }
+                return Err(error);
+            }
             if let Some(backup_path) = backup {
-                let _ = fs::rename(&backup_path, &name_dir);
+                remove_path_best_effort(&backup_path);
             }
-            return Err(error);
-        }
-        if let Some(backup_path) = backup {
-            remove_path_best_effort(&backup_path);
-        }
-        Ok(removed)
+            Ok(removed)
+        })
     }
 
     /// Updates one named package or every package in `scope`. Registry
@@ -416,7 +439,7 @@ impl PackageManager {
                 return Err(PackageError::ConsentRequired { added });
             }
         }
-        self.commit_prepared(scope, prepared)
+        self.commit_prepared(scope, prepared, consent)
     }
 
     fn ensure_scope(&self, scope: PackageScope) -> PackageResult<()> {
@@ -575,7 +598,7 @@ impl PackageManager {
             &prepared.capabilities,
             consent,
         )?;
-        let mut committed = self.commit_prepared(scope, vec![prepared])?;
+        let mut committed = self.commit_prepared(scope, vec![prepared], consent)?;
         committed
             .pop()
             .ok_or_else(|| crate::error::internal_error("committed install produced no package"))
@@ -616,12 +639,6 @@ impl PackageManager {
         }
         let capabilities = granted_capabilities(&validated.grant);
         let locked_entry = lockfile.get(&manifest.name).cloned();
-        let previous = match locked_entry.clone() {
-            Some(entry) => Some(entry),
-            None => {
-                installed_previous_package(&root, &manifest.name, &self.config.host_capabilities)
-            }
-        };
         let consent_baseline = installed_consent_baseline(
             &root,
             &manifest.name,
@@ -634,122 +651,139 @@ impl PackageManager {
             materialized,
             capabilities,
             consent_baseline,
-            previous,
             staging,
         })
     }
 
     /// Swaps all prepared installs into place, updates one lockfile, and rolls
-    /// back every directory swap if a later step fails.
+    /// back every directory swap if a later step fails. The scope lock covers
+    /// the lockfile read, consent revalidation against current disk state, and
+    /// all swaps so concurrent operations cannot interleave or widen a grant
+    /// between preparation and commit.
     fn commit_prepared(
         &self,
         scope: PackageScope,
         prepared: Vec<PreparedInstall>,
+        consent: &Consent,
     ) -> PackageResult<Vec<LockedPackage>> {
         let root = self.root_path(scope).to_path_buf();
         let lockfile_path = self.lockfile_path(scope).to_path_buf();
-        let mut undo: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
-        let mut created_dirs: Vec<PathBuf> = Vec::new();
-        let mut old_versions: Vec<PathBuf> = Vec::new();
-        let result = (|| -> PackageResult<Vec<LockedPackage>> {
+        with_scope_lock(&lockfile_path, || {
             let mut lockfile = Lockfile::load(&lockfile_path)?;
-            let mut committed = Vec::with_capacity(prepared.len());
-            for item in prepared {
-                let PreparedInstall {
-                    name,
-                    version,
-                    materialized,
-                    capabilities,
-                    consent_baseline: _,
-                    previous,
-                    staging,
-                } = item;
-                let name_dir = root.join(&name);
-                match fs::symlink_metadata(&name_dir) {
-                    Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
-                        return Err(invalid_request(format!(
-                            "package directory `{}` is not a plain directory",
-                            name_dir.display()
-                        )));
+            for item in &prepared {
+                let locked_entry = lockfile.get(&item.name).cloned();
+                let baseline = installed_consent_baseline(
+                    &root,
+                    &item.name,
+                    &locked_entry,
+                    &self.config.host_capabilities,
+                );
+                check_consent(baseline.as_deref(), &item.capabilities, consent)?;
+            }
+            let mut undo: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
+            let mut created_dirs: Vec<PathBuf> = Vec::new();
+            let mut old_versions: Vec<PathBuf> = Vec::new();
+            let result = (|| -> PackageResult<Vec<LockedPackage>> {
+                let mut committed = Vec::with_capacity(prepared.len());
+                for item in prepared {
+                    let PreparedInstall {
+                        name,
+                        version,
+                        materialized,
+                        capabilities,
+                        consent_baseline: _,
+                        staging,
+                    } = item;
+                    let fresh_previous = lockfile.get(&name).cloned().or_else(|| {
+                        installed_previous_package(&root, &name, &self.config.host_capabilities)
+                    });
+                    let name_dir = root.join(&name);
+                    match fs::symlink_metadata(&name_dir) {
+                        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                            return Err(invalid_request(format!(
+                                "package directory `{}` is not a plain directory",
+                                name_dir.display()
+                            )));
+                        }
+                        Ok(_) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            fs::create_dir(&name_dir).map_err(|error| {
+                                io_error("create package directory", &name_dir, error)
+                            })?;
+                            created_dirs.push(name_dir.clone());
+                        }
+                        Err(error) => {
+                            return Err(io_error("inspect package directory", &name_dir, error));
+                        }
                     }
-                    Ok(_) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        fs::create_dir(&name_dir).map_err(|error| {
-                            io_error("create package directory", &name_dir, error)
-                        })?;
-                        created_dirs.push(name_dir.clone());
-                    }
-                    Err(error) => {
-                        return Err(io_error("inspect package directory", &name_dir, error));
-                    }
-                }
 
-                let target_dir = name_dir.join(&version);
-                let backup = if fs::symlink_metadata(&target_dir).is_ok() {
-                    let backup_path = unique_sibling(&name_dir, "backup")?;
-                    fs::rename(&target_dir, &backup_path).map_err(|error| {
-                        io_error("move existing package version aside", &target_dir, error)
-                    })?;
-                    Some(backup_path)
-                } else {
-                    None
-                };
-                let staged_path = staging.keep();
-                if let Err(error) = fs::rename(&staged_path, &target_dir) {
-                    if let Some(backup_path) = backup {
-                        let _ = fs::rename(&backup_path, &target_dir);
+                    let target_dir = name_dir.join(&version);
+                    let backup = if fs::symlink_metadata(&target_dir).is_ok() {
+                        let backup_path = unique_sibling(&name_dir, "backup")?;
+                        fs::rename(&target_dir, &backup_path).map_err(|error| {
+                            io_error("move existing package version aside", &target_dir, error)
+                        })?;
+                        Some(backup_path)
+                    } else {
+                        None
+                    };
+                    let staged_path = staging.keep();
+                    if let Err(error) = fs::rename(&staged_path, &target_dir) {
+                        if let Some(backup_path) = backup {
+                            let _ = fs::rename(&backup_path, &target_dir);
+                        }
+                        let _ = remove_path(&staged_path);
+                        return Err(io_error("install package version", &target_dir, error));
                     }
-                    let _ = remove_path(&staged_path);
-                    return Err(io_error("install package version", &target_dir, error));
-                }
-                undo.push((target_dir.clone(), backup));
-                let locked = LockedPackage {
-                    name: name.clone(),
-                    version: version.clone(),
-                    source: materialized.source,
-                    resolved: materialized.resolved,
-                    capabilities,
-                    installed_path: Some(format!("{name}/{version}")),
-                };
-                lockfile.upsert(locked.clone());
-                committed.push(locked);
-                if let Some(previous) = previous
-                    && previous.version != version
-                {
-                    let old_dir = root.join(&previous.name).join(&previous.version);
-                    if old_dir != target_dir {
-                        old_versions.push(old_dir);
-                    }
-                }
-            }
-            lockfile.save(&lockfile_path)?;
-            Ok(committed)
-        })();
-        match result {
-            Ok(committed) => {
-                for (_, backup) in &undo {
-                    if let Some(backup_path) = backup {
-                        remove_path_best_effort(backup_path);
+                    undo.push((target_dir.clone(), backup));
+                    let locked = LockedPackage {
+                        name: name.clone(),
+                        version: version.clone(),
+                        source: materialized.source,
+                        resolved: materialized.resolved,
+                        capabilities,
+                        installed_path: Some(format!("{name}/{version}")),
+                    };
+                    lockfile.upsert(locked.clone());
+                    committed.push(locked);
+                    if let Some(previous) = fresh_previous
+                        && previous.version != version
+                    {
+                        let old_dir = root.join(&previous.name).join(&previous.version);
+                        if old_dir != target_dir {
+                            old_versions.push(old_dir);
+                        }
                     }
                 }
-                for old_dir in old_versions {
-                    remove_path_best_effort(&old_dir);
-                }
+                lockfile.save(&lockfile_path)?;
                 Ok(committed)
-            }
-            Err(error) => {
-                for (target_dir, backup) in undo.into_iter().rev() {
-                    let _ = remove_path(&target_dir);
-                    if let Some(backup_path) = backup {
-                        let _ = fs::rename(&backup_path, &target_dir);
+            })();
+            match result {
+                Ok(committed) => {
+                    for (_, backup) in &undo {
+                        if let Some(backup_path) = backup {
+                            remove_path_best_effort(backup_path);
+                        }
                     }
+                    for old_dir in old_versions {
+                        remove_path_best_effort(&old_dir);
+                    }
+                    Ok(committed)
                 }
-                for dir in created_dirs.into_iter().rev() {
-                    let _ = fs::remove_dir(&dir);
+                Err(error) => {
+                    for (target_dir, backup) in undo.into_iter().rev() {
+                        let _ = remove_path(&target_dir);
+                        if let Some(backup_path) = backup {
+                            let _ = fs::rename(&backup_path, &target_dir);
+                        }
+                    }
+                    for dir in created_dirs.into_iter().rev() {
+                        let _ = fs::remove_dir(&dir);
+                    }
+                    Err(error)
                 }
-                Err(error)
             }
-        }
+        })
     }
 }
 

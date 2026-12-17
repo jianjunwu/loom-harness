@@ -1,13 +1,16 @@
 mod support;
 
 use std::fs;
+use std::time::Duration;
 
 use loom_packages::{
     Consent, InstallOptions, PackageConfig, PackageError, PackageManager, PackageScope,
 };
 use tempfile::TempDir;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
-use support::{local_spec, write_package};
+use support::{TarEntry, local_spec, sha256_hex, tar_gz, test_config, write_package};
 
 fn manager(temp: &TempDir) -> PackageManager {
     PackageManager::new(PackageConfig::new(
@@ -291,6 +294,70 @@ async fn missing_installed_directory_requires_consent_for_all_capabilities() {
         }
         other => panic!("expected ConsentRequired, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn concurrent_install_revalidates_consent_at_commit() {
+    let temp = TempDir::new().unwrap();
+    let server = MockServer::start().await;
+    let archive = tar_gz(&[
+        TarEntry::File(
+            "manifest.toml",
+            b"name = \"demo\"\nversion = \"2.0.0\"\nrequires = [\"session:write\", \"tool:register\"]\n",
+        ),
+        TarEntry::File("main.lua", b"-- demo 2.0.0\n"),
+    ]);
+    let archive_sha = sha256_hex(&archive);
+    Mock::given(method("GET"))
+        .and(path("/demo-2.0.0.tar.gz"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_millis(300))
+                .set_body_bytes(archive),
+        )
+        .mount(&server)
+        .await;
+
+    // Start the slow HTTP install; its prepared baseline sees no prior install.
+    let source = temp.path().join("source/demo");
+    write_package(&source, "demo", "1.0.0", &["tool:register"]);
+    let manager_config = test_config(temp.path());
+    let slow_manager = PackageManager::new(manager_config.clone());
+    let fast_manager = PackageManager::new(manager_config);
+
+    // Install 1.0.0 while the 2.0.0 HTTP download is in flight.
+    let slow_url = format!("{}/demo-2.0.0.tar.gz", server.uri());
+    let slow_spec = format!("{slow_url}#sha256={archive_sha}");
+    let slow_install = tokio::spawn(async move {
+        slow_manager
+            .install(PackageScope::User, &slow_spec, &InstallOptions::new())
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let fast = fast_manager
+        .install(
+            PackageScope::User,
+            &local_spec(&source),
+            &InstallOptions::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fast.name, "demo");
+    assert_eq!(fast.version, "1.0.0");
+
+    let result = slow_install.await.unwrap();
+    let error = result.expect_err("2.0.0 adds session:write before 1.0.0 was granted");
+    match error {
+        PackageError::ConsentRequired { added } => {
+            assert_eq!(added, vec!["session:write".to_string()]);
+        }
+        other => panic!("expected ConsentRequired, got {other:?}"),
+    }
+    assert!(package_dir(&temp, "demo", "1.0.0").is_dir());
+    assert!(!package_dir(&temp, "demo", "2.0.0").exists());
+    let listed = manager(&temp).list().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].version, "1.0.0");
 }
 
 #[tokio::test]
