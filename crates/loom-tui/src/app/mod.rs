@@ -28,6 +28,7 @@
 //! | `Suspend` / `Quit` | terminal lifecycle owned by the runner | none |
 
 mod commands;
+mod dispatch;
 mod effects;
 mod modal_keys;
 mod modals;

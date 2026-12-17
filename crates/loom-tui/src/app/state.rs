@@ -7,6 +7,7 @@ use loom_app_client::{
 use loom_core::{ContentBlock, Message, Role};
 
 use crate::editor::Composer;
+use crate::keymap::KeyMap;
 use crate::slash::{SlashCommand, SlashPalette, builtin_commands, merge_commands};
 use crate::transcript::{RenderOptions, Transcript};
 use crate::width::{sanitize_text, truncate_with_ellipsis};
@@ -54,6 +55,8 @@ pub struct AppState {
     pub models: Vec<ModelSummary>,
     /// Slash commands: built-ins merged with server commands.
     pub commands: Vec<SlashCommand>,
+    /// Context-aware keymap used for key dispatch; starts from the defaults.
+    pub keymap: KeyMap,
     /// Committed attachment chips for the next prompt.
     pub attachments: Vec<AttachmentChip>,
     /// Spinner and status activity.
@@ -107,6 +110,7 @@ impl AppState {
             pending: PendingInteractions::from_snapshot(snapshot),
             models: Vec::new(),
             commands,
+            keymap: KeyMap::default_keymap(),
             attachments: Vec::new(),
             activity: if running {
                 Activity::Working

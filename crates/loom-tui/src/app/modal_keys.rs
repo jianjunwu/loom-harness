@@ -5,6 +5,7 @@ use loom_app_client::{
     InteractionKind, InteractionResolution, ModelSummary, PendingInteraction, SessionListEntry,
 };
 
+use crate::action::Action;
 use crate::editor::Composer;
 use crate::input::KeyStroke;
 
@@ -91,17 +92,22 @@ fn close_resolved(
 }
 
 impl Modal {
-    pub(crate) fn handle_key(&mut self, key: KeyStroke, width: usize) -> ModalKeyOutcome {
+    pub(crate) fn handle_key(
+        &mut self,
+        key: KeyStroke,
+        action: Option<Action>,
+        width: usize,
+    ) -> ModalKeyOutcome {
         match self {
             Self::Approval {
                 interaction,
                 selected,
-            } => approval_key(interaction, selected, key),
+            } => approval_key(interaction, selected, key, action),
             Self::AskUser {
                 interaction,
                 composer,
                 selected_option,
-            } => ask_user_key(interaction, composer, selected_option, key, width),
+            } => ask_user_key(interaction, composer, selected_option, key, action, width),
             Self::SessionPicker {
                 entries,
                 filter,
@@ -114,27 +120,26 @@ impl Modal {
                 selected,
                 mode,
                 current_session.as_deref(),
-                key,
-                width,
+                SessionPickerKey { key, action, width },
             ),
             Self::ModelPicker {
                 models,
                 selected,
                 filter,
                 ..
-            } => model_picker_key(models, selected, filter, key, width),
-            Self::ThinkingPicker { selected, .. } => thinking_picker_key(selected, key),
+            } => model_picker_key(models, selected, filter, key, action, width),
+            Self::ThinkingPicker { selected, .. } => thinking_picker_key(selected, action),
             Self::PermissionModePicker {
                 modes, selected, ..
-            } => permission_mode_key(modes, selected, key),
-            Self::ForkPicker { choices, selected } => fork_picker_key(choices, selected, key),
+            } => permission_mode_key(modes, selected, action),
+            Self::ForkPicker { choices, selected } => fork_picker_key(choices, selected, action),
             Self::PlanView { contents, scroll } => {
                 let lines = filter_line_count(contents.as_deref());
-                scroll_view_key(lines, scroll, key)
+                scroll_view_key(lines, scroll, action)
             }
             Self::Info { body, scroll, .. } => {
                 let lines = filter_line_count(Some(body.as_str()));
-                scroll_view_key(lines, scroll, key)
+                scroll_view_key(lines, scroll, action)
             }
         }
     }
@@ -178,21 +183,18 @@ fn approval_key(
     interaction: &PendingInteraction,
     selected: &mut ApprovalChoice,
     key: KeyStroke,
+    action: Option<Action>,
 ) -> ModalKeyOutcome {
-    match key.code {
-        KeyCode::Left if !ctrl_alt(key) => {
+    match action {
+        Some(Action::ModalPrev) => {
             *selected = selected.prev();
             return ModalKeyOutcome::None;
         }
-        KeyCode::BackTab if !ctrl(key) => {
-            *selected = selected.prev();
-            return ModalKeyOutcome::None;
-        }
-        KeyCode::Right | KeyCode::Tab if !ctrl_alt(key) => {
+        Some(Action::ModalNext) => {
             *selected = selected.next();
             return ModalKeyOutcome::None;
         }
-        KeyCode::Esc if !ctrl(key) => {
+        Some(Action::ModalCancel) => {
             return close_resolved(
                 interaction,
                 InteractionResolution::Denied {
@@ -200,7 +202,7 @@ fn approval_key(
                 },
             );
         }
-        KeyCode::Enter if !ctrl(key) && !alt(key) => {
+        Some(Action::ModalConfirm) => {
             let resolution = match *selected {
                 ApprovalChoice::Approve => InteractionResolution::Approved,
                 ApprovalChoice::ApproveAlways => InteractionResolution::ApprovedAlways,
@@ -210,7 +212,8 @@ fn approval_key(
             };
             return close_resolved(interaction, resolution);
         }
-        _ => {}
+        Some(_) => return ModalKeyOutcome::None,
+        None => {}
     }
     if let Some(ch) = plain_char(key) {
         match ch.to_ascii_lowercase() {
@@ -242,9 +245,10 @@ fn ask_user_key(
     composer: &mut Composer,
     selected_option: &mut Option<usize>,
     key: KeyStroke,
+    action: Option<Action>,
     width: usize,
 ) -> ModalKeyOutcome {
-    if matches!(key.code, KeyCode::Esc if !ctrl(key)) {
+    if action == Some(Action::ModalCancel) {
         return close_resolved(
             interaction,
             InteractionResolution::Denied {
@@ -256,16 +260,16 @@ fn ask_user_key(
     if !options.is_empty()
         && let Some(index) = *selected_option
     {
-        match key.code {
-            KeyCode::Up if !ctrl_alt(key) => {
+        match action {
+            Some(Action::ModalUp) => {
                 *selected_option = Some(move_selection(index, -1, options.len()));
                 return ModalKeyOutcome::None;
             }
-            KeyCode::Down if !ctrl_alt(key) => {
+            Some(Action::ModalDown) => {
                 *selected_option = Some(move_selection(index, 1, options.len()));
                 return ModalKeyOutcome::None;
             }
-            KeyCode::Enter if !ctrl(key) && !alt(key) => {
+            Some(Action::ModalConfirm) => {
                 if let Some(answer) = options.get(index).cloned() {
                     return close_resolved(interaction, InteractionResolution::Answered { answer });
                 }
@@ -273,20 +277,32 @@ fn ask_user_key(
             _ => {}
         }
     }
-    match key.code {
-        KeyCode::Enter if alt(key) => {
+    match action {
+        Some(Action::ModalNewline) => {
             composer.newline();
             *selected_option = None;
             return ModalKeyOutcome::None;
         }
-        KeyCode::Enter if !ctrl(key) => {
+        Some(Action::ModalConfirm) => {
             let answer = composer.expanded_text();
             if answer.trim().is_empty() {
                 return ModalKeyOutcome::None;
             }
             return close_resolved(interaction, InteractionResolution::Answered { answer });
         }
-        _ => {}
+        Some(Action::ModalUp | Action::ModalDown)
+        | Some(Action::ModalPrev | Action::ModalNext)
+        | Some(Action::ModalTop | Action::ModalBottom)
+        | Some(Action::ModalPageUp | Action::ModalPageDown) => {
+            if composer.handle_edit_key(key, width) {
+                *selected_option = None;
+            }
+            return ModalKeyOutcome::None;
+        }
+        Some(Action::Cancel | Action::Submit | Action::FollowUp) => {
+            return ModalKeyOutcome::None;
+        }
+        Some(_) | None => {}
     }
     if composer.handle_edit_key(key, width) {
         *selected_option = None;
@@ -303,19 +319,25 @@ fn selected_session(
     filtered.get(selected).cloned()
 }
 
+struct SessionPickerKey {
+    key: KeyStroke,
+    action: Option<Action>,
+    width: usize,
+}
+
 fn session_picker_key(
     entries: &[SessionListEntry],
     filter: &mut Composer,
     selected: &mut usize,
     mode: &mut PickerMode,
     current_session: Option<&str>,
-    key: KeyStroke,
-    width: usize,
+    input: SessionPickerKey,
 ) -> ModalKeyOutcome {
-    let action = match mode {
-        PickerMode::Browse => match key.code {
-            KeyCode::Esc if !ctrl(key) => PickerAction::Close,
-            KeyCode::Enter if !ctrl_alt(key) => {
+    let SessionPickerKey { key, action, width } = input;
+    let picker_action = match mode {
+        PickerMode::Browse => match action {
+            Some(Action::ModalCancel) => PickerAction::Close,
+            Some(Action::ModalConfirm) => {
                 let filtered = filter_sessions(entries, &filter.expanded_text());
                 match filtered.get(*selected) {
                     None => PickerAction::Stay,
@@ -327,12 +349,12 @@ fn session_picker_key(
                     }),
                 }
             }
-            KeyCode::Up if !ctrl_alt(key) => {
+            Some(Action::ModalUp) => {
                 let len = filter_sessions(entries, &filter.expanded_text()).len();
                 *selected = move_selection(*selected, -1, len);
                 PickerAction::Stay
             }
-            KeyCode::Down if !ctrl_alt(key) => {
+            Some(Action::ModalDown) => {
                 let len = filter_sessions(entries, &filter.expanded_text()).len();
                 *selected = move_selection(*selected, 1, len);
                 PickerAction::Stay
@@ -342,16 +364,20 @@ fn session_picker_key(
                 // empty; with a filter typed, Ctrl+R/D/N stay available so the
                 // filter can contain those letters.
                 let filter_empty = filter.is_empty();
-                let shortcut = match key.code {
-                    KeyCode::Char(ch) if ctrl(key) && !alt(key) => {
-                        let lower = ch.to_ascii_lowercase();
-                        matches!(lower, 'r' | 'd' | 'n').then_some(lower)
+                let shortcut = if action.is_none() {
+                    match key.code {
+                        KeyCode::Char(ch) if ctrl(key) && !alt(key) => {
+                            let lower = ch.to_ascii_lowercase();
+                            matches!(lower, 'r' | 'd' | 'n').then_some(lower)
+                        }
+                        KeyCode::Char(ch) if !ctrl_alt(key) && filter_empty => {
+                            let lower = ch.to_ascii_lowercase();
+                            matches!(lower, 'r' | 'd' | 'n').then_some(lower)
+                        }
+                        _ => None,
                     }
-                    KeyCode::Char(ch) if !ctrl_alt(key) && filter_empty => {
-                        let lower = ch.to_ascii_lowercase();
-                        matches!(lower, 'r' | 'd' | 'n').then_some(lower)
-                    }
-                    _ => None,
+                } else {
+                    None
                 };
                 if let Some(shortcut) = shortcut {
                     match shortcut {
@@ -388,9 +414,9 @@ fn session_picker_key(
                 }
             }
         },
-        PickerMode::Rename { session_id, name } => match key.code {
-            KeyCode::Esc if !ctrl(key) => PickerAction::Mode(PickerMode::Browse),
-            KeyCode::Enter if !ctrl_alt(key) => {
+        PickerMode::Rename { session_id, name } => match action {
+            Some(Action::ModalCancel) => PickerAction::Mode(PickerMode::Browse),
+            Some(Action::ModalConfirm) => {
                 let trimmed = name.expanded_text().trim().to_string();
                 if trimmed.is_empty() {
                     PickerAction::Stay
@@ -404,17 +430,22 @@ fn session_picker_key(
                     )
                 }
             }
-            KeyCode::Up | KeyCode::Down if !ctrl_alt(key) => PickerAction::Stay,
+            Some(Action::ModalUp | Action::ModalDown) => PickerAction::Stay,
             _ => {
                 handle_single_line_key(name, key, width);
                 PickerAction::Stay
             }
         },
         PickerMode::ConfirmDelete { session_id } => {
-            let confirm = (key.code == KeyCode::Enter && !ctrl_alt(key))
-                || matches!(key.code, KeyCode::Char(ch) if !ctrl_alt(key) && ch.eq_ignore_ascii_case(&'y'));
-            let cancel = (key.code == KeyCode::Esc && !ctrl(key))
-                || matches!(key.code, KeyCode::Char(ch) if !ctrl_alt(key) && ch.eq_ignore_ascii_case(&'n'));
+            let letter = if action.is_none() {
+                plain_char(key)
+            } else {
+                None
+            };
+            let confirm = action == Some(Action::ModalConfirm)
+                || matches!(letter, Some(ch) if ch.eq_ignore_ascii_case(&'y'));
+            let cancel = action == Some(Action::ModalCancel)
+                || matches!(letter, Some(ch) if ch.eq_ignore_ascii_case(&'n'));
             if confirm {
                 PickerAction::ModeWith(
                     PickerMode::Browse,
@@ -428,7 +459,7 @@ fn session_picker_key(
         }
     };
 
-    match action {
+    match picker_action {
         PickerAction::Stay => ModalKeyOutcome::None,
         PickerAction::Close => ModalKeyOutcome::Close,
         PickerAction::CloseWith(effect) => ModalKeyOutcome::CloseWith(effect),
@@ -448,23 +479,24 @@ fn model_picker_key(
     selected: &mut usize,
     filter: &mut Composer,
     key: KeyStroke,
+    action: Option<Action>,
     width: usize,
 ) -> ModalKeyOutcome {
-    match key.code {
-        KeyCode::Esc if !ctrl(key) => ModalKeyOutcome::Close,
-        KeyCode::Enter if !ctrl_alt(key) => {
+    match action {
+        Some(Action::ModalCancel) => ModalKeyOutcome::Close,
+        Some(Action::ModalConfirm) => {
             let filtered = filter_models(models, &filter.expanded_text());
             match filtered.get(*selected) {
                 Some(model) => ModalKeyOutcome::CloseWith(Effect::SetModel(model.id.clone())),
                 None => ModalKeyOutcome::None,
             }
         }
-        KeyCode::Up if !ctrl_alt(key) => {
+        Some(Action::ModalUp) => {
             let len = filter_models(models, &filter.expanded_text()).len();
             *selected = move_selection(*selected, -1, len);
             ModalKeyOutcome::None
         }
-        KeyCode::Down if !ctrl_alt(key) => {
+        Some(Action::ModalDown) => {
             let len = filter_models(models, &filter.expanded_text()).len();
             *selected = move_selection(*selected, 1, len);
             ModalKeyOutcome::None
@@ -479,19 +511,19 @@ fn model_picker_key(
     }
 }
 
-fn thinking_picker_key(selected: &mut usize, key: KeyStroke) -> ModalKeyOutcome {
+fn thinking_picker_key(selected: &mut usize, action: Option<Action>) -> ModalKeyOutcome {
     let len = THINKING_LEVELS.len();
-    match key.code {
-        KeyCode::Esc if !ctrl(key) => ModalKeyOutcome::Close,
-        KeyCode::Up if !ctrl_alt(key) => {
+    match action {
+        Some(Action::ModalCancel) => ModalKeyOutcome::Close,
+        Some(Action::ModalUp) => {
             *selected = move_selection(*selected, -1, len);
             ModalKeyOutcome::None
         }
-        KeyCode::Down if !ctrl_alt(key) => {
+        Some(Action::ModalDown) => {
             *selected = move_selection(*selected, 1, len);
             ModalKeyOutcome::None
         }
-        KeyCode::Enter if !ctrl(key) && !alt(key) => {
+        Some(Action::ModalConfirm) => {
             let index = (*selected).min(len - 1);
             ModalKeyOutcome::CloseWith(Effect::SetThinking(THINKING_LEVELS[index].to_string()))
         }
@@ -499,18 +531,22 @@ fn thinking_picker_key(selected: &mut usize, key: KeyStroke) -> ModalKeyOutcome 
     }
 }
 
-fn permission_mode_key(modes: &[String], selected: &mut usize, key: KeyStroke) -> ModalKeyOutcome {
-    match key.code {
-        KeyCode::Esc if !ctrl(key) => ModalKeyOutcome::Close,
-        KeyCode::Up if !ctrl_alt(key) => {
+fn permission_mode_key(
+    modes: &[String],
+    selected: &mut usize,
+    action: Option<Action>,
+) -> ModalKeyOutcome {
+    match action {
+        Some(Action::ModalCancel) => ModalKeyOutcome::Close,
+        Some(Action::ModalUp) => {
             *selected = move_selection(*selected, -1, modes.len());
             ModalKeyOutcome::None
         }
-        KeyCode::Down if !ctrl_alt(key) => {
+        Some(Action::ModalDown) => {
             *selected = move_selection(*selected, 1, modes.len());
             ModalKeyOutcome::None
         }
-        KeyCode::Enter if !ctrl(key) && !alt(key) => match modes.get(*selected) {
+        Some(Action::ModalConfirm) => match modes.get(*selected) {
             Some(mode) => ModalKeyOutcome::CloseWith(Effect::SetPermissionMode(mode.clone())),
             None => ModalKeyOutcome::None,
         },
@@ -521,19 +557,19 @@ fn permission_mode_key(modes: &[String], selected: &mut usize, key: KeyStroke) -
 fn fork_picker_key(
     choices: &[super::effects::ForkChoice],
     selected: &mut usize,
-    key: KeyStroke,
+    action: Option<Action>,
 ) -> ModalKeyOutcome {
-    match key.code {
-        KeyCode::Esc if !ctrl(key) => ModalKeyOutcome::Close,
-        KeyCode::Up if !ctrl_alt(key) => {
+    match action {
+        Some(Action::ModalCancel) => ModalKeyOutcome::Close,
+        Some(Action::ModalUp) => {
             *selected = move_selection(*selected, -1, choices.len());
             ModalKeyOutcome::None
         }
-        KeyCode::Down if !ctrl_alt(key) => {
+        Some(Action::ModalDown) => {
             *selected = move_selection(*selected, 1, choices.len());
             ModalKeyOutcome::None
         }
-        KeyCode::Enter if !ctrl(key) && !alt(key) => match choices.get(*selected) {
+        Some(Action::ModalConfirm) => match choices.get(*selected) {
             Some(choice) => ModalKeyOutcome::CloseWith(Effect::Fork(choice.entry_id.clone())),
             None => ModalKeyOutcome::Close,
         },
@@ -541,32 +577,31 @@ fn fork_picker_key(
     }
 }
 
-fn scroll_view_key(lines: usize, scroll: &mut usize, key: KeyStroke) -> ModalKeyOutcome {
+fn scroll_view_key(lines: usize, scroll: &mut usize, action: Option<Action>) -> ModalKeyOutcome {
     let max = lines.saturating_sub(1);
-    match key.code {
-        KeyCode::Esc if !ctrl(key) => ModalKeyOutcome::Close,
-        KeyCode::Enter if !ctrl(key) && !alt(key) => ModalKeyOutcome::Close,
-        KeyCode::Up if !ctrl_alt(key) => {
+    match action {
+        Some(Action::ModalCancel | Action::ModalConfirm) => ModalKeyOutcome::Close,
+        Some(Action::ModalUp) => {
             *scroll = scroll.saturating_sub(1).min(max);
             ModalKeyOutcome::None
         }
-        KeyCode::Down if !ctrl_alt(key) => {
+        Some(Action::ModalDown) => {
             *scroll = scroll.saturating_add(1).min(max);
             ModalKeyOutcome::None
         }
-        KeyCode::PageUp if !ctrl_alt(key) => {
+        Some(Action::ModalPageUp) => {
             *scroll = scroll.saturating_sub(MODAL_SCROLL_PAGE).min(max);
             ModalKeyOutcome::None
         }
-        KeyCode::PageDown if !ctrl_alt(key) => {
+        Some(Action::ModalPageDown) => {
             *scroll = scroll.saturating_add(MODAL_SCROLL_PAGE).min(max);
             ModalKeyOutcome::None
         }
-        KeyCode::Home if !ctrl_alt(key) => {
+        Some(Action::ModalTop) => {
             *scroll = 0;
             ModalKeyOutcome::None
         }
-        KeyCode::End if !ctrl_alt(key) => {
+        Some(Action::ModalBottom) => {
             *scroll = max;
             ModalKeyOutcome::None
         }

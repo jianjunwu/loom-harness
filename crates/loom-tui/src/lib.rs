@@ -10,6 +10,7 @@
 // TuiError wraps ClientError by value; that enum shape is the public contract.
 #![allow(clippy::result_large_err)]
 
+pub mod action;
 pub mod app;
 pub mod diff;
 pub mod editor;
@@ -17,6 +18,7 @@ pub mod error;
 pub mod frame;
 pub mod highlight;
 pub mod input;
+pub mod keymap;
 pub mod markdown;
 pub mod run;
 pub mod slash;
@@ -27,6 +29,7 @@ pub mod transcript;
 pub mod view;
 pub mod width;
 
+pub use action::Action;
 pub use app::{
     Activity, AppState, ApprovalChoice, AttachmentChip, Effect, ForkChoice, INIT_PROMPT, Modal,
     ModalStack, OpenedSession, PickerMode, RpcOutcome, SessionTarget, THINKING_LEVELS,
@@ -41,6 +44,10 @@ pub use error::TuiError;
 pub use frame::FrameCoalescer;
 pub use highlight::highlight_code;
 pub use input::{KeyAction, KeyStroke, TermInput, TermKey, convert_event, default_action};
+pub use keymap::{
+    BindingTarget, Context, KeyBinding, KeyMap, KeymapConflict, KeymapError, default_bindings,
+    default_keymap,
+};
 pub use markdown::{MarkdownCache, render_markdown};
 pub use run::{RunOptions, mime_for_path, run_tui};
 pub use slash::{

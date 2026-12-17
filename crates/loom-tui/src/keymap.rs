@@ -1,0 +1,615 @@
+//! Context-aware keymap model and default bindings.
+//!
+//! Keys are single [`KeyStroke`] combinations scoped to a [`Context`]. Several
+//! contexts can be active at once; resolution walks [`Context::RESOLUTION_ORDER`]
+//! from highest to lowest precedence. The first binding found wins, including an
+//! explicit [`BindingTarget::Unbind`] tombstone, which stops fallthrough to
+//! lower-precedence contexts.
+
+use std::collections::BTreeSet;
+use std::fmt;
+use std::sync::OnceLock;
+
+use crossterm::event::{KeyCode, KeyModifiers};
+
+use crate::action::Action;
+use crate::input::KeyStroke;
+
+/// Keyboard context a binding belongs to.
+///
+/// [`Context::Vim`] is reserved for future modal editing and has no default
+/// bindings or active-state transitions yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Context {
+    /// Application-wide bindings consulted last.
+    Global,
+    /// Composer input and history bindings.
+    Composer,
+    /// Transcript scrolling bindings.
+    Transcript,
+    /// Topmost modal dialog capture; takes precedence over every other context.
+    Modal,
+    /// Slash-command palette bindings.
+    Palette,
+    /// Placeholder for future Vim normal/insert modes.
+    Vim,
+}
+
+impl Context {
+    /// Contexts from highest to lowest precedence.
+    pub const RESOLUTION_ORDER: [Context; 6] = [
+        Context::Modal,
+        Context::Palette,
+        Context::Vim,
+        Context::Composer,
+        Context::Transcript,
+        Context::Global,
+    ];
+
+    /// Stable string id for future keybinding configuration.
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Global => "global",
+            Self::Composer => "composer",
+            Self::Transcript => "transcript",
+            Self::Modal => "modal",
+            Self::Palette => "palette",
+            Self::Vim => "vim",
+        }
+    }
+
+    /// Parse a context from its stable string id.
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::RESOLUTION_ORDER
+            .iter()
+            .copied()
+            .find(|context| context.id() == id)
+    }
+
+    /// Numeric precedence where smaller values win during resolution.
+    pub fn precedence(self) -> usize {
+        Self::RESOLUTION_ORDER
+            .iter()
+            .position(|context| *context == self)
+            .unwrap_or(usize::MAX)
+    }
+}
+
+impl fmt::Display for Context {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.id())
+    }
+}
+
+/// Result of a binding entry: run an action or explicitly unbind the key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum BindingTarget {
+    /// Run the bound action.
+    Action(Action),
+    /// Explicit tombstone that stops resolution at this context.
+    Unbind,
+}
+
+/// One keymap entry: context, single key combination, and target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyBinding {
+    /// Scope in which the key is matched.
+    pub context: Context,
+    /// Single key combination.
+    pub key: KeyStroke,
+    /// Action to run, or an explicit unbind tombstone.
+    pub target: BindingTarget,
+}
+
+impl KeyBinding {
+    /// Bind `key` in `context` to `action`.
+    pub const fn action(context: Context, key: KeyStroke, action: Action) -> Self {
+        Self {
+            context,
+            key,
+            target: BindingTarget::Action(action),
+        }
+    }
+
+    /// Explicitly unbind `key` in `context`.
+    pub const fn unbind(context: Context, key: KeyStroke) -> Self {
+        Self {
+            context,
+            key,
+            target: BindingTarget::Unbind,
+        }
+    }
+}
+
+/// One scope+key entry claimed by more than one target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeymapConflict {
+    /// Conflicting context.
+    pub context: Context,
+    /// Conflicting key combination.
+    pub key: KeyStroke,
+    /// Distinct conflicting targets in deterministic order.
+    pub targets: Vec<BindingTarget>,
+}
+
+impl fmt::Display for KeymapConflict {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} {} is bound to multiple targets: {}",
+            self.context,
+            key_label(self.key),
+            self.targets
+                .iter()
+                .map(|target| match target {
+                    BindingTarget::Action(action) => action.id().to_string(),
+                    BindingTarget::Unbind => "unbind".to_string(),
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    }
+}
+
+/// Errors returned while building or validating a keymap.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeymapError {
+    /// One or more scope+key combinations have conflicting targets.
+    Conflicts(Vec<KeymapConflict>),
+}
+
+impl fmt::Display for KeymapError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Conflicts(conflicts) => {
+                let messages: Vec<String> = conflicts.iter().map(ToString::to_string).collect();
+                f.write_str(&messages.join("; "))
+            }
+        }
+    }
+}
+
+impl std::error::Error for KeymapError {}
+
+/// Editable mapping from contextual key strokes to [`Action`] values.
+///
+/// A keymap can hold several bindings for one action (for example aliases) and
+/// explicit [`BindingTarget::Unbind`] entries that shadow lower-precedence
+/// contexts. Bindings are kept unique per scope+key after validation.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct KeyMap {
+    bindings: Vec<KeyBinding>,
+}
+
+impl KeyMap {
+    /// Create an empty keymap.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Keymap with the built-in default bindings.
+    pub fn default_keymap() -> Self {
+        Self::from_bindings(default_bindings()).expect("default keymap has no conflicts")
+    }
+
+    /// Validate a raw binding list and build a keymap from it.
+    pub fn from_bindings(
+        bindings: impl IntoIterator<Item = KeyBinding>,
+    ) -> Result<Self, KeymapError> {
+        let raw: Vec<KeyBinding> = bindings.into_iter().collect();
+        Self::validate_bindings(&raw)?;
+        let mut unique: Vec<KeyBinding> = Vec::with_capacity(raw.len());
+        for binding in raw {
+            if !unique
+                .iter()
+                .any(|existing| existing.context == binding.context && existing.key == binding.key)
+            {
+                unique.push(binding);
+            }
+        }
+        unique.sort_by(|a, b| {
+            a.context
+                .precedence()
+                .cmp(&b.context.precedence())
+                .then_with(|| key_label(a.key).cmp(&key_label(b.key)))
+        });
+        Ok(Self { bindings: unique })
+    }
+
+    /// Check for scope+key combinations bound to multiple targets.
+    ///
+    /// Conflicts are returned sorted by context precedence and key label so
+    /// config diagnostics do not depend on declaration order.
+    pub fn validate_bindings(bindings: &[KeyBinding]) -> Result<(), KeymapError> {
+        let mut groups: Vec<(Context, KeyStroke, BTreeSet<BindingTarget>)> = Vec::new();
+        for binding in bindings {
+            if let Some((_, _, targets)) = groups
+                .iter_mut()
+                .find(|(context, key, _)| *context == binding.context && *key == binding.key)
+            {
+                targets.insert(binding.target);
+            } else {
+                let mut targets = BTreeSet::new();
+                targets.insert(binding.target);
+                groups.push((binding.context, binding.key, targets));
+            }
+        }
+        let mut conflicts: Vec<KeymapConflict> = groups
+            .into_iter()
+            .filter(|(_, _, targets)| targets.len() > 1)
+            .map(|(context, key, targets)| KeymapConflict {
+                context,
+                key,
+                targets: targets.into_iter().collect(),
+            })
+            .collect();
+        if conflicts.is_empty() {
+            return Ok(());
+        }
+        conflicts.sort_by(|a, b| {
+            a.context
+                .precedence()
+                .cmp(&b.context.precedence())
+                .then_with(|| key_label(a.key).cmp(&key_label(b.key)))
+        });
+        Err(KeymapError::Conflicts(conflicts))
+    }
+
+    /// Check this keymap's invariant; an edited keymap is always valid.
+    pub fn validate(&self) -> Result<(), KeymapError> {
+        Self::validate_bindings(&self.bindings)
+    }
+
+    /// Insert an action binding, failing without mutation on a conflict.
+    pub fn bind(
+        &mut self,
+        context: Context,
+        key: KeyStroke,
+        action: Action,
+    ) -> Result<(), KeymapError> {
+        self.insert(KeyBinding::action(context, key, action))
+    }
+
+    /// Insert a raw binding, failing without mutation on a conflict.
+    pub fn insert(&mut self, binding: KeyBinding) -> Result<(), KeymapError> {
+        if let Some(existing) = self
+            .bindings
+            .iter()
+            .find(|item| item.context == binding.context && item.key == binding.key)
+        {
+            if existing.target == binding.target {
+                return Ok(());
+            }
+            let targets = [existing.target, binding.target]
+                .into_iter()
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            return Err(KeymapError::Conflicts(vec![KeymapConflict {
+                context: binding.context,
+                key: binding.key,
+                targets,
+            }]));
+        }
+        self.bindings.push(binding);
+        Ok(())
+    }
+
+    /// Replace any binding at `context`+`key`, returning the prior target.
+    pub fn set_binding(
+        &mut self,
+        context: Context,
+        key: KeyStroke,
+        target: BindingTarget,
+    ) -> Option<BindingTarget> {
+        if let Some(existing) = self
+            .bindings
+            .iter_mut()
+            .find(|item| item.context == context && item.key == key)
+        {
+            let previous = existing.target;
+            existing.target = target;
+            return Some(previous);
+        }
+        self.bindings.push(KeyBinding {
+            context,
+            key,
+            target,
+        });
+        None
+    }
+
+    /// Replace the binding at `context`+`key` with an explicit unbind tombstone.
+    pub fn unbind(&mut self, context: Context, key: KeyStroke) -> Option<BindingTarget> {
+        self.set_binding(context, key, BindingTarget::Unbind)
+    }
+
+    /// Remove the binding entry at `context`+`key` entirely.
+    pub fn clear_binding(&mut self, context: Context, key: KeyStroke) -> Option<KeyBinding> {
+        let index = self
+            .bindings
+            .iter()
+            .position(|item| item.context == context && item.key == key)?;
+        Some(self.bindings.remove(index))
+    }
+
+    /// All bindings in deterministic order.
+    pub fn bindings(&self) -> &[KeyBinding] {
+        &self.bindings
+    }
+
+    /// Every binding targeting `action`, in deterministic order.
+    pub fn bindings_for_action<'a>(
+        &'a self,
+        action: Action,
+    ) -> impl Iterator<Item = &'a KeyBinding> + 'a {
+        self.bindings.iter().filter(move |binding| {
+            matches!(binding.target, BindingTarget::Action(bound) if bound == action)
+        })
+    }
+
+    /// Every binding in `context`, in deterministic order.
+    pub fn bindings_in_context<'a>(
+        &'a self,
+        context: Context,
+    ) -> impl Iterator<Item = &'a KeyBinding> + 'a {
+        self.bindings
+            .iter()
+            .filter(move |binding| binding.context == context)
+    }
+
+    /// Binding target recorded for `context`+`key`.
+    pub fn binding(&self, context: Context, key: KeyStroke) -> Option<BindingTarget> {
+        self.bindings
+            .iter()
+            .find(|binding| binding.context == context && binding.key == key)
+            .map(|binding| binding.target)
+    }
+
+    /// Action bound at `context`+`key`; explicit unbinders return `None`.
+    pub fn action(&self, context: Context, key: KeyStroke) -> Option<Action> {
+        match self.binding(context, key) {
+            Some(BindingTarget::Action(action)) => Some(action),
+            Some(BindingTarget::Unbind) | None => None,
+        }
+    }
+
+    /// Resolve `key` across `active_contexts` by context precedence.
+    ///
+    /// The first active context with an entry for `key` decides the result.
+    /// An explicit unbind returns `None` and stops fallthrough.
+    pub fn resolve(&self, active_contexts: &[Context], key: KeyStroke) -> Option<Action> {
+        for context in Context::RESOLUTION_ORDER {
+            if !active_contexts.contains(&context) {
+                continue;
+            }
+            match self.binding(context, key) {
+                Some(BindingTarget::Action(action)) => return Some(action),
+                Some(BindingTarget::Unbind) => return None,
+                None => {}
+            }
+        }
+        None
+    }
+}
+
+fn key_label(key: KeyStroke) -> String {
+    format!("{:?}+{:?}", key.modifiers, key.code)
+}
+
+/// Built-in default bindings.
+pub fn default_bindings() -> Vec<KeyBinding> {
+    let none = KeyModifiers::NONE;
+    let ctrl = KeyModifiers::CONTROL;
+    let alt = KeyModifiers::ALT;
+    let mut bindings = vec![
+        // Global bindings.
+        KeyBinding::action(
+            Context::Global,
+            KeyStroke::new(KeyCode::Esc, none),
+            Action::Cancel,
+        ),
+        KeyBinding::action(
+            Context::Global,
+            KeyStroke::new(KeyCode::Char('c'), ctrl),
+            Action::ClearOrQuit,
+        ),
+        KeyBinding::action(
+            Context::Global,
+            KeyStroke::new(KeyCode::Char('d'), ctrl),
+            Action::Quit,
+        ),
+        KeyBinding::action(
+            Context::Global,
+            KeyStroke::new(KeyCode::Char('o'), ctrl),
+            Action::ToggleTools,
+        ),
+        KeyBinding::action(
+            Context::Global,
+            KeyStroke::new(KeyCode::Char('t'), ctrl),
+            Action::ToggleThinking,
+        ),
+        KeyBinding::action(
+            Context::Global,
+            KeyStroke::new(KeyCode::Char('z'), ctrl),
+            Action::Suspend,
+        ),
+        KeyBinding::action(
+            Context::Global,
+            KeyStroke::new(KeyCode::Char('?'), ctrl),
+            Action::Help,
+        ),
+        KeyBinding::action(
+            Context::Global,
+            KeyStroke::new(KeyCode::Char('/'), ctrl),
+            Action::Help,
+        ),
+        KeyBinding::action(
+            Context::Global,
+            KeyStroke::new(KeyCode::F(1), none),
+            Action::Help,
+        ),
+        // Composer bindings.
+        KeyBinding::action(
+            Context::Composer,
+            KeyStroke::new(KeyCode::Enter, none),
+            Action::Submit,
+        ),
+        KeyBinding::action(
+            Context::Composer,
+            KeyStroke::new(KeyCode::Enter, alt),
+            Action::FollowUp,
+        ),
+        KeyBinding::action(
+            Context::Composer,
+            KeyStroke::new(KeyCode::Up, none),
+            Action::HistoryPrev,
+        ),
+        KeyBinding::action(
+            Context::Composer,
+            KeyStroke::new(KeyCode::Down, none),
+            Action::HistoryNext,
+        ),
+        KeyBinding::action(
+            Context::Composer,
+            KeyStroke::new(KeyCode::Tab, none),
+            Action::Complete,
+        ),
+        // Transcript bindings.
+        KeyBinding::action(
+            Context::Transcript,
+            KeyStroke::new(KeyCode::PageUp, none),
+            Action::ScrollUp,
+        ),
+        KeyBinding::action(
+            Context::Transcript,
+            KeyStroke::new(KeyCode::PageDown, none),
+            Action::ScrollDown,
+        ),
+        KeyBinding::action(
+            Context::Transcript,
+            KeyStroke::new(KeyCode::Home, none),
+            Action::ScrollTop,
+        ),
+        KeyBinding::action(
+            Context::Transcript,
+            KeyStroke::new(KeyCode::End, none),
+            Action::ScrollBottom,
+        ),
+        // Palette bindings.
+        KeyBinding::action(
+            Context::Palette,
+            KeyStroke::new(KeyCode::Up, none),
+            Action::PalettePrev,
+        ),
+        KeyBinding::action(
+            Context::Palette,
+            KeyStroke::new(KeyCode::Down, none),
+            Action::PaletteNext,
+        ),
+        KeyBinding::action(
+            Context::Palette,
+            KeyStroke::new(KeyCode::Tab, none),
+            Action::PaletteAccept,
+        ),
+        KeyBinding::action(
+            Context::Palette,
+            KeyStroke::new(KeyCode::Enter, none),
+            Action::PaletteAccept,
+        ),
+        KeyBinding::action(
+            Context::Palette,
+            KeyStroke::new(KeyCode::Enter, ctrl),
+            Action::PaletteAccept,
+        ),
+        KeyBinding::action(
+            Context::Palette,
+            KeyStroke::new(KeyCode::Esc, none),
+            Action::PaletteDismiss,
+        ),
+        // Modal bindings.
+        KeyBinding::action(
+            Context::Modal,
+            KeyStroke::new(KeyCode::Esc, none),
+            Action::ModalCancel,
+        ),
+        KeyBinding::action(
+            Context::Modal,
+            KeyStroke::new(KeyCode::Enter, none),
+            Action::ModalConfirm,
+        ),
+        KeyBinding::action(
+            Context::Modal,
+            KeyStroke::new(KeyCode::Enter, alt),
+            Action::ModalNewline,
+        ),
+        KeyBinding::action(
+            Context::Modal,
+            KeyStroke::new(KeyCode::Up, none),
+            Action::ModalUp,
+        ),
+        KeyBinding::action(
+            Context::Modal,
+            KeyStroke::new(KeyCode::Down, none),
+            Action::ModalDown,
+        ),
+        KeyBinding::action(
+            Context::Modal,
+            KeyStroke::new(KeyCode::Left, none),
+            Action::ModalPrev,
+        ),
+        KeyBinding::action(
+            Context::Modal,
+            KeyStroke::new(KeyCode::Right, none),
+            Action::ModalNext,
+        ),
+        KeyBinding::action(
+            Context::Modal,
+            KeyStroke::new(KeyCode::BackTab, none),
+            Action::ModalPrev,
+        ),
+        KeyBinding::action(
+            Context::Modal,
+            KeyStroke::new(KeyCode::Tab, none),
+            Action::ModalNext,
+        ),
+        KeyBinding::action(
+            Context::Modal,
+            KeyStroke::new(KeyCode::PageUp, none),
+            Action::ModalPageUp,
+        ),
+        KeyBinding::action(
+            Context::Modal,
+            KeyStroke::new(KeyCode::PageDown, none),
+            Action::ModalPageDown,
+        ),
+        KeyBinding::action(
+            Context::Modal,
+            KeyStroke::new(KeyCode::Home, none),
+            Action::ModalTop,
+        ),
+        KeyBinding::action(
+            Context::Modal,
+            KeyStroke::new(KeyCode::End, none),
+            Action::ModalBottom,
+        ),
+    ];
+    bindings.sort_by(|a, b| {
+        a.context
+            .precedence()
+            .cmp(&b.context.precedence())
+            .then_with(|| key_label(a.key).cmp(&key_label(b.key)))
+    });
+    bindings
+}
+
+/// Built-in default keymap.
+pub fn default_keymap() -> KeyMap {
+    KeyMap::default_keymap()
+}
+
+/// Shared default keymap used by the compatibility `default_action` wrapper.
+pub(crate) fn default_keymap_ref() -> &'static KeyMap {
+    static KEYMAP: OnceLock<KeyMap> = OnceLock::new();
+    KEYMAP.get_or_init(default_keymap)
+}

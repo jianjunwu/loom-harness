@@ -2,6 +2,9 @@
 
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 
+use crate::action::Action;
+use crate::keymap::{Context, default_keymap_ref};
+
 /// A key press reduced to the code and modifiers the UI cares about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct KeyStroke {
@@ -86,7 +89,11 @@ pub fn convert_event(event: Event) -> Option<TermInput> {
     }
 }
 
-/// Semantic action bound to a key by the default keymap.
+/// Legacy semantic action enum kept for API compatibility.
+///
+/// New code resolves [`Action`] values through [`crate::keymap::KeyMap`];
+/// context-specific actions such as palette and modal navigation have no
+/// [`KeyAction`] counterpart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum KeyAction {
     /// Submit the current composer content.
@@ -123,37 +130,66 @@ pub enum KeyAction {
     Suspend,
 }
 
-/// Map a key stroke to its default semantic action.
-///
-/// Context-sensitive keys (Home/End, Up/Down, Enter) are still mapped here so
-/// the app layer can decide whether the composer or the transcript consumes
-/// them. Plain `?` help is handled by the app layer and is not mapped.
-pub fn default_action(key: KeyStroke) -> Option<KeyAction> {
-    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-    let alt = key.modifiers.contains(KeyModifiers::ALT);
-    match key.code {
-        KeyCode::Enter if alt => Some(KeyAction::FollowUp),
-        KeyCode::Enter => Some(KeyAction::Submit),
-        KeyCode::Esc => Some(KeyAction::Cancel),
-        KeyCode::Char(ch) if ctrl => match ch.to_ascii_lowercase() {
-            'c' => Some(KeyAction::ClearOrQuit),
-            'd' => Some(KeyAction::Quit),
-            'o' => Some(KeyAction::ToggleTools),
-            't' => Some(KeyAction::ToggleThinking),
-            'z' => Some(KeyAction::Suspend),
-            '?' | '/' => Some(KeyAction::Help),
-            _ => None,
-        },
-        KeyCode::PageUp => Some(KeyAction::ScrollUp),
-        KeyCode::PageDown => Some(KeyAction::ScrollDown),
-        KeyCode::Home => Some(KeyAction::ScrollTop),
-        KeyCode::End => Some(KeyAction::ScrollBottom),
-        KeyCode::Up => Some(KeyAction::HistoryPrev),
-        KeyCode::Down => Some(KeyAction::HistoryNext),
-        KeyCode::Tab => Some(KeyAction::Complete),
-        KeyCode::F(1) => Some(KeyAction::Help),
-        _ => None,
+impl From<KeyAction> for Action {
+    fn from(action: KeyAction) -> Self {
+        match action {
+            KeyAction::Submit => Action::Submit,
+            KeyAction::FollowUp => Action::FollowUp,
+            KeyAction::Cancel => Action::Cancel,
+            KeyAction::ClearOrQuit => Action::ClearOrQuit,
+            KeyAction::Quit => Action::Quit,
+            KeyAction::ScrollUp => Action::ScrollUp,
+            KeyAction::ScrollDown => Action::ScrollDown,
+            KeyAction::ScrollTop => Action::ScrollTop,
+            KeyAction::ScrollBottom => Action::ScrollBottom,
+            KeyAction::HistoryPrev => Action::HistoryPrev,
+            KeyAction::HistoryNext => Action::HistoryNext,
+            KeyAction::Complete => Action::Complete,
+            KeyAction::ToggleTools => Action::ToggleTools,
+            KeyAction::ToggleThinking => Action::ToggleThinking,
+            KeyAction::Help => Action::Help,
+            KeyAction::Suspend => Action::Suspend,
+        }
     }
+}
+
+impl KeyAction {
+    /// Map a named [`Action`] back to its compatibility enum, if it has one.
+    pub fn from_action(action: Action) -> Option<Self> {
+        match action {
+            Action::Submit => Some(Self::Submit),
+            Action::FollowUp => Some(Self::FollowUp),
+            Action::Cancel => Some(Self::Cancel),
+            Action::ClearOrQuit => Some(Self::ClearOrQuit),
+            Action::Quit => Some(Self::Quit),
+            Action::ScrollUp => Some(Self::ScrollUp),
+            Action::ScrollDown => Some(Self::ScrollDown),
+            Action::ScrollTop => Some(Self::ScrollTop),
+            Action::ScrollBottom => Some(Self::ScrollBottom),
+            Action::HistoryPrev => Some(Self::HistoryPrev),
+            Action::HistoryNext => Some(Self::HistoryNext),
+            Action::Complete => Some(Self::Complete),
+            Action::ToggleTools => Some(Self::ToggleTools),
+            Action::ToggleThinking => Some(Self::ToggleThinking),
+            Action::Help => Some(Self::Help),
+            Action::Suspend => Some(Self::Suspend),
+            _ => None,
+        }
+    }
+}
+
+/// Contexts consulted by the compatibility [`default_action`] lookup.
+pub(crate) const DEFAULT_LOOKUP_CONTEXTS: [Context; 3] =
+    [Context::Composer, Context::Transcript, Context::Global];
+
+/// Map a key stroke to its default legacy semantic action.
+///
+/// Compatibility wrapper over the context-aware default keymap. It resolves
+/// against the composer, transcript, and global contexts only; palette and
+/// modal keys are handled by their own context handlers.
+pub fn default_action(key: KeyStroke) -> Option<KeyAction> {
+    let action = default_keymap_ref().resolve(&DEFAULT_LOOKUP_CONTEXTS, key)?;
+    KeyAction::from_action(action)
 }
 
 #[cfg(test)]

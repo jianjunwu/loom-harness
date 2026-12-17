@@ -1,7 +1,6 @@
 //! Pure state transitions: terminal input, session events, client events, and
 //! RPC outcomes.
 
-use crossterm::event::{KeyCode, KeyModifiers};
 use loom_app_client::{
     ActiveTurn, ClientError, ClientEvent, CommandKind, ContextUsage, ExtensionListResult,
     PendingInteractions, PromptContent, SessionCursor, SessionEvent, SessionEventParams,
@@ -9,11 +8,10 @@ use loom_app_client::{
 };
 use loom_protocol::SessionListEntry;
 
-use crate::input::{KeyAction, KeyStroke, TermInput, default_action};
+use crate::input::TermInput;
 use crate::transcript::NoticeLevel;
 
 use super::effects::{Activity, AttachmentChip, Effect, OpenedSession, RpcOutcome, SessionTarget};
-use super::modal_keys::ModalKeyOutcome;
 use super::modals::{Modal, filter_models};
 use super::state::{AppState, fork_choices_from_snapshot};
 
@@ -375,193 +373,6 @@ impl AppState {
         self.composer.insert_str(text);
         self.sync_palette();
         Vec::new()
-    }
-
-    fn handle_key(&mut self, key: KeyStroke) -> Vec<Effect> {
-        let ctrl_c = default_action(key) == Some(KeyAction::ClearOrQuit);
-        if !ctrl_c {
-            self.quit_armed = false;
-            self.status_hint = None;
-        }
-        if !self.modals.is_empty() {
-            return self.handle_modal_key(key);
-        }
-        if self.palette.is_active() && !self.palette.matches().is_empty() {
-            let plain = !key.modifiers.contains(KeyModifiers::CONTROL)
-                && !key.modifiers.contains(KeyModifiers::ALT);
-            match key.code {
-                KeyCode::Up if plain => {
-                    self.palette.move_selection(-1);
-                    return Vec::new();
-                }
-                KeyCode::Down if plain => {
-                    self.palette.move_selection(1);
-                    return Vec::new();
-                }
-                KeyCode::Tab if plain => {
-                    self.complete_palette();
-                    return Vec::new();
-                }
-                KeyCode::Enter if !key.modifiers.contains(KeyModifiers::ALT) => {
-                    self.complete_palette();
-                    return Vec::new();
-                }
-                KeyCode::Esc => {
-                    self.palette.reset();
-                    return Vec::new();
-                }
-                _ => {}
-            }
-        }
-        if ctrl_c {
-            return self.handle_ctrl_c();
-        }
-        match default_action(key) {
-            Some(KeyAction::Quit) => {
-                self.quit = true;
-                vec![Effect::Quit]
-            }
-            Some(KeyAction::ToggleTools) => {
-                self.options.tools_expanded = !self.options.tools_expanded;
-                Vec::new()
-            }
-            Some(KeyAction::ToggleThinking) => {
-                self.options.thinking_visible = !self.options.thinking_visible;
-                Vec::new()
-            }
-            Some(KeyAction::Help) => {
-                self.open_help();
-                Vec::new()
-            }
-            Some(KeyAction::Cancel) => {
-                if self.running {
-                    vec![Effect::Cancel]
-                } else {
-                    self.palette.reset();
-                    Vec::new()
-                }
-            }
-            Some(KeyAction::Submit) => self.submit(false),
-            Some(KeyAction::FollowUp) => self.submit(true),
-            Some(KeyAction::ScrollUp) => {
-                let rows = self.page_rows();
-                self.transcript.scroll_up(rows);
-                Vec::new()
-            }
-            Some(KeyAction::ScrollDown) => {
-                let rows = self.page_rows();
-                self.transcript.scroll_down(rows);
-                Vec::new()
-            }
-            Some(KeyAction::ScrollTop) => {
-                if self.composer.is_empty() {
-                    self.transcript.scroll_top();
-                } else {
-                    self.delegate_edit(key);
-                }
-                Vec::new()
-            }
-            Some(KeyAction::ScrollBottom) => {
-                if self.composer.is_empty() {
-                    self.transcript.scroll_bottom();
-                } else {
-                    self.delegate_edit(key);
-                }
-                Vec::new()
-            }
-            Some(KeyAction::HistoryPrev) => {
-                if self.composer.is_empty() || self.composer.history_index().is_some() {
-                    if self.composer.history_prev() {
-                        self.sync_palette();
-                    }
-                } else {
-                    self.delegate_edit(key);
-                }
-                Vec::new()
-            }
-            Some(KeyAction::HistoryNext) => {
-                if self.composer.is_empty() || self.composer.history_index().is_some() {
-                    if self.composer.history_next() {
-                        self.sync_palette();
-                    }
-                } else {
-                    self.delegate_edit(key);
-                }
-                Vec::new()
-            }
-            Some(KeyAction::Complete) => Vec::new(),
-            Some(KeyAction::Suspend) => {
-                if self.composer.is_empty() {
-                    vec![Effect::Suspend]
-                } else {
-                    self.delegate_edit(key);
-                    Vec::new()
-                }
-            }
-            Some(KeyAction::ClearOrQuit) => Vec::new(),
-            None => {
-                self.delegate_edit(key);
-                Vec::new()
-            }
-        }
-    }
-
-    fn handle_modal_key(&mut self, key: KeyStroke) -> Vec<Effect> {
-        let width = self.composer_width();
-        let outcome = {
-            let Some(modal) = self.modals.top_mut() else {
-                return Vec::new();
-            };
-            modal.handle_key(key, width)
-        };
-        match outcome {
-            ModalKeyOutcome::None => Vec::new(),
-            ModalKeyOutcome::Effect(effect) => vec![effect],
-            ModalKeyOutcome::Close => {
-                self.modals.pop();
-                Vec::new()
-            }
-            ModalKeyOutcome::CloseWith(effect) => {
-                self.modals.pop();
-                vec![effect]
-            }
-        }
-    }
-
-    fn handle_ctrl_c(&mut self) -> Vec<Effect> {
-        if !self.composer.is_empty() || !self.attachments.is_empty() {
-            self.composer.clear();
-            self.attachments.clear();
-            self.palette.reset();
-            return Vec::new();
-        }
-        if self.quit_armed {
-            self.quit = true;
-            return vec![Effect::Quit];
-        }
-        self.quit_armed = true;
-        self.status_hint = Some("press Ctrl+C again to quit".to_string());
-        Vec::new()
-    }
-
-    fn complete_palette(&mut self) {
-        if let Some(completed) = self.palette.complete() {
-            self.composer.set_text(&completed);
-            self.sync_palette();
-        }
-    }
-
-    fn delegate_edit(&mut self, key: KeyStroke) -> bool {
-        let width = self.composer_width();
-        let handled = self.composer.handle_edit_key(key, width);
-        if handled {
-            self.sync_palette();
-        }
-        handled
-    }
-
-    fn page_rows(&self) -> usize {
-        self.viewport_height.saturating_sub(1).max(1)
     }
 
     fn set_context(&mut self, context: Option<ContextUsage>) {

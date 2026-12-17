@@ -1,0 +1,158 @@
+//! Named semantic actions with stable string ids for keymap resolution.
+//!
+//! The ids are the user-facing vocabulary for future keybinding config; they
+//! must stay stable even if variants or default bindings change.
+
+use std::fmt;
+
+/// Semantic action produced by resolving a key stroke through a [`crate::keymap::KeyMap`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Action {
+    /// Submit the current composer content.
+    Submit,
+    /// Queue a follow-up message while an agent turn is active.
+    FollowUp,
+    /// Cancel the active turn or dismiss a transient overlay.
+    Cancel,
+    /// Clear composer input, or quit when the composer is empty.
+    ClearOrQuit,
+    /// Quit the application.
+    Quit,
+    /// Scroll the transcript up.
+    ScrollUp,
+    /// Scroll the transcript down.
+    ScrollDown,
+    /// Scroll to the top of the transcript.
+    ScrollTop,
+    /// Scroll to the bottom of the transcript.
+    ScrollBottom,
+    /// Recall the previous composer history entry.
+    HistoryPrev,
+    /// Recall the next composer history entry.
+    HistoryNext,
+    /// Complete the current token or path.
+    Complete,
+    /// Toggle tool output visibility.
+    ToggleTools,
+    /// Toggle thinking block visibility.
+    ToggleThinking,
+    /// Show keybinding help.
+    Help,
+    /// Suspend the TUI and hand control back to the shell.
+    Suspend,
+    /// Move the palette selection up.
+    PalettePrev,
+    /// Move the palette selection down.
+    PaletteNext,
+    /// Complete the selected palette entry.
+    PaletteAccept,
+    /// Dismiss the palette without changing composer text.
+    PaletteDismiss,
+    /// Cancel or go back one step in the topmost modal.
+    ModalCancel,
+    /// Confirm the current modal choice or input.
+    ModalConfirm,
+    /// Insert a newline in a multiline modal input.
+    ModalNewline,
+    /// Move selection or cursor to the previous modal item.
+    ModalPrev,
+    /// Move selection or cursor to the next modal item.
+    ModalNext,
+    /// Move modal selection or scroll one row up.
+    ModalUp,
+    /// Move modal selection or scroll one row down.
+    ModalDown,
+    /// Scroll a modal view up by one page.
+    ModalPageUp,
+    /// Scroll a modal view down by one page.
+    ModalPageDown,
+    /// Jump a modal view to the top.
+    ModalTop,
+    /// Jump a modal view to the bottom.
+    ModalBottom,
+}
+
+impl Action {
+    /// Every action variant in declaration order.
+    pub const ALL: &'static [Action] = &[
+        Self::Submit,
+        Self::FollowUp,
+        Self::Cancel,
+        Self::ClearOrQuit,
+        Self::Quit,
+        Self::ScrollUp,
+        Self::ScrollDown,
+        Self::ScrollTop,
+        Self::ScrollBottom,
+        Self::HistoryPrev,
+        Self::HistoryNext,
+        Self::Complete,
+        Self::ToggleTools,
+        Self::ToggleThinking,
+        Self::Help,
+        Self::Suspend,
+        Self::PalettePrev,
+        Self::PaletteNext,
+        Self::PaletteAccept,
+        Self::PaletteDismiss,
+        Self::ModalCancel,
+        Self::ModalConfirm,
+        Self::ModalNewline,
+        Self::ModalPrev,
+        Self::ModalNext,
+        Self::ModalUp,
+        Self::ModalDown,
+        Self::ModalPageUp,
+        Self::ModalPageDown,
+        Self::ModalTop,
+        Self::ModalBottom,
+    ];
+
+    /// Stable string id used by future keybinding configuration.
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Submit => "submit",
+            Self::FollowUp => "follow_up",
+            Self::Cancel => "cancel",
+            Self::ClearOrQuit => "clear_or_quit",
+            Self::Quit => "quit",
+            Self::ScrollUp => "scroll_up",
+            Self::ScrollDown => "scroll_down",
+            Self::ScrollTop => "scroll_top",
+            Self::ScrollBottom => "scroll_bottom",
+            Self::HistoryPrev => "history_prev",
+            Self::HistoryNext => "history_next",
+            Self::Complete => "complete",
+            Self::ToggleTools => "toggle_tools",
+            Self::ToggleThinking => "toggle_thinking",
+            Self::Help => "help",
+            Self::Suspend => "suspend",
+            Self::PalettePrev => "palette_prev",
+            Self::PaletteNext => "palette_next",
+            Self::PaletteAccept => "palette_accept",
+            Self::PaletteDismiss => "palette_dismiss",
+            Self::ModalCancel => "modal_cancel",
+            Self::ModalConfirm => "modal_confirm",
+            Self::ModalNewline => "modal_newline",
+            Self::ModalPrev => "modal_prev",
+            Self::ModalNext => "modal_next",
+            Self::ModalUp => "modal_up",
+            Self::ModalDown => "modal_down",
+            Self::ModalPageUp => "modal_page_up",
+            Self::ModalPageDown => "modal_page_down",
+            Self::ModalTop => "modal_top",
+            Self::ModalBottom => "modal_bottom",
+        }
+    }
+
+    /// Parse an action from its stable string id.
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|action| action.id() == id)
+    }
+}
+
+impl fmt::Display for Action {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.id())
+    }
+}
