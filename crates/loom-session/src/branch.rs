@@ -143,8 +143,15 @@ pub async fn summarize_branch(
     summarize_branch_with_budget(store, session_id, ancestor_id, None, summarizer).await
 }
 
+/// Placeholder summary used when an abandoned branch has messages but the
+/// token budget excludes all of them. Returning this instead of dropping the
+/// summary preserves the fact that a branch was abandoned before switching.
+const NO_BRANCH_CONTENT_SUMMARY: &str = "No content to summarize";
+
 /// Like [`summarize_branch`] but limits the summarized transcript to the newest
-/// messages fitting within `token_budget`.
+/// messages fitting within `token_budget`. A non-empty branch whose messages
+/// all exceed the budget yields [`NO_BRANCH_CONTENT_SUMMARY`] without calling
+/// the summarizer.
 pub async fn summarize_branch_with_budget(
     store: &dyn SessionStore,
     session_id: &str,
@@ -153,10 +160,13 @@ pub async fn summarize_branch_with_budget(
     summarizer: &dyn Summarizer,
 ) -> Result<String, LoomError> {
     let session = store.load(session_id)?;
-    let messages = branch_since(&session, ancestor_id)?;
-    let messages = branch_messages_within_budget(&messages, token_budget);
-    if messages.is_empty() {
+    let raw_messages = branch_since(&session, ancestor_id)?;
+    if raw_messages.is_empty() {
         return Err(LoomError::session("no branch messages to summarize"));
+    }
+    let messages = branch_messages_within_budget(&raw_messages, token_budget);
+    if messages.is_empty() {
+        return Ok(NO_BRANCH_CONTENT_SUMMARY.to_string());
     }
     summarize_non_empty(summarizer, &messages).await
 }
@@ -190,7 +200,9 @@ pub async fn fork_with_summary(
 }
 
 /// Like [`fork_with_summary`] but limits the summarized abandoned branch to
-/// the newest messages fitting within `token_budget`.
+/// the newest messages fitting within `token_budget`. When the abandoned tail
+/// has messages but the budget excludes all of them, a branch summary with
+/// [`NO_BRANCH_CONTENT_SUMMARY`] is attached instead of dropping the context.
 pub async fn fork_with_summary_with_budget(
     store: &dyn SessionStore,
     session_id: &str,
@@ -213,10 +225,11 @@ pub async fn fork_with_summary_with_budget(
             leaf: fork_entry_id,
         });
     }
-    let messages = branch_since(&session, from_entry_id)?;
-    let messages = branch_messages_within_budget(&messages, token_budget);
+    let raw_messages = branch_since(&session, from_entry_id)?;
+    let had_messages = !raw_messages.is_empty();
+    let messages = branch_messages_within_budget(&raw_messages, token_budget);
     let summary = if messages.is_empty() {
-        None
+        had_messages.then(|| NO_BRANCH_CONTENT_SUMMARY.to_string())
     } else {
         Some(summarize_non_empty(summarizer, &messages).await?)
     };

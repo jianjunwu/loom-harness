@@ -680,3 +680,58 @@ fn summarize_branch_with_budget_trims_messages_and_fork_uses_budget() {
         ]
     );
 }
+
+#[test]
+fn budget_excluding_all_branch_messages_uses_placeholder_summary() {
+    let tmp = TempDir::new();
+    let store = FileSessionStore::new(tmp.path().join("sessions"));
+    let id = store.create().unwrap().id;
+    let text = "x".repeat(400);
+    let entries = append_messages(
+        &store,
+        &id,
+        &[
+            Message::user(format!("u1{text}")),
+            Message::assistant_text(format!("a1{text}")),
+            Message::user(format!("u2{text}")),
+            Message::assistant_text(format!("a2{text}")),
+        ],
+    );
+    let u1 = &entries[0];
+    let a1 = &entries[1];
+    let a2 = &entries[3];
+
+    // Every tail message is ~100 tokens, so a 50-token budget filters all of
+    // them out even though the abandoned branch itself is non-empty.
+    let summarizer = MockSummarizer::new("UNUSED");
+    let summary = block_on(summarize_branch_with_budget(
+        &store,
+        &id,
+        &u1.id,
+        Some(50),
+        &summarizer,
+    ))
+    .unwrap();
+    assert_eq!(summary, "No content to summarize");
+    assert!(summarizer.seen.lock().unwrap().is_empty());
+
+    let outcome = block_on(fork_with_summary_with_budget(
+        &store,
+        &id,
+        &a1.id,
+        Some(50),
+        &summarizer,
+    ))
+    .unwrap();
+    let summary_entry = outcome.summary_entry.expect("placeholder summary entry");
+    assert_eq!(summary_entry.parent_id.as_deref(), Some(a1.id.as_str()));
+    assert_eq!(
+        summary_entry.kind,
+        EntryKind::BranchSummary {
+            summary: "No content to summarize".to_string(),
+            from_leaf: Some(a2.id.clone()),
+        }
+    );
+    assert_eq!(outcome.leaf, summary_entry.id);
+    assert!(summarizer.seen.lock().unwrap().is_empty());
+}
