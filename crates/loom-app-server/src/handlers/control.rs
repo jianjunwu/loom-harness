@@ -293,7 +293,7 @@ pub(super) async fn session_delete(
     request: &Request,
 ) -> Result<Value, RpcError> {
     let params: SessionDeleteParams = parse_params(request)?;
-    let (store, runtime) = {
+    let (store, runtime, task) = {
         let mut sessions = state.sessions.lock().await;
         let store = if let Some(runtime) = sessions.get(&params.session_id) {
             runtime.shared.store.clone()
@@ -306,9 +306,25 @@ pub(super) async fn session_delete(
         };
         store.load(&params.session_id).map_err(map_store_error)?;
         let runtime = sessions.remove(&params.session_id);
-        if let Some(runtime) = &runtime {
-            runtime.shared.mark_deleting();
-        }
+        let task = match &runtime {
+            Some(runtime) => {
+                // Mark deletion under the runtime state lock so a prompt that
+                // checked the flag while holding that lock either finishes
+                // activating its turn or rejects; the flag cannot flip between
+                // the check and activation.
+                let mut runtime_state = runtime.shared.state.lock().await;
+                runtime.shared.mark_deleting();
+                runtime_state.follow_ups.clear();
+                match runtime_state.active.take() {
+                    Some(active) => {
+                        active.cancel.cancel();
+                        active.task
+                    }
+                    None => None,
+                }
+            }
+            None => None,
+        };
         // Tombstone the id while deletion is in flight so `load_or_get` cannot
         // recreate a runtime between removing it and deleting its storage.
         state
@@ -316,20 +332,9 @@ pub(super) async fn session_delete(
             .lock()
             .await
             .insert(params.session_id.clone());
-        (store, runtime)
+        (store, runtime, task)
     };
     if let Some(runtime) = runtime {
-        let task = {
-            let mut runtime_state = runtime.shared.state.lock().await;
-            runtime_state.follow_ups.clear();
-            match runtime_state.active.take() {
-                Some(active) => {
-                    active.cancel.cancel();
-                    active.task
-                }
-                None => None,
-            }
-        };
         // Resolve pending interactions while suppression is still off so
         // `interaction_resolved` reaches the client and the turn unblocks.
         let _ = crate::broker::resolve_all_pending(&runtime.shared, "cancelled").await;

@@ -68,7 +68,7 @@ pub async fn activate_turn_locked(
     index: Arc<AtomicUsize>,
 ) {
     let shared = runtime.shared.clone();
-    if shared.is_deleted() || shared.is_deleting() {
+    if shared.is_deleted() {
         return;
     }
     emit_user_message_locked(&shared, state, &turn_id, &input).await;
@@ -100,11 +100,14 @@ async fn run_turn_task(
     mut pause_rx: mpsc::UnboundedReceiver<PauseRequest>,
 ) {
     let shared = runtime.shared.clone();
-    if shared.is_deleted() || shared.is_deleting() {
+    // Deletion marks the runtime deleting only after the accepted turn was
+    // activated or rejected; a spawned task must still run and observe its
+    // cancelled token so the client sees the started turn terminate cleanly.
+    if shared.is_deleted() {
         return;
     }
     let mut backend = runtime.backend.lock().await;
-    if shared.is_deleted() || shared.is_deleting() {
+    if shared.is_deleted() {
         return;
     }
     let commands = backend.list_commands(&shared.session_id).await;
