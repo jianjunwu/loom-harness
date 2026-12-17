@@ -718,6 +718,9 @@ enum BlockState {
         id: String,
         name: String,
         json: String,
+        /// Non-null `input` supplied on `content_block_start`; used when no
+        /// `input_json_delta` fragments follow.
+        initial: Option<Value>,
     },
 }
 
@@ -849,12 +852,14 @@ fn handle_anthropic_payload(payload: &str, state: &mut AnthropicState) -> (Vec<M
                         id: id.clone(),
                         name: name.clone(),
                     });
+                    let initial = block.get("input").filter(|input| !input.is_null()).cloned();
                     state.blocks.insert(
                         index,
                         BlockState::ToolUse {
                             id,
                             name,
                             json: String::new(),
+                            initial,
                         },
                     );
                 }
@@ -970,9 +975,14 @@ fn handle_anthropic_payload(payload: &str, state: &mut AnthropicState) -> (Vec<M
                             Some(signature.clone())
                         },
                     }),
-                    BlockState::ToolUse { id, name, json } => {
+                    BlockState::ToolUse {
+                        id,
+                        name,
+                        json,
+                        initial,
+                    } => {
                         let arguments = if json.trim().is_empty() {
-                            json!({})
+                            initial.clone().unwrap_or_else(|| json!({}))
                         } else {
                             match serde_json::from_str::<Value>(json) {
                                 Ok(value) => value,
