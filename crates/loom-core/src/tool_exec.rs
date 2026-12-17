@@ -337,8 +337,13 @@ async fn execute_tool_call_inner(
     // after a timeout or panic; that is not an external cancellation.
     let mut child_cancelled_by_executor = false;
 
-    let timeout = tool.timeout();
-    let deadline = timeout.map(|d| Instant::now() + d);
+    let (timeout, deadline) = match tool.timeout() {
+        Some(d) => match Instant::now().checked_add(d) {
+            Some(deadline) => (Some(d), Some(deadline)),
+            None => (None, None),
+        },
+        None => (None, None),
+    };
     let call = ToolCallContext {
         call_id: ctx.call_id.clone(),
         tool_name: ctx.tool_name.clone(),
@@ -398,7 +403,10 @@ async fn execute_tool_call_inner(
 
     match timeout {
         Some(d) => {
-            let delay = futures_timer::Delay::new(d);
+            let remaining = deadline
+                .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or(d);
+            let delay = futures_timer::Delay::new(remaining);
             futures::pin_mut!(delay);
             match futures::future::select(futures::future::select(guarded_exec, delay), cancel_fut)
                 .await
