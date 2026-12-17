@@ -415,6 +415,25 @@ async fn bash_rejects_zero_timeout() {
     assert!(start.elapsed() < Duration::from_secs(3));
 }
 
+#[tokio::test]
+async fn bash_rejects_timeout_above_maximum_without_running_command() {
+    let dir = tempdir().unwrap();
+    let tool = BashTool::new(dir.path());
+    let result = tool
+        .execute(
+            json!({"command": "echo ran > marker.txt", "timeout": 2_147_484u64}),
+            ctx("bash"),
+        )
+        .await;
+    assert!(result.is_error, "{result:?}");
+    let text = text_of(&result);
+    assert!(text.contains("maximum"), "got: {text}");
+    assert!(
+        !dir.path().join("marker.txt").exists(),
+        "command must not run when timeout is invalid"
+    );
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn bash_timeout_kills_descendant_process_group() {

@@ -444,11 +444,19 @@ impl Tool for BashTool {
             Ok(args) => args,
             Err(err) => return err,
         };
-        if args.timeout == Some(0) {
-            return ToolResult::error_kind(
-                ErrorKind::InvalidRequest,
-                "timeout must be greater than 0 seconds",
-            );
+        if let Some(timeout) = args.timeout {
+            if timeout == 0 {
+                return ToolResult::error_kind(
+                    ErrorKind::InvalidRequest,
+                    "timeout must be greater than 0 seconds",
+                );
+            }
+            if timeout > MAX_TIMEOUT_SECS {
+                return ToolResult::error_kind(
+                    ErrorKind::InvalidRequest,
+                    format!("timeout exceeds maximum of {MAX_TIMEOUT_SECS} seconds"),
+                );
+            }
         }
         if ctx.is_cancelled() {
             return ToolResult::error("command cancelled");
@@ -487,7 +495,7 @@ impl Tool for BashTool {
         let mut exit: Option<std::io::Result<std::process::ExitStatus>> = None;
         let mut abort: Option<AbortReason> = None;
         let mut idle_deadline: Option<tokio::time::Instant> = None;
-        let timeout_secs = args.timeout.map(|secs| secs.min(MAX_TIMEOUT_SECS));
+        let timeout_secs = args.timeout;
         let timeout_fut = async {
             match timeout_secs {
                 Some(secs) => Delay::new(Duration::from_secs(secs)).await,
