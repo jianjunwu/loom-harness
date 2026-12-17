@@ -283,6 +283,18 @@ fn copy_local_package(source: &Path, staging: &Path) -> PackageResult<()> {
         }
         Err(error) => return Err(io_error("inspect manifest.toml", &manifest, error)),
     }
+    // Staging lives under the scope package root; a source that contains that
+    // root would copy its own staging directory into itself without bound.
+    let canonical_source = fs::canonicalize(source)
+        .map_err(|error| io_error("resolve local package source", source, error))?;
+    let canonical_staging = fs::canonicalize(staging)
+        .map_err(|error| io_error("resolve staging directory", staging, error))?;
+    if canonical_staging.starts_with(&canonical_source) {
+        return Err(invalid_request(format!(
+            "local package source `{}` contains the package staging directory; choose a source outside the package scope root",
+            source.display()
+        )));
+    }
     copy_tree(source, staging, source)
 }
 

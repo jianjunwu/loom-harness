@@ -300,8 +300,10 @@ Still planned: later `loom-tui` and `loom-app` frontends.
   bundled resources and selects one active version per package (lockfile
   version, else highest semantic version). Archive extraction bounds expanded
   entries (10,000 raw entries including GNU/PAX extension headers, 64 MiB
-  payload bytes, and a decompressed stream cap covering headers/padding); HTTP
-  fetches use 120 s request / 10 s connect timeouts and a 128 MiB download cap.
+  payload bytes, and a decompressed stream cap covering headers/padding); local
+  sources whose canonical path contains the staging destination (for example
+  the workspace root of a project-scope install) are rejected; HTTP fetches use
+  120 s request / 10 s connect timeouts and a 128 MiB download cap.
 - Coding-agent base tools: read caps explicit limits at 2000 lines and adds a
   `continue with offset=...` hint when truncating, and detects images by magic
   bytes only (never by extension); grep applies ripgrep-style glob filters

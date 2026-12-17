@@ -348,6 +348,35 @@ async fn project_scope_fails_closed_without_trust() {
     assert_eq!(trusted.list().unwrap().len(), 1);
 }
 
+#[tokio::test]
+async fn local_source_containing_project_package_root_is_rejected() {
+    let temp = TempDir::new().unwrap();
+    let workspace = temp.path().join("workspace");
+    write_package(&workspace, "workspace-pkg", "1.0.0", &[]);
+    let manager = PackageManager::new(test_config(temp.path()).with_project_trusted(true));
+
+    let error = manager
+        .install(
+            PackageScope::Project,
+            &local_spec(&workspace),
+            &InstallOptions::new(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidRequest, "{error:?}");
+    assert!(error.to_string().contains("staging"), "{error:?}");
+    assert!(manager.list().unwrap().is_empty());
+    let root = workspace.join(".loom/packages");
+    if root.exists() {
+        assert!(
+            dir_entries(&root).is_empty(),
+            "staging residue: {:?}",
+            dir_entries(&root)
+        );
+    }
+    assert!(!workspace.join(".loom/packages.lock").exists());
+}
+
 #[test]
 fn source_spec_parsing_and_validation() {
     let local = SourceSpec::parse("local:/tmp/pkg").unwrap();
