@@ -1,0 +1,180 @@
+mod common;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use common::{MemoryBlobStore, TestClient, create_session, prompt_params};
+use loom_app_server::{
+    BackendFactory, BackendRequest, ServerConfig, SessionBackend, SteerSink, serve,
+};
+use loom_core::{
+    AgentEndReason, AgentEvent, AgentInput, CancellationToken, LoomError, Message,
+    PermissionBroker, Role,
+};
+use loom_protocol::SessionEvent;
+use loom_session::{EntryKind, FileSessionStore, SessionStore};
+use serde_json::json;
+use tempfile::TempDir;
+use tokio::sync::Notify;
+
+struct NullSteer;
+
+impl SteerSink for NullSteer {
+    fn steer(&self, _input: AgentInput) {}
+}
+
+struct SlowEmitBackend {
+    session_id: String,
+    store: Arc<dyn SessionStore>,
+    appended: Arc<Notify>,
+}
+
+#[async_trait]
+impl SessionBackend for SlowEmitBackend {
+    fn session_id(&self) -> String {
+        self.session_id.clone()
+    }
+
+    fn model(&self) -> Option<String> {
+        Some("slow-model".to_string())
+    }
+
+    fn store(&self) -> Arc<dyn SessionStore> {
+        self.store.clone()
+    }
+
+    fn set_permission_broker(&mut self, _broker: Option<Arc<dyn PermissionBroker>>) {}
+
+    fn steering_handle(&self) -> Box<dyn SteerSink> {
+        Box::new(NullSteer)
+    }
+
+    async fn run_turn(
+        &mut self,
+        input: AgentInput,
+        _cancel: CancellationToken,
+        on_event: &mut (dyn for<'a> FnMut(&'a AgentEvent) + Send),
+    ) -> Result<AgentEndReason, LoomError> {
+        self.store.append(
+            &self.session_id,
+            EntryKind::Message {
+                message: input.to_user_message(),
+            },
+        )?;
+        let mut emit = |event: AgentEvent| on_event(&event);
+        emit(AgentEvent::AgentStart);
+        emit(AgentEvent::TurnStart { turn: 0 });
+        emit(AgentEvent::MessageStart {
+            message: Message::new(Role::Assistant, vec![]),
+        });
+        let message = Message::assistant_text("late");
+        self.store.append(
+            &self.session_id,
+            EntryKind::Message {
+                message: message.clone(),
+            },
+        )?;
+        emit(AgentEvent::MessageEnd { message });
+        self.appended.notify_one();
+        // Keep the turn task inside this poll while another worker serves
+        // session/load, reproducing the store-ahead-of-event window.
+        std::thread::sleep(Duration::from_millis(150));
+        emit(AgentEvent::TurnEnd { turn: 0 });
+        emit(AgentEvent::AgentEnd {
+            reason: AgentEndReason::Completed,
+        });
+        Ok(AgentEndReason::Completed)
+    }
+
+    async fn compact(&mut self) -> Result<bool, LoomError> {
+        Ok(false)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn snapshot_during_turn_does_not_duplicate_pending_message_end() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("sessions");
+    let appended = Arc::new(Notify::new());
+    let shared_appended = appended.clone();
+    let factory: BackendFactory = Arc::new(move |request: BackendRequest| {
+        let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(root.clone()));
+        let session_id = match &request.session_id {
+            Some(id) => {
+                store.load(id)?;
+                id.clone()
+            }
+            None => store.create()?.id,
+        };
+        Ok(Box::new(SlowEmitBackend {
+            session_id,
+            store,
+            appended: shared_appended.clone(),
+        }))
+    });
+    let config = ServerConfig::new(Arc::new(MemoryBlobStore::default()));
+    let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+    let (server_read, server_write) = tokio::io::split(server_io);
+    let _handle =
+        tokio::spawn(async move { serve(server_read, server_write, config, factory).await });
+    let mut client = TestClient::new(client_io);
+    client.initialize().await;
+    let session_id = create_session(&mut client).await;
+    client
+        .call(
+            "session/prompt",
+            prompt_params(&session_id, "hello", "follow_up"),
+        )
+        .await;
+    tokio::time::timeout(Duration::from_secs(2), appended.notified())
+        .await
+        .expect("backend appended message");
+
+    let load = tokio::time::timeout(
+        Duration::from_secs(2),
+        client.call("session/load", json!({"session_id": session_id})),
+    )
+    .await
+    .expect("load response");
+    let snapshot_seq = load["snapshot"]["seq"].as_u64().unwrap();
+    let snapshot_has_late =
+        load["snapshot"]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| {
+                message["role"] == "assistant"
+                    && message["content"]
+                        .as_array()
+                        .is_some_and(|blocks| blocks.iter().any(|block| block["text"] == "late"))
+            });
+    assert!(
+        snapshot_has_late,
+        "snapshot must include the persisted message"
+    );
+
+    let events = tokio::time::timeout(Duration::from_secs(2), client.until_agent_end())
+        .await
+        .expect("turn events");
+    let message_end_seq = events
+        .iter()
+        .find_map(|params| match &params.event {
+            SessionEvent::MessageEnd { message, .. }
+                if message.role == Role::Assistant
+                    && message
+                        .content
+                        .iter()
+                        .any(|block| matches!(block, loom_core::ContentBlock::Text { text } if text == "late")) =>
+            {
+                Some(params.seq)
+            }
+            _ => None,
+        })
+        .expect("assistant message_end event");
+    assert!(
+        message_end_seq <= snapshot_seq,
+        "message_end seq {message_end_seq} arrived after snapshot seq {snapshot_seq} \
+         for a message already in the snapshot"
+    );
+}

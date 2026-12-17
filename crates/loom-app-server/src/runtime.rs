@@ -83,6 +83,26 @@ pub struct RuntimeState {
     pub models: Option<Vec<ModelSummary>>,
 }
 
+/// Request for the turn task to drain pending events and pause polling the
+/// backend so a snapshot can be taken at a consistent seq/message boundary.
+pub struct PauseRequest {
+    pub ack: oneshot::Sender<()>,
+    pub release: oneshot::Receiver<()>,
+}
+
+/// Releases a paused turn task on drop.
+pub struct TurnPauseGuard {
+    release: Option<oneshot::Sender<()>>,
+}
+
+impl Drop for TurnPauseGuard {
+    fn drop(&mut self) {
+        if let Some(release) = self.release.take() {
+            let _ = release.send(());
+        }
+    }
+}
+
 pub struct ActiveTurnState {
     pub turn_id: String,
     pub cancel: CancellationToken,
@@ -95,6 +115,8 @@ pub struct ActiveTurnState {
     /// Task handle for the active turn so `session/delete` can cancel and
     /// await/abort it before removing session storage.
     pub task: Option<tokio::task::JoinHandle<()>>,
+    /// Pause channel for consistent snapshots taken during a running turn.
+    pub pause: Option<mpsc::UnboundedSender<PauseRequest>>,
 }
 
 impl ActiveTurnState {
@@ -107,6 +129,7 @@ impl ActiveTurnState {
             pending_steers: Vec::new(),
             accepting_steer: true,
             task: None,
+            pause: None,
         }
     }
 }
@@ -328,6 +351,36 @@ impl RuntimeShared {
 }
 
 impl SessionRuntime {
+    /// Pauses the active turn after it drains already-emitted core events, so
+    /// a snapshot taken while holding the returned guard cannot include a
+    /// store message whose `message_end` event is still queued for emission.
+    pub async fn pause_active_turn(&self) -> Option<TurnPauseGuard> {
+        let sender = {
+            let state = self.shared.state.lock().await;
+            state
+                .active
+                .as_ref()
+                .and_then(|active| active.pause.clone())
+        }?;
+        let (ack_tx, ack_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        if sender
+            .send(PauseRequest {
+                ack: ack_tx,
+                release: release_rx,
+            })
+            .is_err()
+        {
+            return None;
+        }
+        if ack_rx.await.is_err() {
+            return None;
+        }
+        Some(TurnPauseGuard {
+            release: Some(release_tx),
+        })
+    }
+
     /// Builds a snapshot from the locked runtime state; callers hold the state
     /// lock so the snapshot is consistent with journal/seq.
     pub fn snapshot_locked(&self, state: &RuntimeState) -> Result<Snapshot, LoomError> {

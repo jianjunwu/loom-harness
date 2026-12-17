@@ -6,7 +6,7 @@ use loom_protocol::SessionEvent;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-use crate::runtime::{ActiveTurnState, RuntimeShared, RuntimeState, SessionRuntime};
+use crate::runtime::{ActiveTurnState, PauseRequest, RuntimeShared, RuntimeState, SessionRuntime};
 use crate::translate::Translator;
 
 /// Emits the user message start/end pair for a prompt or queued follow-up
@@ -47,8 +47,11 @@ fn spawn_turn_task(
     input: AgentInput,
     cancel: CancellationToken,
     index: Arc<AtomicUsize>,
+    pause_rx: mpsc::UnboundedReceiver<PauseRequest>,
 ) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(run_turn_task(runtime, turn_id, input, cancel, index))
+    tokio::spawn(run_turn_task(
+        runtime, turn_id, input, cancel, index, pause_rx,
+    ))
 }
 
 /// Emits the setup user message and spawns the turn task while the caller
@@ -69,10 +72,19 @@ pub async fn activate_turn_locked(
         return;
     }
     emit_user_message_locked(&shared, state, &turn_id, &input).await;
-    let handle = spawn_turn_task(runtime.clone(), turn_id.clone(), input, cancel, index);
+    let (pause_tx, pause_rx) = mpsc::unbounded_channel();
+    let handle = spawn_turn_task(
+        runtime.clone(),
+        turn_id.clone(),
+        input,
+        cancel,
+        index,
+        pause_rx,
+    );
     if let Some(active) = state.active.as_mut()
         && active.turn_id == turn_id
     {
+        active.pause = Some(pause_tx);
         active.task = Some(handle);
     } else {
         handle.abort();
@@ -85,6 +97,7 @@ async fn run_turn_task(
     input: AgentInput,
     cancel: CancellationToken,
     index: Arc<AtomicUsize>,
+    mut pause_rx: mpsc::UnboundedReceiver<PauseRequest>,
 ) {
     let shared = runtime.shared.clone();
     if shared.is_deleted() || shared.is_deleting() {
@@ -131,9 +144,25 @@ async fn run_turn_task(
         };
         let run_fut = backend.run_turn(input, cancel, &mut on_event);
         tokio::pin!(run_fut);
+        let mut pause_open = true;
         loop {
             tokio::select! {
                 biased;
+                pause = pause_rx.recv(), if pause_open => {
+                    match pause {
+                        Some(pause) => {
+                            while let Ok(event) = rx.try_recv() {
+                                if matches!(event, AgentEvent::AgentEnd { .. }) {
+                                    saw_agent_end = true;
+                                }
+                                emit_translated(&shared, &mut translator, &turn_id, &event).await;
+                            }
+                            let _ = pause.ack.send(());
+                            let _ = pause.release.await;
+                        }
+                        None => pause_open = false,
+                    }
+                }
                 maybe_event = rx.recv() => {
                     match maybe_event {
                         Some(event) => {

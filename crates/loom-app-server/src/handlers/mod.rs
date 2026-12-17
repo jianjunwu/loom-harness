@@ -103,7 +103,10 @@ pub async fn dispatch(state: Arc<ConnectionState>, request: Request) {
     let id = request.id.clone();
     let result = match request.method.as_str() {
         methods::SESSION_CREATE => session::create(&state, &request).await,
-        methods::SESSION_LOAD => session::load(&state, &request).await,
+        methods::SESSION_LOAD => {
+            session::load(&state, &request, id).await;
+            return;
+        }
         methods::SESSION_SUBSCRIBE => {
             session::subscribe(&state, &request, id, false).await;
             return;

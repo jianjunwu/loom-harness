@@ -134,18 +134,30 @@ pub(super) async fn create(
     to_value(SessionIdResult { session_id })
 }
 
-pub(super) async fn load(
+pub(super) async fn load(state: &Arc<ConnectionState>, request: &Request, request_id: RequestId) {
+    if let Err(error) = try_load(state, request, &request_id).await {
+        state.send_error(request_id, error).await;
+    }
+}
+
+async fn try_load(
     state: &Arc<ConnectionState>,
     request: &Request,
-) -> Result<Value, RpcError> {
+    request_id: &RequestId,
+) -> Result<(), RpcError> {
     let params: SessionLoadParams = parse_params(request)?;
     let runtime = load_or_get(state, &params.session_id).await?;
-    let runtime_state = runtime.shared.state.lock().await;
-    let snapshot = runtime
-        .snapshot_locked(&runtime_state)
-        .map_err(map_session_error)?;
-    drop(runtime_state);
-    to_value(SessionLoadResult { snapshot })
+    let pause = runtime.pause_active_turn().await;
+    let snapshot = {
+        let runtime_state = runtime.shared.state.lock().await;
+        runtime
+            .snapshot_locked(&runtime_state)
+            .map_err(map_session_error)?
+    };
+    let value = to_value(SessionLoadResult { snapshot })?;
+    state.send_result(request_id.clone(), value).await;
+    drop(pause);
+    Ok(())
 }
 
 /// Replays journaled events after `after_seq` when the caller's epoch matches
@@ -239,8 +251,10 @@ async fn try_subscribe(
     };
     let runtime = load_or_get(state, &session_id).await?;
     let shared = runtime.shared.clone();
-    // Hold the emit lock until the response and any replayed events are
-    // enqueued so a live event cannot interleave with the replay.
+    // Pause the active turn (draining its queued events first) and hold the
+    // emit lock until the response and any replayed events are enqueued so no
+    // later message_end can duplicate messages already in the snapshot.
+    let pause = runtime.pause_active_turn().await;
     let runtime_state = shared.state.lock().await;
     let snapshot = runtime
         .snapshot_locked(&runtime_state)
@@ -265,6 +279,7 @@ async fn try_subscribe(
         state.send_outbound(notification).await;
     }
     drop(runtime_state);
+    drop(pause);
     Ok(())
 }
 
