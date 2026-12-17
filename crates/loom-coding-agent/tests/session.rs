@@ -307,6 +307,29 @@ async fn run_turn_drains_steering_at_turn_end() {
 }
 
 #[tokio::test]
+async fn undelivered_steering_is_not_persisted_on_max_turns_exit() {
+    let (_dir, workspace) = make_workspace();
+    let provider = Arc::new(ScriptedProvider::new(vec![assistant_text("first")]));
+    let mut config = test_config();
+    config.max_turns = Some(1);
+    let mut session =
+        CodingSession::new_with_provider(&workspace, config, provider.clone()).unwrap();
+    let handle = session.steering_handle();
+    handle.steer("steered");
+
+    let (reason, _events) = run(&mut session, "original").await;
+    assert_eq!(reason, AgentEndReason::MaxTurns);
+
+    let projected = session.project().unwrap();
+    assert_eq!(
+        projected,
+        vec![Message::user("original"), Message::assistant_text("first")],
+        "steering that was never sent to the model must not enter the session log"
+    );
+    assert_eq!(provider.requests().len(), 1);
+}
+
+#[tokio::test]
 async fn compact_forced_summarizes_and_projects() {
     let (_dir, workspace) = make_workspace();
     let mut config = test_config();

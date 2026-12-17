@@ -118,6 +118,7 @@ impl CodingSession {
         let agent = self.agent.clone();
         let pending = self.pending_steering.clone();
         self.prompt_capture.reset();
+        let mut expect_initial_echo = !input.is_empty();
         let mut stream = agent.run(context, input, cancel);
         let mut turn_tool_results: Vec<ContentBlock> = Vec::new();
         let mut result_ids: HashSet<String> = HashSet::new();
@@ -142,11 +143,36 @@ impl CodingSession {
                     }
                 }
                 AgentEvent::MessageEnd { message } => {
-                    // The core agent echoes the initial input and steered user
-                    // messages back as user MessageEnd events; this host
-                    // already persisted them, so only transcript messages
-                    // produced by the model or tool batch are recorded here.
-                    if message.role != Role::User {
+                    if message.role == Role::User {
+                        // The core agent echoes the initial input and only
+                        // actually delivered steered inputs as user messages.
+                        // Persist a steered input when it is delivered so
+                        // undelivered steering cannot enter the session log.
+                        if expect_initial_echo {
+                            expect_initial_echo = false;
+                        } else {
+                            let delivered = {
+                                let mut queue = pending.lock().unwrap_or_else(|e| e.into_inner());
+                                if queue
+                                    .first()
+                                    .is_some_and(|s| s.to_user_message() == *message)
+                                {
+                                    queue.remove(0);
+                                    true
+                                } else {
+                                    false
+                                }
+                            };
+                            if delivered {
+                                store.append(
+                                    &session_id,
+                                    EntryKind::Message {
+                                        message: message.clone(),
+                                    },
+                                )?;
+                            }
+                        }
+                    } else {
                         if message.role == Role::Assistant {
                             for block in &message.content {
                                 if let ContentBlock::ToolCall { id, name, .. } = block {
@@ -198,18 +224,6 @@ impl CodingSession {
                         )?;
                     }
                     pending_calls.retain(|(id, _)| !result_ids.contains(id));
-                    let steered: Vec<AgentInput> = {
-                        let mut queue = pending.lock().unwrap_or_else(|e| e.into_inner());
-                        queue.drain(..).collect()
-                    };
-                    for s in steered {
-                        store.append(
-                            &session_id,
-                            EntryKind::Message {
-                                message: s.to_user_message(),
-                            },
-                        )?;
-                    }
                 }
                 AgentEvent::AgentEnd { reason } => {
                     end_reason = Some(reason.clone());
