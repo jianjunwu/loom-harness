@@ -632,3 +632,38 @@ async fn mcp_resource_tool_is_read_only() {
         "MCP resource reads must be allowed in plan mode"
     );
 }
+
+#[tokio::test]
+async fn mcp_remove_restores_user_config_when_reload_fails() {
+    let f = fixture();
+    f.write_fake_config();
+    let mut config = test_config();
+    config.trust_project = true;
+    write_json(
+        &loom_coding_agent::mcp::project_mcp_config_path(&f.workspace),
+        &json!({"mcpServers": {"proj": {"command": "python3", "args": [f.script]}}}),
+    );
+    let provider = Arc::new(ScriptedProvider::new(vec![]));
+    let mut session = CodingSession::new_with_provider(&f.workspace, config, provider).unwrap();
+    session.set_user_config_dir(f.user_dir.clone()).unwrap();
+    let config_path = user_mcp_config_path(&f.user_dir);
+    let before = std::fs::read(&config_path).unwrap();
+
+    std::fs::write(
+        loom_coding_agent::mcp::project_mcp_config_path(&f.workspace),
+        "{not json",
+    )
+    .unwrap();
+    let error = handle_command(&mut session, "/mcp remove fake")
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("failed to parse MCP config"),
+        "{error}"
+    );
+    assert_eq!(
+        std::fs::read(&config_path).unwrap(),
+        before,
+        "failed reload must restore the user config file"
+    );
+}

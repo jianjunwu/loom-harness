@@ -1,6 +1,6 @@
 //! `/mcp` command handling.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use loom_core::LoomError;
 
@@ -11,7 +11,48 @@ use super::config::{
 };
 use super::manager::McpManager;
 
+fn config_snapshot(path: &Path) -> Result<Option<Vec<u8>>, LoomError> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(config_error(format!(
+            "failed to read MCP config `{}`: {error}",
+            path.display()
+        ))),
+    }
+}
+
+fn restore_config(path: &Path, previous: &Option<Vec<u8>>) -> std::io::Result<()> {
+    match previous {
+        Some(bytes) => std::fs::write(path, bytes),
+        None => match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        },
+    }
+}
+
 impl McpManager {
+    /// Reloads settings after a config file mutation; a reload failure must not
+    /// leave a config file that breaks later sessions, so restore the snapshot.
+    fn reload_or_restore(
+        &mut self,
+        path: &Path,
+        previous: &Option<Vec<u8>>,
+    ) -> Result<(), LoomError> {
+        match self.reload() {
+            Ok(()) => Ok(()),
+            Err(error) => match restore_config(path, previous) {
+                Ok(()) => Err(error),
+                Err(restore_error) => Err(config_error(format!(
+                    "{error}; failed to restore MCP config `{}`: {restore_error}",
+                    path.display()
+                ))),
+            },
+        }
+    }
+
     /// Path of the trusted project config defining `name`, if any. Project
     /// entries override user entries, so edits must target this file.
     fn project_server_path(&self, name: &str) -> Result<Option<PathBuf>, LoomError> {
@@ -84,38 +125,9 @@ impl McpManager {
         let mut candidate = self.settings().clone();
         candidate.servers.insert(name.to_string(), config.clone());
         validate_server_names(&candidate)?;
-        let previous = match std::fs::read(&path) {
-            Ok(bytes) => Some(bytes),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => {
-                return Err(config_error(format!(
-                    "failed to read MCP config `{}`: {error}",
-                    path.display()
-                )));
-            }
-        };
+        let previous = config_snapshot(&path)?;
         let replaced = add_user_server(&path, name, &config)?;
-        if let Err(error) = self.reload() {
-            // A reload failure after the write must not leave a user file that
-            // breaks later sessions; restore the previous contents.
-            let restore = match &previous {
-                Some(bytes) => std::fs::write(&path, bytes),
-                None => match std::fs::remove_file(&path) {
-                    Ok(()) => Ok(()),
-                    Err(remove_error) if remove_error.kind() == std::io::ErrorKind::NotFound => {
-                        Ok(())
-                    }
-                    Err(remove_error) => Err(remove_error),
-                },
-            };
-            if let Err(restore_error) = restore {
-                return Err(config_error(format!(
-                    "{error}; failed to restore MCP config `{}`: {restore_error}",
-                    path.display()
-                )));
-            }
-            return Err(error);
-        }
+        self.reload_or_restore(&path, &previous)?;
         let _ = self.ensure_ready().await;
         let action = if replaced { "replaced" } else { "added" };
         Ok(McpCommandOutcome {
@@ -137,6 +149,7 @@ impl McpManager {
             return Err(config_error(format!("unknown MCP server: {name}")));
         }
         let path = self.user_config_path();
+        let previous = config_snapshot(&path)?;
         let removed = remove_user_server(&path, name)?;
         if !removed {
             return Ok(McpCommandOutcome {
@@ -147,7 +160,7 @@ impl McpManager {
                 changed: false,
             });
         }
-        self.reload()?;
+        self.reload_or_restore(&path, &previous)?;
         let _ = self.ensure_ready().await;
         Ok(McpCommandOutcome {
             output: format!(
@@ -175,8 +188,9 @@ impl McpManager {
             Some(path) => path,
             None => self.user_config_path(),
         };
+        let previous = config_snapshot(&path)?;
         set_user_server_disabled(&path, name, disabled, Some(&effective))?;
-        self.reload()?;
+        self.reload_or_restore(&path, &previous)?;
         let _ = self.ensure_ready().await;
         let applied = self
             .settings()
