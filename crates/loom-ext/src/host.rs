@@ -18,6 +18,7 @@ use crate::context::{EntrySink, ExtensionContext, GenerationClock};
 use crate::event::{ExtensionEvent, Generation, SessionShutdownReason, SessionStartReason};
 use crate::manifest::{EXTENSION_API_VERSION, ExtensionManifest};
 use crate::registry::{ExtensionError, ExtensionInfo, ExtensionRegistry, ExtensionSnapshot};
+use crate::ui::ExtensionUiBroker;
 
 /// Owns the current published [`ExtensionSnapshot`] and its generation clock.
 /// Pure in-memory state; loading files and scripting runtimes belong to the
@@ -27,6 +28,7 @@ pub struct ExtensionHost {
     snapshot: RwLock<Arc<ExtensionSnapshot>>,
     host_capabilities: RwLock<HostCapabilities>,
     entry_sink: Option<Arc<dyn EntrySink>>,
+    ui_broker: Option<Arc<dyn ExtensionUiBroker>>,
 }
 
 /// Alternative name for [`ExtensionHost`] emphasizing generation ownership.
@@ -45,11 +47,17 @@ impl ExtensionHost {
             snapshot: RwLock::new(Arc::new(ExtensionSnapshot::empty(Generation::ZERO))),
             host_capabilities: RwLock::new(host_capabilities),
             entry_sink: None,
+            ui_broker: None,
         }
     }
 
     pub fn with_entry_sink(mut self, sink: Arc<dyn EntrySink>) -> Self {
         self.entry_sink = Some(sink);
+        self
+    }
+
+    pub fn with_ui_broker(mut self, broker: Arc<dyn ExtensionUiBroker>) -> Self {
+        self.ui_broker = Some(broker);
         self
     }
 
@@ -73,6 +81,10 @@ impl ExtensionHost {
 
     pub fn entry_sink(&self) -> Option<Arc<dyn EntrySink>> {
         self.entry_sink.clone()
+    }
+
+    pub fn ui_broker(&self) -> Option<Arc<dyn ExtensionUiBroker>> {
+        self.ui_broker.clone()
     }
 
     /// Currently published snapshot. Clones the `Arc`; old snapshots remain
@@ -133,6 +145,7 @@ impl fmt::Debug for ExtensionHost {
             .field("generation", &self.generation())
             .field("host_capabilities", &self.host_capabilities())
             .field("has_entry_sink", &self.entry_sink.is_some())
+            .field("has_ui_broker", &self.ui_broker.is_some())
             .finish()
     }
 }
@@ -203,6 +216,10 @@ impl<'a> ExtensionBuilder<'a> {
         );
         let context = match &self.host.entry_sink {
             Some(sink) => context.with_entry_sink(Arc::clone(sink)),
+            None => context,
+        };
+        let context = match &self.host.ui_broker {
+            Some(broker) => context.with_ui_broker(Arc::clone(broker)),
             None => context,
         };
         let info = ExtensionInfo {

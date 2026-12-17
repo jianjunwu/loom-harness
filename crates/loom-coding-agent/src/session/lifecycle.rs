@@ -38,6 +38,7 @@ impl CodingSession {
             &self.resources,
             &mut self.extensions,
             &mut self.package_dirs,
+            self.extension_ui_slot.clone(),
         ) else {
             return false;
         };

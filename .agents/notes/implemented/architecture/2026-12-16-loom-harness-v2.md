@@ -381,16 +381,21 @@ optional `api_version` range, `entry`, `requires`, `sha256`, `description`,
 `skills`, `prompts`), `EXTENSION_API_VERSION = 1`, explicit capability tokens
 (`session:write`, `event:subscribe`, `tool:register`, `command:register`,
 `provider:register`, `hook:register`, `middleware:register`,
-`resource:register`, `skill:register`, `template:register`), compatibility
-requirements (`mode:*`, `skill:*`, `feature:*`, `tool:*`) via
+`resource:register`, `skill:register`, `template:register`, `ui:request`),
+compatibility requirements (`mode:*`, `skill:*`, `feature:*`, `tool:*`) via
 `HostCapabilities`, immutable published generations with
 `stale extension generation` guards, and `setup`/`session_start`/
-`session_shutdown` lifecycle. `loom-script` runs each generation as an actor
+`session_shutdown` lifecycle. `loom-ext::ui` also defines wire-shaped UI
+document/response types and the async `ExtensionUiBroker` seam, and
+`ExtensionContext` exposes capability- and generation-checked UI calls backed by
+an optional host broker. `loom-script` runs each generation as an actor
 (one OS thread owning the `!Send` Lua state) with JSON messages carrying the
 generation id; scripts keep table-style registration, canonical hook names plus
 legacy aliases, transform hooks (`transform_context`, `convert_to_llm`,
 `before_provider_request`, `after_provider_response`, etc.), decision tables,
-`append_entry` through an app-provided `EntrySink`, fail-closed transform/
+`append_entry` through an app-provided `EntrySink`, Lua context UI calls
+(`show_ui`, `update_ui`, `close_ui`, `wait_ui`, `request_ui`) over a host UI
+broker bridged through a scoped helper-thread runtime, fail-closed transform/
 middleware errors, and swallowed notification/lifecycle errors. Reload
 fingerprints files, shuts down the old generation, publishes the new one, then
 starts it. Extension directories are user then workspace plus package

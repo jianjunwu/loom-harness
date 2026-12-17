@@ -348,6 +348,38 @@ timeouts). The resolve handler and broker paths do not acquire backend or
 runtime state locks; session delete and reload close pending UI after
 releasing their backend lock.
 
+The extension-facing half lives in `loom-ext`, `loom-script`, and the coding
+agent without adding protocol methods. `loom-ext::capability` adds
+`UI_REQUEST = "ui:request"` to `STANDARD_CAPABILITIES`; `loom-ext::ui` mirrors
+the protocol `UiDocument`/`UiNode`/`UiListItem`/`ExtensionUiAction`/
+`ExtensionUiResponse` JSON shapes without depending on `loom-protocol` and
+defines the async `ExtensionUiBroker` trait (`show`, `update`, `close`,
+`wait`) with `ExtensionUiRequest { extension, generation, document }` and
+`ExtensionUiHandle { request_id, extension, generation }`.
+`ExtensionContext::with_ui_broker` carries an optional
+`Arc<dyn ExtensionUiBroker>` and exposes `show_ui`, `update_ui`, `close_ui`,
+`wait_ui`, and `request_ui`, validating `ui:request`, the current generation,
+broker presence, and handle ownership before broker calls; `ExtensionHost` and
+`ExtensionOptions` propagate the broker to every extension context and reloads
+preserve it. `loom-script` exposes `ctx.show_ui`, `ctx.update_ui`,
+`ctx.close_ui`, `ctx.wait_ui`, and blocking `ctx.request_ui` on tool, command,
+hook, event, and middleware context tables (hooks/events receive the context
+as a second Lua argument); JSON-shaped document tables normalize empty tables
+to empty lists in list fields, and each broker call is bridged onto a scoped
+helper OS thread with its own current-thread Tokio runtime and joined so
+synchronous Lua callbacks never block on the actor's current-thread runtime
+(the actor still blocks for the call, bounded by broker wait timeouts; the Lua
+instruction timeout hook cannot preempt it). The coding agent adds a
+`CodingSession` UI broker slot wired through
+`SessionBackend::set_extension_ui_broker` and an always-attached adapter
+implementing `loom_ext::ExtensionUiBroker`: it reads the slot at call time,
+converts UI types via serde JSON, binds session/extension/generation/request
+ids, maps responses and errors, and fails immediately with a structured
+`Config` error when no broker is installed (headless/direct sessions fail
+closed). The app-server installs `ProtocolExtensionUiBroker` after session
+creation, and stale generations fail in the extension context before any
+broker call while reload still closes pending session UI.
+
 ### Concurrency, prompt, cancel and compaction semantics
 
 - Multiple sessions may be active per connection; one active turn per session;
@@ -533,6 +565,15 @@ a single workspace is simpler; multi-workspace routing stays deferred.
   mock peer); `crates/loom-tui/tests/*` cover rendering snapshots and
   app state. `crates/loom-coding-agent/tests/app_server_components.rs` also
   exercises workspace file search through the in-process duplex.
+- Extension UI extension-facing coverage: `crates/loom-ext/tests/extension_ui.rs`
+  and `crates/loom-script/tests/extension_ui.rs` cover capability/broker/stale
+  generation failures, document/response roundtrips, and Lua context UI calls;
+  `crates/loom-coding-agent/tests/extension_ui.rs` (feature-gated) covers
+  slot-installed brokers after session creation, missing-broker fail-closed,
+  stale tools after reload, package capability gating, and a real app-server
+  `command/run` flow issuing `extension/ui/show`/`update`, resolving, and
+  returning the response, plus capability-unsupported failure; the coding
+  agent's `extension_ui` unit tests cover the adapter and JSON conversions.
 - `crates/loom-coding-agent/tests/app_server_e2e.rs`, `app_server_flows.rs`,
   `app_server_errors.rs`, and `app_server_usage.rs` drive the real `loom
   --app-server` binary/backend over in-memory duplex pipes with

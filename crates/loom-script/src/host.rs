@@ -18,8 +18,8 @@ use std::time::{Duration, SystemTime};
 use loom_core::LoomError;
 use loom_ext::{
     EntrySink, ExtensionError as LoomExtensionError, ExtensionHost as LoomExtensionHost,
-    ExtensionSnapshot, HostCapabilities, RegisteredCommand, RegisteredSkill, RegisteredTemplate,
-    SessionShutdownReason, SessionStartReason,
+    ExtensionSnapshot, ExtensionUiBroker, HostCapabilities, RegisteredCommand, RegisteredSkill,
+    RegisteredTemplate, SessionShutdownReason, SessionStartReason,
 };
 
 use crate::actor::{ActorHandle, spawn_actor};
@@ -106,6 +106,7 @@ pub const DEFAULT_CALLBACK_TIMEOUT: Duration = Duration::from_secs(30);
 #[derive(Clone)]
 pub struct ExtensionOptions {
     pub entry_sink: Option<Arc<dyn EntrySink>>,
+    pub ui_broker: Option<Arc<dyn ExtensionUiBroker>>,
     pub capabilities: ExtensionCapabilities,
     pub host_capabilities: Option<HostCapabilities>,
     pub callback_timeout: Duration,
@@ -122,6 +123,7 @@ impl Default for ExtensionOptions {
     fn default() -> Self {
         Self {
             entry_sink: None,
+            ui_broker: None,
             capabilities: ExtensionCapabilities::default(),
             host_capabilities: None,
             callback_timeout: DEFAULT_CALLBACK_TIMEOUT,
@@ -139,6 +141,11 @@ impl ExtensionOptions {
 
     pub fn with_entry_sink(mut self, sink: Arc<dyn EntrySink>) -> Self {
         self.entry_sink = Some(sink);
+        self
+    }
+
+    pub fn with_ui_broker(mut self, broker: Arc<dyn ExtensionUiBroker>) -> Self {
+        self.ui_broker = Some(broker);
         self
     }
 
@@ -639,6 +646,9 @@ impl ExtensionHost {
         let mut loom_host = LoomExtensionHost::new(host_capabilities.clone());
         if let Some(sink) = &options.entry_sink {
             loom_host = loom_host.with_entry_sink(Arc::clone(sink));
+        }
+        if let Some(broker) = &options.ui_broker {
+            loom_host = loom_host.with_ui_broker(Arc::clone(broker));
         }
         let workspace_trusted = options.workspace_trusted;
         let plan = discover(

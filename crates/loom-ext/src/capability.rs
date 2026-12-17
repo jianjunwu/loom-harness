@@ -31,6 +31,8 @@ pub const RESOURCE_REGISTER: &str = "resource:register";
 pub const SKILL_REGISTER: &str = "skill:register";
 /// Capability required to register a prompt template.
 pub const TEMPLATE_REGISTER: &str = "template:register";
+/// Capability required to show, update, close, or wait on extension custom UI.
+pub const UI_REQUEST: &str = "ui:request";
 
 /// Operation tokens the host supports out of the box. They still must be
 /// listed in a manifest's `requires` to enter that extension's grant.
@@ -45,6 +47,7 @@ pub const STANDARD_CAPABILITIES: &[&str] = &[
     RESOURCE_REGISTER,
     SKILL_REGISTER,
     TEMPLATE_REGISTER,
+    UI_REQUEST,
 ];
 
 fn capability_error(token: &str) -> LoomError {

@@ -62,23 +62,43 @@ behavior.
 
 ### Options, capabilities, and entry sink
 
-- `ExtensionOptions { entry_sink, host_capabilities, package_dirs }` with
-  builders; `EntrySink::append_entry(&self, namespace, data) ->
-  Result<String, LoomError>` returns the new entry id.
+- `ExtensionOptions { entry_sink, ui_broker, host_capabilities, package_dirs }`
+  with builders; `EntrySink::append_entry(&self, namespace, data) ->
+  Result<String, LoomError>` returns the new entry id, and
+  `with_ui_broker(Arc<dyn loom_ext::ExtensionUiBroker>)` supplies the host UI
+  broker to every Lua extension context.
 - `loom-ext` capability tokens are explicit (`session:write`,
   `event:subscribe`, `tool:register`, `command:register`, `provider:register`,
   `hook:register`, `middleware:register`, `resource:register`,
-  `skill:register`, `template:register`); host compatibility requirements use
-  `HostCapabilities::standard()` with `mode:*`, `skill:*`, `feature:*`, and
-  `tool:*` kinds. `CapabilityGrant::from_requirements` fails closed with
-  `missing requirement: <token>`; unauthorized API calls return `Permission`.
-- `ExtensionHost::load` / `load_with_options` wire host-provided sink,
-  host capabilities, and package directories. The coding agent supplies a
-  `SessionEntrySink` appending `EntryKind::Custom { namespace:
-  Some("extension:{namespace}"), data }` and host capabilities listing builtin
-  modes plus `"plan"`, resource skill names, feature `"scripting"` only when
-  the `scripting` feature is compiled in, and available tool names (`skill`
-  only when skills exist).
+  `skill:register`, `template:register`, `ui:request`); host compatibility
+  requirements use `HostCapabilities::standard()` with `mode:*`, `skill:*`,
+  `feature:*`, and `tool:*` kinds. `CapabilityGrant::from_requirements` fails
+  closed with `missing requirement: <token>`; unauthorized API calls return
+  `Permission`. Loose `*.lua` scripts receive all standard host capabilities,
+  including `ui:request`; package manifests must declare it.
+- `ExtensionHost::load` / `load_with_options` wire host-provided sink, UI
+  broker, host capabilities, and package directories; reload preserves the
+  broker. The coding agent supplies a `SessionEntrySink` appending
+  `EntryKind::Custom { namespace: Some("extension:{namespace}"), data }`,
+  host capabilities listing builtin modes plus `"plan"`, resource skill names,
+  feature `"scripting"` only when the `scripting` feature is compiled in, and
+  available tool names (`skill` only when skills exist), and an always-attached
+  UI adapter that reads the session's app-server UI broker slot at call time
+  (converting protocol UI types via serde JSON, binding session/extension/
+  generation/request ids, and failing with a structured `Config` error when
+  no broker is installed).
+- Tool, command, hook, event, and middleware context tables expose
+  `show_ui(document) -> handle`, `update_ui(handle, document)`,
+  `close_ui(handle, reason?)`, `wait_ui(handle) -> response`, and blocking
+  `request_ui(document) -> response`. Documents follow `UiDocument` JSON-shaped
+  tables (empty Lua tables normalize to empty arrays in list fields); handles
+  and responses round-trip as tables; failures raise Lua errors (command
+  failures surface as `ToolError` through the command wrapper). Because Lua
+  callbacks run synchronously on the actor's current-thread runtime, each
+  broker call runs on a scoped helper OS thread with its own current-thread
+  Tokio runtime and is joined: the actor blocks for the broker call, broker
+  wait timeouts bound it, and the Lua callback instruction timeout hook cannot
+  preempt a blocked Rust UI call.
 
 ### Manifests and packages
 
@@ -138,16 +158,22 @@ behavior.
 ## Verification
 
 - `crates/loom-ext/tests/` covers manifests, capabilities, host generations,
-  and registry snapshots.
+  registry snapshots, and extension UI contracts (`extension_ui.rs`:
+  capability/broker/stale-generation/handle failures, mock roundtrip, host
+  propagation, wire shape fixture).
 - `crates/loom-packages/tests/` covers consent, git/local sources, lockfiles,
   and the registry index.
 - `crates/loom-script/tests/` covers loading, registrations, actors, hooks
   (canonical and legacy), middleware, decisions, agent input, streaming,
   system prompt, entries, capabilities, resources, package directories,
-  lifecycle, runtime errors, stale generations, timeout, and extension
-  packages.
+  lifecycle, runtime errors, stale generations, timeout, extension UI access
+  (`extension_ui.rs`: command/tool/hook/event roundtrip, capability/broker/
+  document failures, stale-generation rejection), and extension packages.
 - `crates/loom-coding-agent/tests/scripting.rs` and `scripting_entries.rs`
-  (both feature-gated) cover the coding-agent integration; run with
+  (both feature-gated) cover the coding-agent integration, and
+  `extension_ui.rs` (feature-gated) covers Lua UI requests over a slot-mounted
+  mock broker, no-broker failure, stale tools after reload, capability gating,
+  and the real app-server protocol command flow; run with
   `cargo test --workspace --all-features` or
   `cargo test -p loom-coding-agent --features scripting`.
 

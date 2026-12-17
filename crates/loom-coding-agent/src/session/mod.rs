@@ -21,6 +21,7 @@ use crate::artifacts::FileBlobStore;
 use crate::builtins::{BuiltinInputs, BuiltinSet, McpBuiltin, build_builtins};
 use crate::config::{self, Config, ResolvedModel};
 use crate::cost::{CostReport, cost_report_for};
+use crate::extension_ui::{ExtensionUiSlot, extension_ui_slot};
 use crate::extensions::{
     Extensions, extension_hooks, extension_middlewares, extension_tools, load_session_extensions,
     select_provider_lua,
@@ -63,6 +64,7 @@ pub struct CodingSession {
     permission_broker: Option<Arc<dyn PermissionBroker>>,
     user_config_path: PathBuf,
     user_input_slot: UserInputSlot,
+    extension_ui_slot: ExtensionUiSlot,
     subagent: SubagentHost,
     plan: PlanModeState,
     builtins: BuiltinSet,
@@ -257,6 +259,7 @@ impl CodingSession {
         let session = store.create()?;
         let session_id = session.id;
         let session_id_shared = Arc::new(Mutex::new(session_id.clone()));
+        let extension_ui_slot = extension_ui_slot();
         let user_config_dir = config_dir(&workspace);
         let base_resources = Arc::new(load_resources(
             &workspace,
@@ -276,6 +279,7 @@ impl CodingSession {
             store.clone(),
             session_id_shared.clone(),
             &base_resources,
+            extension_ui_slot.clone(),
         );
         let extensions = loaded.extensions;
         let resources = loaded.resources;
@@ -367,6 +371,7 @@ impl CodingSession {
             permission_broker: None,
             user_config_path,
             user_input_slot,
+            extension_ui_slot,
             subagent,
             plan,
             builtins,
@@ -529,6 +534,7 @@ impl CodingSession {
             }
         }
         let session_id_shared = Arc::new(Mutex::new(session_id.to_string()));
+        let extension_ui_slot = extension_ui_slot();
         let user_config_dir = config_dir(&workspace);
         let base_resources = Arc::new(load_resources(
             &workspace,
@@ -550,6 +556,7 @@ impl CodingSession {
             store.clone(),
             session_id_shared.clone(),
             &base_resources,
+            extension_ui_slot.clone(),
         );
         let extensions = loaded.extensions;
         let resources = loaded.resources;
@@ -626,6 +633,7 @@ impl CodingSession {
             permission_broker: None,
             user_config_path,
             user_input_slot,
+            extension_ui_slot,
             subagent,
             plan,
             builtins,
@@ -818,6 +826,19 @@ impl CodingSession {
     pub fn set_user_input_broker(&mut self, broker: Option<Arc<dyn UserInputBroker>>) {
         *self
             .user_input_slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = broker;
+    }
+
+    /// Install the host broker used by extension custom UI. The extension
+    /// adapter reads this slot at call time, so installing or clearing it
+    /// affects existing extension contexts immediately.
+    pub fn set_extension_ui_broker(
+        &mut self,
+        broker: Option<Arc<dyn loom_app_server::ExtensionUiBroker>>,
+    ) {
+        *self
+            .extension_ui_slot
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = broker;
     }

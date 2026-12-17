@@ -42,9 +42,11 @@ crates/                Cargo workspace members (crates/*, edition 2024, resolver
   loom-structured/     run_structured<T> schema loop (final_answer tool + text fallback, 3 attempts)
   loom-subagent/       SubagentRuntime bounded delegation, ChildSessionLauncher/ChildAgentRunner, contract types
   loom-testing/        ScriptedProvider mock for offline tests
-  loom-ext/            Extension manifest/api version/capabilities, generation registry, host/api/lifecycle/types
+  loom-ext/            Extension manifest/api version/capabilities, generation registry, host/api/lifecycle/types,
+                       extension UI contracts/broker (ui.rs)
   loom-packages/       Package sources (local/git/archive/registry index), PackageManager, lockfile, consent
-  loom-script/         Lua extension layer on loom-ext: per-generation actor VM, hooks/middleware/tools/etc., behind `scripting`
+  loom-script/         Lua extension layer on loom-ext: per-generation actor VM, hooks/middleware/tools/etc.,
+                       context UI bridge (ui.rs), behind `scripting`
   loom-protocol/       Wire-only JSON-RPC 2.0 app-server protocol (envelope, LF codec, 33 methods, error codes,
                        params/results, SessionEvent, extension UI documents, initialize protocol_version/api_version)
   loom-app-server/     App-server host library (dispatch, runtime snapshots, durable journal, event translation,
@@ -266,8 +268,8 @@ frontends.
   `EXTENSION_API_VERSION = 1`. Capability tokens are `session:write`,
   `event:subscribe`, `tool:register`, `command:register`, `provider:register`,
   `hook:register`, `middleware:register`, `resource:register`, `skill:register`,
-  `template:register`; host compatibility kinds are added as `mode:*`,
-  `skill:*`, `feature:*`, `tool:*` requirements. Missing requirements fail
+  `template:register`, `ui:request`; host compatibility kinds are added as
+  `mode:*`, `skill:*`, `feature:*`, `tool:*` requirements. Missing requirements fail
   closed at load; unauthorized API calls return `Permission` errors. The host
   publishes immutable generations (`ExtensionHost::current/generation`), and
   callbacks carrying a stale generation fail with `stale extension generation`.
@@ -514,6 +516,42 @@ frontends.
   (default 300s), emit `close` with reason `timeout`, and fail with a structured
   timeout error; session cancel/delete, extension reload, and connection shutdown
   close pending requests with `close` notifications and cancelled waiters.
+- Extension-facing custom UI lives in `loom-ext`: `UI_REQUEST = "ui:request"`
+  is part of `STANDARD_CAPABILITIES` (loose scripts receive it automatically,
+  package manifests must declare it, and package consent treats it like other
+  tokens); `loom-ext::ui` mirrors the protocol `UiDocument`/`UiNode`/
+  `UiListItem`/`ExtensionUiAction`/`ExtensionUiResponse` JSON shapes without
+  depending on `loom-protocol`; and `ExtensionUiBroker` (`show`/`update`/
+  `close`/`wait`) with `ExtensionUiRequest { extension, generation, document }`
+  and `ExtensionUiHandle { request_id, extension, generation }` is the host
+  seam. `ExtensionContext` carries an optional broker (`with_ui_broker`) and
+  exposes `show_ui`/`update_ui`/`close_ui`/`wait_ui`/`request_ui`, validating
+  `ui:request`, current generation, broker presence, and handle ownership
+  before broker calls (missing capability -> `Permission`, missing broker ->
+  `Config`, stale generation -> `InvalidRequest` with
+  `stale extension generation`, foreign handle -> `InvalidRequest`);
+  `ExtensionHost` attaches the broker to every extension context. `loom-script`
+  exposes `ctx.show_ui(document)`, `ctx.update_ui(handle, document)`,
+  `ctx.close_ui(handle, reason?)`, `ctx.wait_ui(handle)`, and blocking
+  `ctx.request_ui(document)` on tool, command, hook, event, and middleware
+  context tables; hooks/events receive the context table as a second Lua
+  argument. Documents are `UiDocument` JSON-shaped Lua tables (empty Lua tables
+  normalize to empty arrays in list fields), and handles/responses round-trip as
+  tables. Because Lua callbacks run synchronously on the actor's current-thread
+  Tokio runtime, each broker call runs on a scoped helper OS thread with its
+  own current-thread runtime and is joined: the actor blocks for the broker call
+  (broker wait timeouts bound it, and the Lua callback instruction timeout hook
+  cannot preempt a blocked Rust call). `ExtensionOptions::with_ui_broker`
+  propagates the broker and reloads preserve it. The coding agent stores the UI
+  broker in a `CodingSession` slot installed through
+  `SessionBackend::set_extension_ui_broker`; an always-attached adapter
+  implements `loom_ext::ExtensionUiBroker`, reads the slot at call time,
+  converts types via serde JSON, binds session/extension/generation/request ids,
+  and fails immediately with a structured `Config` error when no broker is
+  installed. The app-server can therefore install its
+  `ProtocolExtensionUiBroker` after session creation, headless/direct sessions
+  fail closed without hanging, and reloads keep the adapter attached while
+  stale generations fail before any broker call. No protocol methods are added.
 - Workspace file search (`loom-app-server::search` and `handlers/files.rs`)
   runs on demand with no persistent index and no session, using
   `ServerConfig.workspace.root` as the boundary (`-32003` when unconfigured or

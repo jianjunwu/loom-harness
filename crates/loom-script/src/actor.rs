@@ -26,7 +26,9 @@ use crate::convert::{LuaReply, json_to_lua, lua_to_json, reply_from_value};
 use crate::lua_api::setup_lua;
 use crate::provider::parse_provider_event;
 use crate::registrations::{RegistrationDescriptor, SetupState};
-use crate::runtime::{RuntimeErrors, callback, command_ctx_table, tool_ctx_table};
+use crate::runtime::{
+    RuntimeErrors, callback, callback_ctx_table, command_ctx_table, tool_ctx_table,
+};
 
 pub(crate) struct ScriptOutcome {
     pub(crate) error: Option<String>,
@@ -305,7 +307,7 @@ impl Actor {
                 payload,
                 reply,
             } => {
-                let result = match self.build_invoke_args(payload) {
+                let result = match self.build_invoke_args(&context, payload) {
                     Ok(args) => self.invoke_callback(context, args, callback_key).await,
                     Err(error) => Err(error),
                 };
@@ -321,7 +323,8 @@ impl Actor {
                 updates,
                 reply,
             } => {
-                let result = match self.build_tool_args(args, &call_id, &tool_name, cancel, updates)
+                let result = match self
+                    .build_tool_args(&context, args, &call_id, &tool_name, cancel, updates)
                 {
                     Ok(args) => self.invoke_callback(context, args, callback_key).await,
                     Err(error) => Err(error),
@@ -334,7 +337,7 @@ impl Actor {
                 args,
                 reply,
             } => {
-                let result = match self.build_command_args(args) {
+                let result = match self.build_command_args(&context, args) {
                     Ok(args) => self.invoke_callback(context, args, callback_key).await,
                     Err(error) => Err(error),
                 };
@@ -358,14 +361,30 @@ impl Actor {
         self.generation
     }
 
-    fn build_invoke_args(&self, payload: JsonValue) -> Result<Vec<Value>, String> {
+    fn build_invoke_args(
+        &self,
+        context: &ExtensionContext,
+        payload: JsonValue,
+    ) -> Result<Vec<Value>, String> {
         let value = json_to_lua(&self.lua, &payload)
             .map_err(|error| format!("failed to convert callback payload: {error}"))?;
-        Ok(vec![value])
+        let append_entry = self
+            .append_entry_function()
+            .map_err(|error| error.to_string())?;
+        let ctx = callback_ctx_table(
+            &self.lua,
+            &self.workspace,
+            self.config_dir.as_deref(),
+            append_entry,
+            context,
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(vec![value, Value::Table(ctx)])
     }
 
     fn build_tool_args(
         &self,
+        context: &ExtensionContext,
         args: JsonValue,
         call_id: &str,
         tool_name: &str,
@@ -386,12 +405,17 @@ impl Actor {
             cancel,
             updates,
             append_entry,
+            context,
         )
         .map_err(|error| error.to_string())?;
         Ok(vec![args, Value::Table(ctx)])
     }
 
-    fn build_command_args(&self, args: String) -> Result<Vec<Value>, String> {
+    fn build_command_args(
+        &self,
+        context: &ExtensionContext,
+        args: String,
+    ) -> Result<Vec<Value>, String> {
         let append_entry = self
             .append_entry_function()
             .map_err(|error| error.to_string())?;
@@ -400,6 +424,7 @@ impl Actor {
             &self.workspace,
             self.config_dir.as_deref(),
             append_entry,
+            context,
         )
         .map_err(|error| error.to_string())?;
         let args = Value::String(

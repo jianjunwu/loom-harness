@@ -68,3 +68,8 @@ required-features = ["scripting"]
 name = "scripting_entries"
 path = "tests/scripting_entries.rs"
 required-features = ["scripting"]
+
+[[test]]
+name = "extension_ui"
+path = "tests/extension_ui.rs"
+required-features = ["scripting"]

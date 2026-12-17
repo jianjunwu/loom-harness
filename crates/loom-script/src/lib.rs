@@ -72,10 +72,11 @@
 //! user-trusted and synthesized with name = sanitized file stem, version
 //! `0.0.0`, current API version, and every capability the host supports.
 //!
-//! Runtime registration and mutation require operation tokens:
+//! Runtime registration, mutation, and UI access require operation tokens:
 //! `tool:register`, `command:register`, `provider:register`, `hook:register`,
 //! `middleware:register`, `skill:register`, `template:register`,
-//! `event:subscribe`, and `session:write` (for `loom.append_entry`).
+//! `event:subscribe`, `session:write` (for `loom.append_entry`), and
+//! `ui:request` (for extension UI broker calls).
 //!
 //! [`ExtensionHost::reload_if_changed`] fingerprints every regular file under
 //! the extension directories (scripts, manifests, and resources) and builds a
@@ -96,7 +97,8 @@
 //! table with `tool_call_id`, `tool_name`, `workspace`, `config_dir` (string or
 //! nil), `is_cancelled()`, `emit_update(value)` (bridges
 //! `ToolContext::updates`), `append_entry(namespace, data)` when an
-//! [`EntrySink`] is installed, and `log(message)` / `log(level, message)`
+//! [`EntrySink`] is installed, the extension UI functions described under
+//! [Extension UI](#extension-ui), and `log(message)` / `log(level, message)`
 //! (written to stderr prefixed `[extension] `). A string return becomes a text
 //! result; a table `{ error = "..." }` becomes an error result; a table
 //! `{ content = "...", is_error = true|false }` becomes a text or error result,
@@ -115,8 +117,9 @@
 //! `agent_end`, `turn_start`, `turn_end`, `model_call_start`, `model_call_end`,
 //! `tool_call_start`, `tool_call_end`, `system_prompt_assembled`, `custom`).
 //! Callbacks receive an event table and run in registration order on the
-//! current (possibly already rewritten) context. Returning `nil`/`false` passes
-//! through.
+//! current (possibly already rewritten) context. Transform and notification
+//! callbacks receive the context table as a second argument (scripts that
+//! ignore it keep working). Returning `nil`/`false` passes through.
 //!
 //! `context` exposes `messages`, `system_prompt = { sections, prompt }`, `tools`,
 //! and `params`; it accepts a replacement message array or a decision table.
@@ -148,7 +151,8 @@
 //! Full onion `next` wrapping is not provided.
 //!
 //! Command `execute(args, ctx)` receives the raw argument string and a context
-//! table with `workspace`, `config_dir`, `append_entry`, and `log`;
+//! table with `workspace`, `config_dir`, `append_entry`, the extension UI
+//! functions described under [Extension UI](#extension-ui), and `log`;
 //! string/nil returns become output (`""` for nil), other values are
 //! JSON-serialized. Provider `stream(request, emit)` receives the same request
 //! table as model hooks. Calling `emit(event)` pushes each event immediately
@@ -158,6 +162,33 @@
 //! "message" }` is accepted as shorthand for a provider error event.
 //! `loom.register_skill` and `loom.register_template` expose skills and prompt
 //! templates through [`ExtensionSet`].
+//!
+//! # Extension UI
+//!
+//! When the host supplies a `loom_ext::ExtensionUiBroker` through
+//! [`ExtensionOptions::with_ui_broker`], tool, command, hook, event, and
+//! middleware context tables expose:
+//!
+//! - `ctx.show_ui(document)` returns a handle table
+//! - `ctx.update_ui(handle, document)` and `ctx.close_ui(handle, reason?)`
+//! - `ctx.wait_ui(handle)` returns a response table
+//! - `ctx.request_ui(document)` is the blocking `show_ui` + `wait_ui` helper
+//!
+//! Documents follow the `loom_ext::UiDocument` JSON schema as Lua tables
+//! (`{ title = "...", body = { { type = "text", text = "..." }, ... } }`);
+//! empty Lua tables work as empty lists in document list fields. Responses are
+//! `{ action = "submitted" | "cancelled", values = { ... } }`. Calls require the
+//! `ui:request` capability and a current generation; missing capability, missing
+//! broker, stale generation, invalid document/handle, and broker errors raise
+//! Lua runtime errors.
+//!
+//! Lua callbacks run synchronously on the generation actor's current-thread
+//! Tokio runtime, so blocking on that runtime from a callback would deadlock.
+//! Each UI call instead runs the async context method on a scoped helper OS
+//! thread with its own current-thread runtime and joins it. The actor thread
+//! stays blocked for the broker call (expected for interactive UI): broker wait
+//! timeouts bound the block, and the callback instruction timeout hook cannot
+//! interrupt a callback blocked inside a UI call.
 //!
 //! # Errors
 //!
@@ -180,6 +211,7 @@ mod registrations;
 mod runtime;
 mod set;
 mod tool;
+mod ui;
 
 use serde::Serialize;
 

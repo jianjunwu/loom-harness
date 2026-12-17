@@ -7,6 +7,7 @@ pub mod compaction;
 pub mod config;
 pub mod context_files;
 pub mod cost;
+mod extension_ui;
 pub mod extensions;
 pub mod frontend;
 pub mod mcp;

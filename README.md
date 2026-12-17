@@ -200,8 +200,8 @@ code (no sandbox); manifest packages declare their capabilities:
 - Capability tokens: `session:write`, `event:subscribe`, `tool:register`,
   `command:register`, `provider:register`, `hook:register`,
   `middleware:register`, `resource:register`, `skill:register`,
-  `template:register`, plus host compatibility tokens (`mode:*`, `skill:*`,
-  `feature:*`, `tool:*`).
+  `template:register`, `ui:request`, plus host compatibility tokens (`mode:*`,
+  `skill:*`, `feature:*`, `tool:*`).
 - Extension directories: `<config dir>/extensions` then
   `<workspace>/.loom/extensions` (sorted, symlinks rejected) plus installed
   package directories. Loose top-level `*.lua` files are user-trusted with all
@@ -212,6 +212,11 @@ code (no sandbox); manifest packages declare their capabilities:
   request/response transforms plus lifecycle notifications. Transform and
   middleware errors fail closed; notification and lifecycle errors are recorded
   and swallowed.
+- Extension custom UI: Lua tool, command, hook, event, and middleware contexts
+  expose `show_ui`, `update_ui`, `close_ui`, `wait_ui`, and `request_ui` when
+  the host installs a UI broker (the coding agent's app-server path uses the
+  protocol extension UI broker); calls require `ui:request`, and sessions
+  without a broker fail immediately.
 - The coding agent's built-in capabilities (plan mode, delegation,
   `tool_search`, MCP wiring, compaction middleware) are exposed as built-in
   extensions (`builtin:*`); a same-name Lua/package registration replaces the

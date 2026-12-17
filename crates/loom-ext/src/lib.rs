@@ -60,6 +60,7 @@ mod host;
 mod lock;
 mod manifest;
 mod registry;
+mod ui;
 
 pub use api::{
     CommandHandler, CommandInfo, Extension, ExtensionApi, ExtensionId, RegisteredCommand,
@@ -68,7 +69,7 @@ pub use api::{
 pub use capability::{
     COMMAND_REGISTER, CapabilityGrant, CapabilitySet, EVENT_SUBSCRIBE, HOOK_REGISTER,
     HostCapabilities, MIDDLEWARE_REGISTER, PROVIDER_REGISTER, RESOURCE_REGISTER, SESSION_WRITE,
-    SKILL_REGISTER, STANDARD_CAPABILITIES, TEMPLATE_REGISTER, TOOL_REGISTER,
+    SKILL_REGISTER, STANDARD_CAPABILITIES, TEMPLATE_REGISTER, TOOL_REGISTER, UI_REQUEST,
     validate_capability_token,
 };
 pub use context::{CommandContext, EntrySink, ExtensionContext, GenerationClock};
@@ -84,4 +85,8 @@ pub use manifest::{
 };
 pub use registry::{
     ExtensionError, ExtensionInfo, ExtensionRegistry, ExtensionSet, ExtensionSnapshot,
+};
+pub use ui::{
+    ExtensionUiAction, ExtensionUiBroker, ExtensionUiHandle, ExtensionUiRequest,
+    ExtensionUiResponse, UiDocument, UiListItem, UiNode,
 };

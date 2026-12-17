@@ -63,11 +63,17 @@ pub(crate) fn load_extensions(
     session_id: Arc<Mutex<String>>,
     resources: &ResourceSet,
     package_dirs: &[PathBuf],
+    ui_slot: crate::extension_ui::ExtensionUiSlot,
 ) -> Extensions {
     #[cfg(feature = "scripting")]
     {
+        let ui_broker = Arc::new(crate::extension_ui::SessionExtensionUiBroker::new(
+            ui_slot,
+            session_id.clone(),
+        ));
         let options = loom_script::ExtensionOptions::default()
             .with_entry_sink(Arc::new(SessionEntrySink { store, session_id }))
+            .with_ui_broker(ui_broker)
             .with_host_capabilities(packages::host_capabilities(resources))
             .with_package_dirs(package_dirs.to_vec())
             .with_workspace_trusted(config.trust_project);
@@ -86,6 +92,7 @@ pub(crate) fn load_extensions(
             session_id,
             resources,
             package_dirs,
+            ui_slot,
         );
         Extensions
     }
@@ -186,6 +193,7 @@ pub(crate) fn load_session_extensions(
     store: Arc<dyn SessionStore>,
     session_id: Arc<Mutex<String>>,
     base_resources: &ResourceSet,
+    ui_slot: crate::extension_ui::ExtensionUiSlot,
 ) -> SessionExtensions {
     crate::context_files::record_workspace_trust(workspace, config.trust_project);
     let layer = packages::discover_package_layer(workspace, config);
@@ -197,6 +205,7 @@ pub(crate) fn load_session_extensions(
         session_id,
         &capability_resources,
         &layer.dirs,
+        ui_slot,
     );
     let resources = merge_extension_resources(&extensions, &layer.resources, base_resources);
     SessionExtensions {
@@ -218,6 +227,7 @@ pub(crate) fn reload_session_extensions(
     current_resources: &ResourceSet,
     extensions: &mut Extensions,
     package_dirs: &mut Vec<PathBuf>,
+    ui_slot: crate::extension_ui::ExtensionUiSlot,
 ) -> Option<Arc<ResourceSet>> {
     crate::context_files::record_workspace_trust(workspace, config.trust_project);
     let layer = packages::discover_package_layer(workspace, config);
@@ -239,6 +249,7 @@ pub(crate) fn reload_session_extensions(
                         session_id,
                         &capability_resources,
                         &layer.dirs,
+                        ui_slot,
                     );
                 }
                 *package_dirs = layer.dirs.clone();
@@ -251,7 +262,7 @@ pub(crate) fn reload_session_extensions(
         }
         #[cfg(not(feature = "scripting"))]
         {
-            let _ = (store, session_id);
+            let _ = (store, session_id, ui_slot);
             if dirs_changed {
                 *package_dirs = layer.dirs.clone();
                 true

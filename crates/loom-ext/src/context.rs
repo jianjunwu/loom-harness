@@ -7,8 +7,11 @@ use loom_core::{ErrorKind, LoomError};
 use serde_json::Value;
 
 use crate::api::ExtensionId;
-use crate::capability::{CapabilityGrant, SESSION_WRITE};
+use crate::capability::{CapabilityGrant, SESSION_WRITE, UI_REQUEST};
 use crate::event::Generation;
+use crate::ui::{
+    ExtensionUiBroker, ExtensionUiHandle, ExtensionUiRequest, ExtensionUiResponse, UiDocument,
+};
 
 /// Host sink for entries appended by extensions. Persistence lives outside
 /// this crate; implementations attach a namespace to the session log.
@@ -117,6 +120,7 @@ pub struct ExtensionContext {
     capabilities: CapabilityGrant,
     clock: Arc<GenerationClock>,
     entry_sink: Option<Arc<dyn EntrySink>>,
+    ui_broker: Option<Arc<dyn ExtensionUiBroker>>,
 }
 
 impl ExtensionContext {
@@ -132,11 +136,17 @@ impl ExtensionContext {
             capabilities,
             clock,
             entry_sink: None,
+            ui_broker: None,
         }
     }
 
     pub fn with_entry_sink(mut self, sink: Arc<dyn EntrySink>) -> Self {
         self.entry_sink = Some(sink);
+        self
+    }
+
+    pub fn with_ui_broker(mut self, broker: Arc<dyn ExtensionUiBroker>) -> Self {
+        self.ui_broker = Some(broker);
         self
     }
 
@@ -178,6 +188,94 @@ impl ExtensionContext {
         self.entry_sink.clone()
     }
 
+    pub fn ui_broker(&self) -> Option<Arc<dyn ExtensionUiBroker>> {
+        self.ui_broker.clone()
+    }
+
+    fn authorize_ui(&self) -> Result<(), LoomError> {
+        self.capabilities.require(UI_REQUEST)?;
+        self.ensure_current()
+    }
+
+    fn ui_broker_required(&self) -> Result<Arc<dyn ExtensionUiBroker>, LoomError> {
+        self.ui_broker.clone().ok_or_else(|| {
+            LoomError::new(
+                ErrorKind::Config,
+                format!("extension `{}` has no UI broker", self.extension_id),
+            )
+        })
+    }
+
+    fn validate_ui_handle(&self, handle: &ExtensionUiHandle) -> Result<(), LoomError> {
+        if handle.extension == self.extension_id.as_str()
+            && handle.generation == self.generation.get()
+        {
+            Ok(())
+        } else {
+            Err(LoomError::new(
+                ErrorKind::InvalidRequest,
+                format!(
+                    "extension UI handle does not belong to extension `{}` at generation {}",
+                    self.extension_id, self.generation
+                ),
+            ))
+        }
+    }
+
+    /// Shows a declarative UI document. Fails closed when the grant lacks
+    /// `ui:request`, the generation is stale, or no broker is installed.
+    pub async fn show_ui(&self, document: UiDocument) -> Result<ExtensionUiHandle, LoomError> {
+        self.authorize_ui()?;
+        let broker = self.ui_broker_required()?;
+        let handle = broker
+            .show(ExtensionUiRequest {
+                extension: self.extension_id.as_str().to_string(),
+                generation: self.generation.get(),
+                document,
+            })
+            .await?;
+        self.validate_ui_handle(&handle)?;
+        Ok(handle)
+    }
+
+    pub async fn update_ui(
+        &self,
+        handle: &ExtensionUiHandle,
+        document: UiDocument,
+    ) -> Result<(), LoomError> {
+        self.authorize_ui()?;
+        let broker = self.ui_broker_required()?;
+        self.validate_ui_handle(handle)?;
+        broker.update(handle, document).await
+    }
+
+    pub async fn close_ui(
+        &self,
+        handle: &ExtensionUiHandle,
+        reason: Option<String>,
+    ) -> Result<(), LoomError> {
+        self.authorize_ui()?;
+        let broker = self.ui_broker_required()?;
+        self.validate_ui_handle(handle)?;
+        broker.close(handle, reason).await
+    }
+
+    pub async fn wait_ui(
+        &self,
+        handle: &ExtensionUiHandle,
+    ) -> Result<ExtensionUiResponse, LoomError> {
+        self.authorize_ui()?;
+        let broker = self.ui_broker_required()?;
+        self.validate_ui_handle(handle)?;
+        broker.wait(handle).await
+    }
+
+    /// Shows a document and waits for the client's response.
+    pub async fn request_ui(&self, document: UiDocument) -> Result<ExtensionUiResponse, LoomError> {
+        let handle = self.show_ui(document).await?;
+        self.wait_ui(&handle).await
+    }
+
     /// Appends an entry to the session log. Fails closed when the extension
     /// lacks `session:write`, when its generation is stale, or when no sink is
     /// attached.
@@ -213,6 +311,7 @@ impl fmt::Debug for ExtensionContext {
             .field("generation", &self.generation)
             .field("capabilities", &self.capabilities)
             .field("has_entry_sink", &self.entry_sink.is_some())
+            .field("has_ui_broker", &self.ui_broker.is_some())
             .finish()
     }
 }

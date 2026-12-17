@@ -8,10 +8,12 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use loom_core::{CancellationToken, ToolUpdateSender};
+use loom_ext::ExtensionContext;
 use mlua::{Function, Lua, Result as LuaResult, Table, Value, Variadic};
 
 use crate::ExtensionError;
 use crate::convert::{lua_to_json, lua_value_to_text};
+use crate::ui::attach_ui_functions;
 
 pub(crate) const CALLBACKS_KEY: &str = "__loom_callbacks";
 
@@ -80,6 +82,23 @@ fn set_path_fields(table: &Table, workspace: &Path, config_dir: Option<&Path>) -
     Ok(())
 }
 
+fn base_ctx_table(
+    lua: &Lua,
+    workspace: &Path,
+    config_dir: Option<&Path>,
+    append_entry: Option<Function>,
+    context: &ExtensionContext,
+) -> LuaResult<Table> {
+    let ctx = lua.create_table()?;
+    set_path_fields(&ctx, workspace, config_dir)?;
+    ctx.set("log", log_function(lua)?)?;
+    if let Some(append_entry) = append_entry {
+        ctx.set("append_entry", append_entry)?;
+    }
+    attach_ui_functions(lua, &ctx, context)?;
+    Ok(ctx)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn tool_ctx_table(
     lua: &Lua,
@@ -90,6 +109,7 @@ pub(crate) fn tool_ctx_table(
     cancel: CancellationToken,
     updates: Option<ToolUpdateSender>,
     append_entry: Option<Function>,
+    context: &ExtensionContext,
 ) -> LuaResult<Table> {
     let ctx = lua.create_table()?;
     ctx.set("tool_call_id", call_id)?;
@@ -114,6 +134,7 @@ pub(crate) fn tool_ctx_table(
     if let Some(append_entry) = append_entry {
         ctx.set("append_entry", append_entry)?;
     }
+    attach_ui_functions(lua, &ctx, context)?;
     Ok(ctx)
 }
 
@@ -122,12 +143,17 @@ pub(crate) fn command_ctx_table(
     workspace: &Path,
     config_dir: Option<&Path>,
     append_entry: Option<Function>,
+    context: &ExtensionContext,
 ) -> LuaResult<Table> {
-    let ctx = lua.create_table()?;
-    set_path_fields(&ctx, workspace, config_dir)?;
-    ctx.set("log", log_function(lua)?)?;
-    if let Some(append_entry) = append_entry {
-        ctx.set("append_entry", append_entry)?;
-    }
-    Ok(ctx)
+    base_ctx_table(lua, workspace, config_dir, append_entry, context)
+}
+
+pub(crate) fn callback_ctx_table(
+    lua: &Lua,
+    workspace: &Path,
+    config_dir: Option<&Path>,
+    append_entry: Option<Function>,
+    context: &ExtensionContext,
+) -> LuaResult<Table> {
+    base_ctx_table(lua, workspace, config_dir, append_entry, context)
 }

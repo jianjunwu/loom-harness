@@ -2,7 +2,7 @@ use loom_core::ErrorKind;
 use loom_ext::{
     COMMAND_REGISTER, CapabilityGrant, CapabilitySet, EVENT_SUBSCRIBE, HOOK_REGISTER,
     HostCapabilities, MIDDLEWARE_REGISTER, PROVIDER_REGISTER, RESOURCE_REGISTER, SESSION_WRITE,
-    SKILL_REGISTER, STANDARD_CAPABILITIES, TEMPLATE_REGISTER, TOOL_REGISTER,
+    SKILL_REGISTER, STANDARD_CAPABILITIES, TEMPLATE_REGISTER, TOOL_REGISTER, UI_REQUEST,
     validate_capability_token,
 };
 
@@ -84,6 +84,7 @@ fn host_capabilities_standard_tokens_are_supported() {
         RESOURCE_REGISTER,
         SKILL_REGISTER,
         TEMPLATE_REGISTER,
+        UI_REQUEST,
     ] {
         assert!(STANDARD_CAPABILITIES.contains(&token));
     }

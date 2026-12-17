@@ -128,9 +128,15 @@ attempt per request and classify failures.
 - Capability tokens are explicit (`session:write`, `event:subscribe`,
   `tool:register`, `command:register`, `provider:register`, `hook:register`,
   `middleware:register`, `resource:register`, `skill:register`,
-  `template:register`); host compatibility requirements use `mode:*`,
-  `skill:*`, `feature:*`, and `tool:*`. Load fails closed with
+  `template:register`, `ui:request`); host compatibility requirements use
+  `mode:*`, `skill:*`, `feature:*`, and `tool:*`. Load fails closed with
   `missing requirement: <token>`; unauthorized API calls return `Permission`.
+- `ExtensionContext` carries an optional `ExtensionUiBroker` (wire-shaped
+  `UiDocument`/`UiNode`/response types and a `show`/`update`/`close`/`wait`
+  trait) supplied by `ExtensionHost`/`ExtensionOptions`; `show_ui`,
+  `update_ui`, `close_ui`, `wait_ui`, and `request_ui` enforce `ui:request`,
+  the active generation, broker presence, and handle ownership, failing closed
+  with structured `LoomError`s.
 - `ExtensionHost` publishes immutable generations; `GenerationClock` makes the
   new generation active for setup/load-time writes and rejects stale callbacks
   or registrations with `stale extension generation`.
@@ -149,7 +155,12 @@ lifecycle errors are recorded and swallowed. Canonical hook event names
 legacy aliases. Extension directories are user then workspace
 (`<config_dir>/extensions`, `.loom/extensions`, sorted, symlinks rejected)
 plus package directories; loose top-level `*.lua` files are user-trusted
-extensions. WASM plugin runtimes are deferred.
+extensions. Lua tool, command, hook, event, and middleware context tables
+expose UI calls backed by the host broker; because callbacks run on the actor's
+current-thread runtime, each broker call runs on a scoped helper OS thread with
+its own current-thread runtime and is joined, so the actor blocks for the call
+(bounded by broker wait timeouts; the Lua instruction timeout hook cannot
+preempt it). WASM plugin runtimes are deferred.
 
 ### Packages and consent
 

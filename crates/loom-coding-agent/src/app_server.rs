@@ -3,8 +3,8 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use loom_app_server::{
-    ApprovalRecorder, BackendFactory, BackendRequest, PlanState, RememberedApproval,
-    SessionBackend, SteerSink,
+    ApprovalRecorder, BackendFactory, BackendRequest, ExtensionUiBroker, PlanState,
+    RememberedApproval, SessionBackend, SteerSink,
 };
 use loom_core::{
     AgentEndReason, AgentEvent, AgentInput, CancellationToken, ErrorKind, InteractionKind,
@@ -100,6 +100,10 @@ impl SessionBackend for CodingSessionBackend {
 
     fn set_user_input_broker(&mut self, broker: Option<Arc<dyn UserInputBroker>>) {
         self.session.set_user_input_broker(broker);
+    }
+
+    fn set_extension_ui_broker(&mut self, broker: Option<Arc<dyn ExtensionUiBroker>>) {
+        self.session.set_extension_ui_broker(broker);
     }
 
     fn steering_handle(&self) -> Box<dyn SteerSink> {
