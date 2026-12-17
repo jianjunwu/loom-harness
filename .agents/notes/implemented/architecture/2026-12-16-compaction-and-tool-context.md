@@ -70,19 +70,30 @@ session data transform:
   input plus cache read/creation; the OpenAI adapter normalizes its inclusive
   `prompt_tokens` by subtracting cached tokens) over the character estimate; a
   zero `context_window` disables compaction. `CompactionConfig` carries
-  `context_window`, `reserve_ratio` (default 0.2), and `keep_turns` (default
-  2).
+  `context_window`, `reserve_ratio` (default 0.2), `keep_turns` (default 2),
+  and `keep_recent_tokens` (default 20000; zero disables the token-budget
+  fallback).
 - Planning keeps the last `keep_turns` user-initiated turns verbatim and
-  summarizes older turns (`plan_compaction`, forced variant). Partial
-  compaction (`plan_partial_compaction`) summarizes the fewest oldest whole
-  turns needed to reach a target, always at least one older turn and never the
-  newest protected turns.
+  summarizes older turns (`plan_compaction`, forced variant). When the
+  prefix-compacted transcript exceeds `keep_recent_tokens`, planning instead
+  walks backward by token estimate and chooses the nearest valid cut (user or
+  assistant message backed by an entry, never a tool result). A cut on an
+  assistant message splits that user turn: `CompactionPlan` records
+  `is_split_turn` and `turn_prefix_messages`, prior history and the turn prefix
+  are summarized separately, and the merged summary places the prefix under
+  `**Turn Context (split turn):**`. This makes a single oversized turn
+  compactable instead of an unrecoverable overflow. Partial compaction
+  (`plan_partial_compaction`) keeps its whole-turn target behavior.
 - `CompactionOptions` controls `force`, summarizer `instructions`, and
-  `partial_target_tokens`. `Summarizer` exposes `summarize` and
-  `summarize_with_instructions`.
+  `partial_target_tokens`. `Summarizer` exposes `summarize`,
+  `summarize_with_instructions`, cancellation-aware variants, and a
+  `summarize_turn_prefix_with_cancel` hook whose default delegates to the
+  ordinary summary call.
 - `compact_session_with_options` appends a `Compaction` entry with the
   summary, `replaces_up_to`, `tokens_before`, and inclusive
   `first_kept_entry_id`; empty summaries are rejected with a session error.
+  Compaction replacements also emit `ModelEvent::ContextReplaced { messages }`
+  from the middleware so the agent's working transcript tracks the compaction.
 - `microcompact_messages(messages, &MicroCompactionConfig)` deterministically
   truncates oversized tool results in older turns in memory without writing a
   session entry; `MicroCompactionConfig { keep_turns, max_tool_result_chars }`
@@ -93,10 +104,14 @@ session data transform:
   `Media` blocks. `keep_turns = 0` makes every message eligible, and when
   there are fewer turns than `keep_turns` nothing changes.
 - Branch helpers: `append_branch_summary`, `branch_since` (messages after an
-  ancestor under projection/compaction rules), `summarize_branch`, and
-  `fork_with_summary` (summarizes the abandoned tail into a `BranchSummary`
-  entry at the fork point before moving the leaf; see
-  [Session v2 schema](2026-12-16-session-v2-schema.md)).
+  ancestor under projection/compaction rules), `branch_messages_within_budget`
+  (newest-first token-budget selection returned in chronological order, keeping
+  synthetic summaries while under 90% of the budget), `summarize_branch`/
+  `summarize_branch_with_budget`, and `fork_with_summary`/
+  `fork_with_summary_with_budget` (summarize the abandoned tail into a
+  `BranchSummary` entry at the fork point before moving the leaf; see
+  [Session v2 schema](2026-12-16-session-v2-schema.md)). The coding agent passes
+  `CompactionConfig::input_budget()` when forking.
 
 ### Coding-agent compaction handler
 
@@ -111,8 +126,13 @@ session data transform:
   force-compacts. For `Overflow` it force-compacts and returns the projected
   messages.
 - `ProviderSummarizer` builds a plain summarization `ModelRequest` with a
-  dedicated system prompt and renders the transcript (including thinking,
-  tool calls, tool results, hints, custom blocks) as text.
+  structured checkpoint system prompt (Goal, Constraints & Preferences,
+  Progress, Key Decisions, Next Steps, Critical Context) and a dedicated
+  turn-prefix prompt (Original Request, Progress So Far, Context Needed to
+  Continue). It renders the transcript as text with thinking omitted and tool
+  results truncated to 2000 characters plus a remaining-character count, and it
+  rejects error, cancelled, max-token (truncated), empty, and tool-call
+  responses.
 - `CodingSession::run_turn` also proactively calls `needs_compaction_with_usage`
   before a turn and force-compacts when triggered. After compaction it builds
   the request projection and applies `loom_session::microcompact_messages` with

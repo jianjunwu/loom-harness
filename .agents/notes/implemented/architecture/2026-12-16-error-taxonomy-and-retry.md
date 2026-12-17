@@ -80,8 +80,9 @@ tokio-free).
 - `RetryConfig { max_retries, initial_backoff, max_backoff, jitter }` defaults to
   3 retries, 500 ms initial backoff, 30 s max backoff, jitter on.
 - `CompactionMiddleware` can emit leading `CompactionStart`/`CompactionEnd`
-  metadata before the provider's first event; `RetryMiddleware` buffers those
-  metadata events while inspecting the first event, retries only when that first
+  metadata (and the internal `ContextReplaced` event after a replacement)
+  before the provider's first event; `RetryMiddleware` buffers those metadata
+  events while inspecting the first event, retries only when that first
   non-metadata event is a retryable `Error` and nothing has been emitted,
   discards the failed attempt's buffered metadata, and forwards the final
   attempt's metadata. Once any content/delta is emitted the error is forwarded

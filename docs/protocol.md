@@ -66,8 +66,9 @@ When an error originates from a `LoomError`, `error.data` carries the full
 structured error object `{kind, message, retryable, retry_after_ms?,
 provider_code?, phase?, details?}` so clients can branch without parsing
 messages; provider and MCP HTTP status codes are attached under
-`details.http_status`. Unsupported protocol versions also include
-`details.supported_protocol_versions`.
+`details.http_status`, and MCP HTTP 401 errors preserve the raw
+`WWW-Authenticate` header under `details.www_authenticate`. Unsupported
+protocol versions also include `details.supported_protocol_versions`.
 
 ## Handshake: `initialize`
 
@@ -151,7 +152,11 @@ Result: `{"snapshot": Snapshot}`.
 Loads and registers the session. Pending interactions left in storage by a
 prior process are resolved as denied with reason
 `"session resumed after interruption"` before the snapshot is served; no
-historical events are emitted for those resolutions.
+historical events are emitted for those resolutions. If a turn is active, the
+server pauses it (draining queued core events until the pause acknowledgement)
+before building the snapshot and releases it with the response, so pending
+`message_end` events already reflected in the snapshot cannot be duplicated
+afterwards.
 
 ### `session/subscribe`
 
@@ -166,8 +171,11 @@ server sets `replayed: true` and sends the missed `session/event` notifications
 after the response, under the same lock so live events cannot interleave with
 the replay. Replay succeeds only when `log_epoch` matches the server's current
 epoch, `after_seq <= seq`, and the retained journal covers `after_seq + 1`
-contiguously through the current `seq`. Otherwise the server responds with
-`replayed: false` and the client must rebuild state from `snapshot`.
+contiguously through the current `seq`; transient `tool_update` sequence
+numbers count as covered gaps but are never replayed. Otherwise the server
+responds with `replayed: false` and the client must rebuild state from
+`snapshot`. Active turns are paused around snapshot construction and replay the
+same way `session/load` pauses them.
 
 ### `session/resume`
 
@@ -303,11 +311,15 @@ Params: `{"session_id": "<id>"}`.
 
 Result: `{"session_id": "<id>", "deleted": true}`. Deletes the session from the
 store, cancels any active turn, and resolves pending interactions with
-`"cancelled"` (emitting `interaction_resolved`). The server waits briefly for
-the cancelled turn task to stop and aborts it if needed before marking the
-runtime deleted, deleting the store entry, and closing and removing any durable
-journal files, so an in-flight turn append cannot recreate the deleted session.
-A missing session returns `-32002`.
+`"cancelled"` (emitting `interaction_resolved`). The server marks the session
+deleting so concurrent `session/load` and `session/prompt` requests fail with a
+state error until removal finishes, waits briefly for the cancelled turn task
+to stop and aborts it if needed before marking the runtime deleted, deleting
+the store entry, and closing and removing any durable journal files, so an
+in-flight turn append cannot recreate the deleted session. On shutdown the
+server clears queued work, cancels active turns, resolves pending interactions,
+and awaits/aborts in-flight turn tasks with a bounded wait before returning. A
+missing session returns `-32002`.
 
 ### `model/list`
 
@@ -654,11 +666,16 @@ Every session event is one notification:
 previewed to a 32 KiB head+tail (`TOOL_PREVIEW_BYTES`) so a frame stays under
 the frame limit; the session transcript and artifact store keep the full text,
 and the optional `truncated` field `{total_bytes, ref}` points to the stored
-artifact. `tool_update` events are transient and never persisted or replayed.
+artifact. `tool_update` events are transient: they stream live and consume a
+`seq`, but are excluded from the in-memory and durable journals and are never
+replayed.
 
 For a runtime failure the translator emits `error`, then a closing `turn_end`
 with `reason: "error"` if a turn is open, then `agent_end` with reason `error`.
-`agent_end` closes any open turn that the agent did not close itself.
+`agent_end` is synthesized when a backend turn returns `Ok` without emitting
+one itself, and closes any open turn that the agent did not close itself.
+Per-turn `usage` and `stop_reason` state is reset at `turn_start` so values do
+not leak into the next turn.
 
 ## Snapshots and usage
 
@@ -705,17 +722,22 @@ journal is persisted so replay survives process restarts:
 - `<dir>/<session_id>.jsonl` holds one `SessionEventParams` object per line.
 - `<dir>/<session_id>.epoch` holds the session's `log_epoch` (a non-zero u64).
   A missing or zero epoch file generates a fresh epoch.
+- `<dir>/<session_id>.seq` holds the highest emitted `seq` as a watermark,
+  updated when transient events advance `seq` past the persisted journal.
 
-On first use in a session the journal and epoch files are opened; the
-persisted epoch, the last `seq`, and the bounded event tail are restored. A
-malformed line is treated as a truncated tail: parsing stops at the first bad
-line and the valid prefix is rewritten atomically (`.jsonl.tmp` then rename).
-A non-empty file missing its final LF is also rewritten so later appends keep
-one event per line. The file is append-and-flush while under the limit; once
-the persisted count reaches `max_journal_events`, each new event rewrites the
-file atomically with the retained tail. Journal write errors are ignored (the
-in-memory journal remains authoritative for the connection). `session/delete`
-closes the journal and removes the `.jsonl`, `.epoch`, and `.tmp` files.
+On first use in a session the journal, epoch, and seq files are opened; the
+persisted epoch, the last `seq` (the larger of journal and seq watermark), and
+the bounded event tail are restored. Transient `tool_update` events advance
+`seq` and are recorded only as coverage markers for replay, never as journaled
+events. A malformed line is treated as a truncated tail: parsing stops at the
+first bad line and the valid prefix is rewritten atomically (`.jsonl.tmp` then
+rename). A non-empty file missing its final LF is also rewritten so later
+appends keep one event per line. The file is append-and-flush while under the
+limit; once the persisted count reaches `max_journal_events`, each new event
+rewrites the file atomically with the retained tail. Journal write errors are
+ignored (the in-memory journal remains authoritative for the connection).
+`session/delete` closes the journal and removes the `.jsonl`, `.epoch`, `.seq`,
+and `.tmp` files.
 
 Replay via `session/subscribe`/`session/resume` uses `log_epoch` and `after_seq`
 as described above. When the epoch does not match (a new server process

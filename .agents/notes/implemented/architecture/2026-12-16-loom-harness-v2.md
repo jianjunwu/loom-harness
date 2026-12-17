@@ -284,7 +284,10 @@ deterministic in-memory micro-compaction of old tool results, branch-summary
 helpers, and `first_kept_entry_id`. The coding agent supplies
 `CodingCompactionHandler` (usage-driven, skips re-compaction before a fresh
 compacted context has been attempted, force-compacts on overflow) and
-`ProviderSummarizer`. Tool context adds the enabled toolkit groups, output
+`ProviderSummarizer` (structured checkpoint prompts, thinking omitted from
+transcripts, token-budget split-turn planning with merged history/prefix
+summaries, and bounded branch summaries). Tool context adds the enabled toolkit
+groups, output
 budget (`loom-artifacts`), content-addressed `FileBlobStore`
 (`loom-artifacts::file`), and `loom-resources` skill loading; `[tools]
 active_groups` selects the initially active builtin groups and MCP servers
@@ -393,10 +396,11 @@ remote tools may mutate server state, expose a configurable request timeout
 map image/audio results to media blocks, and forward `notifications/progress`
 as tool updates. The coding agent wires configured servers from
 `<config dir>/mcp.json` plus trusted `<workspace>/.loom/mcp.json`, exposes
-`mcp__<server>__<tool>` tools in deferred `mcp:<server>` groups with a
-`read_resource` tool, connects in the background with a 10-second timeout, and
-stores OAuth tokens in `<config dir>/mcp-auth.json`; `/mcp` lists and edits
-servers. See [MCP client](../feature/2026-12-16-mcp-client.md).
+sanitized, length-bounded `mcp__<server>__<tool>` tools in deferred
+`mcp:<server>` groups with a collision-safe `read_resource` tool, connects in
+the background with a 10-second timeout, and stores endpoint-bound OAuth tokens
+in `<config dir>/mcp-auth.json`; `/mcp` lists and edits servers. See
+[MCP client](../feature/2026-12-16-mcp-client.md).
 
 ### Coding-agent integration
 

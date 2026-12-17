@@ -31,11 +31,16 @@ a subsystem record of the
   `MCP-Protocol-Version: 2025-06-18`. It captures the
   `mcp-session-id` response header and propagates it on subsequent requests,
   supports custom headers, applies OAuth bearer authorization, truncates
-  non-success HTTP error bodies to 500 characters, and uses a 120-second
-  request timeout. If the response content type contains `text/event-stream`,
+  non-success HTTP error bodies to 500 characters, preserves a 401
+  `WWW-Authenticate` header under `details.www_authenticate`, and uses a
+  120-second request timeout. Reinitialization performs the handshake with
+  isolated headers without clearing the shared session/protocol state and
+  commits the new session only after success. If the response content type
+  contains `text/event-stream`,
   it parses `data:` lines until the blank-line delimiter, skips comments and
   non-matching ids, and returns the matching response; otherwise it parses the
-  JSON body.
+  JSON body. Null-id error responses are delivered as tool errors (stdio fails
+  all pending requests; SSE matches the request stream).
 - JSON-RPC errors surface as `mcp error {code}: {message}` with optional data
   truncated to 200 characters and classify as a non-retryable tool-kind
   `LoomError` (`ErrorKind::ToolError`, `provider_code` = server code, details
@@ -102,17 +107,22 @@ and the browser authorization flow is deferred.
   awaited at the start of each turn and connects/refreshes pending servers.
   Each connection attempt is panic-guarded; failures become per-server status
   with the error, and a failed server does not prevent others from connecting.
-- Connected tool adapters are exposed as `mcp__<server>__<tool>` (the server
-  prefix avoids collisions); every server also contributes a deferred tool
+- Connected tool adapters are exposed as sanitized, 64-character-bounded
+  `mcp__<server>__<tool>` names (shortened names get an 8-hex sha256 suffix and
+  sanitized collisions are deterministically disambiguated; server namespace
+  collisions are config errors); every server also contributes a deferred tool
   group `mcp:<server>` (`default_active = false`) that `tool_search` activates.
-  Tool updates progress through the existing `McpToolAdapter` path.
+  Tool updates progress through the existing `McpToolAdapter` path. Text-like
+  resource blobs are base64-decoded to text.
 - Servers that list resources get a synthetic sequential tool
   `mcp__<server>__read_resource { uri }` whose description previews up to 20
   resources (URI 200 chars, name 100, description 160) under a 4000-character
   cap; a server rejecting `resources/list` simply has no resource tool.
 - `FileOAuthTokenStore` implements `OAuthTokenStore` at
   `<config dir>/mcp-auth.json` and is passed to every HTTP server config, so
-  tokens persist across processes; browser OAuth remains out of scope.
+  tokens persist across processes; `save` preserves an existing endpoint
+  binding while legacy unbound entries stay hidden from endpoint lookups.
+  Browser OAuth remains out of scope.
 - `/mcp` commands: `/mcp [list]` shows per-server connection state (disabled,
   connecting, connected with tool/resource counts and optional last error,
   failed with error); `/mcp add <name> <json>` adds or replaces a user server;

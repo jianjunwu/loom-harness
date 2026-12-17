@@ -96,7 +96,10 @@ Still planned: later `loom-tui` and `loom-app` frontends.
   lifecycle events (`RetryStart`/`RetryEnd`, `CompactionStart`/`CompactionEnd`)
   flow through `ModelEvent`/`AgentEvent`, and `AgentEvent::ToolExecutionUpdate`
   is emitted for sequential and parallel tool calls while terminal results stay
-  in assistant source order.
+  in assistant source order. Compaction replacements emit the internal
+  `ModelEvent::ContextReplaced { messages }` after `CompactionEnd`; the agent
+  swaps its working transcript for those messages, and `RetryMiddleware`
+  treats the event as compaction metadata.
 - Tool execution has a sequential preflight in assistant source order:
   resolve the tool, coerce and validate arguments (`tool_validate.rs` coerces
   schema-typed non-string values from JSON strings and validates with
@@ -194,25 +197,50 @@ Still planned: later `loom-tui` and `loom-app` frontends.
   `Compacted`/`Skipped`/`Failed`. The coding agent supplies
   `CodingCompactionHandler`/`ProviderSummarizer` and contributes
   `CompactionMiddleware` through its built-in extension layer.
+- Session compaction planning uses whole turns with `keep_turns` (default 2)
+  when the transcript fits within `keep_recent_tokens` (default 20000), and
+  otherwise walks backward by token estimate to choose the cut point. Valid
+  cuts are user or assistant messages backed by entries, never tool results. A
+  cut on an assistant message splits that user turn: `CompactionPlan` exposes
+  `is_split_turn` and `turn_prefix_messages`, summaries for prior history and
+  the turn prefix are generated separately and merged under
+  `**Turn Context (split turn):**`, and the kept suffix starts at the cut
+  entry. This lets a single oversized turn compact instead of overflowing
+  unrecoverably. Partial target planning keeps its whole-turn behavior.
+- Branch summaries are bounded newest-first by `branch_messages_within_budget`
+  (kept in chronological order; a synthetic summary is retained past the
+  cutoff while accumulated tokens are below 90% of the budget).
+  `summarize_branch_with_budget` and `fork_with_summary_with_budget` accept an
+  optional budget; the coding agent passes the compaction input budget
+  (`context_window * (1 - reserve_ratio)`) when forking.
+- `ProviderSummarizer` uses structured checkpoint system prompts (Goal,
+  Constraints & Preferences, Progress, Key Decisions, Next Steps, Critical
+  Context; a separate Original Request/Progress So Far/Context Needed prompt
+  for split-turn prefixes), renders thinking-free transcripts with tool results
+  truncated to 2000 characters plus a remaining-character count, and rejects
+  error/cancelled/max-token/tool-call summaries. Compaction planning stays
+  system-free in v2; summarization is a plain text completion.
 - Coding-agent `CodingSession::run_turn` applies request-time microcompaction
   (`loom_session::MicroCompactionConfig` defaults keep 2 turns and truncate
   tool-result text over 2000 chars with `\n[truncated]`), the media budget,
   and prompt snapshot recording before the model call; microcompaction is
-  request-only and never persisted. `fork_with_summary` computes a branch
-  summary over the abandoned tail before moving the leaf and appending a
-  `BranchSummary` entry.
+  request-only and never persisted.
 - Structured output lives in `loom-structured` (`run_structured<T>`,
   `MAX_ATTEMPTS = 3`); `ModelParams.response_schema` is sent natively where
   supported (OpenAI Chat `response_format`, OpenAI Responses `text.format`) and
-  ignored by Anthropic, while a derived agent always adds the schema-carrying
-  `final_answer` tool as fallback; validation retries accept a `final_answer`
-  call or parseable assistant text (raw JSON, fenced `json`, or first `{` to
-  last `}`).
+  ignored by Anthropic, while a derived agent replaces any existing tool named
+  `final_answer` (plain list or toolkit via `Agent::with_replaced_tool` /
+  `Toolkit::with_replaced_tool`) with the schema-carrying `final_answer` tool;
+  validation retries accept a `final_answer` call or parseable assistant text
+  (raw JSON, fenced `json`, or first `{` to last `}`).
 - Subagent delegation lives in `loom-subagent`: `SubagentRuntime` bounds
   concurrency (`SubagentLimits` default 4 concurrent, 20 max turns, cancel-aware
   semaphore) around `ChildSessionLauncher` + `ChildAgentRunner`; contract types
   (`ChildSessionMode::{Fresh,Fork}`, `ChildSessionSpec`, `AgentMailbox`,
-  `SubAgentEvent`) live in `loom-subagent::contracts`. The coding-agent
+  `SubAgentEvent`) live in `loom-subagent::contracts`. Launcher and runner
+  invocations are panic-guarded (`catch_unwind` turns a panic into an internal
+  error, emits a failed event for runner panics, and releases the concurrency
+  permit), and cancellation is checked before spawning a child. The coding-agent
   `delegate` tool creates a fresh persisted child session with only
   read/write/edit/bash/glob/grep, no middleware or toolkit groups, bypass mode
   plus the parent's user permission rules; optional `worktree: true` runs in a
@@ -240,9 +268,12 @@ Still planned: later `loom-tui` and `loom-app` frontends.
   regular files, runs `session_shutdown(reload)` on the old generation, builds,
   validates and publishes the new generation (load-time registrations and
   `append_entry` succeed on the active generation), then runs
-  `session_start(reload)`. Transform hooks and middleware fail closed on
-  runtime errors; notification/lifecycle callback errors are recorded on the
-  extension and swallowed. Canonical hook events include `transform_input`,
+  `session_start(reload)`. Lua-to-JSON conversion keeps integral floats below
+  2^63 as integers without saturating 2^63 to `i64::MAX`, and rejects table keys
+  that collide after stringification instead of overwriting entries. Transform
+  hooks and middleware fail closed on runtime errors; notification/lifecycle
+  callback errors are recorded on the extension and swallowed. Canonical hook
+  events include `transform_input`,
   `transform_context`, `convert_to_llm`, `before_provider_request`,
   `after_provider_response`, `before_tool_call`, `after_tool_call`,
   `on_system_prompt`, `session_start`, `session_shutdown`, and agent/turn/model/
@@ -258,11 +289,28 @@ Still planned: later `loom-tui` and `loom-app` frontends.
   auto-grant declared capabilities after host-capability validation;
   install-over-existing and updates that add capabilities fail closed unless
   consent approves exactly the added tokens (REPL `/ext` prompts; CLI
-  `--approve-added-capabilities` requires the exact list). Package management
-  never modifies permission rules. Discovery validates installed manifests
+  `--approve-added-capabilities` requires the exact list). The consent baseline
+  comes from re-validating the previously installed package manifest on disk,
+  not from the editable lockfile capability list; missing or unreadable
+  installs fail closed to an empty grant. Package commits and removals are
+  serialized per scope by an in-process lock, and consent is revalidated
+  against current disk state inside the commit lock. Package management never
+  modifies permission rules. Discovery validates installed manifests
   (api version, requirements, entry containment, sha256) before admitting
   bundled resources and selects one active version per package (lockfile
-  version, else highest semantic version).
+  version, else highest semantic version). Archive extraction bounds expanded
+  entries (10,000 raw entries including GNU/PAX extension headers, 64 MiB
+  payload bytes, and a decompressed stream cap covering headers/padding); HTTP
+  fetches use 120 s request / 10 s connect timeouts and a 128 MiB download cap.
+- Coding-agent base tools: read caps explicit limits at 2000 lines and adds a
+  `continue with offset=...` hint when truncating, and detects images by magic
+  bytes only (never by extension); grep applies ripgrep-style glob filters
+  (no slash matches the basename at any depth, slash-anchored patterns are
+  relative to the search base, `*` does not cross `/`, `**/` matches zero or
+  more directories, leading `./` is stripped, leading `!` negates); edit and
+  write are serialized in-process per canonical path (`with_file_mutation_lock`
+  keyed by canonical path or nearest existing ancestor); cross-process OS file
+  locking is not implemented.
 - Coding-agent built-in capabilities (plan mode, delegation, `tool_search`, MCP
   wiring, compaction middleware, and other default surface) are exposed through
   a built-in extension layer backed by `loom-ext` (`builtin:*` names, source
@@ -280,7 +328,9 @@ Still planned: later `loom-tui` and `loom-app` frontends.
   whitespace-split positional `$1`/`${N}`/`${N:-default}` args and run as
   `/<name> [args]`; `/init` asks the model to create or update workspace
   `AGENTS.md`. Installed packages may bundle skills/prompts declared in their
-  manifest (`load_package_resources`, rejecting symlinks and path escapes).
+  manifest (`load_package_resources`, rejecting symlinks and path escapes,
+  and failing closed when canonical path confinement cannot resolve the package
+  directory or resource).
 - Context instruction files are assembled into request-time prompt sections
   by coding-agent `context_files.rs`: `AGENTS.md` from the user resource dir
   then workspace ancestors outermost to innermost (combined 32 KiB cap,
@@ -300,19 +350,32 @@ Still planned: later `loom-tui` and `loom-app` frontends.
   tool updates, stream SSE responses incrementally (returning on the matching
   response without waiting for EOF), run a background stdio reader so idle
   notifications arrive, and use the server-negotiated `protocolVersion` on
-  HTTP; OAuth token persistence is an app-provided `OAuthTokenStore`.
+  HTTP; OAuth token persistence is an app-provided `OAuthTokenStore`. HTTP
+  reinitialization runs with isolated handshake headers and commits the new
+  session/protocol version only after success, so concurrent requests keep
+  using the previous session while the handshake is in flight. Null-id JSON-RPC
+  error replies are delivered (stdio fails all pending requests; SSE matches
+  the request stream). Text-like MCP resource blobs are base64-decoded to text.
+  HTTP 401 errors preserve the raw `WWW-Authenticate` header under
+  `details.www_authenticate`. Tool names exposed by `McpToolAdapter` are
+  sanitized to `[A-Za-z0-9_]`, capped at 64 characters with an 8-hex sha256
+  suffix when shortened, and deterministically disambiguated on sanitized
+  collisions; MCP server names are validated against namespace collisions.
 - Coding-agent MCP wiring: user `<config_dir>/mcp.json` is always loaded and
   project `<workspace>/.loom/mcp.json` only when `trust_project` (project
   entries override user by name); entries set exactly one of `command` (stdio)
   or `url` (streamable HTTP) plus optional `disabled`; non-loopback URLs must
-  use HTTPS and OAuth tokens are bound to the endpoint URL. Tools are named
-  `mcp__<server>__<tool>`, each server gets a deferred `mcp:<server>` group
-  activated by `tool_search`, and resource-exposing servers add
-  `mcp__<server>__read_resource`. The manager connects with a 10 s timeout in
+  use HTTPS and OAuth tokens are bound to the endpoint URL. Sanitized/colliding
+  tool names still use the `mcp__<server>__<tool>` shape where possible; each
+  server gets a deferred `mcp:<server>` group activated by `tool_search`, and
+  resource-exposing servers add a synthetic sequential resource tool (renamed
+  to avoid sanitized collisions). The manager connects with a 10 s timeout in
   the background or lazily via `ensure_ready()`; `/mcp
   [list|add|remove|disable|enable|reload]` edits the user `mcp.json`
   atomically, and HTTP OAuth tokens persist in `<config_dir>/mcp-auth.json`
-  (mode 0600 on Unix).
+  (mode 0600 on Unix); `FileOAuthTokenStore::save` preserves an existing
+  endpoint binding and legacy unbound entries are never returned for endpoint
+  lookups.
 - Permission rules live in the user config layer only as ordered
   `[[permissions.rules]]` entries (`action`, `tool`, optional `command`/`path`
   globs, `argument_contains`, `reason`); the first matching rule wins, then the
@@ -338,9 +401,16 @@ Still planned: later `loom-tui` and `loom-app` frontends.
   Anthropic clamps thinking below `max_tokens`, omits `temperature` with
   thinking, and round-trips `redacted_thinking`; OpenAI adapters derive
   reasoning effort from the thinking budget and subtract `cache_write_tokens`
-  from inclusive input usage. Streaming block indices match final content
-  order, incomplete Responses never execute tool calls, and cancellation
-  interrupts header/OAuth refresh and error-body reads.
+  from inclusive input usage. OpenAI Responses requests are stateless
+  (`store: false`, `include: ["reasoning.encrypted_content"]`, reasoning
+  summary `auto`) and replay stored reasoning items from `Thinking.signature`;
+  OpenAI Chat records the reasoning field name in the thinking signature and
+  replays it, uses the `developer` role with thinking enabled and
+  `max_completion_tokens` on the official OpenAI flavor, while compatible
+  custom base URLs keep `system`/`max_tokens` (deepseek.com requests replay
+  `reasoning_content`). Streaming block indices match final content order,
+  incomplete Responses never execute tool calls, and cancellation interrupts
+  header/OAuth refresh and error-body reads.
 - Model configuration is layered: `[providers.<name>]` defines custom backends
   with `kind` `anthropic`, `openai`, `openai-compatible`, or
   `openai-responses`, optional `base_url`, `api_key_env`, `prompt_cache`, and
@@ -375,13 +445,26 @@ Still planned: later `loom-tui` and `loom-app` frontends.
   (all 26 methods), and `durable_journal`; snapshots carry
   `usage: Option<SessionUsageSummary>` refreshed from the backend.
 - App-server durable journal is opt-in via `ServerConfig::with_journal_dir`
-  (`<dir>/<session_id>.jsonl` + `<session_id>.epoch`, bounded by
-  `max_journal_events` with atomic rewrite, malformed tail truncated and
-  rewritten); `session/subscribe`/`session/resume` replay only when
-  `log_epoch` matches and the journal covers `after_seq+1` contiguously,
-  otherwise return a fresh snapshot with `replayed: false`. The reference CLI
-  `--app-server` enables the journal under `.loom/sessions/journal` together
-  with the file session store and model catalog.
+  (`<dir>/<session_id>.jsonl` + `<session_id>.epoch` + `<session_id>.seq`,
+  bounded by `max_journal_events` with atomic rewrite, malformed tail truncated
+  and rewritten); the `.seq` watermark preserves the highest emitted seq across
+  restarts when the tail event was transient. `session/subscribe` and
+  `session/resume` replay only when `log_epoch` matches and contiguous seq
+  coverage is retained (transient `tool_update` seqs are streamed live and
+  consume sequence numbers but are excluded from the in-memory and durable
+  journals; replay continuity is tracked with transient markers), otherwise
+  return a fresh snapshot with `replayed: false`. Loading or subscribing pauses
+  an active turn (ack/release pause protocol) before building snapshots and
+  replaying so queued `message_end` events cannot duplicate events already in
+  the snapshot. `session/delete` sets a deleting tombstone that blocks
+  concurrent reloads and prompts, cancels/awaits the turn task, and removes
+  storage and journal files only on success; shutdown clears queued work,
+  cancels active turns, and awaits/aborts turn tasks with a bounded wait before
+  serving returns. The translator synthesizes `agent_end` when a backend run
+  returns `Ok` without one and resets per-turn usage/stop_reason at
+  `turn_start`. The reference CLI `--app-server` enables the journal under
+  `.loom/sessions/journal` together with the file session store and model
+  catalog.
 - Headless `--print`/`-p` runs one turn with fail-closed approvals, defaults to
   `--output-format text`, emits one `SessionEventParams` JSON line per event in
   `json` mode, resumes an existing session via `--session`, and exits 0 only on
@@ -470,6 +553,13 @@ servers use `mcp.json` (user `<config_dir>/mcp.json` plus trusted project
   `Middleware::system_prompt` returns a `Result` and failure fails closed.
 - Compaction boundaries: `first_kept_entry_id` is inclusive while legacy
   `replaces_up_to` is exclusive; prefer the inclusive field when present.
+  Token-budget cuts never land on tool results; split turns record the cut
+  entry as `first_kept_entry_id` and merge history and turn-prefix summaries.
+- Dangerous-command heuristic unwraps `nohup`, `exec`, `setsid`, `time`,
+  `timeout`, and `eval` (including wrapped process substitution) and resolves
+  `.`/`..` segments lexically before comparing rm/chmod targets to root, home,
+  and system directories. The permission glob matcher uses an iterative NFA so
+  long inputs cannot overflow the stack.
 - Permission fail-closed: an `Ask` with no broker, a broker failure/disconnect,
   or a broker returning `Ask` denies the call; coding-agent default
   `permission_mode` is `bypass` when omitted. The dangerous-command heuristic
@@ -608,6 +698,9 @@ servers use `mcp.json` (user `<config_dir>/mcp.json` plus trusted project
   `role` and `guidelines` sections. Workspace/ancestor `SYSTEM.md` and
   `APPEND_SYSTEM.md` require `trust_project`. Files are re-read on every model
   call.
+- `[compaction]` settings accept `reserve_ratio`, `keep_turns`, and
+  `keep_recent_tokens` (default 20000); branch summaries use the same reserved
+  input budget when forking.
 - `[providers.<name>].kind` must be `anthropic`, `openai`,
   `openai-compatible` (requires `base_url`), or `openai-responses`; unknown
   kinds fail config loading. `openai-compatible` uses the OpenAI Chat adapter.

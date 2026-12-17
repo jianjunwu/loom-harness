@@ -130,9 +130,12 @@ Deltas are block-indexed: the protocol owns its `MessageDelta`:
 protocol-level UUIDs (not stored in core `Message`); `usage` appears on
 assistant `message_end` and `turn_end`; `turn_end.reason` is set only on the
 terminal `turn_end` synthesized when the agent ends without emitting one
-(cancel/error). `tool_update` (`stdout_delta` / `stderr_delta` / `progress`) is
-transient and never persisted or replayed; unknown tool update payloads fall
-back to `progress`. Compaction trigger includes `manual`.
+(cancel/error); `agent_end` is synthesized when a backend run returns `Ok`
+without one, and per-turn usage/stop-reason state resets at `turn_start`.
+`tool_update` (`stdout_delta` / `stderr_delta` / `progress`) consumes `seq` and
+streams live but is excluded from in-memory and durable journals and is never
+replayed; unknown tool update payloads fall back to `progress`. Compaction
+trigger includes `manual`.
 
 ### Resume, replay and snapshots
 
@@ -145,20 +148,25 @@ back to `progress`. Compaction trigger includes `manual`.
 - `log_epoch` is fixed per session runtime from a process-global counter in
   memory-only hosts; a new runtime after reload or process restart gets a new
   epoch. When `ServerConfig::journal_dir` is set, the journal persists to
-  `<dir>/<session_id>.jsonl` (one `SessionEventParams` per line) and the epoch
-  to `<dir>/<session_id>.epoch`; a missing or zero epoch file generates a fresh
+  `<dir>/<session_id>.jsonl` (one `SessionEventParams` per line), the epoch to
+  `<dir>/<session_id>.epoch`, and the highest emitted seq watermark to
+  `<dir>/<session_id>.seq`; a missing or zero epoch file generates a fresh
   non-zero epoch. A malformed journal line is treated as a truncated tail and
   the valid prefix is rewritten atomically. Appends flush while under
   `max_journal_events`; once the persisted count reaches the bound, each new
   event rewrites the file atomically with the retained tail. Journal write
-  errors are ignored. Opening a journal restores the persisted epoch, `seq`, and
-  bounded tail.
+  errors are ignored. Opening a journal restores the persisted epoch, the max
+  of journal and watermark `seq`, and the bounded tail.
 - `session/subscribe` / `session/resume` with `{ after_seq, log_epoch }` replay
   missing events after the response when the epoch matches and the journal still
-  covers `after_seq + 1` contiguously through the current `seq`; a gap, stale
-  epoch, or cursor beyond `seq` yields a fresh snapshot with the runtime's epoch
-  and `replayed: false`. `session/resume` requires both cursor fields;
-  `session/subscribe` accepts them as optional.
+  covers `after_seq + 1` contiguously through the current `seq`; transient
+  `tool_update` seqs count as covered gaps via markers but are never replayed.
+  A gap, stale epoch, or cursor beyond `seq` yields a fresh snapshot with the
+  runtime's epoch and `replayed: false`. `session/resume` requires both cursor
+  fields; `session/subscribe` accepts them as optional. `session/load` and
+  `session/subscribe` pause an active turn around snapshot construction and
+  replay so queued `message_end` events cannot duplicate messages already in the
+  snapshot.
 - The JSONL session log remains the single source of truth for transcripts. The
   durable event journal is an opt-in, bounded replay cache derived from emitted
   events; when replay is impossible the snapshot from the session log is the
@@ -209,9 +217,13 @@ implements them through the default `SessionBackend` hooks:
   session exists, appends a custom entry with namespace `session` and
   `data: {"name": ...}`, and returns the name.
 - `session/delete { session_id }` verifies the session, removes the runtime,
+  marks the session deleting so concurrent load/prompt requests fail closed,
   cancels an active turn, resolves pending interactions with `"cancelled"`,
-  closes the journal, deletes the stored session, and removes durable journal
-  files when configured; a missing session returns `-32002`.
+  awaits/aborts the turn task, closes the journal, deletes the stored session,
+  and removes durable journal files only on success; a missing session returns
+  `-32002`. Connection shutdown similarly clears queued work, cancels active
+  turns, resolves pending interactions, and awaits/aborts in-flight turn tasks
+  with a bounded wait before returning.
 
 `session/prompt`, `session/cancel`, and `session/compact` operate only on a
 session already registered on the connection by create/load/subscribe/resume;
@@ -261,7 +273,8 @@ session on demand.
   `tool_end.duration_ms` is measured from `tool_start`; `truncated` is parsed
   from the output-budget note text; oversized tool text blocks are previewed to
   a 32 KiB head+tail; `run_turn` errors emit `error`, a closing `turn_end` with
-  reason `error` when a turn is open, and `agent_end`.
+  reason `error` when a turn is open, and `agent_end` (synthesized when the
+  backend returns `Ok` without one).
 - `session/cancel` returns `{ status: "cancelling" | "no_active_turn" }`
   immediately; when a turn is active it also resolves all pending interactions
   as denied with reason `"cancelled"` (persisted and emitted). Terminal state is
