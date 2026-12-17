@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use futures::StreamExt;
 
 use loom_core::CancellationToken;
-use loom_core::error::LoomError;
+use loom_core::error::{ErrorKind, LoomError};
 use loom_core::event::{CompactionOutcome, CompactionTrigger, ModelEvent};
 use loom_core::message::{ContentBlock, MediaKind, Message};
 use loom_core::middleware::{Middleware, ModelCallNext};
@@ -189,13 +189,23 @@ impl Middleware for CompactionMiddleware {
                             };
                         }
                         Err(e) => {
+                            let cancelled =
+                                cancel.is_cancelled() || e.kind == ErrorKind::Cancelled;
                             yield ModelEvent::CompactionEnd {
                                 trigger,
                                 outcome: CompactionOutcome::Failed,
                                 error: Some(e),
                             };
+                            if cancelled {
+                                yield ModelEvent::Error(LoomError::cancel());
+                                return;
+                            }
                         }
                     }
+                }
+                if cancel.is_cancelled() {
+                    yield ModelEvent::Error(LoomError::cancel());
+                    return;
                 }
 
                 let mut attempt: usize = 0;
@@ -218,6 +228,10 @@ impl Middleware for CompactionMiddleware {
                                     };
                                     request.messages = messages;
                                     attempt += 1;
+                                    if cancel.is_cancelled() {
+                                        yield ModelEvent::Error(LoomError::cancel());
+                                        break;
+                                    }
                                     stream = next(request.clone()).await;
                                 }
                                 Ok(None) => {
@@ -226,16 +240,26 @@ impl Middleware for CompactionMiddleware {
                                         outcome: CompactionOutcome::Skipped,
                                         error: None,
                                     };
-                                    yield ModelEvent::Error(err);
+                                    yield ModelEvent::Error(if cancel.is_cancelled() {
+                                        LoomError::cancel()
+                                    } else {
+                                        err
+                                    });
                                     break;
                                 }
                                 Err(e) => {
+                                    let cancelled = cancel.is_cancelled()
+                                        || e.kind == ErrorKind::Cancelled;
                                     yield ModelEvent::CompactionEnd {
                                         trigger,
                                         outcome: CompactionOutcome::Failed,
                                         error: Some(e),
                                     };
-                                    yield ModelEvent::Error(err);
+                                    yield ModelEvent::Error(if cancelled {
+                                        LoomError::cancel()
+                                    } else {
+                                        err
+                                    });
                                     break;
                                 }
                             }
