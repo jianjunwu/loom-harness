@@ -16,8 +16,10 @@ use loom_compaction::{
 use loom_core::{
     Agent, AgentEndReason, AgentEvent, CancellationToken, CompactionOutcome, CompactionTrigger,
     ContentBlock, LoomError, MediaKind, MediaSource, Message, Middleware, ModelCallNext,
-    ModelEvent, ModelRequest, RetryOutcome,
+    ModelEvent, ModelRequest, RetryOutcome, Role, Tool, ToolContext, ToolResult,
 };
+
+struct EchoTool;
 
 enum Behavior {
     Replace(Vec<Message>),
@@ -156,6 +158,9 @@ fn proactive_threshold_compaction_emits_start_end_and_replaces_messages() {
                 outcome: CompactionOutcome::Compacted,
                 error: None,
             },
+            ModelEvent::ContextReplaced {
+                messages: summary.clone(),
+            },
             ModelEvent::Message(Message::assistant_text("ok")),
         ]
     );
@@ -246,6 +251,9 @@ fn overflow_compaction_compacts_and_retries_with_replaced_messages() {
                 trigger: trigger.clone(),
                 outcome: CompactionOutcome::Compacted,
                 error: None,
+            },
+            ModelEvent::ContextReplaced {
+                messages: summary.clone(),
             },
             ModelEvent::Message(Message::assistant_text("done")),
         ]
@@ -391,4 +399,76 @@ fn media_token_estimates_are_flat_per_kind() {
             estimate
         );
     }
+}
+
+#[async_trait]
+impl Tool for EchoTool {
+    fn name(&self) -> &str {
+        "echo"
+    }
+
+    fn description(&self) -> &str {
+        "echo tool"
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        json!({"type": "object"})
+    }
+
+    async fn execute(&self, _args: serde_json::Value, _ctx: ToolContext) -> ToolResult {
+        ToolResult::text("tool output")
+    }
+}
+
+#[test]
+fn overflow_compaction_replaces_agent_working_transcript_for_later_turns() {
+    let summary = vec![Message::user("summary")];
+    let handler = ScriptedHandler::new(vec![Behavior::Replace(summary.clone())]);
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        vec![ModelEvent::Error(LoomError::context_overflow("too long"))],
+        vec![ModelEvent::Message(Message::assistant(vec![
+            ContentBlock::ToolCall {
+                id: "c1".into(),
+                name: "echo".into(),
+                arguments: json!({}),
+            },
+        ]))],
+        vec![ModelEvent::Message(Message::assistant_text("done"))],
+    ]));
+    let agent = Agent::builder(provider.clone(), "m")
+        .tool(Arc::new(EchoTool))
+        .middleware(Arc::new(
+            CompactionMiddleware::new(handler).with_check_before_call(false),
+        ))
+        .build();
+    let events: Vec<AgentEvent> = block_on(
+        agent
+            .run(
+                vec![Message::user("old one"), Message::user("old two")],
+                "hi",
+                CancellationToken::new(),
+            )
+            .collect(),
+    );
+    assert_eq!(
+        events.last(),
+        Some(&AgentEvent::AgentEnd {
+            reason: AgentEndReason::Completed
+        })
+    );
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[1].messages, summary);
+    // The second turn after the tool result must continue from the compacted
+    // transcript, not the pre-compaction messages that were replaced.
+    let second_turn = &requests[2].messages;
+    assert_eq!(second_turn.len(), 3, "{second_turn:?}");
+    assert_eq!(second_turn[0], summary[0]);
+    assert_eq!(second_turn[1].role, Role::Assistant);
+    assert_eq!(second_turn[2].role, Role::Tool);
+    assert!(!second_turn.iter().any(|m| {
+        m.content
+            .iter()
+            .any(|b| matches!(b, ContentBlock::Text { text } if text.contains("old")))
+    }));
 }

@@ -174,12 +174,13 @@ impl Middleware for CompactionMiddleware {
                     // provider overflow path is the safety net.
                     match handler.compact_with_cancel(trigger.clone(), &cancel).await {
                         Ok(Some(messages)) => {
-                            request.messages = messages;
+                            request.messages = messages.clone();
                             yield ModelEvent::CompactionEnd {
                                 trigger,
                                 outcome: CompactionOutcome::Compacted,
                                 error: None,
                             };
+                            yield ModelEvent::ContextReplaced { messages };
                         }
                         Ok(None) => {
                             yield ModelEvent::CompactionEnd {
@@ -226,7 +227,8 @@ impl Middleware for CompactionMiddleware {
                                         outcome: CompactionOutcome::Compacted,
                                         error: None,
                                     };
-                                    request.messages = messages;
+                                    request.messages = messages.clone();
+                                    yield ModelEvent::ContextReplaced { messages };
                                     attempt += 1;
                                     if cancel.is_cancelled() {
                                         yield ModelEvent::Error(LoomError::cancel());

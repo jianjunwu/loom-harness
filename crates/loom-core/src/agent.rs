@@ -647,6 +647,9 @@ impl Agent {
                                     error,
                                 };
                             }
+                            ModelEvent::ContextReplaced { messages: replacement } => {
+                                messages = replacement;
+                            }
                             other => {
                                 if let Some(delta) = other.to_delta() {
                                     if let Some(partial) = assistant.as_mut() {

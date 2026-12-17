@@ -106,6 +106,12 @@ pub enum ModelEvent {
         outcome: CompactionOutcome,
         error: Option<LoomError>,
     },
+    /// Replacement working transcript produced by a compaction handler. The
+    /// agent loop applies it to its working messages so later turns in the
+    /// same run continue from the compacted transcript.
+    ContextReplaced {
+        messages: Vec<Message>,
+    },
     Message(Message),
     Error(LoomError),
 }
@@ -141,6 +147,7 @@ impl ModelEvent {
             | ModelEvent::RetryEnd { .. }
             | ModelEvent::CompactionStart { .. }
             | ModelEvent::CompactionEnd { .. }
+            | ModelEvent::ContextReplaced { .. }
             | ModelEvent::Message(_)
             | ModelEvent::Error(_) => None,
         }
@@ -281,6 +288,15 @@ impl Serialize for ModelEvent {
                 }
                 m
             }
+            ModelEvent::ContextReplaced { messages } => {
+                let mut m = Map::new();
+                m.insert("type".into(), "context_replaced".into());
+                m.insert(
+                    "messages".into(),
+                    serde_json::to_value(messages).map_err(serde::ser::Error::custom)?,
+                );
+                m
+            }
             ModelEvent::Message(message) => {
                 value_to_object("message", message).map_err(serde::ser::Error::custom)?
             }
@@ -352,6 +368,9 @@ impl<'de> Deserialize<'de> for ModelEvent {
                 trigger: take_field(&mut map, "trigger")?,
                 outcome: take_field(&mut map, "outcome")?,
                 error: take_optional_field(&mut map, "error")?,
+            }),
+            "context_replaced" => Ok(ModelEvent::ContextReplaced {
+                messages: take_field(&mut map, "messages")?,
             }),
             "message" => {
                 let message: Message =

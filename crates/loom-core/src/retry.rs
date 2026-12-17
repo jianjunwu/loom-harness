@@ -51,7 +51,9 @@ impl RetryConfig {
 fn is_metadata(event: &ModelEvent) -> bool {
     matches!(
         event,
-        ModelEvent::CompactionStart { .. } | ModelEvent::CompactionEnd { .. }
+        ModelEvent::CompactionStart { .. }
+            | ModelEvent::CompactionEnd { .. }
+            | ModelEvent::ContextReplaced { .. }
     )
 }
 

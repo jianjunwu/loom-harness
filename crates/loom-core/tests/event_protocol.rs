@@ -177,6 +177,18 @@ fn model_event_all_variants_serialize_and_roundtrip() {
             }),
         ),
         (
+            ModelEvent::ContextReplaced {
+                messages: vec![message.clone()],
+            },
+            json!({
+                "type": "context_replaced",
+                "messages": [{
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "hello"}]
+                }]
+            }),
+        ),
+        (
             ModelEvent::Message(message.clone()),
             json!({
                 "type": "message",
@@ -299,6 +311,9 @@ fn to_delta_maps_only_delta_events() {
             trigger: CompactionTrigger::Manual,
             outcome: CompactionOutcome::Compacted,
             error: None,
+        },
+        ModelEvent::ContextReplaced {
+            messages: vec![Message::user("x")],
         },
         ModelEvent::Message(Message::assistant_text("x")),
         ModelEvent::Error(LoomError::provider("x")),
