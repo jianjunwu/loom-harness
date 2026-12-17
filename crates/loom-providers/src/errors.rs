@@ -136,11 +136,41 @@ pub(crate) fn format_http_error(label: &str, status: StatusCode, body: &str) -> 
     format!("{label} API error (HTTP {}): {detail}", status.as_u16())
 }
 
+fn body_codes_indicate_overflow(body: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
+        return false;
+    };
+    let Some(error) = value.get("error") else {
+        return false;
+    };
+    ["code", "type"].iter().any(|key| {
+        error
+            .get(*key)
+            .and_then(|value| value.as_str())
+            .is_some_and(crate::shared::code_indicates_overflow)
+    })
+}
+
 /// Context-overflow responses arrive as plain HTTP 400s with provider-specific
 /// wording; upgrade them so the compaction middleware can recover.
-fn reclassify_overflow(mut error: LoomError) -> LoomError {
-    if error.kind != ErrorKind::ContextOverflow && error.is_context_overflow() {
+fn reclassify_overflow(mut error: LoomError, status: u16, body: &str) -> LoomError {
+    let lowered_message = error.message.to_lowercase();
+    let code_overflow = body_codes_indicate_overflow(body)
+        || error
+            .provider_code
+            .as_deref()
+            .is_some_and(crate::shared::code_indicates_overflow);
+    let suppress_message_overflow =
+        status == 429 || crate::shared::is_throttle_wording(&lowered_message);
+    if error.kind != ErrorKind::ContextOverflow
+        && (code_overflow || (!suppress_message_overflow && error.is_context_overflow()))
+    {
         error.kind = ErrorKind::ContextOverflow;
+        error.retryable = false;
+    }
+    if error.retryable
+        && crate::shared::is_quota_exhausted(error.provider_code.as_deref(), &lowered_message)
+    {
         error.retryable = false;
     }
     error
@@ -185,7 +215,7 @@ pub(crate) fn classify_http_error(
     if let Some(provider_code) = provider_code_from_body(body) {
         error = error.with_provider_code(provider_code);
     }
-    reclassify_overflow(error)
+    reclassify_overflow(error, code, body)
 }
 
 /// Failure to reach the provider (DNS, connection refused, TLS, request

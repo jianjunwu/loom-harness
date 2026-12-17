@@ -52,10 +52,48 @@ fn status_classification(status: u16) -> (ErrorKind, bool) {
         429 => (ErrorKind::RateLimit, true),
         408 => (ErrorKind::Timeout, true),
         404 => (ErrorKind::NotFound, false),
+        413 => (ErrorKind::ContextOverflow, false),
         400..=499 => (ErrorKind::InvalidRequest, false),
         500..=599 => (ErrorKind::Upstream, true),
         _ => (ErrorKind::InvalidRequest, false),
     }
+}
+
+/// Provider error codes/types that identify context-overflow failures even
+/// when the human message is generic.
+pub(crate) fn code_indicates_overflow(token: &str) -> bool {
+    let token = token.to_lowercase();
+    token.contains("context_length")
+        || token.contains("context length")
+        || token.contains("prompt_too_long")
+        || token.contains("context_overflow")
+}
+
+/// Rate-limit/throttling wording that must not be upgraded to a context
+/// overflow even when it mentions token counts.
+pub(crate) fn is_throttle_wording(lowered: &str) -> bool {
+    lowered.contains("rate limit")
+        || lowered.contains("rate_limit")
+        || lowered.contains("too many requests")
+        || lowered.contains("throttl")
+        || lowered.contains("please wait")
+        || lowered.contains("try again")
+        || lowered.contains("requests per minute")
+        || lowered.contains("tokens per minute")
+}
+
+/// Quota/billing exhaustion is permanent until the account changes; retrying
+/// the same request cannot succeed.
+pub(crate) fn is_quota_exhausted(code: Option<&str>, lowered_message: &str) -> bool {
+    let code = code.unwrap_or_default().to_lowercase();
+    code.contains("insufficient_quota")
+        || code.contains("quota_exceeded")
+        || code.contains("billing")
+        || lowered_message.contains("insufficient_quota")
+        || lowered_message.contains("exceeded your current quota")
+        || lowered_message.contains("quota exceeded")
+        || lowered_message.contains("out of budget")
+        || lowered_message.contains("billing details")
 }
 
 fn token_classification(tokens: &str) -> Option<(ErrorKind, bool)> {
@@ -108,42 +146,47 @@ pub(crate) fn provider_error_from_message(message: String, meta: StreamErrorMeta
     let lowered_type = non_empty(meta.error_type)
         .unwrap_or_default()
         .to_lowercase();
-    let code_overflow = [lowered_code.as_str(), lowered_type.as_str()]
-        .iter()
-        .any(|token| {
-            token.contains("context_length")
-                || token.contains("context length")
-                || token.contains("prompt_too_long")
-                || token.contains("context_overflow")
-        });
-    if error.is_context_overflow() || code_overflow {
+    let code_overflow =
+        code_indicates_overflow(&lowered_code) || code_indicates_overflow(&lowered_type);
+    let structured = meta
+        .status
+        .map(status_classification)
+        .or_else(|| token_classification(&format!("{lowered_code} {lowered_type}")));
+    // A structured rate-limit/auth/timeout classification or throttling
+    // wording wins over the message-only overflow heuristic; explicit overflow
+    // codes still take precedence, and overflow wording still wins over a
+    // generic invalid_request classification.
+    let structured_preempts_overflow = matches!(
+        structured,
+        Some((ErrorKind::RateLimit, _))
+            | Some((ErrorKind::Auth, _))
+            | Some((ErrorKind::Timeout, _))
+    );
+    let message_overflow = !structured_preempts_overflow
+        && !is_throttle_wording(&lowered_message)
+        && error.is_context_overflow();
+    if code_overflow || message_overflow {
         error.kind = ErrorKind::ContextOverflow;
         error.retryable = false;
-    } else {
-        let structured = meta
-            .status
-            .map(status_classification)
-            .or_else(|| token_classification(&format!("{lowered_code} {lowered_type}")));
-        if let Some((kind, retryable)) = structured {
-            error.kind = kind;
-            error.retryable = retryable;
-        } else if lowered_message.contains("rate_limit")
-            || lowered_message.contains("rate limit")
-            || lowered_message.contains("too many requests")
-        {
-            error.kind = ErrorKind::RateLimit;
-            error.retryable = true;
-        } else if lowered_message.contains("invalid x-api-key")
-            || lowered_message.contains("invalid api key")
-            || lowered_message.contains("incorrect api key")
-            || lowered_message.contains("unauthorized")
-        {
-            error.kind = ErrorKind::Auth;
-            error.retryable = false;
-        } else if lowered_message.contains("timed out") || lowered_message.contains("timeout") {
-            error.kind = ErrorKind::Timeout;
-            error.retryable = true;
-        }
+    } else if let Some((kind, retryable)) = structured {
+        error.kind = kind;
+        error.retryable = retryable;
+    } else if is_throttle_wording(&lowered_message) {
+        error.kind = ErrorKind::RateLimit;
+        error.retryable = true;
+    } else if lowered_message.contains("invalid x-api-key")
+        || lowered_message.contains("invalid api key")
+        || lowered_message.contains("incorrect api key")
+        || lowered_message.contains("unauthorized")
+    {
+        error.kind = ErrorKind::Auth;
+        error.retryable = false;
+    } else if lowered_message.contains("timed out") || lowered_message.contains("timeout") {
+        error.kind = ErrorKind::Timeout;
+        error.retryable = true;
+    }
+    if error.retryable && is_quota_exhausted(error.provider_code.as_deref(), &lowered_message) {
+        error.retryable = false;
     }
     if let Some(status) = meta.status {
         error = crate::errors::attach_http_status(error, status);
