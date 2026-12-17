@@ -11,7 +11,7 @@ use loom_coding_agent::session::{
 };
 use loom_core::{
     AgentEndReason, AgentEvent, CancellationToken, ContentBlock, LoomError, Message, ModelEvent,
-    ModelParams, Role, ToolDefinition,
+    ModelParams, Role, StopReason, ToolDefinition,
 };
 use loom_session::{EntryKind, FileSessionStore, SessionStore, Summarizer};
 use serde_json::{Value, json};
@@ -893,9 +893,10 @@ fn render_transcript_formats_blocks() {
     let transcript = render_transcript(&messages);
     assert!(transcript.contains("[user]\nhello"));
     assert!(
-        transcript
-            .contains("[assistant]\n[thinking] hmm\ntool_call read(c1): {\"path\":\"a.txt\"}")
+        transcript.contains("[assistant]\ntool_call read(c1): {\"path\":\"a.txt\"}"),
+        "thinking blocks must be omitted from the summarizer transcript: {transcript}"
     );
+    assert!(!transcript.contains("hmm"));
     assert!(transcript.contains("[tool]\ntool_result c1 [error]: contents"));
     assert_eq!(
         render_transcript(&[Message::user("a"), Message::user("b")]),
@@ -985,5 +986,51 @@ async fn provider_summarizer_includes_custom_instructions() {
     assert!(
         system.contains("KEEP_SENTINEL"),
         "custom instructions must reach the summarizer prompt: {system}"
+    );
+}
+
+#[test]
+fn render_transcript_truncates_large_tool_results() {
+    let huge = "x".repeat(5000);
+    let messages = vec![Message::tool_results(vec![ContentBlock::tool_result(
+        "c1",
+        Some("read".to_string()),
+        vec![ContentBlock::text(huge)],
+        false,
+    )])];
+    let transcript = render_transcript(&messages);
+    assert!(
+        !transcript.contains(&"x".repeat(2001)),
+        "tool result text must be truncated to 2000 chars"
+    );
+    assert!(transcript.contains("truncated"));
+}
+
+#[tokio::test]
+async fn provider_summarizer_rejects_truncated_and_tool_call_responses() {
+    let mut truncated = Message::assistant(vec![ContentBlock::text("partial summary")]);
+    truncated.stop_reason = Some(StopReason::MaxTokens);
+    let summarizer = summarizer_with(vec![vec![ModelEvent::Message(truncated)]]);
+    let error = summarizer
+        .summarize(&[Message::user("hi")])
+        .await
+        .unwrap_err();
+    assert!(
+        error.message.contains("truncated"),
+        "max_tokens summary must be rejected: {error:?}"
+    );
+
+    let tool_call = Message::assistant(vec![
+        ContentBlock::text("summary with call"),
+        ContentBlock::tool_call("c1", "read", json!({})),
+    ]);
+    let summarizer = summarizer_with(vec![vec![ModelEvent::Message(tool_call)]]);
+    let error = summarizer
+        .summarize(&[Message::user("hi")])
+        .await
+        .unwrap_err();
+    assert!(
+        error.message.contains("tool"),
+        "tool-call summary must be rejected: {error:?}"
     );
 }

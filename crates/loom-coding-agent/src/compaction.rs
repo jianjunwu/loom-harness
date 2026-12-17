@@ -7,7 +7,7 @@ use loom_compaction::CompactionHandler;
 use loom_core::CancellationToken;
 use loom_core::{
     CompactionTrigger, ContentBlock, LoomError, MediaKind, Message, ModelEvent, ModelParams,
-    ModelProvider, ModelRequest, Role, Usage,
+    ModelProvider, ModelRequest, Role, StopReason, Usage,
 };
 
 use crate::media::resolve_messages;
@@ -191,6 +191,29 @@ impl ProviderSummarizer {
             };
             match event {
                 Some(ModelEvent::Message(message)) => {
+                    match message.stop_reason {
+                        Some(StopReason::MaxTokens) => {
+                            return Err(LoomError::provider(
+                                "summarizer response was truncated (max_tokens)",
+                            ));
+                        }
+                        Some(StopReason::Cancelled) => return Err(LoomError::cancel()),
+                        Some(StopReason::Error) => {
+                            return Err(LoomError::provider(
+                                "summarizer response ended with an error",
+                            ));
+                        }
+                        _ => {}
+                    }
+                    if message
+                        .content
+                        .iter()
+                        .any(|block| matches!(block, ContentBlock::ToolCall { .. }))
+                    {
+                        return Err(LoomError::provider(
+                            "summarizer returned a tool call instead of a summary",
+                        ));
+                    }
                     let text: String = message
                         .content
                         .iter()
@@ -241,6 +264,10 @@ impl Summarizer for ProviderSummarizer {
     }
 }
 
+/// Upper bound for each tool result in the summarizer transcript so one huge
+/// command output cannot overflow the summarization request.
+const SUMMARY_TOOL_RESULT_CHARS: usize = 2000;
+
 /// Plain-text transcript for summarizing.
 pub fn render_transcript(messages: &[Message]) -> String {
     messages
@@ -259,15 +286,29 @@ fn render_message(message: &Message) -> String {
     };
     let mut lines = vec![format!("[{role}]")];
     for block in &message.content {
+        // Thinking is internal reasoning and would bloat or leak into the
+        // summary prompt.
+        if matches!(block, ContentBlock::Thinking { .. }) {
+            continue;
+        }
         lines.push(render_block(block));
     }
     lines.join("\n")
 }
 
+fn truncate_summary_text(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let mut truncated: String = text.chars().take(max_chars).collect();
+    truncated.push_str("... [truncated]");
+    truncated
+}
+
 fn render_block(block: &ContentBlock) -> String {
     match block {
         ContentBlock::Text { text } => text.clone(),
-        ContentBlock::Thinking { thinking, .. } => format!("[thinking] {thinking}"),
+        ContentBlock::Thinking { .. } => String::new(),
         ContentBlock::ToolCall {
             id,
             name,
@@ -290,6 +331,7 @@ fn render_block(block: &ContentBlock) -> String {
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
+            let text = truncate_summary_text(&text, SUMMARY_TOOL_RESULT_CHARS);
             let marker = if *is_error { " [error]" } else { "" };
             format!("tool_result {tool_call_id}{marker}: {text}")
         }
