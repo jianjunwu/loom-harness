@@ -4,7 +4,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use futures::executor::block_on;
 use loom_core::cancellation::CancellationToken;
 use loom_core::tool::{Tool, ToolContext};
-use loom_evals::{EchoTool, FailTool, load_scenario, parse_scenario, run_paths, run_scenario};
+use loom_evals::{
+    EchoTool, FailTool, collect_toml_files, load_scenario, parse_scenario, run_paths, run_scenario,
+};
 use serde_json::json;
 
 static NEXT_TEMP: AtomicUsize = AtomicUsize::new(0);
@@ -268,4 +270,26 @@ fn fail_tool_returns_error_result() {
         defaulted.content,
         vec![loom_core::ContentBlock::text("eval fail tool invoked")]
     );
+}
+
+#[test]
+fn collect_toml_files_runs_explicit_file_as_is_and_rejects_symlinks() {
+    let file = TempFile::new("scenario", "not toml but explicitly named");
+    let files = collect_toml_files(&file.path).unwrap();
+    assert_eq!(files, vec![file.path.clone()]);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let id = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+        let link = std::env::temp_dir().join(format!(
+            "loom-evals-link-{}-{id}.toml",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&link);
+        symlink(&file.path, &link).unwrap();
+        let error = collect_toml_files(&link).unwrap_err();
+        assert!(error.to_string().contains("symbolic link"), "{error}");
+        let _ = std::fs::remove_file(&link);
+    }
 }

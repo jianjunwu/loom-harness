@@ -199,16 +199,21 @@ pub async fn run_paths(paths: &[PathBuf]) -> Vec<ScenarioResult> {
 }
 
 /// Collect `*.toml` files from a file or directory path (recursive, sorted).
+/// Explicit file paths run as-is regardless of extension; symbolic links are
+/// rejected so explicit arguments behave like directory traversal.
 pub fn collect_toml_files(path: &Path) -> Result<Vec<PathBuf>, EvalError> {
-    let metadata = std::fs::metadata(path).map_err(|source| EvalError::Io {
+    let metadata = std::fs::symlink_metadata(path).map_err(|source| EvalError::Io {
         path: path.to_path_buf(),
         source,
     })?;
+    if metadata.file_type().is_symlink() {
+        return Err(EvalError::Invalid {
+            path: Some(path.to_path_buf()),
+            message: "symbolic links are not supported for eval scenario paths".to_string(),
+        });
+    }
     if metadata.is_file() {
-        if is_toml(path) {
-            return Ok(vec![path.to_path_buf()]);
-        }
-        return Ok(Vec::new());
+        return Ok(vec![path.to_path_buf()]);
     }
     if !metadata.is_dir() {
         return Ok(Vec::new());
