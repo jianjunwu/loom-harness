@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use loom_artifacts::BlobStore;
-use loom_core::{ErrorKind, ErrorPhase, LoomError};
+use loom_core::{CancellationToken, ErrorKind, ErrorPhase, LoomError};
 use loom_protocol::jsonrpc::{Incoming, Notification, Request, RequestId, Response, RpcError};
 use loom_protocol::methods;
 use loom_protocol::results::ModelSummary;
@@ -103,6 +103,10 @@ pub struct ConnectionState {
     pub deleting_sessions: tokio::sync::Mutex<HashSet<String>>,
     pub uploads: tokio::sync::Mutex<HashMap<String, Upload>>,
     initialized: AtomicBool,
+    /// Cancelled when the connection stops reading so queued outbound sends
+    /// release any runtime state locks they hold, letting shutdown cancel and
+    /// clean up turns instead of deadlocking behind a blocked writer.
+    outbound_close: CancellationToken,
 }
 
 impl ConnectionState {
@@ -119,6 +123,7 @@ impl ConnectionState {
             deleting_sessions: tokio::sync::Mutex::new(HashSet::new()),
             uploads: tokio::sync::Mutex::new(HashMap::new()),
             initialized: AtomicBool::new(false),
+            outbound_close: CancellationToken::new(),
         }
     }
 
@@ -130,8 +135,23 @@ impl ConnectionState {
         self.initialized.store(true, Ordering::SeqCst);
     }
 
+    pub(crate) fn outbound_close_token(&self) -> CancellationToken {
+        self.outbound_close.clone()
+    }
+
+    fn close_outbound(&self) {
+        self.outbound_close.cancel();
+    }
+
     pub async fn send_outbound(&self, message: Outbound) {
-        let _ = self.outbound.send(message).await;
+        if self.outbound_close.is_cancelled() {
+            return;
+        }
+        tokio::select! {
+            biased;
+            _ = self.outbound_close.cancelled() => {}
+            _ = self.outbound.send(message) => {}
+        }
     }
 
     pub async fn send_result(&self, id: RequestId, result: Value) {
@@ -246,6 +266,10 @@ where
             }
         }
     }
+    // Stop accepting outbound frames before shutdown locks runtime state: a
+    // producer blocked on the full queue while holding that lock would
+    // otherwise deadlock the cancellation cleanup below.
+    state.close_outbound();
     shutdown(&state).await;
     drop(state);
     // Give the writer task a bounded window to flush queued frames (e.g. the

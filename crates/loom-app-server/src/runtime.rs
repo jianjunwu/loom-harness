@@ -43,6 +43,9 @@ pub struct RuntimeShared {
     pub session_id: String,
     pub store: Arc<dyn SessionStore>,
     outbound: mpsc::Sender<Outbound>,
+    /// Cancelled when the connection shuts down so a blocked outbound send
+    /// does not keep the state lock held during cancellation cleanup.
+    outbound_close: CancellationToken,
     pub state: AsyncMutex<RuntimeState>,
     /// Serializes all interaction resolution paths (client resolve, cancel,
     /// turn cleanup) so a persisted pending interaction is resolved once and
@@ -236,6 +239,7 @@ impl RuntimeShared {
             session_id,
             store,
             outbound,
+            outbound_close: CancellationToken::new(),
             state: AsyncMutex::new(RuntimeState {
                 log_epoch,
                 seq,
@@ -284,7 +288,7 @@ impl RuntimeShared {
     /// Used when an event pair must be ordered atomically with turn setup or
     /// steering against snapshot/delete decisions.
     pub async fn emit_locked(&self, state: &mut RuntimeState, event: SessionEvent) {
-        if self.is_deleted() {
+        if self.is_deleted() || self.outbound_close.is_cancelled() {
             return;
         }
         state.seq += 1;
@@ -316,10 +320,20 @@ impl RuntimeShared {
         }
         let value = serde_json::to_value(&params).expect("session event params serialize");
         let notification = Notification::new(methods::SESSION_EVENT).with_params(value);
-        let _ = self
-            .outbound
-            .send(Outbound::Notification(notification))
-            .await;
+        tokio::select! {
+            biased;
+            _ = self.outbound_close.cancelled() => {}
+            _ = self
+                .outbound
+                .send(Outbound::Notification(notification)) => {}
+        }
+    }
+
+    /// Shares the connection's outbound-close token so blocking emits yield
+    /// when the connection shuts down.
+    pub(crate) fn with_outbound_cancel(mut self, cancel: CancellationToken) -> Self {
+        self.outbound_close = cancel;
+        self
     }
 
     /// Marks the runtime as being deleted; new prompts and reloads must reject

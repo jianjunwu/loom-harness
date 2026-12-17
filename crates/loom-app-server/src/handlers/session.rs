@@ -57,15 +57,18 @@ async fn create_runtime(
     let commands = backend.list_commands(&session_id).await;
     let extensions = backend.list_extensions(&session_id).await;
     let models = backend.models();
-    let shared = Arc::new(RuntimeShared::with_journal_and_usage(
-        session_id,
-        store,
-        state.outbound.clone(),
-        state.config.max_journal_events,
-        model,
-        state.config.journal_dir.as_deref(),
-        usage,
-    )?);
+    let shared = Arc::new(
+        RuntimeShared::with_journal_and_usage(
+            session_id,
+            store,
+            state.outbound.clone(),
+            state.config.max_journal_events,
+            model,
+            state.config.journal_dir.as_deref(),
+            usage,
+        )?
+        .with_outbound_cancel(state.outbound_close_token()),
+    );
     {
         let mut runtime_state = shared.state.lock().await;
         runtime_state.commands = Some(commands);
