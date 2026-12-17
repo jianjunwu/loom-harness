@@ -139,6 +139,12 @@ impl Scenario {
             message,
         })?;
 
+        let mut used_ids: std::collections::HashSet<String> = self
+            .responses
+            .iter()
+            .flat_map(|response| response.tool_calls.iter())
+            .filter_map(|call| call.id.clone())
+            .collect();
         let mut generated_id = 1usize;
         let mut responses = Vec::with_capacity(self.responses.len());
         for response in &self.responses {
@@ -155,9 +161,15 @@ impl Scenario {
                 let id = match &call.id {
                     Some(id) => id.clone(),
                     None => {
-                        let id = format!("call_{generated_id}");
-                        generated_id += 1;
-                        id
+                        // Skip ids claimed by explicit calls anywhere in the
+                        // scenario so generated ids stay unique.
+                        loop {
+                            let candidate = format!("call_{generated_id}");
+                            generated_id += 1;
+                            if used_ids.insert(candidate.clone()) {
+                                break candidate;
+                            }
+                        }
                     }
                 };
                 let arguments = call
@@ -176,5 +188,69 @@ impl Scenario {
             responses.push(events);
         }
         Ok(responses)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn call_ids(scenario: &Scenario) -> Vec<String> {
+        scenario
+            .to_scripted_responses()
+            .unwrap()
+            .into_iter()
+            .flat_map(|events| events.into_iter())
+            .flat_map(|event| match event {
+                ModelEvent::Message(message) => message
+                    .content
+                    .into_iter()
+                    .filter_map(|block| match block {
+                        ContentBlock::ToolCall { id, .. } => Some(id),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>(),
+                _ => Vec::new(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn generated_tool_call_ids_do_not_collide_with_explicit_ids() {
+        let scenario = parse_scenario(
+            r#"
+name = "explicit id"
+prompt = "go"
+
+[[responses]]
+[[responses.tool_calls]]
+name = "echo"
+id = "call_1"
+[[responses.tool_calls]]
+name = "echo"
+"#,
+        )
+        .unwrap();
+        let ids = call_ids(&scenario);
+        assert_eq!(ids, vec!["call_1", "call_2"], "{ids:?}");
+
+        let scenario = parse_scenario(
+            r#"
+name = "late explicit id"
+prompt = "go"
+
+[[responses]]
+[[responses.tool_calls]]
+name = "echo"
+
+[[responses]]
+[[responses.tool_calls]]
+name = "echo"
+id = "call_1"
+"#,
+        )
+        .unwrap();
+        let ids = call_ids(&scenario);
+        assert_eq!(ids, vec!["call_2", "call_1"], "{ids:?}");
     }
 }
