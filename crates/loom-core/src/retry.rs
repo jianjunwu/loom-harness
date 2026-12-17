@@ -127,7 +127,7 @@ impl Middleware for RetryMiddleware {
                 let max_retries = config.max_retries;
                 let cancel = request.cancel.clone();
                 let mut attempt: u32 = 0;
-                loop {
+                'retry: loop {
                     let mut stream = next(request.clone()).await;
                     // Compaction lifecycle notices can precede the provider's
                     // first event when CompactionMiddleware runs inside this
@@ -136,9 +136,25 @@ impl Middleware for RetryMiddleware {
                     // failed attempt's notices instead of replaying them.
                     let mut leading = Vec::new();
                     let first = loop {
-                        match stream.next().await {
-                            Some(event) if is_metadata(&event) => leading.push(event),
-                            other => break other,
+                        let next_fut = stream.next();
+                        futures::pin_mut!(next_fut);
+                        let cancel_fut = cancel.cancelled();
+                        futures::pin_mut!(cancel_fut);
+                        match futures::future::select(next_fut, cancel_fut).await {
+                            Either::Left((Some(event), _)) if is_metadata(&event) => {
+                                leading.push(event)
+                            }
+                            Either::Left((other, _)) => break other,
+                            Either::Right(_) => {
+                                if attempt > 0 {
+                                    yield ModelEvent::RetryEnd {
+                                        attempt,
+                                        outcome: RetryOutcome::Cancelled,
+                                    };
+                                }
+                                yield ModelEvent::Error(LoomError::cancel());
+                                break 'retry;
+                            }
                         }
                     };
                     let Some(first) = first else {

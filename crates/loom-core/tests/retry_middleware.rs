@@ -481,6 +481,64 @@ fn cancel_during_retry_attempt_error_emits_retry_end_cancelled() {
 }
 
 #[test]
+fn cancel_during_pending_retry_attempt_emits_retry_end_cancelled() {
+    let middleware = RetryMiddleware::new(fast_config(3));
+    let cancel = CancellationToken::new();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_for_next = calls.clone();
+    let (started_tx, started_rx) = futures::channel::oneshot::channel::<()>();
+    let started_tx = Arc::new(Mutex::new(Some(started_tx)));
+    let next: ModelCallNext = Arc::new(move |_req: ModelRequest| {
+        let attempt = calls_for_next.fetch_add(1, Ordering::SeqCst);
+        let started_tx = started_tx.clone();
+        Box::pin(async move {
+            if attempt == 0 {
+                futures::stream::iter(vec![ModelEvent::Error(LoomError::provider("transient"))])
+                    .boxed()
+            } else {
+                let tx = started_tx.lock().unwrap().take();
+                futures::stream::once(async move {
+                    if let Some(tx) = tx {
+                        let _ = tx.send(());
+                    }
+                    futures::future::pending::<ModelEvent>().await
+                })
+                .boxed()
+            }
+        })
+    });
+    let mut req = request();
+    req.cancel = cancel.clone();
+    let mut stream = block_on(middleware.model_call(req, next));
+    let first = block_on(stream.next()).unwrap();
+    assert!(matches!(first, ModelEvent::RetryStart { attempt: 1, .. }));
+
+    let cancel_after_started = async move {
+        started_rx.await.unwrap();
+        cancel.cancel();
+    };
+    let join = futures::future::join(stream.collect::<Vec<_>>(), cancel_after_started);
+    let timeout = futures_timer::Delay::new(Duration::from_secs(1));
+    let events = match block_on(futures::future::select(Box::pin(join), Box::pin(timeout))) {
+        futures::future::Either::Left(((events, ()), _)) => events,
+        futures::future::Either::Right(_) => {
+            panic!("retry middleware hung while an attempt stream was pending")
+        }
+    };
+
+    assert_eq!(
+        events,
+        vec![
+            ModelEvent::RetryEnd {
+                attempt: 1,
+                outcome: RetryOutcome::Cancelled,
+            },
+            ModelEvent::Error(LoomError::cancel()),
+        ]
+    );
+}
+
+#[test]
 fn backoff_delay_exponential_clamping_and_retry_after() {
     let config =
         RetryConfig::new(3, Duration::from_millis(500), Duration::from_secs(30)).with_jitter(false);
