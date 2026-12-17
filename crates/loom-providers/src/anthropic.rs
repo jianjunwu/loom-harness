@@ -726,7 +726,10 @@ enum BlockState {
 
 #[derive(Debug, Default)]
 struct AnthropicState {
-    blocks: BTreeMap<usize, BlockState>,
+    /// Dense content blocks in final message order.
+    blocks: Vec<BlockState>,
+    /// Provider content-block indices mapped to dense content indices.
+    provider_indices: BTreeMap<usize, usize>,
     usage: AnthropicUsageState,
     stop_reason: Option<StopReason>,
     model: String,
@@ -735,6 +738,24 @@ struct AnthropicState {
 impl AnthropicState {
     fn event_index(value: &Value) -> usize {
         value.get("index").and_then(Value::as_u64).unwrap_or(0) as usize
+    }
+
+    fn dense_index(&self, provider_index: usize) -> Option<usize> {
+        self.provider_indices.get(&provider_index).copied()
+    }
+
+    /// Register a supported block and return its dense content index. Dropped
+    /// block types never take an index, so stream indices stay aligned with
+    /// the terminal message content.
+    fn insert_block(&mut self, provider_index: usize, block: BlockState) -> usize {
+        if let Some(&dense) = self.provider_indices.get(&provider_index) {
+            self.blocks[dense] = block;
+            return dense;
+        }
+        let dense = self.blocks.len();
+        self.blocks.push(block);
+        self.provider_indices.insert(provider_index, dense);
+        dense
     }
 }
 
@@ -787,13 +808,13 @@ fn handle_anthropic_payload(payload: &str, state: &mut AnthropicState) -> (Vec<M
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .to_string();
+                    let dense = state.insert_block(index, BlockState::Text { text: text.clone() });
                     if !text.is_empty() {
                         events.push(ModelEvent::TextDelta {
-                            index,
-                            delta: text.clone(),
+                            index: dense,
+                            delta: text,
                         });
                     }
-                    state.blocks.insert(index, BlockState::Text { text });
                 }
                 "thinking" => {
                     let thinking = block
@@ -806,19 +827,19 @@ fn handle_anthropic_payload(payload: &str, state: &mut AnthropicState) -> (Vec<M
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .to_string();
-                    if !thinking.is_empty() {
-                        events.push(ModelEvent::ThinkingDelta {
-                            index,
-                            delta: thinking.clone(),
-                        });
-                    }
-                    state.blocks.insert(
+                    let dense = state.insert_block(
                         index,
                         BlockState::Thinking {
-                            thinking,
+                            thinking: thinking.clone(),
                             signature,
                         },
                     );
+                    if !thinking.is_empty() {
+                        events.push(ModelEvent::ThinkingDelta {
+                            index: dense,
+                            delta: thinking,
+                        });
+                    }
                 }
                 "redacted_thinking" => {
                     let data = block
@@ -827,7 +848,7 @@ fn handle_anthropic_payload(payload: &str, state: &mut AnthropicState) -> (Vec<M
                         .unwrap_or("")
                         .to_string();
                     if !data.is_empty() {
-                        state.blocks.insert(
+                        state.insert_block(
                             index,
                             BlockState::Thinking {
                                 thinking: REDACTED_THINKING_TEXT.to_string(),
@@ -847,21 +868,21 @@ fn handle_anthropic_payload(payload: &str, state: &mut AnthropicState) -> (Vec<M
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .to_string();
-                    events.push(ModelEvent::ToolCallStart {
-                        index,
-                        id: id.clone(),
-                        name: name.clone(),
-                    });
                     let initial = block.get("input").filter(|input| !input.is_null()).cloned();
-                    state.blocks.insert(
+                    let dense = state.insert_block(
                         index,
                         BlockState::ToolUse {
-                            id,
-                            name,
+                            id: id.clone(),
+                            name: name.clone(),
                             json: String::new(),
                             initial,
                         },
                     );
+                    events.push(ModelEvent::ToolCallStart {
+                        index: dense,
+                        id,
+                        name,
+                    });
                 }
                 _ => {}
             }
@@ -872,41 +893,44 @@ fn handle_anthropic_payload(payload: &str, state: &mut AnthropicState) -> (Vec<M
                 return (events, false);
             };
             let delta_type = delta.get("type").and_then(Value::as_str).unwrap_or("");
+            let Some(dense) = state.dense_index(index) else {
+                return (events, false);
+            };
             match delta_type {
                 "text_delta" => {
                     let text = delta.get("text").and_then(Value::as_str).unwrap_or("");
-                    if let Some(BlockState::Text { text: acc }) = state.blocks.get_mut(&index) {
+                    if let Some(BlockState::Text { text: acc }) = state.blocks.get_mut(dense) {
                         acc.push_str(text);
+                        events.push(ModelEvent::TextDelta {
+                            index: dense,
+                            delta: text.to_string(),
+                        });
                     }
-                    events.push(ModelEvent::TextDelta {
-                        index,
-                        delta: text.to_string(),
-                    });
                 }
                 "thinking_delta" => {
                     let thinking = delta.get("thinking").and_then(Value::as_str).unwrap_or("");
                     if let Some(BlockState::Thinking { thinking: acc, .. }) =
-                        state.blocks.get_mut(&index)
+                        state.blocks.get_mut(dense)
                     {
                         acc.push_str(thinking);
+                        events.push(ModelEvent::ThinkingDelta {
+                            index: dense,
+                            delta: thinking.to_string(),
+                        });
                     }
-                    events.push(ModelEvent::ThinkingDelta {
-                        index,
-                        delta: thinking.to_string(),
-                    });
                 }
                 "signature_delta" => {
                     let signature = delta.get("signature").and_then(Value::as_str).unwrap_or("");
                     if let Some(BlockState::Thinking { signature: acc, .. }) =
-                        state.blocks.get_mut(&index)
+                        state.blocks.get_mut(dense)
                     {
                         acc.push_str(signature);
-                    }
-                    if !signature.is_empty() {
-                        events.push(ModelEvent::SignatureDelta {
-                            index,
-                            delta: signature.to_string(),
-                        });
+                        if !signature.is_empty() {
+                            events.push(ModelEvent::SignatureDelta {
+                                index: dense,
+                                delta: signature.to_string(),
+                            });
+                        }
                     }
                 }
                 "input_json_delta" => {
@@ -914,22 +938,23 @@ fn handle_anthropic_payload(payload: &str, state: &mut AnthropicState) -> (Vec<M
                         .get("partial_json")
                         .and_then(Value::as_str)
                         .unwrap_or("");
-                    if let Some(BlockState::ToolUse { json: acc, .. }) =
-                        state.blocks.get_mut(&index)
+                    if let Some(BlockState::ToolUse { json: acc, .. }) = state.blocks.get_mut(dense)
                     {
                         acc.push_str(partial);
+                        events.push(ModelEvent::ToolCallArgsDelta {
+                            index: dense,
+                            delta: partial.to_string(),
+                        });
                     }
-                    events.push(ModelEvent::ToolCallArgsDelta {
-                        index,
-                        delta: partial.to_string(),
-                    });
                 }
                 _ => {}
             }
         }
         "content_block_stop" => {
             let index = AnthropicState::event_index(&value);
-            events.push(ModelEvent::BlockEnd { index });
+            if let Some(dense) = state.dense_index(index) {
+                events.push(ModelEvent::BlockEnd { index: dense });
+            }
         }
         "message_delta" => {
             if let Some(stop_reason) = value
@@ -959,7 +984,7 @@ fn handle_anthropic_payload(payload: &str, state: &mut AnthropicState) -> (Vec<M
             // Truncated tool arguments are expected on a max_tokens cutoff;
             // the core turns them into synthetic tool errors for a retry.
             let truncated = matches!(state.stop_reason, Some(StopReason::MaxTokens));
-            for block in state.blocks.values() {
+            for block in &state.blocks {
                 match block {
                     BlockState::Text { text } => {
                         content.push(ContentBlock::Text { text: text.clone() })

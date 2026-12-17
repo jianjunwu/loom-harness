@@ -69,3 +69,68 @@ async fn tool_use_start_input_survives_without_json_deltas() {
         other => panic!("expected tool call, got {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn skipped_block_types_do_not_shift_stream_indices() {
+    let sse = concat!(
+        "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":0}}}\n\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"server_tool_use\",\"id\":\"srv\"}}\n\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n",
+        "data: {\"type\":\"message_stop\"}\n\n"
+    );
+    let events = stream_anthropic(sse).await;
+    let message = message_of(&events);
+    assert_eq!(message.content, vec![ContentBlock::text("hi")]);
+    let block_ends: Vec<usize> = events
+        .iter()
+        .filter_map(|event| match event {
+            ModelEvent::BlockEnd { index } => Some(*index),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(block_ends, vec![0], "block_end indices must match content");
+    let delta_indices: Vec<usize> = events
+        .iter()
+        .filter_map(|event| match event {
+            ModelEvent::TextDelta { index, .. } => Some(*index),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(delta_indices, vec![0]);
+}
+
+#[tokio::test]
+async fn deltas_and_ends_for_unopened_indices_are_ignored() {
+    let sse = concat!(
+        "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":0}}}\n\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":5,\"delta\":{\"type\":\"text_delta\",\"text\":\"ghost\"}}\n\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":5}\n\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"real\"}}\n\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n",
+        "data: {\"type\":\"message_stop\"}\n\n"
+    );
+    let events = stream_anthropic(sse).await;
+    let message = message_of(&events);
+    assert_eq!(message.content, vec![ContentBlock::text("real")]);
+    assert!(
+        !events.iter().any(|event| matches!(
+            event,
+            ModelEvent::TextDelta { delta, .. } if delta == "ghost"
+        )),
+        "delta for unopened index must not be emitted: {events:?}"
+    );
+    let block_ends: Vec<usize> = events
+        .iter()
+        .filter_map(|event| match event {
+            ModelEvent::BlockEnd { index } => Some(*index),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(block_ends, vec![0]);
+}
