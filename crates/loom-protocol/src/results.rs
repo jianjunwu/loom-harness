@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use loom_core::{ArtifactRef, MediaKind, Message, PendingInteraction};
 
-use crate::events::SessionUsageSummary;
+use crate::events::{SessionInfo, SessionUsageSummary};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionIdResult {
@@ -92,6 +92,11 @@ pub struct SessionListEntry {
     pub leaf: Option<String>,
     pub entry_count: usize,
     pub message_count: usize,
+    /// Last modification time of the stored session in Unix milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,6 +114,12 @@ pub struct SessionSetModelResult {
 pub struct SessionSetPermissionModeResult {
     pub session_id: String,
     pub mode: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSetThinkingResult {
+    pub session_id: String,
+    pub thinking_level: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -151,6 +162,14 @@ pub struct ActiveTurn {
     pub index: usize,
 }
 
+/// One projected transcript message with its session entry id when persisted.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SnapshotMessage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_id: Option<String>,
+    pub message: Message,
+}
+
 /// Point-in-time view of a session used for `session/load`, `session/subscribe`
 /// and `session/resume` responses. `messages` is the projected model-visible
 /// transcript; pending interactions must be resolved via `interaction/resolve`.
@@ -163,13 +182,13 @@ pub struct Snapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_turn: Option<ActiveTurn>,
     #[serde(default)]
-    pub messages: Vec<Message>,
+    pub info: SessionInfo,
+    #[serde(default)]
+    pub messages: Vec<SnapshotMessage>,
     #[serde(default)]
     pub pending_interactions: Vec<PendingInteraction>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<SessionUsageSummary>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

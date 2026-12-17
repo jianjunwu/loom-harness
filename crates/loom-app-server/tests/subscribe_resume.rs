@@ -362,7 +362,7 @@ async fn resume_in_new_server_autoloads_with_fresh_epoch_snapshot() {
     assert_eq!(snapshot["seq"], 0);
     assert_eq!(snapshot["status"], "idle");
     assert_eq!(snapshot["messages"].as_array().unwrap().len(), 2);
-    assert_eq!(snapshot["model"], "test-model");
+    assert_eq!(snapshot["info"]["model"], "test-model");
 
     let requests = env.requests.lock().unwrap().clone();
     let last = requests.last().expect("factory request");

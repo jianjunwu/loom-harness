@@ -29,6 +29,9 @@ impl CodingSession {
         on_event: &mut F,
     ) -> Result<AgentEndReason, LoomError> {
         let input: AgentInput = input.into();
+        // Approvals remembered by the broker while the previous turn held the
+        // backend lock become in-memory rules before the next agent run.
+        self.apply_pending_approval_rules();
         // MCP connections may have completed since the last turn; pick up new
         // tools/groups before building the prompt snapshot and model request.
         let mcp_changed = {

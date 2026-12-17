@@ -161,9 +161,9 @@ impl SessionBackend for GatedPersistBackend {
 
 fn snapshot_has_text(snapshot: &serde_json::Value, role: &str, text: &str) -> bool {
     snapshot["messages"].as_array().is_some_and(|messages| {
-        messages.iter().any(|message| {
-            message["role"] == role
-                && message["content"]
+        messages.iter().any(|entry| {
+            entry["message"]["role"] == role
+                && entry["message"]["content"]
                     .as_array()
                     .is_some_and(|blocks| blocks.iter().any(|block| block["text"] == text))
         })
@@ -224,6 +224,16 @@ async fn snapshot_includes_synthesized_user_message_before_backend_persists_it()
         snapshot_has_text(&load["snapshot"], "user", "pending prompt"),
         "snapshot missing synthesized user message: {load}"
     );
+    let pending_entry = load["snapshot"]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["message"]["role"] == "user")
+        .expect("pending user message");
+    assert!(
+        pending_entry.get("entry_id").is_none(),
+        "synthetic pending message must not have an entry_id: {pending_entry}"
+    );
     let subscribe = tokio::time::timeout(
         Duration::from_secs(2),
         client.call("session/subscribe", json!({"session_id": session_id})),
@@ -247,11 +257,13 @@ async fn snapshot_includes_synthesized_user_message_before_backend_persists_it()
         .expect("snapshot messages");
     let user_prompts = messages
         .iter()
-        .filter(|message| {
-            message["role"] == "user"
-                && message["content"].as_array().is_some_and(|blocks| {
-                    blocks.iter().any(|block| block["text"] == "pending prompt")
-                })
+        .filter(|entry| {
+            entry["message"]["role"] == "user"
+                && entry["message"]["content"]
+                    .as_array()
+                    .is_some_and(|blocks| {
+                        blocks.iter().any(|block| block["text"] == "pending prompt")
+                    })
         })
         .count();
     assert_eq!(user_prompts, 1, "persisted prompt must replace pending one");
@@ -260,6 +272,12 @@ async fn snapshot_includes_synthesized_user_message_before_backend_persists_it()
         "assistant",
         "done"
     ));
+    for entry in final_load["snapshot"]["messages"].as_array().unwrap() {
+        assert!(
+            entry["entry_id"].as_str().is_some(),
+            "persisted snapshot message must carry an entry_id: {entry}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -308,17 +326,16 @@ async fn snapshot_during_turn_does_not_duplicate_pending_message_end() {
     .await
     .expect("load response");
     let snapshot_seq = load["snapshot"]["seq"].as_u64().unwrap();
-    let snapshot_has_late =
-        load["snapshot"]["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|message| {
-                message["role"] == "assistant"
-                    && message["content"]
-                        .as_array()
-                        .is_some_and(|blocks| blocks.iter().any(|block| block["text"] == "late"))
-            });
+    let snapshot_has_late = load["snapshot"]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|entry| {
+            entry["message"]["role"] == "assistant"
+                && entry["message"]["content"]
+                    .as_array()
+                    .is_some_and(|blocks| blocks.iter().any(|block| block["text"] == "late"))
+        });
     assert!(
         snapshot_has_late,
         "snapshot must include the persisted message"
@@ -408,13 +425,15 @@ async fn snapshot_keeps_duplicate_pending_prompt_distinct_from_persisted_copy() 
             .map(|messages| {
                 messages
                     .iter()
-                    .filter(|message| {
-                        message["role"] == "user"
-                            && message["content"].as_array().is_some_and(|blocks| {
-                                blocks
-                                    .iter()
-                                    .any(|block| block["text"] == "duplicate prompt")
-                            })
+                    .filter(|entry| {
+                        entry["message"]["role"] == "user"
+                            && entry["message"]["content"]
+                                .as_array()
+                                .is_some_and(|blocks| {
+                                    blocks
+                                        .iter()
+                                        .any(|block| block["text"] == "duplicate prompt")
+                                })
                     })
                     .count()
             })

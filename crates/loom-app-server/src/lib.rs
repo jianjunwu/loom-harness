@@ -22,5 +22,8 @@ pub mod server;
 pub mod translate;
 pub mod turn;
 
-pub use backend::{BackendFactory, BackendRequest, PlanState, SessionBackend, SteerSink};
+pub use backend::{
+    ApprovalRecorder, BackendFactory, BackendRequest, PlanState, RememberedApproval,
+    SessionBackend, SteerSink,
+};
 pub use server::{ServerConfig, serve};

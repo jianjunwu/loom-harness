@@ -127,6 +127,7 @@ pub async fn dispatch(state: Arc<ConnectionState>, request: Request) {
         methods::SESSION_SET_PERMISSION_MODE => {
             control::session_set_permission_mode(&state, &request).await
         }
+        methods::SESSION_SET_THINKING => control::session_set_thinking(&state, &request).await,
         methods::SESSION_FORK => control::session_fork(&state, &request).await,
         methods::SESSION_PLAN => control::session_plan(&state, &request).await,
         methods::SESSION_SET_NAME => control::session_set_name(&state, &request).await,

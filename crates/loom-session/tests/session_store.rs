@@ -104,6 +104,56 @@ fn create_append_load_projects_root_to_leaf() {
 }
 
 #[test]
+fn project_entries_pairs_persisted_messages_with_compaction_summary_idless() {
+    let tmp = TempDir::new();
+    let store = FileSessionStore::new(tmp.path().join("sessions"));
+    let session = store.create().unwrap();
+
+    let e1 = store.append(&session.id, user("old")).unwrap();
+    let e2 = store.append(&session.id, assistant("old answer")).unwrap();
+    store
+        .append(
+            &session.id,
+            EntryKind::Compaction {
+                summary: "brief".to_string(),
+                replaces_up_to: e2.id.clone(),
+                tokens_before: Some(10),
+                first_kept_entry_id: Some(e2.id.clone()),
+            },
+        )
+        .unwrap();
+    let e4 = store.append(&session.id, assistant("new answer")).unwrap();
+
+    let loaded = store.load(&session.id).unwrap();
+    let entries = loaded.project_entries().unwrap();
+    assert_eq!(entries.len(), 3);
+    assert_eq!(
+        entries[0],
+        (
+            None,
+            Message::user("[compaction summary]\nbrief".to_string())
+        )
+    );
+    assert_eq!(
+        entries[1],
+        (Some(e2.id), Message::assistant_text("old answer"))
+    );
+    assert_eq!(
+        entries[2],
+        (Some(e4.id), Message::assistant_text("new answer"))
+    );
+    let _ = e1;
+    // The plain projection stays message-only and consistent with entries.
+    assert_eq!(
+        loaded.project().unwrap(),
+        entries
+            .iter()
+            .map(|(_, message)| message.clone())
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
 fn projection_skips_model_change_and_custom_entries() {
     let tmp = TempDir::new();
     let store = FileSessionStore::new(tmp.path().join("sessions"));
@@ -258,11 +308,13 @@ fn list_summaries_sorted_and_accurate() {
     assert_eq!(summary1.leaf, Some(last1.id.clone()));
     assert_eq!(summary1.entry_count, 3);
     assert_eq!(summary1.message_count, 2);
+    assert!(summary1.updated_at.is_some());
 
     let summary2 = summaries.iter().find(|s| s.id == s2.id).unwrap();
     assert_eq!(summary2.leaf, Some(last2.id.clone()));
     assert_eq!(summary2.entry_count, 1);
     assert_eq!(summary2.message_count, 1);
+    assert!(summary2.updated_at.is_some());
 
     let empty_root_store = FileSessionStore::new(tmp.path().join("does-not-exist"));
     assert_eq!(empty_root_store.list().unwrap(), vec![]);
@@ -287,6 +339,12 @@ fn list_skips_corrupt_session_files() {
     )
     .unwrap();
 
+    let updated_at = fs::metadata(store.session_path(&healthy.id))
+        .and_then(|metadata| metadata.modified())
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
     let summaries = store.list().unwrap();
     assert_eq!(
         summaries,
@@ -295,6 +353,7 @@ fn list_skips_corrupt_session_files() {
             leaf: Some(leaf.id),
             entry_count: 1,
             message_count: 1,
+            updated_at: Some(updated_at),
         }]
     );
 }

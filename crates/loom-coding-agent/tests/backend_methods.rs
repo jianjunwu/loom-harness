@@ -9,7 +9,7 @@ use loom_coding_agent::config::{Config, ModelOverride};
 use loom_coding_agent::session::CodingSession;
 use loom_core::{
     AgentEndReason, AgentEvent, AgentInput, CancellationToken, ContentBlock, ErrorKind, LoomError,
-    Message, ModelEvent, Role, StopReason, UserInputBroker,
+    Message, ModelEvent, Role, StopReason, Usage, UserInputBroker,
 };
 use loom_packages::{InstallOptions, PackageConfig, PackageManager, PackageScope};
 use loom_protocol::results::CommandKind;
@@ -285,6 +285,56 @@ async fn backend_plan_queries_and_toggles_plan_mode_with_contents() {
     assert_eq!(session.plan_contents().as_deref(), Some("plan body"));
     session.set_plan_mode(false);
     assert!(!session.is_plan_mode());
+}
+
+#[tokio::test]
+async fn backend_session_info_thinking_and_context_usage() {
+    let (_dir, workspace) = make_workspace();
+    let mut message = Message::assistant_text("done");
+    message.stop_reason = Some(StopReason::EndTurn);
+    message.usage = Some(Usage {
+        input_tokens: 100,
+        output_tokens: 10,
+        cache_read_input_tokens: Some(20),
+        cache_creation_input_tokens: Some(5),
+    });
+    let provider = Arc::new(ScriptedProvider::new(vec![vec![ModelEvent::Message(
+        message,
+    )]]));
+    let mut backend = make_backend(&workspace, provider, Some(64_000), Some(2048));
+
+    assert_eq!(backend.context_window(), Some(64_000));
+    assert_eq!(backend.context_usage(), None);
+    let info = backend.session_info();
+    assert_eq!(info.model.as_deref(), Some("test-model"));
+    assert_eq!(info.permission_mode.as_deref(), Some("default"));
+    assert_eq!(info.thinking_level, None);
+    assert!(!info.plan.active);
+    assert_eq!(info.context, None);
+
+    backend.set_thinking_level("high").await.unwrap();
+    assert_eq!(
+        backend.session_info().thinking_level.as_deref(),
+        Some("high")
+    );
+    let error = backend.set_thinking_level("bogus").await.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Config);
+    assert_eq!(
+        backend.session_info().thinking_level.as_deref(),
+        Some("high")
+    );
+
+    assert_eq!(
+        run_backend_turn(&mut backend, "hello").await,
+        AgentEndReason::Completed
+    );
+    let usage = backend.context_usage().expect("context usage after turn");
+    assert_eq!(usage.prompt_tokens, 125);
+    assert_eq!(usage.context_window, 64_000);
+    assert_eq!(
+        backend.session_info().thinking_level.as_deref(),
+        Some("high")
+    );
 }
 
 struct StaticBroker {

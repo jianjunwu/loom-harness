@@ -162,6 +162,7 @@ async fn prompt_streams_translated_events_with_monotonic_seq_and_persists() {
     let SessionEvent::MessageEnd {
         message_id: end_user_id,
         message: user_message,
+        ..
     } = &events[1].event
     else {
         panic!("expected user message_end");
@@ -234,6 +235,7 @@ async fn prompt_streams_translated_events_with_monotonic_seq_and_persists() {
     let SessionEvent::MessageEnd {
         message_id: assistant_end_id,
         message: assistant_message,
+        ..
     } = &events[11].event
     else {
         panic!("expected assistant message_end");
@@ -322,6 +324,7 @@ async fn prompt_streams_translated_events_with_monotonic_seq_and_persists() {
             },
             outcome: CompactionOutcome::Compacted,
             error: None,
+            context: None,
         }
     );
 
@@ -331,6 +334,7 @@ async fn prompt_streams_translated_events_with_monotonic_seq_and_persists() {
         usage,
         stop_reason,
         reason,
+        ..
     } = &events[19].event
     else {
         panic!("expected turn_end");
@@ -356,13 +360,13 @@ async fn prompt_streams_translated_events_with_monotonic_seq_and_persists() {
     assert_eq!(snapshot["seq"], 21);
     assert_eq!(snapshot["status"], "idle");
     assert!(snapshot.get("active_turn").is_none() || snapshot["active_turn"].is_null());
-    assert_eq!(snapshot["model"], "test-model");
+    assert_eq!(snapshot["info"]["model"], "test-model");
     let messages = snapshot["messages"].as_array().expect("messages");
     assert_eq!(messages.len(), 2);
-    assert_eq!(messages[0]["role"], "user");
-    assert_eq!(messages[0]["content"][0]["text"], "hello");
-    assert_eq!(messages[1]["role"], "assistant");
-    assert_eq!(messages[1]["content"][0]["text"], "final");
+    assert_eq!(messages[0]["message"]["role"], "user");
+    assert_eq!(messages[0]["message"]["content"][0]["text"], "hello");
+    assert_eq!(messages[1]["message"]["role"], "assistant");
+    assert_eq!(messages[1]["message"]["content"][0]["text"], "final");
 }
 
 #[tokio::test]
@@ -654,6 +658,7 @@ async fn manual_compaction_events_and_failure_mapping() {
             trigger: CompactionTrigger::Manual,
             outcome: CompactionOutcome::Compacted,
             error: None,
+            context: None,
         }
     );
 
@@ -670,6 +675,7 @@ async fn manual_compaction_events_and_failure_mapping() {
             trigger: CompactionTrigger::Manual,
             outcome: CompactionOutcome::Skipped,
             error: None,
+            context: None,
         }
     );
 
@@ -801,7 +807,7 @@ async fn session_load_and_create_model_selection() {
     let loaded = client
         .call("session/load", json!({"session_id": session_id}))
         .await;
-    assert_eq!(loaded["snapshot"]["model"], "other-model");
+    assert_eq!(loaded["snapshot"]["info"]["model"], "other-model");
     assert_eq!(loaded["snapshot"]["status"], "idle");
     assert_eq!(loaded["snapshot"]["seq"], 0);
     assert_eq!(loaded["snapshot"]["messages"], json!([]));

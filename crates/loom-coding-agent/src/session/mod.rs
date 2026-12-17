@@ -59,6 +59,7 @@ pub struct CodingSession {
     pending_steering: Arc<Mutex<Vec<AgentInput>>>,
     permission_mode: PermissionMode,
     permission_rules: Vec<PermissionRule>,
+    pending_approval_rules: Arc<Mutex<Vec<PermissionRule>>>,
     permission_broker: Option<Arc<dyn PermissionBroker>>,
     user_config_path: PathBuf,
     user_input_slot: UserInputSlot,
@@ -362,6 +363,7 @@ impl CodingSession {
             pending_steering: Arc::new(Mutex::new(Vec::new())),
             permission_mode,
             permission_rules,
+            pending_approval_rules: Arc::new(Mutex::new(Vec::new())),
             permission_broker: None,
             user_config_path,
             user_input_slot,
@@ -620,6 +622,7 @@ impl CodingSession {
             pending_steering: Arc::new(Mutex::new(Vec::new())),
             permission_mode,
             permission_rules,
+            pending_approval_rules: Arc::new(Mutex::new(Vec::new())),
             permission_broker: None,
             user_config_path,
             user_input_slot,
@@ -767,6 +770,38 @@ impl CodingSession {
         self.permission_rules.push(rule);
         self.rebuild_current_agent();
         Ok(())
+    }
+
+    /// Drains rules recorded by the app-server's always-allow approval
+    /// recorder into the in-memory permission policy, rebuilding the agent
+    /// when any new rule was added.
+    pub fn apply_pending_approval_rules(&mut self) -> usize {
+        let rules = {
+            let mut pending = self
+                .pending_approval_rules
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            std::mem::take(&mut *pending)
+        };
+        let mut added = 0;
+        for rule in rules {
+            if !self.permission_rules.contains(&rule) {
+                self.permission_rules.push(rule);
+                added += 1;
+            }
+        }
+        if added > 0 {
+            self.rebuild_current_agent();
+        }
+        added
+    }
+
+    pub(crate) fn user_config_path(&self) -> &Path {
+        &self.user_config_path
+    }
+
+    pub(crate) fn pending_approval_rules(&self) -> Arc<Mutex<Vec<PermissionRule>>> {
+        self.pending_approval_rules.clone()
     }
 
     /// Install a channel-backed broker for interactive approval prompts and

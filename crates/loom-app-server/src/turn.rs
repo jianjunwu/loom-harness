@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 use crate::runtime::{
     ActiveTurnState, PauseRequest, PendingUserMessage, RuntimeShared, RuntimeState, SessionRuntime,
-    projected_store_messages, reconcile_pending_user_messages,
+    apply_context_info, projected_store_messages, reconcile_pending_user_messages,
 };
 use crate::translate::Translator;
 
@@ -38,6 +38,7 @@ pub async fn emit_user_message_locked(
             SessionEvent::MessageEnd {
                 message_id,
                 message: message.clone(),
+                context: None,
             },
         )
         .await;
@@ -162,7 +163,9 @@ async fn run_turn_task(
             }
         }
     }
-    let mut translator = Translator::new(turn_id.clone(), index);
+    let context_window = backend.context_window();
+    let mut translator =
+        Translator::new(turn_id.clone(), index).with_context_window(context_window);
     let (tx, mut rx) = mpsc::unbounded_channel::<AgentEvent>();
     let mut saw_agent_end = false;
     let result = {
@@ -246,6 +249,10 @@ async fn run_turn_task(
         Ok(_) => {}
     }
     let usage = backend.usage_summary();
+    let context_usage = backend.context_usage();
+    let context_window = backend.context_window();
+    let mut info = backend.session_info();
+    apply_context_info(&mut info, context_window, context_usage);
     let _ = crate::broker::resolve_all_pending(&shared, "cancelled").await;
     drop(backend);
     // Promote a queued follow-up atomically with clearing the active turn so a
@@ -256,6 +263,17 @@ async fn run_turn_task(
         state.follow_ups.clear();
     } else {
         state.usage = usage;
+        state.context_window = context_window;
+        if info.name.is_none() {
+            info.name = state.info.name.clone();
+        }
+        if info.model.is_none() {
+            info.model = state.model.clone();
+        }
+        if info.model.is_some() {
+            state.model = info.model.clone();
+        }
+        shared.update_info_locked(&mut state, info).await;
         let is_current = state
             .active
             .as_ref()

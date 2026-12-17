@@ -106,7 +106,10 @@ async fn retryable_model_error_emits_retry_events_then_content() {
     assert_eq!(provider.requests().len(), 2);
     let snapshot = wait_idle(&mut client, &session_id).await;
     let messages = snapshot["messages"].as_array().unwrap();
-    assert_eq!(messages.last().unwrap()["content"][0]["text"], "recovered");
+    assert_eq!(
+        messages.last().unwrap()["message"]["content"][0]["text"],
+        "recovered"
+    );
 }
 
 #[tokio::test]

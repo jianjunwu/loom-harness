@@ -16,8 +16,8 @@ pub use codec::{
 #[cfg(feature = "io")]
 pub use codec::{read_frame, write_frame};
 pub use events::{
-    MessageDelta, SessionEvent, SessionEventParams, SessionUsageSummary, ToolUpdate,
-    TruncatedOutput,
+    ContextUsage, MessageDelta, SessionEvent, SessionEventParams, SessionInfo, SessionPlanState,
+    SessionUsageSummary, ToolUpdate, TruncatedOutput,
 };
 pub use jsonrpc::{
     Incoming, JSONRPC_VERSION, Notification, Request, RequestId, Response, RpcError,
@@ -31,8 +31,8 @@ pub use params::{
     ServerInfo, SessionCancelParams, SessionCompactParams, SessionCreateParams,
     SessionDeleteParams, SessionForkParams, SessionListParams, SessionLoadParams,
     SessionPlanParams, SessionPromptParams, SessionResumeParams, SessionSetModelParams,
-    SessionSetNameParams, SessionSetPermissionModeParams, SessionSubscribeParams,
-    StreamingBehavior, StreamingCapabilities,
+    SessionSetNameParams, SessionSetPermissionModeParams, SessionSetThinkingParams,
+    SessionSubscribeParams, StreamingBehavior, StreamingCapabilities,
 };
 pub use results::{
     ActiveTurn, ArtifactReadResult, AttachmentAbortResult, AttachmentBeginResult,
@@ -42,6 +42,6 @@ pub use results::{
     InteractionResolveStatus, ModelListResult, ModelSummary, SessionCancelResult,
     SessionCompactResult, SessionDeleteResult, SessionForkResult, SessionIdResult,
     SessionListEntry, SessionListResult, SessionLoadResult, SessionPlanResult, SessionPromptResult,
-    SessionSetModelResult, SessionSetNameResult, SessionSetPermissionModeResult, SessionStatus,
-    SessionSubscribeResult, Snapshot,
+    SessionSetModelResult, SessionSetNameResult, SessionSetPermissionModeResult,
+    SessionSetThinkingResult, SessionStatus, SessionSubscribeResult, Snapshot, SnapshotMessage,
 };

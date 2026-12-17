@@ -1,24 +1,28 @@
 use std::sync::Arc;
 
 use loom_core::PermissionMode;
+use loom_protocol::SessionPlanState;
 use loom_protocol::error_codes;
 use loom_protocol::jsonrpc::{Request, RpcError};
 use loom_protocol::params::{
     ModelListParams, SessionDeleteParams, SessionForkParams, SessionListParams, SessionPlanParams,
     SessionSetModelParams, SessionSetNameParams, SessionSetPermissionModeParams,
+    SessionSetThinkingParams,
 };
 use loom_protocol::results::{
     ModelListResult, ModelSummary, SessionDeleteResult, SessionForkResult, SessionListEntry,
     SessionListResult, SessionPlanResult, SessionSetModelResult, SessionSetNameResult,
-    SessionSetPermissionModeResult,
+    SessionSetPermissionModeResult, SessionSetThinkingResult,
 };
-use loom_session::{EntryKind, Session, SessionStore};
+use loom_session::{EntryKind, SessionStore};
 use serde_json::{Value, json};
 
 use super::session::{get_registered, load_or_get};
 use super::{parse_params, parse_params_or_default, to_value};
 use crate::error::{is_session_not_found, map_loom_error, map_store_error};
-use crate::runtime::SessionRuntime;
+use crate::runtime::{
+    SessionRuntime, apply_context_info, latest_session_model, latest_session_name,
+};
 use crate::server::ConnectionState;
 
 /// Namespace for session metadata entries such as the display name.
@@ -65,22 +69,6 @@ async fn resolve_store_for(
         return Ok(runtime.shared.store.clone());
     }
     resolve_store(state).await
-}
-
-fn latest_session_name(session: &Session) -> Option<String> {
-    let mut name = None;
-    for entry in &session.entries {
-        if let EntryKind::Custom {
-            namespace: Some(namespace),
-            data,
-        } = &entry.kind
-            && namespace == NAME_NAMESPACE
-            && let Some(value) = data.get("name").and_then(Value::as_str)
-        {
-            name = Some(value.to_string());
-        }
-    }
-    name
 }
 
 async fn cached_models(runtime: &Arc<SessionRuntime>) -> Vec<ModelSummary> {
@@ -142,8 +130,18 @@ pub(super) async fn session_list(
             leaf: summary.leaf,
             entry_count: summary.entry_count,
             message_count: summary.message_count,
+            updated_at: summary.updated_at,
+            model: latest_session_model(&session),
         });
     }
+    sessions.sort_by(|a, b| match (a.updated_at, b.updated_at) {
+        (Some(left), Some(right)) => right
+            .cmp(&left)
+            .then_with(|| a.session_id.cmp(&b.session_id)),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => a.session_id.cmp(&b.session_id),
+    });
     to_value(SessionListResult { sessions })
 }
 
@@ -163,8 +161,26 @@ pub(super) async fn session_set_model(
         .set_model(&params.model)
         .await
         .map_err(map_backend_error)?;
-    runtime.shared.state.lock().await.model = Some(params.model.clone());
+    let backend_info = backend.session_info();
+    let context_window = backend.context_window();
+    let context_usage = backend.context_usage();
     drop(backend);
+    {
+        let mut runtime_state = runtime.shared.state.lock().await;
+        let model = backend_info
+            .model
+            .clone()
+            .unwrap_or_else(|| params.model.clone());
+        runtime_state.model = Some(model.clone());
+        runtime_state.context_window = context_window;
+        let mut info = runtime_state.info.clone();
+        info.model = Some(model);
+        apply_context_info(&mut info, context_window, context_usage);
+        runtime
+            .shared
+            .update_info_locked(&mut runtime_state, info)
+            .await;
+    }
     to_value(SessionSetModelResult {
         session_id: runtime.shared.session_id.clone(),
         model: params.model,
@@ -198,10 +214,65 @@ pub(super) async fn session_set_permission_mode(
         .set_permission_mode(&params.mode)
         .await
         .map_err(map_backend_error)?;
+    let backend_mode = backend.session_info().permission_mode;
     drop(backend);
+    {
+        let mut runtime_state = runtime.shared.state.lock().await;
+        let mut info = runtime_state.info.clone();
+        info.permission_mode = Some(backend_mode.unwrap_or_else(|| params.mode.clone()));
+        runtime
+            .shared
+            .update_info_locked(&mut runtime_state, info)
+            .await;
+    }
     to_value(SessionSetPermissionModeResult {
         session_id: runtime.shared.session_id.clone(),
         mode: params.mode,
+    })
+}
+
+pub(super) async fn session_set_thinking(
+    state: &Arc<ConnectionState>,
+    request: &Request,
+) -> Result<Value, RpcError> {
+    let params: SessionSetThinkingParams = parse_params(request)?;
+    let level = params.level.trim().to_string();
+    if level.is_empty() {
+        return Err(RpcError::invalid_params("thinking level must not be empty"));
+    }
+    let runtime = load_or_get(state, &params.session_id).await?;
+    ensure_idle(
+        &runtime,
+        "cannot change thinking level while a turn is running",
+    )
+    .await?;
+    let mut backend = runtime.backend.lock().await;
+    ensure_idle(
+        &runtime,
+        "cannot change thinking level while a turn is running",
+    )
+    .await?;
+    backend
+        .set_thinking_level(&level)
+        .await
+        .map_err(map_backend_error)?;
+    let effective = backend
+        .session_info()
+        .thinking_level
+        .unwrap_or_else(|| level.clone());
+    drop(backend);
+    {
+        let mut runtime_state = runtime.shared.state.lock().await;
+        let mut info = runtime_state.info.clone();
+        info.thinking_level = Some(effective.clone());
+        runtime
+            .shared
+            .update_info_locked(&mut runtime_state, info)
+            .await;
+    }
+    to_value(SessionSetThinkingResult {
+        session_id: runtime.shared.session_id.clone(),
+        thinking_level: effective,
     })
 }
 
@@ -218,12 +289,33 @@ pub(super) async fn session_fork(
         .fork(params.from_entry_id)
         .await
         .map_err(map_backend_error)?;
+    let mut info = backend.session_info();
+    let context_window = backend.context_window();
+    let context_usage = backend.context_usage();
+    apply_context_info(&mut info, context_window, context_usage);
     drop(backend);
     let session = runtime
         .shared
         .store
         .load(&runtime.shared.session_id)
         .map_err(map_store_error)?;
+    {
+        let mut runtime_state = runtime.shared.state.lock().await;
+        runtime_state.context_window = context_window;
+        if info.name.is_none() {
+            info.name = runtime_state.info.name.clone();
+        }
+        if info.model.is_none() {
+            info.model = runtime_state.model.clone();
+        }
+        if info.model.is_some() {
+            runtime_state.model = info.model.clone();
+        }
+        runtime
+            .shared
+            .update_info_locked(&mut runtime_state, info)
+            .await;
+    }
     to_value(SessionForkResult {
         session_id: runtime.shared.session_id.clone(),
         leaf: session.leaf,
@@ -244,6 +336,18 @@ pub(super) async fn session_plan(
         .await
         .map_err(map_backend_error)?;
     drop(backend);
+    {
+        let mut runtime_state = runtime.shared.state.lock().await;
+        let mut info = runtime_state.info.clone();
+        info.plan = SessionPlanState {
+            active: plan.active,
+            contents: plan.contents.clone(),
+        };
+        runtime
+            .shared
+            .update_info_locked(&mut runtime_state, info)
+            .await;
+    }
     to_value(SessionPlanResult {
         session_id: runtime.shared.session_id.clone(),
         active: plan.active,
@@ -278,6 +382,13 @@ pub(super) async fn session_set_name(
         ensure_idle(&runtime, "cannot rename session while a turn is running").await?;
         append_name(runtime.shared.store.clone())?;
         drop(_backend);
+        let mut runtime_state = runtime.shared.state.lock().await;
+        let mut info = runtime_state.info.clone();
+        info.name = Some(params.name.clone());
+        runtime
+            .shared
+            .update_info_locked(&mut runtime_state, info)
+            .await;
     } else {
         let store = resolve_store_for(state, &params.session_id).await?;
         append_name(store)?;

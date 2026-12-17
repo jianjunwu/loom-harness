@@ -92,6 +92,42 @@ pub struct TruncatedOutput {
     pub artifact_ref: ArtifactRef,
 }
 
+/// Prompt-side token usage against the active model context window.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ContextUsage {
+    #[serde(default)]
+    pub prompt_tokens: u64,
+    #[serde(default)]
+    pub context_window: u64,
+}
+
+/// Planning-mode state of a session.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SessionPlanState {
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contents: Option<String>,
+}
+
+/// Model-visible session metadata reported in snapshots and `state_changed`
+/// events.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SessionInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_level: Option<String>,
+    #[serde(default)]
+    pub plan: SessionPlanState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<ContextUsage>,
+}
+
 /// Aggregate token usage and optional estimated cost for a session snapshot.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionUsageSummary {
@@ -117,6 +153,9 @@ pub enum SessionEvent {
     AgentEnd {
         reason: AgentEndReason,
     },
+    StateChanged {
+        info: SessionInfo,
+    },
     TurnStart {
         turn_id: String,
         index: usize,
@@ -132,6 +171,8 @@ pub enum SessionEvent {
         /// without emitting one (cancel, error).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<AgentEndReason>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context: Option<ContextUsage>,
     },
     MessageStart {
         message_id: String,
@@ -145,6 +186,8 @@ pub enum SessionEvent {
     MessageEnd {
         message_id: String,
         message: Message,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context: Option<ContextUsage>,
     },
     ToolStart {
         tool_call_id: String,
@@ -196,6 +239,8 @@ pub enum SessionEvent {
         outcome: CompactionOutcome,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<LoomError>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context: Option<ContextUsage>,
     },
     Error {
         error: LoomError,

@@ -4,12 +4,28 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use loom_core::{PermissionDecision, PermissionPolicy, PermissionRequest};
-use loom_policy::PolicyEngine;
+use loom_policy::{PermissionRule, PolicyEngine, escape_glob};
 
 const PLAN_WRITE_DENIED: &str =
     "plan mode is read-only; only files under .loom/plans may be modified";
 /// Upper bound on plan bytes embedded in the system prompt.
 pub const PLAN_MAX_BYTES: usize = 64 * 1024;
+
+/// Builds the allow rule recorded when a user chooses "always allow" for a
+/// tool approval: commands are scoped by the command glob, path tools by the
+/// path glob, and other tools by tool name only.
+pub(crate) fn always_allow_rule(tool_name: &str, arguments: &serde_json::Value) -> PermissionRule {
+    let rule = PermissionRule::new(tool_name.to_string(), PermissionDecision::allow());
+    if tool_name == "bash"
+        && let Some(command) = arguments.get("command").and_then(|value| value.as_str())
+    {
+        return rule.with_command(escape_glob(command));
+    }
+    if let Some(path) = arguments.get("path").and_then(|value| value.as_str()) {
+        return rule.with_path(escape_glob(path));
+    }
+    rule
+}
 
 fn absolutize(path: &Path) -> PathBuf {
     if path.is_absolute() {
@@ -530,6 +546,31 @@ mod tests {
         assert_eq!(
             policy.evaluate(&request("write", json!({"path": "x"}), false)),
             PermissionDecision::allow()
+        );
+    }
+
+    #[test]
+    fn always_allow_rule_scopes_by_command_path_or_tool() {
+        let bash = always_allow_rule("bash", &json!({"command": "echo hi*"}));
+        assert_eq!(
+            bash,
+            PermissionRule::new("bash", PermissionDecision::allow()).with_command("echo hi\\*")
+        );
+        let write = always_allow_rule("write", &json!({"path": "src/a.rs"}));
+        assert_eq!(
+            write,
+            PermissionRule::new("write", PermissionDecision::allow()).with_path("src/a.rs")
+        );
+        let custom = always_allow_rule("custom", &json!({"other": 1}));
+        assert_eq!(
+            custom,
+            PermissionRule::new("custom", PermissionDecision::allow())
+        );
+        // bash without a command falls back to path then tool-only.
+        let bash_with_path = always_allow_rule("bash", &json!({"path": "x"}));
+        assert_eq!(
+            bash_with_path,
+            PermissionRule::new("bash", PermissionDecision::allow()).with_path("x")
         );
     }
 }

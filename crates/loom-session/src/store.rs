@@ -16,6 +16,8 @@ pub struct SessionSummary {
     pub leaf: Option<EntryId>,
     pub entry_count: usize,
     pub message_count: usize,
+    /// Session file modification time in Unix milliseconds, when available.
+    pub updated_at: Option<u64>,
 }
 
 pub trait SessionStore: Send + Sync {
@@ -477,11 +479,21 @@ impl SessionStore for FileSessionStore {
                 .iter()
                 .filter(|entry| matches!(entry.kind, EntryKind::Message { .. }))
                 .count();
+            let updated_at = fs::metadata(self.session_path(id))
+                .and_then(|metadata| metadata.modified())
+                .ok()
+                .and_then(|modified| {
+                    modified
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .ok()
+                        .map(|duration| duration.as_millis() as u64)
+                });
             summaries.push(SessionSummary {
                 id: id.to_string(),
                 leaf: session.leaf,
                 entry_count: session.entries.len(),
                 message_count,
+                updated_at,
             });
         }
         Ok(summaries)

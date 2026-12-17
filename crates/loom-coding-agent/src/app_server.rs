@@ -1,14 +1,19 @@
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use loom_app_server::{BackendFactory, BackendRequest, PlanState, SessionBackend, SteerSink};
-use loom_core::{
-    AgentEndReason, AgentEvent, AgentInput, CancellationToken, ErrorKind, LoomError, ModelProvider,
-    PermissionBroker, PermissionMode, UserInputBroker,
+use loom_app_server::{
+    ApprovalRecorder, BackendFactory, BackendRequest, PlanState, RememberedApproval,
+    SessionBackend, SteerSink,
 };
-use loom_protocol::SessionUsageSummary;
+use loom_core::{
+    AgentEndReason, AgentEvent, AgentInput, CancellationToken, ErrorKind, InteractionKind,
+    LoomError, ModelProvider, PendingInteraction, PermissionBroker, PermissionMode,
+    PermissionRequest, UserInputBroker,
+};
+use loom_policy::PermissionRule;
 use loom_protocol::results::{CommandInfo, ExtensionInfo, ModelSummary};
+use loom_protocol::{ContextUsage, SessionInfo, SessionPlanState, SessionUsageSummary};
 use loom_session::SessionStore;
 
 use crate::config::{self, Config};
@@ -19,6 +24,54 @@ struct SessionSteerSink(SteerHandle);
 impl SteerSink for SessionSteerSink {
     fn steer(&self, input: AgentInput) {
         self.0.steer(input);
+    }
+}
+
+struct PermissionRuleMatcher(PermissionRule);
+
+impl RememberedApproval for PermissionRuleMatcher {
+    fn matches(&self, request: &PermissionRequest) -> bool {
+        self.0.matches(request)
+    }
+}
+
+/// Persists always-allow approvals into the user config and queues the rule
+/// for the next run so the running backend lock is not required to remember
+/// the approval.
+struct CodingApprovalRecorder {
+    user_config_path: PathBuf,
+    pending_rules: Arc<Mutex<Vec<PermissionRule>>>,
+}
+
+impl ApprovalRecorder for CodingApprovalRecorder {
+    fn remember_tool_approval(
+        &self,
+        interaction: &PendingInteraction,
+    ) -> Result<Arc<dyn RememberedApproval>, LoomError> {
+        let InteractionKind::ToolApproval {
+            tool_name,
+            arguments,
+            ..
+        } = &interaction.kind
+        else {
+            return Err(LoomError::new(
+                ErrorKind::InvalidRequest,
+                "only tool approvals can be remembered",
+            ));
+        };
+        let rule = crate::permission::always_allow_rule(tool_name, arguments);
+        let mut pending = self
+            .pending_rules
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        // Repeated decisions in one runtime must not append duplicate rules to
+        // the user config file.
+        if !pending.contains(&rule) {
+            config::append_permission_rule(&self.user_config_path, &rule)?;
+            pending.push(rule.clone());
+        }
+        drop(pending);
+        Ok(Arc::new(PermissionRuleMatcher(rule)))
     }
 }
 
@@ -51,6 +104,45 @@ impl SessionBackend for CodingSessionBackend {
 
     fn steering_handle(&self) -> Box<dyn SteerSink> {
         Box::new(SessionSteerSink(self.session.steering_handle()))
+    }
+
+    fn session_info(&self) -> SessionInfo {
+        SessionInfo {
+            name: None,
+            model: Some(self.session.model().to_string()),
+            permission_mode: Some(self.session.permission_mode().as_str().to_string()),
+            thinking_level: self.session.thinking_level().map(str::to_string),
+            plan: SessionPlanState {
+                active: self.session.is_plan_mode(),
+                contents: self.session.plan_contents(),
+            },
+            context: None,
+        }
+    }
+
+    fn context_window(&self) -> Option<u64> {
+        Some(self.session.info().effective.context_window as u64)
+    }
+
+    fn context_usage(&self) -> Option<ContextUsage> {
+        let session = self.session.load_session().ok()?;
+        let usage = loom_session::latest_usage(&session).ok()??;
+        let context_window = self.context_window()?;
+        Some(ContextUsage {
+            prompt_tokens: usage.prompt_tokens(),
+            context_window,
+        })
+    }
+
+    async fn set_thinking_level(&mut self, level: &str) -> Result<(), LoomError> {
+        self.session.set_thinking_level(level)
+    }
+
+    fn approval_recorder(&self) -> Option<Arc<dyn ApprovalRecorder>> {
+        Some(Arc::new(CodingApprovalRecorder {
+            user_config_path: self.session.user_config_path().to_path_buf(),
+            pending_rules: self.session.pending_approval_rules(),
+        }))
     }
 
     async fn run_turn(
@@ -265,5 +357,150 @@ fn map_missing_session(error: LoomError) -> LoomError {
         LoomError::new(ErrorKind::NotFound, error.message)
     } else {
         error
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use loom_core::{PermissionDecision, PermissionRequest};
+    use serde_json::json;
+    use tempfile::tempdir;
+
+    fn approval_request(tool: &str, arguments: serde_json::Value) -> PermissionRequest {
+        PermissionRequest::new(
+            "call-1",
+            tool,
+            arguments,
+            PermissionMode::new("default"),
+            false,
+        )
+    }
+
+    #[test]
+    fn recorder_persists_rule_queues_it_and_matches_requests() {
+        let dir = tempdir().unwrap();
+        let config_path = dir.path().join("nested").join("config.toml");
+        let pending_rules = Arc::new(Mutex::new(Vec::new()));
+        let recorder = CodingApprovalRecorder {
+            user_config_path: config_path.clone(),
+            pending_rules: pending_rules.clone(),
+        };
+        let interaction = PendingInteraction::tool_approval(
+            "int-1",
+            "call-1",
+            "write",
+            json!({"path": "src/a.rs"}),
+            None,
+        );
+        let matcher = recorder.remember_tool_approval(&interaction).unwrap();
+        assert!(matcher.matches(&approval_request("write", json!({"path": "./src/a.rs"}))));
+        assert!(!matcher.matches(&approval_request("write", json!({"path": "src/b.rs"}))));
+        assert!(!matcher.matches(&approval_request("read", json!({"path": "src/a.rs"}))));
+
+        let rule = PermissionRule::new("write", PermissionDecision::allow()).with_path("src/a.rs");
+        assert_eq!(*pending_rules.lock().unwrap(), vec![rule.clone()]);
+        let persisted = Config::load_file(&config_path).unwrap().unwrap();
+        assert_eq!(persisted.permissions.rules.len(), 1);
+        assert_eq!(persisted.permissions.rules[0].action, "allow");
+        assert_eq!(persisted.permissions.rules[0].tool, "write");
+        assert_eq!(
+            persisted.permissions.rules[0].path.as_deref(),
+            Some("src/a.rs")
+        );
+
+        // Repeating the same approval does not duplicate the queued or
+        // persisted rule.
+        recorder.remember_tool_approval(&interaction).unwrap();
+        assert_eq!(*pending_rules.lock().unwrap(), vec![rule]);
+        let persisted = Config::load_file(&config_path).unwrap().unwrap();
+        assert_eq!(persisted.permissions.rules.len(), 1);
+    }
+
+    #[test]
+    fn recorder_failure_does_not_queue_rule() {
+        let dir = tempdir().unwrap();
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, "not a directory").unwrap();
+        let pending_rules = Arc::new(Mutex::new(Vec::new()));
+        let recorder = CodingApprovalRecorder {
+            user_config_path: blocker.join("config.toml"),
+            pending_rules: pending_rules.clone(),
+        };
+        let interaction = PendingInteraction::tool_approval(
+            "int-1",
+            "call-1",
+            "bash",
+            json!({"command": "ls"}),
+            None,
+        );
+        let error = recorder
+            .remember_tool_approval(&interaction)
+            .err()
+            .expect("recorder error");
+        assert_eq!(error.kind, ErrorKind::Config);
+        assert!(pending_rules.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn recorder_rejects_non_tool_interactions() {
+        let dir = tempdir().unwrap();
+        let recorder = CodingApprovalRecorder {
+            user_config_path: dir.path().join("config.toml"),
+            pending_rules: Arc::new(Mutex::new(Vec::new())),
+        };
+        let interaction = PendingInteraction::user_input("int-1", "which file?");
+        let error = recorder
+            .remember_tool_approval(&interaction)
+            .err()
+            .expect("recorder error");
+        assert_eq!(error.kind, ErrorKind::InvalidRequest);
+        assert!(!dir.path().join("config.toml").exists());
+    }
+
+    #[test]
+    fn session_applies_pending_approval_rules_once() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let mut config = Config {
+            model: Some("test-model".to_string()),
+            provider: Some("openai".to_string()),
+            ..Config::default()
+        };
+        config.models.insert(
+            "test-model".to_string(),
+            crate::config::ModelOverride {
+                provider: Some("openai".to_string()),
+                context_window: None,
+                max_output_tokens: None,
+            },
+        );
+        let provider = Arc::new(loom_testing::ScriptedProvider::new(vec![]));
+        let session = CodingSession::new_with_provider(&workspace, config, provider).unwrap();
+        let rule = PermissionRule::new("write", PermissionDecision::allow()).with_path("src/a.rs");
+        session
+            .pending_approval_rules()
+            .lock()
+            .unwrap()
+            .push(rule.clone());
+        let mut session = session;
+        assert_eq!(session.apply_pending_approval_rules(), 1);
+        assert!(session.permission_rules().contains(&rule));
+        assert_eq!(session.apply_pending_approval_rules(), 0);
+        session
+            .pending_approval_rules()
+            .lock()
+            .unwrap()
+            .push(rule.clone());
+        assert_eq!(session.apply_pending_approval_rules(), 0);
+        assert_eq!(
+            session
+                .permission_rules()
+                .iter()
+                .filter(|existing| **existing == rule)
+                .count(),
+            1
+        );
     }
 }

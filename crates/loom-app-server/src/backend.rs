@@ -3,11 +3,26 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use loom_core::{
     AgentEndReason, AgentEvent, AgentInput, CancellationToken, ErrorKind, LoomError,
-    PermissionBroker, UserInputBroker,
+    PendingInteraction, PermissionBroker, PermissionRequest, UserInputBroker,
 };
-use loom_protocol::SessionUsageSummary;
 use loom_protocol::results::{CommandInfo, ExtensionInfo, ModelSummary};
+use loom_protocol::{ContextUsage, SessionInfo, SessionUsageSummary};
 use loom_session::SessionStore;
+
+/// Matcher for a previously approved tool request that should be allowed
+/// without prompting again.
+pub trait RememberedApproval: Send + Sync {
+    fn matches(&self, request: &PermissionRequest) -> bool;
+}
+
+/// Persists and registers an always-allow approval when a client resolves a
+/// tool approval with `approved_always`.
+pub trait ApprovalRecorder: Send + Sync {
+    fn remember_tool_approval(
+        &self,
+        interaction: &PendingInteraction,
+    ) -> Result<Arc<dyn RememberedApproval>, LoomError>;
+}
 
 /// Result of a plan-mode query or transition. `contents` is the persisted plan
 /// text when one is loaded.
@@ -140,6 +155,33 @@ pub trait SessionBackend: Send {
     /// Aggregate usage included in session snapshots when available. Called at
     /// runtime creation and after each completed turn.
     fn usage_summary(&self) -> Option<SessionUsageSummary> {
+        None
+    }
+
+    /// Current session metadata for snapshots and `state_changed` events.
+    fn session_info(&self) -> SessionInfo {
+        SessionInfo {
+            model: self.model(),
+            ..Default::default()
+        }
+    }
+
+    fn context_window(&self) -> Option<u64> {
+        None
+    }
+
+    fn context_usage(&self) -> Option<ContextUsage> {
+        None
+    }
+
+    async fn set_thinking_level(&mut self, _level: &str) -> Result<(), LoomError> {
+        Err(LoomError::new(
+            ErrorKind::InvalidRequest,
+            "backend does not support thinking levels",
+        ))
+    }
+
+    fn approval_recorder(&self) -> Option<Arc<dyn ApprovalRecorder>> {
         None
     }
 }

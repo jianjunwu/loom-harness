@@ -63,6 +63,13 @@ impl Session {
         project_messages(&path)
     }
 
+    /// Project the transcript for the current leaf, pairing each message with
+    /// its backing entry id. The synthetic compaction summary has no entry id.
+    pub fn project_entries(&self) -> Result<Vec<(Option<EntryId>, Message)>, LoomError> {
+        let path = self.current_path()?;
+        effective_messages(&path)
+    }
+
     /// Project the transcript for an explicit leaf.
     pub fn project_at(&self, leaf: &str) -> Result<Vec<Message>, LoomError> {
         let path = self.path(leaf)?;

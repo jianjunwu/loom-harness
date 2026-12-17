@@ -217,18 +217,20 @@ fn method_names_are_listed_for_feature_detection() {
     assert_eq!(methods::COMMAND_RUN, "command/run");
     assert_eq!(methods::EXTENSION_LIST, "extension/list");
     assert_eq!(methods::EXTENSION_RELOAD, "extension/reload");
+    assert_eq!(methods::SESSION_SET_THINKING, "session/set_thinking");
     for method in [
         methods::COMMAND_LIST,
         methods::COMMAND_RUN,
         methods::EXTENSION_LIST,
         methods::EXTENSION_RELOAD,
+        methods::SESSION_SET_THINKING,
     ] {
         assert!(
             methods::ALL.contains(&method),
             "methods::ALL missing {method}"
         );
     }
-    assert_eq!(methods::ALL.len(), 26);
+    assert_eq!(methods::ALL.len(), 27);
 }
 
 #[test]

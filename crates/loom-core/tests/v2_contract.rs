@@ -238,6 +238,13 @@ fn pending_interaction_and_resolution_roundtrip_and_optional_fields() {
         json!({"type": "approved"})
     );
 
+    let approved_always = InteractionResolution::approved_always();
+    assert_roundtrip(&approved_always);
+    assert_eq!(
+        serde_json::to_value(&approved_always).unwrap(),
+        json!({"type": "approved_always"})
+    );
+
     let denied = InteractionResolution::denied(None);
     assert_roundtrip(&denied);
     let v = serde_json::to_value(&denied).unwrap();

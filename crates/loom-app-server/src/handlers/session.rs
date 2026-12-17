@@ -25,9 +25,10 @@ use uuid::Uuid;
 use super::{parse_params, parse_params_or_default, to_value};
 use crate::backend::{BackendRequest, SessionBackend};
 use crate::broker::{ProtocolPermissionBroker, try_resolve_interaction};
-use crate::error::{internal_error, map_loom_error, map_session_error, storage_error};
+use crate::error::{internal_error, map_loom_error, map_session_error};
 use crate::runtime::{
-    ActiveTurnState, QueuedTurn, RuntimeShared, RuntimeState, SessionRuntime, resolve_stale_pending,
+    ActiveTurnState, QueuedTurn, RuntimeShared, RuntimeState, SessionRuntime, apply_context_info,
+    latest_session_name, resolve_stale_pending,
 };
 use crate::server::{ConnectionState, Outbound};
 use crate::turn::{activate_turn_locked, emit_user_message_locked};
@@ -51,6 +52,20 @@ async fn create_runtime(
     let store: Arc<dyn SessionStore> = backend.store();
     let model = backend.model();
     let usage = backend.usage_summary();
+    let mut info = backend.session_info();
+    if info.model.is_none() {
+        info.model = model.clone();
+    }
+    if info.name.is_none() {
+        info.name = store
+            .load(&session_id)
+            .ok()
+            .and_then(|session| latest_session_name(&session));
+    }
+    let context_window = backend.context_window();
+    let context_usage = backend.context_usage();
+    apply_context_info(&mut info, context_window, context_usage);
+    let approval_recorder = backend.approval_recorder();
     if load_stale {
         resolve_stale_pending(store.as_ref(), &session_id)?;
     }
@@ -74,6 +89,9 @@ async fn create_runtime(
         runtime_state.commands = Some(commands);
         runtime_state.extensions = Some(extensions);
         runtime_state.models = Some(models);
+        runtime_state.info = info;
+        runtime_state.context_window = context_window;
+        runtime_state.approval_recorder = approval_recorder;
     }
     let broker = Arc::new(ProtocolPermissionBroker::new(shared.clone()));
     backend.set_permission_broker(Some(broker.clone()));
@@ -457,6 +475,10 @@ pub(super) async fn compact(
             .await;
         match backend.compact().await {
             Ok(compacted) => {
+                let context_usage = backend.context_usage();
+                let context_window = backend.context_window();
+                let mut info = backend.session_info();
+                apply_context_info(&mut info, context_window, context_usage.clone());
                 let (status, outcome) = if compacted {
                     (CompactStatus::Compacted, CompactionOutcome::Compacted)
                 } else {
@@ -467,8 +489,25 @@ pub(super) async fn compact(
                         trigger: CompactionTrigger::Manual,
                         outcome,
                         error: None,
+                        context: context_usage,
                     })
                     .await;
+                {
+                    let mut runtime_state = shared.state.lock().await;
+                    if !shared.is_deleted() && !shared.is_deleting() {
+                        runtime_state.context_window = context_window;
+                        if info.name.is_none() {
+                            info.name = runtime_state.info.name.clone();
+                        }
+                        if info.model.is_none() {
+                            info.model = runtime_state.model.clone();
+                        }
+                        if info.model.is_some() {
+                            runtime_state.model = info.model.clone();
+                        }
+                        shared.update_info_locked(&mut runtime_state, info).await;
+                    }
+                }
                 Ok(status)
             }
             Err(error) => {
@@ -477,6 +516,7 @@ pub(super) async fn compact(
                         trigger: CompactionTrigger::Manual,
                         outcome: CompactionOutcome::Failed,
                         error: Some(error.clone()),
+                        context: None,
                     })
                     .await;
                 Err(map_loom_error(error, error_codes::INTERNAL_ERROR))
@@ -511,7 +551,7 @@ pub(super) async fn resolve_interaction(
                 });
             }
             Ok(None) => {}
-            Err(error) => return Err(storage_error(error)),
+            Err(error) => return Err(map_loom_error(error, error_codes::INTERNAL_ERROR)),
         }
     }
     to_value(InteractionResolveResult {

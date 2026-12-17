@@ -1,0 +1,655 @@
+use super::*;
+
+use loom_core::{AgentEvent, MediaKind, MediaSource, Message, Role, ToolResult};
+use loom_protocol::{MessageDelta as ProtocolDelta, ToolUpdate};
+
+fn translator() -> Translator {
+    Translator::new("turn-1".into(), Arc::new(AtomicUsize::new(0)))
+}
+
+#[test]
+fn truncation_note_parses_artifact_reference() {
+    let result = ToolResult::text(
+        "head\n\n[output truncated: showing 10 of 99 chars; full output stored as artifact abc123 at /tmp/blobs/abc123 (42 bytes)]",
+    );
+    let truncated = find_truncation(&result).expect("parsed");
+    assert_eq!(truncated.total_bytes, 42);
+    assert_eq!(truncated.artifact_ref.id, "abc123");
+    assert_eq!(truncated.artifact_ref.location, "/tmp/blobs/abc123");
+    assert_eq!(truncated.artifact_ref.bytes, 42);
+
+    let plain = ToolResult::text("no truncation here");
+    assert!(find_truncation(&plain).is_none());
+}
+
+#[test]
+fn oversized_tool_result_is_previewed_head_and_tail() {
+    let huge = "a".repeat(TOOL_PREVIEW_BYTES * 3);
+    let result = ToolResult::text(huge.clone());
+    let preview = preview_result(&result);
+    let ContentBlock::Text { text } = &preview.content[0] else {
+        panic!("expected text block");
+    };
+    assert!(text.len() < huge.len());
+    assert!(text.starts_with(&"a".repeat(TOOL_PREVIEW_BYTES)));
+    assert!(text.ends_with(&"a".repeat(TOOL_PREVIEW_BYTES)));
+    assert!(text.contains("output preview truncated"));
+
+    let small = ToolResult::text("small");
+    assert_eq!(preview_result(&small), small);
+}
+
+#[test]
+fn oversized_multibyte_tool_result_preview_is_byte_bounded() {
+    // Four-byte code points: character-counting truncation would keep
+    // 128 KiB per side and blow past the 32 KiB byte budget.
+    let huge = "\u{1F600}".repeat(TOOL_PREVIEW_BYTES);
+    assert!(huge.len() > TOOL_PREVIEW_BYTES * 2);
+    let result = ToolResult::text(huge);
+    let preview = preview_result(&result);
+    let ContentBlock::Text { text } = &preview.content[0] else {
+        panic!("expected text block");
+    };
+    assert!(
+        text.len() <= TOOL_PREVIEW_BYTES * 2 + 256,
+        "preview byte length {} exceeds head+tail budget",
+        text.len()
+    );
+    assert!(text.starts_with('\u{1F600}'));
+    assert!(text.ends_with('\u{1F600}'));
+    assert!(text.contains("output preview truncated"));
+    assert!(std::str::from_utf8(text.as_bytes()).is_ok());
+}
+
+fn serialize_wire_len(event: &SessionEvent) -> usize {
+    let params = loom_protocol::SessionEventParams {
+        session_id: "session-1".into(),
+        seq: 1,
+        event_id: "event-1".into(),
+        timestamp: 1,
+        event: event.clone(),
+    };
+    serde_json::to_vec(&params).expect("serialize event").len()
+}
+
+#[test]
+fn oversized_tool_result_message_end_is_wire_bounded() {
+    let huge = "a".repeat(5 * 1024 * 1024);
+    let mut translator = translator();
+    translator.translate(&AgentEvent::TurnStart { turn: 0 });
+    let events = translator.translate(&AgentEvent::MessageEnd {
+        message: Message::tool_results(vec![ContentBlock::tool_result(
+            "c1",
+            Some("read".to_string()),
+            vec![ContentBlock::text(huge)],
+            false,
+        )]),
+    });
+    let [SessionEvent::MessageEnd { message, .. }] = events.as_slice() else {
+        panic!("expected message_end, got {events:?}");
+    };
+    let ContentBlock::ToolResult { content, .. } = &message.content[0] else {
+        panic!("expected tool result block");
+    };
+    let ContentBlock::Text { text } = &content[0] else {
+        panic!("expected text preview");
+    };
+    assert!(text.len() <= TOOL_PREVIEW_BYTES * 2 + 256);
+    assert!(text.contains("output preview truncated"));
+    assert!(
+        serialize_wire_len(&events[0]) < loom_protocol::DEFAULT_MAX_FRAME_BYTES,
+        "serialized message_end exceeds frame limit"
+    );
+
+    let media_len = 5 * 1024 * 1024;
+    let media = ContentBlock::Media {
+        kind: MediaKind::Image,
+        media_type: "image/png".to_string(),
+        source: MediaSource::Base64 {
+            data: "A".repeat(media_len),
+        },
+        name: Some("large.png".to_string()),
+    };
+    let tool_end = translator.translate(&AgentEvent::ToolExecutionEnd {
+        tool_call_id: "c2".to_string(),
+        tool_name: "read".to_string(),
+        result: ToolResult {
+            content: vec![media.clone()],
+            is_error: false,
+            error: None,
+        },
+        is_error: false,
+    });
+    assert!(
+        serialize_wire_len(&tool_end[0]) < loom_protocol::DEFAULT_MAX_FRAME_BYTES,
+        "serialized tool_end exceeds frame limit"
+    );
+    let SessionEvent::ToolEnd { result, .. } = &tool_end[0] else {
+        panic!("expected tool_end");
+    };
+    assert!(matches!(
+        &result.content[0],
+        ContentBlock::Text { text }
+            if text.contains("image/png") && text.contains(&media_len.to_string())
+    ));
+
+    let tool_message_end = translator.translate(&AgentEvent::MessageEnd {
+        message: Message::tool_results(vec![ContentBlock::tool_result(
+            "c2",
+            Some("read".to_string()),
+            vec![media],
+            false,
+        )]),
+    });
+    assert!(
+        serialize_wire_len(&tool_message_end[0]) < loom_protocol::DEFAULT_MAX_FRAME_BYTES,
+        "serialized tool message_end exceeds frame limit"
+    );
+    let SessionEvent::MessageEnd { message, .. } = &tool_message_end[0] else {
+        panic!("expected message_end");
+    };
+    let ContentBlock::ToolResult { content, .. } = &message.content[0] else {
+        panic!("expected tool result block");
+    };
+    assert!(matches!(
+        &content[0],
+        ContentBlock::Text { text }
+            if text.contains("image/png") && text.contains(&media_len.to_string())
+    ));
+
+    // Small media stays untouched on the wire.
+    let small = ContentBlock::Media {
+        kind: MediaKind::Image,
+        media_type: "image/png".to_string(),
+        source: MediaSource::Base64 {
+            data: "AAAA".to_string(),
+        },
+        name: Some("small.png".to_string()),
+    };
+    let small_result = preview_result(&ToolResult {
+        content: vec![small.clone()],
+        is_error: false,
+        error: None,
+    });
+    assert_eq!(small_result.content, vec![small]);
+}
+
+#[test]
+fn unknown_tool_update_falls_back_to_progress() {
+    let update = serde_json::json!({"kind": "custom", "x": 1});
+    assert_eq!(
+        parse_tool_update(&update),
+        ToolUpdate::Progress {
+            data: update.clone()
+        }
+    );
+    let stdout = serde_json::json!({"kind": "stdout_delta", "delta": "hi"});
+    assert_eq!(
+        parse_tool_update(&stdout),
+        ToolUpdate::StdoutDelta { delta: "hi".into() }
+    );
+}
+
+#[test]
+fn message_deltas_share_assistant_message_id() {
+    let mut translator = translator();
+    assert!(translator.translate(&AgentEvent::AgentStart).len() == 1);
+    assert_eq!(
+        translator.translate(&AgentEvent::TurnStart { turn: 0 }),
+        vec![SessionEvent::TurnStart {
+            turn_id: "turn-1".into(),
+            index: 0
+        }]
+    );
+    let start = translator.translate(&AgentEvent::MessageStart {
+        message: Message::new(Role::Assistant, vec![]),
+    });
+    let message_id = match &start[0] {
+        SessionEvent::MessageStart { message_id, .. } => message_id.clone(),
+        other => panic!("unexpected: {other:?}"),
+    };
+    let delta = translator.translate(&AgentEvent::MessageUpdate {
+        delta: loom_core::MessageDelta::TextDelta {
+            index: 0,
+            delta: "hi".into(),
+        },
+    });
+    assert_eq!(
+        delta,
+        vec![SessionEvent::MessageDelta {
+            message_id: message_id.clone(),
+            delta: ProtocolDelta::TextDelta {
+                index: 0,
+                delta: "hi".into()
+            }
+        }]
+    );
+    let end = translator.translate(&AgentEvent::MessageEnd {
+        message: Message::assistant_text("hi"),
+    });
+    assert!(
+        matches!(&end[0], SessionEvent::MessageEnd { message_id: id, .. } if *id == message_id)
+    );
+    // A second message gets a fresh id.
+    let second = translator.translate(&AgentEvent::MessageStart {
+        message: Message::new(Role::Assistant, vec![]),
+    });
+    assert!(
+        matches!(&second[0], SessionEvent::MessageStart { message_id: id, .. } if *id != message_id)
+    );
+}
+
+#[test]
+fn turn_end_before_abnormal_agent_end_carries_terminal_reason() {
+    for reason in [
+        AgentEndReason::Cancelled,
+        AgentEndReason::Error,
+        AgentEndReason::Completed,
+        AgentEndReason::MaxTurns,
+    ] {
+        let mut translator = translator();
+        translator.translate(&AgentEvent::TurnStart { turn: 0 });
+        assert!(
+            translator
+                .translate(&AgentEvent::TurnEnd { turn: 0 })
+                .is_empty(),
+            "turn_end waits for the following event to determine terminal reason"
+        );
+        let events = translator.translate(&AgentEvent::AgentEnd {
+            reason: reason.clone(),
+        });
+        assert_eq!(events.len(), 2, "turn_end + agent_end for {reason:?}");
+        let expected = match reason {
+            AgentEndReason::Cancelled | AgentEndReason::Error => Some(reason.clone()),
+            AgentEndReason::Completed | AgentEndReason::MaxTurns => None,
+        };
+        assert!(
+            matches!(
+                &events[0],
+                SessionEvent::TurnEnd {
+                    reason: actual,
+                    ..
+                } if *actual == expected
+            ),
+            "unexpected reason for {reason:?}: {:?}",
+            events[0]
+        );
+        assert_eq!(events[1], SessionEvent::AgentEnd { reason });
+    }
+}
+
+#[test]
+fn intermediate_turn_end_flushes_on_next_turn_start() {
+    let mut translator = translator();
+    translator.translate(&AgentEvent::TurnStart { turn: 0 });
+    assert!(
+        translator
+            .translate(&AgentEvent::TurnEnd { turn: 0 })
+            .is_empty()
+    );
+    let events = translator.translate(&AgentEvent::TurnStart { turn: 1 });
+    assert_eq!(events.len(), 2);
+    assert!(matches!(
+        &events[0],
+        SessionEvent::TurnEnd {
+            index: 0,
+            reason: None,
+            ..
+        }
+    ));
+    assert_eq!(
+        events[1],
+        SessionEvent::TurnStart {
+            turn_id: "turn-1".into(),
+            index: 1
+        }
+    );
+    assert!(
+        translator
+            .translate(&AgentEvent::TurnEnd { turn: 1 })
+            .is_empty()
+    );
+    let events = translator.translate(&AgentEvent::AgentEnd {
+        reason: AgentEndReason::Error,
+    });
+    assert!(matches!(
+        &events[0],
+        SessionEvent::TurnEnd {
+            index: 1,
+            reason: Some(AgentEndReason::Error),
+            ..
+        }
+    ));
+}
+
+#[test]
+fn agent_end_closes_open_turn_with_reason() {
+    let mut translator = translator();
+    translator.translate(&AgentEvent::TurnStart { turn: 2 });
+    let events = translator.translate(&AgentEvent::AgentEnd {
+        reason: AgentEndReason::Cancelled,
+    });
+    assert_eq!(events.len(), 2);
+    assert!(matches!(
+        &events[0],
+        SessionEvent::TurnEnd {
+            index: 2,
+            reason: Some(AgentEndReason::Cancelled),
+            ..
+        }
+    ));
+    assert_eq!(
+        events[1],
+        SessionEvent::AgentEnd {
+            reason: AgentEndReason::Cancelled
+        }
+    );
+    // A turn that was already closed is not closed twice.
+    let events = translator.translate(&AgentEvent::AgentEnd {
+        reason: AgentEndReason::Completed,
+    });
+    assert_eq!(events.len(), 1);
+}
+
+#[test]
+fn agent_end_closes_open_turn_without_reason_on_normal_completion() {
+    for reason in [AgentEndReason::Completed, AgentEndReason::MaxTurns] {
+        let mut translator = translator();
+        translator.translate(&AgentEvent::TurnStart { turn: 0 });
+        let events = translator.translate(&AgentEvent::AgentEnd {
+            reason: reason.clone(),
+        });
+        assert_eq!(events.len(), 2, "turn_end + agent_end for {reason:?}");
+        assert!(
+            matches!(&events[0], SessionEvent::TurnEnd { reason: None, .. }),
+            "normal agent end must not synthesize a terminal turn reason: {:?}",
+            events[0]
+        );
+    }
+    // Error is also a terminal reason attributed to the synthesized turn end.
+    let mut translator = translator();
+    translator.translate(&AgentEvent::TurnStart { turn: 0 });
+    let events = translator.translate(&AgentEvent::AgentEnd {
+        reason: AgentEndReason::Error,
+    });
+    assert!(matches!(
+        &events[0],
+        SessionEvent::TurnEnd {
+            reason: Some(AgentEndReason::Error),
+            ..
+        }
+    ));
+}
+
+#[test]
+fn fail_closes_open_turn_and_emits_agent_end_error() {
+    let mut translator = translator();
+    translator.translate(&AgentEvent::TurnStart { turn: 0 });
+    let events = translator.fail(LoomError::session("boom"));
+    assert_eq!(events.len(), 3);
+    assert!(matches!(&events[0], SessionEvent::Error { turn_id: Some(id), .. } if id == "turn-1"));
+    assert!(matches!(
+        &events[1],
+        SessionEvent::TurnEnd {
+            reason: Some(AgentEndReason::Error),
+            ..
+        }
+    ));
+    assert_eq!(
+        events[2],
+        SessionEvent::AgentEnd {
+            reason: AgentEndReason::Error
+        }
+    );
+}
+
+#[test]
+fn fail_after_agent_end_suppresses_duplicate_agent_end() {
+    let mut translator = translator();
+    translator.translate(&AgentEvent::TurnStart { turn: 0 });
+    let terminal = translator.translate(&AgentEvent::AgentEnd {
+        reason: AgentEndReason::Completed,
+    });
+    assert!(
+        terminal
+            .iter()
+            .any(|event| matches!(event, SessionEvent::AgentEnd { .. }))
+    );
+    let events = translator.fail(LoomError::session("late store append failure"));
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, SessionEvent::Error { .. })),
+        "fail must still report the error: {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, SessionEvent::AgentEnd { .. })),
+        "fail must not emit a second agent_end after a terminal one: {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, SessionEvent::TurnEnd { .. })),
+        "the turn was already closed by agent_end: {events:?}"
+    );
+}
+
+mod context_usage_tests {
+    use super::*;
+    use loom_core::{Message, StopReason, Usage};
+
+    fn translator_with_window() -> Translator {
+        Translator::new("turn-1".into(), Arc::new(AtomicUsize::new(0)))
+            .with_context_window(Some(1000))
+    }
+
+    fn usage() -> Usage {
+        Usage {
+            input_tokens: 100,
+            output_tokens: 20,
+            cache_read_input_tokens: Some(10),
+            cache_creation_input_tokens: None,
+        }
+    }
+
+    #[test]
+    fn message_and_turn_end_carry_context_from_usage_and_window() {
+        let mut translator = translator_with_window();
+        translator.translate(&AgentEvent::TurnStart { turn: 0 });
+        let mut assistant = Message::assistant_text("hi");
+        assistant.usage = Some(usage());
+        assistant.stop_reason = Some(StopReason::EndTurn);
+        let events = translator.translate(&AgentEvent::MessageEnd { message: assistant });
+        let context = match &events[0] {
+            SessionEvent::MessageEnd { context, .. } => context.clone(),
+            other => panic!("unexpected: {other:?}"),
+        };
+        assert_eq!(
+            context,
+            Some(ContextUsage {
+                prompt_tokens: 110,
+                context_window: 1000
+            })
+        );
+        translator.translate(&AgentEvent::TurnEnd { turn: 0 });
+        let terminal = translator.translate(&AgentEvent::AgentEnd {
+            reason: AgentEndReason::Completed,
+        });
+        let context = match &terminal[0] {
+            SessionEvent::TurnEnd { context, .. } => context.clone(),
+            other => panic!("unexpected: {other:?}"),
+        };
+        assert_eq!(
+            context,
+            Some(ContextUsage {
+                prompt_tokens: 110,
+                context_window: 1000
+            })
+        );
+    }
+
+    #[test]
+    fn unknown_window_leaves_context_absent() {
+        let mut translator = Translator::new("turn-1".into(), Arc::new(AtomicUsize::new(0)));
+        translator.translate(&AgentEvent::TurnStart { turn: 0 });
+        let mut assistant = Message::assistant_text("hi");
+        assistant.usage = Some(usage());
+        let events = translator.translate(&AgentEvent::MessageEnd { message: assistant });
+        assert!(matches!(
+            &events[0],
+            SessionEvent::MessageEnd { context: None, .. }
+        ));
+        translator.translate(&AgentEvent::TurnEnd { turn: 0 });
+        let terminal = translator.translate(&AgentEvent::AgentEnd {
+            reason: AgentEndReason::Cancelled,
+        });
+        assert!(matches!(
+            &terminal[0],
+            SessionEvent::TurnEnd { context: None, .. }
+        ));
+    }
+}
+
+mod user_message_tests {
+    use super::*;
+    use loom_core::{Message, Role, StopReason, Usage};
+
+    fn sample_usage() -> Usage {
+        Usage {
+            input_tokens: 12,
+            output_tokens: 3,
+            cache_read_input_tokens: None,
+            cache_creation_input_tokens: None,
+        }
+    }
+
+    #[test]
+    fn user_messages_are_filtered_and_tool_messages_keep_turn_usage() {
+        let mut translator = Translator::new("t1".into(), Arc::new(AtomicUsize::new(0)));
+        let started = translator.translate(&AgentEvent::TurnStart { turn: 1 });
+        assert!(matches!(
+            started.as_slice(),
+            [SessionEvent::TurnStart { .. }]
+        ));
+
+        let user = Message::user("hello");
+        translator.translate(&AgentEvent::MessageStart {
+            message: user.clone(),
+        });
+        let user_end = translator.translate(&AgentEvent::MessageEnd { message: user });
+        assert!(
+            user_end.is_empty(),
+            "backend user echoes must not duplicate synthesized messages: {user_end:?}"
+        );
+
+        let mut assistant = Message::assistant_text("hi");
+        assistant.usage = Some(sample_usage());
+        assistant.stop_reason = Some(StopReason::ToolUse);
+        translator.translate(&AgentEvent::MessageStart {
+            message: Message::assistant(vec![]),
+        });
+        let assistant_end = translator.translate(&AgentEvent::MessageEnd {
+            message: assistant.clone(),
+        });
+        assert!(assistant_end.iter().any(|event| matches!(
+            event,
+            SessionEvent::MessageEnd { message, .. } if message.role == Role::Assistant
+        )));
+
+        let tool_end = translator.translate(&AgentEvent::MessageEnd {
+            message: Message::tool_results(vec![ContentBlock::tool_result(
+                "c1",
+                Some("read".to_string()),
+                vec![ContentBlock::text("ok")],
+                false,
+            )]),
+        });
+        assert!(matches!(
+            tool_end.as_slice(),
+            [SessionEvent::MessageEnd { .. }]
+        ));
+
+        translator.translate(&AgentEvent::TurnEnd { turn: 1 });
+        let terminal = translator.translate(&AgentEvent::AgentEnd {
+            reason: AgentEndReason::Completed,
+        });
+        let (usage, stop_reason) = terminal
+            .iter()
+            .find_map(|event| match event {
+                SessionEvent::TurnEnd {
+                    usage, stop_reason, ..
+                } => Some((*usage, stop_reason.clone())),
+                _ => None,
+            })
+            .expect("turn_end event");
+        assert_eq!(usage, Some(sample_usage()));
+        assert_eq!(stop_reason, Some(StopReason::ToolUse));
+    }
+}
+
+mod turn_reset_tests {
+    use super::*;
+    use loom_core::Message;
+
+    #[test]
+    fn turn_start_resets_usage_and_stop_reason_for_the_next_turn() {
+        let mut translator = Translator::new("t1".into(), Arc::new(AtomicUsize::new(0)));
+        translator.translate(&AgentEvent::TurnStart { turn: 0 });
+        translator.translate(&AgentEvent::MessageStart {
+            message: Message::assistant(vec![]),
+        });
+        let mut assistant = Message::assistant_text("hi");
+        assistant.usage = Some(Usage {
+            input_tokens: 12,
+            output_tokens: 3,
+            cache_read_input_tokens: None,
+            cache_creation_input_tokens: None,
+        });
+        assistant.stop_reason = Some(StopReason::ToolUse);
+        translator.translate(&AgentEvent::MessageEnd { message: assistant });
+        assert!(
+            translator
+                .translate(&AgentEvent::TurnEnd { turn: 0 })
+                .is_empty()
+        );
+
+        let events = translator.translate(&AgentEvent::TurnStart { turn: 1 });
+        assert_eq!(events.len(), 2);
+        assert!(matches!(
+            &events[0],
+            SessionEvent::TurnEnd {
+                index: 0,
+                usage: Some(Usage {
+                    input_tokens: 12,
+                    output_tokens: 3,
+                    ..
+                }),
+                stop_reason: Some(StopReason::ToolUse),
+                ..
+            }
+        ));
+
+        // Turn 1 produces no assistant message; its turn_end must not inherit
+        // turn 0's usage or stop reason.
+        assert!(
+            translator
+                .translate(&AgentEvent::TurnEnd { turn: 1 })
+                .is_empty()
+        );
+        let terminal = translator.translate(&AgentEvent::AgentEnd {
+            reason: AgentEndReason::Completed,
+        });
+        assert_eq!(terminal.len(), 2);
+        assert!(matches!(
+            &terminal[0],
+            SessionEvent::TurnEnd {
+                index: 1,
+                usage: None,
+                stop_reason: None,
+                ..
+            }
+        ));
+    }
+}

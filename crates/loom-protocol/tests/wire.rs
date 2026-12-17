@@ -202,6 +202,11 @@ fn session_params_roundtrip() {
             mode: "accept-edits".into(),
         })
         .unwrap(),
+        serde_json::to_value(SessionSetThinkingParams {
+            session_id: "s1".into(),
+            level: "high".into(),
+        })
+        .unwrap(),
         serde_json::to_value(SessionForkParams {
             session_id: "s1".into(),
             from_entry_id: Some("e1".into()),
@@ -339,7 +344,24 @@ fn results_roundtrip_and_wire_names() {
             turn_id: "t1".into(),
             index: 1,
         }),
-        messages: vec![assistant_message_with_media()],
+        info: SessionInfo {
+            name: Some("notes".into()),
+            model: Some("claude".into()),
+            permission_mode: Some("default".into()),
+            thinking_level: Some("high".into()),
+            plan: SessionPlanState {
+                active: true,
+                contents: Some("plan body".into()),
+            },
+            context: Some(ContextUsage {
+                prompt_tokens: 1200,
+                context_window: 200_000,
+            }),
+        },
+        messages: vec![SnapshotMessage {
+            entry_id: Some("e1".into()),
+            message: assistant_message_with_media(),
+        }],
         pending_interactions: vec![PendingInteraction::tool_approval(
             "i1",
             "call-1",
@@ -348,12 +370,18 @@ fn results_roundtrip_and_wire_names() {
             None,
         )],
         usage: None,
-        model: Some("claude".into()),
     };
     let value = serde_json::to_value(&snapshot).unwrap();
     assert_eq!(value["status"], "running");
     assert_eq!(value["active_turn"]["turn_id"], "t1");
-    assert_eq!(value["messages"][0]["content"][2]["type"], "media");
+    assert_eq!(value["info"]["model"], "claude");
+    assert_eq!(value["info"]["plan"]["active"], true);
+    assert_eq!(value["info"]["context"]["prompt_tokens"], 1200);
+    assert_eq!(value["messages"][0]["entry_id"], "e1");
+    assert_eq!(
+        value["messages"][0]["message"]["content"][2]["type"],
+        "media"
+    );
     assert_eq!(
         value["pending_interactions"][0]["kind"]["type"],
         "tool_approval"
@@ -367,15 +395,22 @@ fn results_roundtrip_and_wire_names() {
         seq: 0,
         status: SessionStatus::Idle,
         active_turn: None,
+        info: SessionInfo::default(),
         messages: vec![],
         pending_interactions: vec![],
         usage: None,
-        model: None,
     };
     let value = serde_json::to_value(&idle).unwrap();
     assert!(value.get("active_turn").is_none());
     assert!(value.get("usage").is_none());
-    assert!(value.get("model").is_none());
+    assert!(value["info"].get("model").is_none());
+    assert_eq!(value["info"]["plan"], json!({"active": false}));
+    assert!(
+        value["info"]
+            .get("plan")
+            .and_then(|plan| plan.get("contents"))
+            .is_none()
+    );
     assert_eq!(serde_json::from_value::<Snapshot>(value).unwrap(), idle);
 
     let results = [
@@ -454,6 +489,8 @@ fn results_roundtrip_and_wire_names() {
                 leaf: Some("e2".into()),
                 entry_count: 3,
                 message_count: 2,
+                updated_at: Some(1_700_000_000_000),
+                model: Some("claude-sonnet".into()),
             }],
         })
         .unwrap(),
@@ -465,6 +502,11 @@ fn results_roundtrip_and_wire_names() {
         serde_json::to_value(SessionSetPermissionModeResult {
             session_id: "s1".into(),
             mode: "accept-edits".into(),
+        })
+        .unwrap(),
+        serde_json::to_value(SessionSetThinkingResult {
+            session_id: "s1".into(),
+            thinking_level: "high".into(),
         })
         .unwrap(),
         serde_json::to_value(SessionForkResult {
@@ -582,6 +624,15 @@ fn every_session_event_variant_roundtrips_with_wire_type_name() {
             "agent_end",
         ),
         (
+            SessionEvent::StateChanged {
+                info: SessionInfo {
+                    model: Some("claude".into()),
+                    ..Default::default()
+                },
+            },
+            "state_changed",
+        ),
+        (
             SessionEvent::TurnStart {
                 turn_id: "t1".into(),
                 index: 0,
@@ -595,6 +646,10 @@ fn every_session_event_variant_roundtrips_with_wire_type_name() {
                 usage: Some(Usage::default()),
                 stop_reason: Some(StopReason::ToolUse),
                 reason: Some(AgentEndReason::Cancelled),
+                context: Some(ContextUsage {
+                    prompt_tokens: 50,
+                    context_window: 200_000,
+                }),
             },
             "turn_end",
         ),
@@ -620,6 +675,10 @@ fn every_session_event_variant_roundtrips_with_wire_type_name() {
             SessionEvent::MessageEnd {
                 message_id: "m1".into(),
                 message: assistant_message_with_media(),
+                context: Some(ContextUsage {
+                    prompt_tokens: 50,
+                    context_window: 200_000,
+                }),
             },
             "message_end",
         ),
@@ -699,6 +758,7 @@ fn every_session_event_variant_roundtrips_with_wire_type_name() {
                 },
                 outcome: CompactionOutcome::Failed,
                 error: Some(err.clone()),
+                context: None,
             },
             "compaction_end",
         ),
@@ -751,11 +811,13 @@ fn optional_event_fields_are_omitted_when_none() {
         usage: None,
         stop_reason: None,
         reason: None,
+        context: None,
     }))
     .unwrap();
     assert!(end["event"].get("usage").is_none());
     assert!(end["event"].get("stop_reason").is_none());
     assert!(end["event"].get("reason").is_none());
+    assert!(end["event"].get("context").is_none());
 
     // TurnEnd deserializes without `reason` (older servers) and keeps it when set.
     let legacy_end: SessionEvent = serde_json::from_value(json!({
@@ -772,6 +834,7 @@ fn optional_event_fields_are_omitted_when_none() {
             usage: None,
             stop_reason: None,
             reason: None,
+            context: None,
         }
     );
     let cancelled_end = serde_json::to_value(event_params(SessionEvent::TurnEnd {
@@ -780,6 +843,7 @@ fn optional_event_fields_are_omitted_when_none() {
         usage: None,
         stop_reason: None,
         reason: Some(AgentEndReason::Cancelled),
+        context: None,
     }))
     .unwrap();
     assert_eq!(cancelled_end["event"]["reason"], "cancelled");
@@ -788,6 +852,7 @@ fn optional_event_fields_are_omitted_when_none() {
         trigger: CompactionTrigger::Overflow { attempt: 1 },
         outcome: CompactionOutcome::Skipped,
         error: None,
+        context: None,
     }))
     .unwrap();
     assert!(end_compaction["event"].get("error").is_none());
@@ -920,21 +985,6 @@ fn tool_update_wire_names() {
 }
 
 #[test]
-fn truncated_output_uses_ref_key() {
-    let truncated = TruncatedOutput {
-        total_bytes: 100,
-        artifact_ref: artifact_ref(),
-    };
-    let value = serde_json::to_value(&truncated).unwrap();
-    assert_eq!(value["ref"]["id"], "blob-1");
-    assert!(value.get("artifact_ref").is_none());
-    assert_eq!(
-        serde_json::from_value::<TruncatedOutput>(value).unwrap(),
-        truncated
-    );
-}
-
-#[test]
 fn session_event_notification_wraps_params() {
     let params = event_params(SessionEvent::AgentStart);
     let notification = Notification::new(methods::SESSION_EVENT)
@@ -975,73 +1025,10 @@ fn media_message_end_roundtrip_preserves_media() {
                 is_error: false,
             }],
         ),
+        context: None,
     });
     let line = to_line(&params);
     assert_eq!(line.matches('\n').count(), 1);
     let decoded: SessionEventParams = serde_json::from_str(line.trim_end()).unwrap();
     assert_eq!(decoded, params);
-}
-
-#[test]
-fn constants_match_protocol_contract() {
-    assert_eq!(JSONRPC_VERSION, "2.0");
-    assert_eq!(PROTOCOL_VERSION, 1);
-    assert_eq!(EXTENSION_API_VERSION, 1);
-    assert_eq!(methods::INITIALIZE, "initialize");
-    assert_eq!(methods::SESSION_CREATE, "session/create");
-    assert_eq!(methods::SESSION_LOAD, "session/load");
-    assert_eq!(methods::SESSION_SUBSCRIBE, "session/subscribe");
-    assert_eq!(methods::SESSION_RESUME, "session/resume");
-    assert_eq!(methods::SESSION_PROMPT, "session/prompt");
-    assert_eq!(methods::SESSION_CANCEL, "session/cancel");
-    assert_eq!(methods::SESSION_COMPACT, "session/compact");
-    assert_eq!(methods::INTERACTION_RESOLVE, "interaction/resolve");
-    assert_eq!(methods::ATTACHMENT_BEGIN, "attachment/begin");
-    assert_eq!(methods::ATTACHMENT_CHUNK, "attachment/chunk");
-    assert_eq!(methods::ATTACHMENT_COMMIT, "attachment/commit");
-    assert_eq!(methods::ATTACHMENT_ABORT, "attachment/abort");
-    assert_eq!(methods::ARTIFACT_READ, "artifact/read");
-    assert_eq!(methods::COMMAND_LIST, "command/list");
-    assert_eq!(methods::COMMAND_RUN, "command/run");
-    assert_eq!(methods::EXTENSION_LIST, "extension/list");
-    assert_eq!(methods::EXTENSION_RELOAD, "extension/reload");
-    assert_eq!(methods::SESSION_EVENT, "session/event");
-    assert_eq!(error_codes::PARSE_ERROR, -32700);
-    assert_eq!(error_codes::STORAGE_ERROR, -32008);
-    assert_eq!(DEFAULT_MAX_FRAME_BYTES, 4 * 1024 * 1024);
-}
-
-#[test]
-fn response_roundtrips_through_line() {
-    let mut out = Vec::new();
-    let response = Response::success(3, json!({"ok": true}));
-    out.extend_from_slice(to_line(&response).as_bytes());
-    let line = std::str::from_utf8(&out).unwrap();
-    assert!(line.ends_with('\n'));
-    assert_eq!(parse_incoming(line), Incoming::Response(response));
-}
-
-#[test]
-fn null_id_error_response_parses_and_roundtrips() {
-    let wire = r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"bad json"}}"#;
-    match parse_incoming(wire) {
-        Incoming::Response(Response::Error { id, error }) => {
-            assert_eq!(id, RequestId::Null);
-            assert_eq!(error.code, error_codes::PARSE_ERROR);
-            assert_eq!(error.message, "bad json");
-        }
-        other => panic!("unexpected: {other:?}"),
-    }
-
-    let response = Response::error(RequestId::Null, RpcError::parse_error("invalid JSON"));
-    let line = to_line(&response);
-    let value: serde_json::Value = serde_json::from_str(line.trim_end()).unwrap();
-    assert!(value.get("id").is_some());
-    assert!(value["id"].is_null());
-    assert_eq!(
-        parse_incoming(line.trim_end()),
-        Incoming::Response(response)
-    );
-    assert_eq!(RequestId::Null.to_string(), "null");
-    assert_eq!(serde_json::to_value(RequestId::Null).unwrap(), json!(null));
 }

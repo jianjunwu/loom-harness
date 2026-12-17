@@ -66,6 +66,7 @@ impl PendingInteraction {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum InteractionResolution {
     Approved,
+    ApprovedAlways,
     Denied {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
@@ -78,6 +79,10 @@ pub enum InteractionResolution {
 impl InteractionResolution {
     pub fn approved() -> Self {
         Self::Approved
+    }
+
+    pub fn approved_always() -> Self {
+        Self::ApprovedAlways
     }
 
     pub fn denied(reason: Option<String>) -> Self {

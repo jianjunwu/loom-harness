@@ -47,6 +47,13 @@ impl PermissionBroker for ProtocolPermissionBroker {
         let interaction_lock = self.shared.interaction_lock.lock().await;
         {
             let mut state = self.shared.state.lock().await;
+            if state
+                .remembered_approvals
+                .iter()
+                .any(|approval| approval.matches(request))
+            {
+                return PermissionDecision::allow();
+            }
             state.waiters.insert(interaction_id.clone(), tx);
         }
         if let Err(error) = self.shared.store.append(
@@ -126,16 +133,17 @@ fn input_result_from_resolution(resolution: &InteractionResolution) -> Result<St
                 .clone()
                 .unwrap_or_else(|| "user input denied".to_string()),
         )),
-        InteractionResolution::Approved => Err(LoomError::new(
-            ErrorKind::ToolError,
-            "unexpected approval for user input",
-        )),
+        InteractionResolution::Approved | InteractionResolution::ApprovedAlways => Err(
+            LoomError::new(ErrorKind::ToolError, "unexpected approval for user input"),
+        ),
     }
 }
 
 pub fn decision_from_resolution(resolution: &InteractionResolution) -> PermissionDecision {
     match resolution {
-        InteractionResolution::Approved => PermissionDecision::allow(),
+        InteractionResolution::Approved | InteractionResolution::ApprovedAlways => {
+            PermissionDecision::allow()
+        }
         InteractionResolution::Denied { reason } => {
             PermissionDecision::deny(reason.clone().unwrap_or_else(|| "denied".to_string()))
         }
@@ -171,17 +179,10 @@ pub async fn try_resolve_interaction(
     resolution: InteractionResolution,
 ) -> Result<Option<InteractionResolveStatus>, LoomError> {
     let _guard = shared.interaction_lock.lock().await;
-    let waiter = {
-        let mut state = shared.state.lock().await;
-        let permission = state.waiters.remove(interaction_id);
-        let input = state.input_waiters.remove(interaction_id);
-        permission
-            .map(InteractionWaiter::Permission)
-            .or_else(|| input.map(InteractionWaiter::Input))
-    };
     let session = match shared.store.load(&shared.session_id) {
         Ok(session) => session,
         Err(error) => {
+            let waiter = take_waiter(shared, interaction_id).await;
             deny_waiter(waiter, "failed to load session");
             if is_session_not_found(&error) {
                 return Ok(None);
@@ -196,20 +197,51 @@ pub async fn try_resolve_interaction(
                 if resolved_id == interaction_id
         )
     });
-    let is_pending = loom_session::pending_interactions(&session)?
-        .iter()
-        .any(|interaction| interaction.id == interaction_id);
+    let pending_interaction = loom_session::pending_interactions(&session)?
+        .into_iter()
+        .find(|interaction| interaction.id == interaction_id);
+    let has_waiter = {
+        let state = shared.state.lock().await;
+        state.waiters.contains_key(interaction_id)
+            || state.input_waiters.contains_key(interaction_id)
+    };
 
-    if waiter.is_some() || is_pending {
-        if !is_pending {
+    if pending_interaction.is_some() || has_waiter {
+        let Some(pending_interaction) = pending_interaction else {
             // A waiter without a persisted pending interaction is unexpected;
             // fail closed instead of leaving the waiter hanging.
+            let waiter = take_waiter(shared, interaction_id).await;
             deny_waiter(waiter, "interaction is not pending");
             if already_resolved {
                 return Ok(Some(InteractionResolveStatus::AlreadyResolved));
             }
             return Ok(None);
+        };
+        if matches!(resolution, InteractionResolution::ApprovedAlways) {
+            if !matches!(
+                pending_interaction.kind,
+                loom_core::InteractionKind::ToolApproval { .. }
+            ) {
+                return Err(LoomError::new(
+                    ErrorKind::InvalidRequest,
+                    "approved_always is only valid for tool approvals",
+                ));
+            }
+            let recorder = {
+                let state = shared.state.lock().await;
+                state.approval_recorder.clone()
+            };
+            let Some(recorder) = recorder else {
+                return Err(LoomError::new(
+                    ErrorKind::InvalidRequest,
+                    "backend does not support remembered approvals",
+                ));
+            };
+            let approval = recorder.remember_tool_approval(&pending_interaction)?;
+            let mut state = shared.state.lock().await;
+            state.remembered_approvals.push(approval);
         }
+        let waiter = take_waiter(shared, interaction_id).await;
         if let Err(error) = loom_session::resolve_interaction(
             shared.store.as_ref(),
             &shared.session_id,
@@ -240,6 +272,18 @@ pub async fn try_resolve_interaction(
         return Ok(Some(InteractionResolveStatus::AlreadyResolved));
     }
     Ok(None)
+}
+
+async fn take_waiter(
+    shared: &Arc<RuntimeShared>,
+    interaction_id: &str,
+) -> Option<InteractionWaiter> {
+    let mut state = shared.state.lock().await;
+    let permission = state.waiters.remove(interaction_id);
+    let input = state.input_waiters.remove(interaction_id);
+    permission
+        .map(InteractionWaiter::Permission)
+        .or_else(|| input.map(InteractionWaiter::Input))
 }
 
 /// Denies every pending interaction for a session (cancel, turn failure, or

@@ -8,16 +8,16 @@ use loom_core::{
     AgentInput, CancellationToken, InteractionResolution, LoomError, Message, PermissionDecision,
 };
 use loom_protocol::methods;
-use loom_protocol::results::{CommandInfo, ExtensionInfo, ModelSummary};
+use loom_protocol::results::{CommandInfo, ExtensionInfo, ModelSummary, SnapshotMessage};
 use loom_protocol::{
-    ActiveTurn, Notification, SessionEvent, SessionEventParams, SessionStatus, SessionUsageSummary,
-    Snapshot,
+    ActiveTurn, ContextUsage, Notification, SessionEvent, SessionEventParams, SessionInfo,
+    SessionStatus, SessionUsageSummary, Snapshot,
 };
-use loom_session::SessionStore;
+use loom_session::{EntryKind, Session, SessionStore};
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 use uuid::Uuid;
 
-use crate::backend::{SessionBackend, SteerSink};
+use crate::backend::{ApprovalRecorder, RememberedApproval, SessionBackend, SteerSink};
 use crate::journal::JournalFile;
 use crate::server::Outbound;
 
@@ -105,6 +105,57 @@ pub fn reconcile_pending_user_messages(
     remaining
 }
 
+const SESSION_NAME_NAMESPACE: &str = "session";
+
+/// Latest display name recorded on the session's custom metadata entries.
+pub(crate) fn latest_session_name(session: &Session) -> Option<String> {
+    let mut name = None;
+    for entry in &session.entries {
+        if let EntryKind::Custom {
+            namespace: Some(namespace),
+            data,
+        } = &entry.kind
+            && namespace == SESSION_NAME_NAMESPACE
+            && let Some(value) = data.get("name").and_then(serde_json::Value::as_str)
+        {
+            name = Some(value.to_string());
+        }
+    }
+    name
+}
+
+/// Latest model recorded on the current branch: a `ModelChange` entry, or the
+/// model on the latest usage record when the session never switched models.
+pub(crate) fn latest_session_model(session: &Session) -> Option<String> {
+    let path = session.current_path().ok();
+    let entries: Vec<&loom_session::SessionEntry> = match path {
+        Some(path) => path,
+        None => session.entries.iter().collect(),
+    };
+    entries
+        .into_iter()
+        .rev()
+        .find_map(|entry| match &entry.kind {
+            EntryKind::ModelChange { model, .. } => Some(model.clone()),
+            EntryKind::Usage {
+                model: Some(model), ..
+            } => Some(model.clone()),
+            _ => None,
+        })
+}
+
+/// Applies backend-reported context fields to session metadata.
+pub(crate) fn apply_context_info(
+    info: &mut SessionInfo,
+    context_window: Option<u64>,
+    context_usage: Option<ContextUsage>,
+) {
+    info.context = context_usage;
+    if let (Some(window), Some(context)) = (context_window, info.context.as_mut()) {
+        context.context_window = window;
+    }
+}
+
 pub(crate) fn projected_store_messages(shared: &RuntimeShared) -> Option<Vec<Message>> {
     shared
         .store
@@ -141,6 +192,10 @@ pub struct RuntimeState {
     pub commands: Option<Result<Vec<CommandInfo>, LoomError>>,
     pub extensions: Option<Result<(u64, Vec<ExtensionInfo>), LoomError>>,
     pub models: Option<Vec<ModelSummary>>,
+    pub info: SessionInfo,
+    pub remembered_approvals: Vec<Arc<dyn RememberedApproval>>,
+    pub approval_recorder: Option<Arc<dyn ApprovalRecorder>>,
+    pub context_window: Option<u64>,
 }
 
 /// Request for the turn task to drain pending events and pause polling the
@@ -313,6 +368,10 @@ impl RuntimeShared {
                 commands: None,
                 extensions: None,
                 models: None,
+                info: SessionInfo::default(),
+                remembered_approvals: Vec::new(),
+                approval_recorder: None,
+                context_window: None,
             }),
             interaction_lock: AsyncMutex::new(()),
             max_journal_events,
@@ -348,6 +407,9 @@ impl RuntimeShared {
     pub async fn emit_locked(&self, state: &mut RuntimeState, event: SessionEvent) {
         if self.is_deleted() || self.outbound_close.is_cancelled() {
             return;
+        }
+        if let Some(context) = event_context(&event) {
+            state.info.context = Some(context.clone());
         }
         state.seq += 1;
         let seq = state.seq;
@@ -392,6 +454,17 @@ impl RuntimeShared {
     pub(crate) fn with_outbound_cancel(mut self, cancel: CancellationToken) -> Self {
         self.outbound_close = cancel;
         self
+    }
+
+    /// Replaces session metadata and emits `state_changed` only when the
+    /// visible info changed. Callers hold the state lock.
+    pub async fn update_info_locked(&self, state: &mut RuntimeState, info: SessionInfo) {
+        if state.info == info {
+            return;
+        }
+        state.info = info.clone();
+        self.emit_locked(state, SessionEvent::StateChanged { info })
+            .await;
     }
 
     /// Marks the runtime as being deleted; new prompts and reloads must reject
@@ -457,19 +530,28 @@ impl SessionRuntime {
     /// lock so the snapshot is consistent with journal/seq.
     pub fn snapshot_locked(&self, state: &mut RuntimeState) -> Result<Snapshot, LoomError> {
         let session = self.shared.store.load(&self.shared.session_id)?;
-        let mut messages = session.project()?;
+        let entries = session.project_entries()?;
+        let store_messages: Vec<Message> =
+            entries.iter().map(|(_, message)| message.clone()).collect();
         // A synthesized user message_end may have advanced seq before the
         // backend persisted the input. Keep those messages in the snapshot so
         // every message covered by snapshot.seq is present, dropping them once
         // the store projection contains the matching persisted copy.
         let pending = reconcile_pending_user_messages(
             std::mem::take(&mut state.pending_user_messages),
-            &messages,
+            &store_messages,
         );
-        for entry in &pending {
-            messages.push(entry.message.clone());
+        let mut messages: Vec<SnapshotMessage> = entries
+            .into_iter()
+            .map(|(entry_id, message)| SnapshotMessage { entry_id, message })
+            .collect();
+        state.pending_user_messages = pending.clone();
+        for entry in pending {
+            messages.push(SnapshotMessage {
+                entry_id: None,
+                message: entry.message,
+            });
         }
-        state.pending_user_messages = pending;
         let pending_interactions = loom_session::pending_interactions(&session)?;
         Ok(Snapshot {
             session_id: self.shared.session_id.clone(),
@@ -484,11 +566,20 @@ impl SessionRuntime {
                 turn_id: active.turn_id.clone(),
                 index: active.index.load(Ordering::SeqCst),
             }),
+            info: state.info.clone(),
             messages,
             pending_interactions,
             usage: state.usage.clone(),
-            model: state.model.clone(),
         })
+    }
+}
+
+fn event_context(event: &SessionEvent) -> Option<&ContextUsage> {
+    match event {
+        SessionEvent::MessageEnd { context, .. }
+        | SessionEvent::TurnEnd { context, .. }
+        | SessionEvent::CompactionEnd { context, .. } => context.as_ref(),
+        _ => None,
     }
 }
 

@@ -42,6 +42,7 @@ async fn real_backend_prompt_emits_one_user_message_pair() {
             SessionEvent::MessageEnd {
                 message_id,
                 message,
+                ..
             } if message.role == Role::User => Some(message_id.clone()),
             _ => None,
         })

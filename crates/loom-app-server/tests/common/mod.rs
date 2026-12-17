@@ -9,7 +9,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use loom_app_server::attachments::sha256_hex;
 use loom_app_server::{
-    BackendFactory, BackendRequest, ServerConfig, SessionBackend, SteerSink, serve,
+    ApprovalRecorder, BackendFactory, BackendRequest, PlanState, ServerConfig, SessionBackend,
+    SteerSink, serve,
 };
 use loom_artifacts::BlobStore;
 use loom_core::{
@@ -20,7 +21,8 @@ use loom_core::{
 use loom_protocol::jsonrpc::{Request, RequestId};
 use loom_protocol::results::{CommandInfo, ExtensionInfo};
 use loom_protocol::{
-    SessionEvent, SessionEventParams, SessionUsageSummary, read_frame, write_frame,
+    ContextUsage, SessionEvent, SessionEventParams, SessionInfo, SessionPlanState,
+    SessionUsageSummary, read_frame, write_frame,
 };
 use loom_session::{EntryKind, FileSessionStore, SessionStore};
 use serde_json::{Value, json};
@@ -122,6 +124,15 @@ pub struct SharedHooks {
     pub extensions: Mutex<(u64, Vec<ExtensionInfo>)>,
     pub extension_reload_result: Mutex<bool>,
     pub extension_reloads: Mutex<usize>,
+    pub session_info: Mutex<Option<SessionInfo>>,
+    pub context_window: Mutex<Option<u64>>,
+    pub context_usage: Mutex<Option<ContextUsage>>,
+    pub thinking_level: Mutex<Option<String>>,
+    pub set_thinking_calls: Mutex<Vec<String>>,
+    pub set_thinking_error: Mutex<Option<LoomError>>,
+    pub approval_recorder: Mutex<Option<Arc<dyn ApprovalRecorder>>>,
+    pub plan_active: Mutex<bool>,
+    pub plan_contents: Mutex<Option<String>>,
 }
 
 struct TestSteerSink(Arc<Mutex<Vec<AgentInput>>>);
@@ -181,6 +192,84 @@ impl SessionBackend for TestBackend {
 
     fn usage_summary(&self) -> Option<SessionUsageSummary> {
         self.hooks.usage_summary.lock().unwrap().clone()
+    }
+
+    fn session_info(&self) -> SessionInfo {
+        if let Some(info) = self.hooks.session_info.lock().unwrap().clone() {
+            return info;
+        }
+        SessionInfo {
+            model: self.model.clone(),
+            thinking_level: self.hooks.thinking_level.lock().unwrap().clone(),
+            plan: SessionPlanState {
+                active: *self.hooks.plan_active.lock().unwrap(),
+                contents: self.hooks.plan_contents.lock().unwrap().clone(),
+            },
+            ..Default::default()
+        }
+    }
+
+    fn context_window(&self) -> Option<u64> {
+        *self.hooks.context_window.lock().unwrap()
+    }
+
+    fn context_usage(&self) -> Option<ContextUsage> {
+        self.hooks.context_usage.lock().unwrap().clone()
+    }
+
+    async fn set_thinking_level(&mut self, level: &str) -> Result<(), LoomError> {
+        self.hooks
+            .set_thinking_calls
+            .lock()
+            .unwrap()
+            .push(level.to_string());
+        if let Some(error) = self.hooks.set_thinking_error.lock().unwrap().clone() {
+            return Err(error);
+        }
+        if !["off", "low", "medium", "high"].contains(&level) {
+            return Err(LoomError::new(
+                ErrorKind::InvalidRequest,
+                format!("unknown thinking level: {level}"),
+            ));
+        }
+        *self.hooks.thinking_level.lock().unwrap() = Some(level.to_string());
+        if let Some(info) = self.hooks.session_info.lock().unwrap().as_mut() {
+            info.thinking_level = Some(level.to_string());
+        }
+        Ok(())
+    }
+
+    fn approval_recorder(&self) -> Option<Arc<dyn ApprovalRecorder>> {
+        self.hooks.approval_recorder.lock().unwrap().clone()
+    }
+
+    async fn set_model(&mut self, model: &str) -> Result<(), LoomError> {
+        self.model = Some(model.to_string());
+        if let Some(info) = self.hooks.session_info.lock().unwrap().as_mut() {
+            info.model = Some(model.to_string());
+        }
+        Ok(())
+    }
+
+    async fn set_permission_mode(&mut self, mode: &str) -> Result<(), LoomError> {
+        if let Some(info) = self.hooks.session_info.lock().unwrap().as_mut() {
+            info.permission_mode = Some(mode.to_string());
+        }
+        Ok(())
+    }
+
+    async fn fork(&mut self, _from_entry_id: Option<String>) -> Result<(), LoomError> {
+        Ok(())
+    }
+
+    async fn plan(&mut self, active: Option<bool>) -> Result<PlanState, LoomError> {
+        if let Some(active) = active {
+            *self.hooks.plan_active.lock().unwrap() = active;
+        }
+        Ok(PlanState {
+            active: *self.hooks.plan_active.lock().unwrap(),
+            contents: self.hooks.plan_contents.lock().unwrap().clone(),
+        })
     }
 
     async fn run_turn(
@@ -456,6 +545,15 @@ impl TestEnv {
             extensions: Mutex::new((0, Vec::new())),
             extension_reload_result: Mutex::new(false),
             extension_reloads: Mutex::new(0),
+            session_info: Mutex::new(None),
+            context_window: Mutex::new(None),
+            context_usage: Mutex::new(None),
+            thinking_level: Mutex::new(None),
+            set_thinking_calls: Mutex::new(Vec::new()),
+            set_thinking_error: Mutex::new(None),
+            approval_recorder: Mutex::new(None),
+            plan_active: Mutex::new(false),
+            plan_contents: Mutex::new(None),
         });
         let requests = Arc::new(Mutex::new(Vec::new()));
         let model = Some("test-model".to_string());
@@ -546,6 +644,35 @@ impl TestEnv {
 
     pub fn extension_reloads(&self) -> usize {
         *self.hooks.extension_reloads.lock().unwrap()
+    }
+
+    pub fn set_session_info(&self, info: Option<SessionInfo>) {
+        *self.hooks.session_info.lock().unwrap() = info;
+    }
+
+    pub fn set_context_window(&self, window: Option<u64>) {
+        *self.hooks.context_window.lock().unwrap() = window;
+    }
+
+    pub fn set_context_usage(&self, usage: Option<ContextUsage>) {
+        *self.hooks.context_usage.lock().unwrap() = usage;
+    }
+
+    pub fn set_thinking_level(&self, level: Option<&str>) {
+        *self.hooks.thinking_level.lock().unwrap() = level.map(str::to_string);
+    }
+
+    pub fn set_thinking_error(&self, error: Option<LoomError>) {
+        *self.hooks.set_thinking_error.lock().unwrap() = error;
+    }
+
+    pub fn set_approval_recorder(&self, recorder: Option<Arc<dyn ApprovalRecorder>>) {
+        *self.hooks.approval_recorder.lock().unwrap() = recorder;
+    }
+
+    pub fn set_plan(&self, active: bool, contents: Option<&str>) {
+        *self.hooks.plan_active.lock().unwrap() = active;
+        *self.hooks.plan_contents.lock().unwrap() = contents.map(str::to_string);
     }
 }
 

@@ -191,6 +191,12 @@ pub struct SessionSetPermissionModeParams {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSetThinkingParams {
+    pub session_id: String,
+    pub level: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionForkParams {
     pub session_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]

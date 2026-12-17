@@ -325,7 +325,7 @@ async fn model_permission_plan_and_fork_control_methods() {
     let load = client
         .call("session/load", json!({"session_id": session_id}))
         .await;
-    assert_eq!(load["snapshot"]["model"], "control-b");
+    assert_eq!(load["snapshot"]["info"]["model"], "control-b");
     let empty = client
         .call_err(
             "session/set_model",

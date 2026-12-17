@@ -1,4 +1,4 @@
-use loom_protocol::events::SessionUsageSummary;
+use loom_protocol::events::{SessionInfo, SessionUsageSummary};
 use loom_protocol::results::{SessionStatus, Snapshot};
 
 fn snapshot(usage: Option<SessionUsageSummary>) -> Snapshot {
@@ -8,10 +8,10 @@ fn snapshot(usage: Option<SessionUsageSummary>) -> Snapshot {
         seq: 2,
         status: SessionStatus::Idle,
         active_turn: None,
+        info: SessionInfo::default(),
         messages: vec![],
         pending_interactions: vec![],
         usage,
-        model: None,
     }
 }
 

@@ -97,6 +97,7 @@ async fn handshake_streaming_prompt_persistence_and_replay() {
             SessionEvent::MessageEnd {
                 message_id,
                 message,
+                ..
             } if message.role == loom_core::Role::User => {
                 Some((message_id.clone(), message.clone()))
             }
@@ -167,6 +168,7 @@ async fn handshake_streaming_prompt_persistence_and_replay() {
             SessionEvent::MessageEnd {
                 message_id,
                 message,
+                ..
             } if message.role == loom_core::Role::Assistant => {
                 Some((message_id.clone(), message.clone()))
             }
@@ -220,14 +222,14 @@ async fn handshake_streaming_prompt_persistence_and_replay() {
     let snapshot = &loaded["snapshot"];
     assert_eq!(snapshot["status"], "idle");
     assert_eq!(snapshot["seq"], events.len() as u64);
-    assert_eq!(snapshot["model"], "test-model");
+    assert_eq!(snapshot["info"]["model"], "test-model");
     assert!(snapshot.get("active_turn").is_none_or(Value::is_null));
     assert_eq!(snapshot["pending_interactions"], json!([]));
     let messages = snapshot["messages"].as_array().unwrap();
     assert_eq!(messages.len(), 2);
-    assert_eq!(messages[0]["role"], "user");
-    assert_eq!(messages[1]["role"], "assistant");
-    assert_eq!(messages[1]["content"][0]["text"], "hello");
+    assert_eq!(messages[0]["message"]["role"], "user");
+    assert_eq!(messages[1]["message"]["role"], "assistant");
+    assert_eq!(messages[1]["message"]["content"][0]["text"], "hello");
     let epoch = snapshot["log_epoch"].as_u64().expect("epoch");
 
     // In-connection subscribe replays the journal after the response.
@@ -370,8 +372,8 @@ async fn prompt_runs_builtin_tools_write_and_read() {
     let messages = loaded["snapshot"]["messages"].as_array().unwrap();
     assert!(messages.len() >= 4, "messages: {messages:?}");
     let last = messages.last().unwrap();
-    assert_eq!(last["role"], "assistant");
-    assert_eq!(last["content"][0]["text"], "done");
+    assert_eq!(last["message"]["role"], "assistant");
+    assert_eq!(last["message"]["content"][0]["text"], "done");
 }
 
 #[tokio::test]
@@ -554,7 +556,7 @@ async fn model_selection_validates_catalog_and_unknown_sessions_are_not_found() 
     let loaded = client
         .call("session/load", json!({"session_id": session_id}))
         .await;
-    assert_eq!(loaded["snapshot"]["model"], "claude-haiku-4-5");
+    assert_eq!(loaded["snapshot"]["info"]["model"], "claude-haiku-4-5");
 
     let missing = client
         .call_err("session/load", json!({"session_id": "missing-session"}))

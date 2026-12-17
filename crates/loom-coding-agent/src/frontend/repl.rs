@@ -6,7 +6,7 @@ use std::rc::Rc;
 use futures::StreamExt;
 use loom_core::{CancellationToken, ErrorKind, LoomError, PermissionDecision, PermissionMode};
 use loom_packages::Consent;
-use loom_policy::{PermissionRule, escape_glob};
+use loom_policy::PermissionRule;
 use loom_session::EntryKind;
 
 use crate::approval::{ApprovalRequest, UserInputRequest};
@@ -14,6 +14,7 @@ use crate::attachments::try_build_input;
 use crate::frontend::ext_commands::{self, OpOutcome};
 use crate::frontend::headless::OutputFormat;
 use crate::frontend::render::Renderer;
+use crate::permission::always_allow_rule;
 use crate::session::CodingSession;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -653,29 +654,6 @@ fn approval_prompt(approval: &ApprovalRequest) -> String {
     )
 }
 
-fn always_allow_rule(approval: &ApprovalRequest) -> PermissionRule {
-    let tool = approval.request.tool_name.clone();
-    let rule = PermissionRule::new(tool.clone(), PermissionDecision::allow());
-    if tool == "bash"
-        && let Some(command) = approval
-            .request
-            .arguments
-            .get("command")
-            .and_then(|value| value.as_str())
-    {
-        return rule.with_command(escape_glob(command));
-    }
-    if let Some(path) = approval
-        .request
-        .arguments
-        .get("path")
-        .and_then(|value| value.as_str())
-    {
-        return rule.with_path(escape_glob(path));
-    }
-    rule
-}
-
 fn answer_approval(
     out: &Rc<RefCell<impl Write>>,
     approval: ApprovalRequest,
@@ -687,7 +665,7 @@ fn answer_approval(
         writeln_out(out, "(approved)");
         None
     } else if normalized == "a" || normalized == "always" {
-        let rule = always_allow_rule(&approval);
+        let rule = always_allow_rule(&approval.request.tool_name, &approval.request.arguments);
         let _ = approval.respond_to.send(PermissionDecision::allow());
         writeln_out(out, "(approved)");
         Some(rule)
