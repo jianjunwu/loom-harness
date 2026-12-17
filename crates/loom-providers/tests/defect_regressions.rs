@@ -729,7 +729,17 @@ data: {"type":"response.completed","response":{"status":"completed","output":[{"
         message.content,
         vec![ContentBlock::Thinking {
             thinking: "first\n\nsecond".into(),
-            signature: None,
+            signature: Some(
+                serde_json::json!({
+                    "id": "rs_1",
+                    "type": "reasoning",
+                    "summary": [
+                        {"type": "summary_text", "text": "first"},
+                        {"type": "summary_text", "text": "second"}
+                    ]
+                })
+                .to_string()
+            ),
         }]
     );
     assert!(

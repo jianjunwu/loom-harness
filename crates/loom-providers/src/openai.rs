@@ -113,7 +113,10 @@ impl ModelProvider for OpenAiProvider {
                 yield ModelEvent::Error(error);
                 return;
             }
-            let body = match build_openai_request(&request) {
+            let body = match build_openai_request_with(
+                &request,
+                OpenAiRequestFlavor::for_base_url(&base_url),
+            ) {
                 Ok(body) => body,
                 Err(error) => {
                     yield ModelEvent::Error(error);
@@ -238,13 +241,60 @@ fn is_terminal_event(event: &ModelEvent) -> bool {
     matches!(event, ModelEvent::Message(_) | ModelEvent::Error(_))
 }
 
+/// Wire differences between OpenAI's own Chat Completions API and generic
+/// OpenAI-compatible endpoints.
+#[derive(Debug, Clone, Copy)]
+struct OpenAiRequestFlavor {
+    /// Reasoning models on OpenAI accept the `developer` role for system
+    /// instructions; most compatible hosts only accept `system`.
+    developer_role: bool,
+    /// OpenAI deprecated `max_tokens` and rejects it on reasoning models, while
+    /// some compatible hosts still only accept `max_tokens`.
+    max_completion_tokens: bool,
+    /// DeepSeek rejects assistant tool-call messages without a
+    /// `reasoning_content` field when reasoning is enabled.
+    requires_reasoning_content: bool,
+}
+
+impl OpenAiRequestFlavor {
+    fn openai() -> Self {
+        Self {
+            developer_role: true,
+            max_completion_tokens: true,
+            requires_reasoning_content: false,
+        }
+    }
+
+    fn for_base_url(base_url: &str) -> Self {
+        let lower = base_url.to_ascii_lowercase();
+        let is_openai = lower.contains("api.openai.com");
+        Self {
+            developer_role: is_openai,
+            max_completion_tokens: is_openai,
+            requires_reasoning_content: lower.contains("deepseek.com"),
+        }
+    }
+}
+
 pub fn build_openai_request(request: &ModelRequest) -> Result<Value, LoomError> {
+    build_openai_request_with(request, OpenAiRequestFlavor::openai())
+}
+
+fn build_openai_request_with(
+    request: &ModelRequest,
+    flavor: OpenAiRequestFlavor,
+) -> Result<Value, LoomError> {
     let mut body = Map::new();
     body.insert("model".into(), json!(request.model));
     body.insert("stream".into(), Value::Bool(true));
     body.insert("stream_options".into(), json!({"include_usage": true}));
     if let Some(max_tokens) = request.params.max_tokens {
-        body.insert("max_tokens".into(), json!(max_tokens));
+        let field = if flavor.max_completion_tokens {
+            "max_completion_tokens"
+        } else {
+            "max_tokens"
+        };
+        body.insert(field.into(), json!(max_tokens));
     }
     if let Some(temperature) = request.params.temperature {
         body.insert("temperature".into(), json_f32(temperature));
@@ -252,6 +302,7 @@ pub fn build_openai_request(request: &ModelRequest) -> Result<Value, LoomError> 
     insert_top_p(&mut body, request.params.top_p);
     insert_stop_openai(&mut body, request.params.stop.as_deref());
     insert_openai_tool_choice(&mut body, request.params.tool_choice.as_ref());
+    let thinking_enabled = request.params.thinking.as_ref().is_some_and(|t| t.enabled);
     if let Some(thinking) = &request.params.thinking
         && thinking.enabled
     {
@@ -283,7 +334,12 @@ pub fn build_openai_request(request: &ModelRequest) -> Result<Value, LoomError> 
     if let Some(system) = &request.system
         && !system.is_empty()
     {
-        messages.push(json!({"role": "system", "content": system}));
+        let role = if thinking_enabled && flavor.developer_role {
+            "developer"
+        } else {
+            "system"
+        };
+        messages.push(json!({"role": role, "content": system}));
     }
     let input = &request.messages;
     let mut index = 0;
@@ -346,6 +402,11 @@ pub fn build_openai_request(request: &ModelRequest) -> Result<Value, LoomError> 
                 if !tool_calls.is_empty() {
                     object.insert("tool_calls".into(), Value::Array(tool_calls));
                 }
+                if let Some((field, reasoning)) = openai_reasoning_replay(&blocks) {
+                    object.insert(field, json!(reasoning));
+                } else if flavor.requires_reasoning_content && thinking_enabled {
+                    object.insert("reasoning_content".into(), json!(""));
+                }
                 messages.push(Value::Object(object));
                 index += 1;
             }
@@ -405,6 +466,31 @@ pub fn build_openai_request(request: &ModelRequest) -> Result<Value, LoomError> 
     merge_extra(&mut body, request.params.extra.as_ref());
 
     Ok(Value::Object(body))
+}
+
+/// Thinking blocks captured from a stream record the field the provider used
+/// (`reasoning_content`, `reasoning`, or `reasoning_text`) as their signature;
+/// replay that text in the same field so reasoning-provider tool turns keep
+/// context. Signatures from other providers are ignored.
+fn openai_reasoning_replay(blocks: &[&ContentBlock]) -> Option<(String, String)> {
+    let mut field: Option<String> = None;
+    let mut texts = Vec::new();
+    for block in blocks {
+        if let ContentBlock::Thinking {
+            thinking,
+            signature: Some(signature),
+        } = *block
+            && matches!(
+                signature.as_str(),
+                "reasoning_content" | "reasoning" | "reasoning_text"
+            )
+            && !thinking.trim().is_empty()
+        {
+            field.get_or_insert_with(|| signature.clone());
+            texts.push(thinking.as_str());
+        }
+    }
+    field.map(|field| (field, texts.join("\n")))
 }
 
 fn openai_user_content(blocks: &[ContentBlock]) -> Result<Value, LoomError> {
@@ -522,6 +608,9 @@ enum OpenAiBlockKind {
 struct OpenAiState {
     text: String,
     thinking: String,
+    /// Field the provider used for reasoning deltas so the thinking block can
+    /// replay its text back in the same field.
+    thinking_signature: Option<String>,
     /// Block indices are assigned by first appearance so streamed deltas line
     /// up with the blocks emitted in the final `Message`; `blocks` records the
     /// kind occupying each assigned index so final content follows that order.
@@ -666,7 +755,7 @@ impl OpenAiState {
                     let index = content.len();
                     content.push(ContentBlock::Thinking {
                         thinking: self.thinking.clone(),
-                        signature: None,
+                        signature: self.thinking_signature.clone(),
                     });
                     block_ends.push(ModelEvent::BlockEnd { index });
                 }
@@ -819,9 +908,13 @@ fn handle_openai_payload(payload: &str, state: &mut OpenAiState) -> Vec<ModelEve
                             .get(field)
                             .and_then(Value::as_str)
                             .filter(|value| !value.is_empty())
+                            .map(|value| (field, value))
                     });
-                if let Some(reasoning) = reasoning {
+                if let Some((field, reasoning)) = reasoning {
                     let index = state.thinking_block();
+                    if state.thinking_signature.is_none() {
+                        state.thinking_signature = Some(field.to_string());
+                    }
                     state.thinking.push_str(reasoning);
                     events.push(ModelEvent::ThinkingDelta {
                         index,

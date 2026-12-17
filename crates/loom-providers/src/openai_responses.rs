@@ -233,6 +233,9 @@ pub fn build_responses_request(request: &ModelRequest) -> Result<Value, LoomErro
     let mut body = Map::new();
     body.insert("model".into(), json!(request.model));
     body.insert("stream".into(), Value::Bool(true));
+    // Stateless replay: reasoning continuity relies on encrypted reasoning
+    // items carried in the transcript instead of server-side response storage.
+    body.insert("store".into(), Value::Bool(false));
     if let Some(system) = &request.system
         && !system.is_empty()
     {
@@ -256,8 +259,12 @@ pub fn build_responses_request(request: &ModelRequest) -> Result<Value, LoomErro
     {
         body.insert(
             "reasoning".into(),
-            json!({"effort": reasoning_effort(thinking.budget_tokens)}),
+            json!({
+                "effort": reasoning_effort(thinking.budget_tokens),
+                "summary": "auto",
+            }),
         );
+        body.insert("include".into(), json!(["reasoning.encrypted_content"]));
     }
     if let Some(schema) = &request.params.response_schema {
         // Strict mode is left off so schemas with optional fields stay valid.
@@ -341,8 +348,29 @@ fn responses_user_item(blocks: &[ContentBlock]) -> Result<Option<Value>, LoomErr
     }
 }
 
+fn reasoning_item_from_signature(signature: &str) -> Option<Value> {
+    let value: Value = serde_json::from_str(signature).ok()?;
+    let object = value.as_object()?;
+    if object.get("type").and_then(Value::as_str) != Some("reasoning") {
+        return None;
+    }
+    Some(value)
+}
+
 fn map_responses_assistant(message: &Message, provider: &str, model: &str, input: &mut Vec<Value>) {
     let blocks: Vec<&ContentBlock> = outbound_blocks(message, provider, model).collect();
+    // Replay reasoning items before the assistant output so stateless requests
+    // keep the reasoning context paired with the turn that produced it.
+    for block in &blocks {
+        if let ContentBlock::Thinking {
+            signature: Some(signature),
+            ..
+        } = *block
+            && let Some(item) = reasoning_item_from_signature(signature)
+        {
+            input.push(item);
+        }
+    }
     let mut texts = Vec::new();
     for block in &blocks {
         match block {

@@ -244,7 +244,14 @@ data: {"type":"response.completed","response":{"id":"resp_1","status":"completed
                 content: vec![
                     ContentBlock::Thinking {
                         thinking: "step one".into(),
-                        signature: None,
+                        signature: Some(
+                            serde_json::json!({
+                                "id": "rs_1",
+                                "type": "reasoning",
+                                "summary": [{"type": "summary_text", "text": "step one"}]
+                            })
+                            .to_string()
+                        ),
                     },
                     ContentBlock::Text {
                         text: "answer".into(),
@@ -366,7 +373,7 @@ data: [DONE]
             },
             ContentBlock::Thinking {
                 thinking: "think".into(),
-                signature: None,
+                signature: Some("reasoning_content".into()),
             },
         ]
     );
@@ -742,7 +749,7 @@ data: [DONE]
                 content: vec![
                     ContentBlock::Thinking {
                         thinking: "think more".into(),
-                        signature: None,
+                        signature: Some("reasoning".into()),
                     },
                     ContentBlock::Text { text: "ans".into() },
                 ],

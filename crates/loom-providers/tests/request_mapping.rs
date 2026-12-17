@@ -361,7 +361,8 @@ fn openai_request_mapping_full() {
     assert_eq!(body["model"], "test-model");
     assert_eq!(body["stream"], true);
     assert_eq!(body["stream_options"], json!({"include_usage": true}));
-    assert_eq!(body["max_tokens"], 512);
+    assert_eq!(body["max_completion_tokens"], 512);
+    assert!(body.get("max_tokens").is_none());
     assert_eq!(body["temperature"], 0.2);
 
     let messages = body["messages"].as_array().unwrap();
@@ -369,7 +370,7 @@ fn openai_request_mapping_full() {
 
     assert_eq!(
         messages[0],
-        json!({"role": "system", "content": "canonical system"})
+        json!({"role": "developer", "content": "canonical system"})
     );
     assert_eq!(
         messages[1],
@@ -695,4 +696,92 @@ fn anthropic_request_ignores_response_schema() {
     assert_eq!(with_schema, base);
     assert!(with_schema.get("response_format").is_none());
     assert!(with_schema.get("text").is_none());
+}
+
+#[test]
+fn openai_request_replays_thinking_in_its_stream_reasoning_field() {
+    let messages = vec![
+        Message::assistant(vec![
+            ContentBlock::Thinking {
+                thinking: "step one".into(),
+                signature: Some("reasoning_content".into()),
+            },
+            ContentBlock::text("calling"),
+            ContentBlock::tool_call("call_1", "read", json!({"path": "a.txt"})),
+        ]),
+        Message::tool_results(vec![ContentBlock::ToolResult {
+            tool_call_id: "call_1".into(),
+            tool_name: Some("read".into()),
+            content: vec![ContentBlock::text("ok")],
+            is_error: false,
+        }]),
+        Message::assistant(vec![
+            ContentBlock::Thinking {
+                thinking: "other provider signature".into(),
+                signature: Some("opaque-anthropic-sig".into()),
+            },
+            ContentBlock::text("plain"),
+        ]),
+        Message::assistant(vec![
+            ContentBlock::Thinking {
+                thinking: "second thought".into(),
+                signature: Some("reasoning_text".into()),
+            },
+            ContentBlock::text("done"),
+        ]),
+    ];
+    let body = build_openai_request(&request(messages, vec![], ModelParams::default())).unwrap();
+    let messages = body["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 4);
+    assert_eq!(messages[0]["role"], "assistant");
+    assert_eq!(messages[0]["content"], "calling");
+    assert_eq!(messages[0]["reasoning_content"], "step one");
+    assert_eq!(messages[0]["tool_calls"][0]["id"], "call_1");
+    assert_eq!(messages[1]["role"], "tool");
+    assert!(messages[2].get("reasoning_content").is_none());
+    assert!(messages[2].get("reasoning_text").is_none());
+    assert_eq!(messages[3]["reasoning_text"], "second thought");
+}
+
+#[test]
+fn openai_request_uses_developer_role_and_max_completion_tokens_for_reasoning() {
+    let params = ModelParams {
+        max_tokens: Some(512),
+        thinking: Some(ThinkingConfig {
+            enabled: true,
+            budget_tokens: None,
+        }),
+        ..Default::default()
+    };
+    let body = build_openai_request(&request_with_system(
+        Some("sys"),
+        vec![Message::user("hi")],
+        vec![],
+        params,
+    ))
+    .unwrap();
+    assert_eq!(body["max_completion_tokens"], 512);
+    assert!(body.get("max_tokens").is_none());
+    assert_eq!(
+        body["messages"][0],
+        json!({"role": "developer", "content": "sys"})
+    );
+
+    let params = ModelParams {
+        max_tokens: Some(64),
+        ..Default::default()
+    };
+    let body = build_openai_request(&request_with_system(
+        Some("sys"),
+        vec![Message::user("hi")],
+        vec![],
+        params,
+    ))
+    .unwrap();
+    assert_eq!(body["max_completion_tokens"], 64);
+    assert!(body.get("max_tokens").is_none());
+    assert_eq!(
+        body["messages"][0],
+        json!({"role": "system", "content": "sys"})
+    );
 }

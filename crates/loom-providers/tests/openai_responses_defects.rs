@@ -69,3 +69,48 @@ async fn missing_output_index_correlates_items_by_id_instead_of_dropping_tools()
         "tool call start should be emitted while streaming: {events:?}"
     );
 }
+
+#[tokio::test]
+async fn reasoning_signature_backfills_encrypted_content_from_completed_response() {
+    let sse = concat!(
+        "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"rs_1\",\"type\":\"reasoning\",\"summary\":[]}}\n\n",
+        "data: {\"type\":\"response.reasoning_summary_text.delta\",\"output_index\":0,\"item_id\":\"rs_1\",\"summary_index\":0,\"delta\":\"think\"}\n\n",
+        "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"rs_1\",\"type\":\"reasoning\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"think\"}]}}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"id\":\"rs_1\",\"type\":\"reasoning\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"think\"}],\"encrypted_content\":\"opaque\"},{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"hi\"}]}],\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n"
+    );
+    let events = stream_responses(sse).await;
+    let message = message_of(&events);
+    let signature = match &message.content[0] {
+        ContentBlock::Thinking {
+            signature: Some(signature),
+            ..
+        } => signature,
+        other => panic!("expected signed thinking block, got {other:?}"),
+    };
+    let parsed: serde_json::Value = serde_json::from_str(signature).unwrap();
+    assert_eq!(parsed["id"], "rs_1");
+    assert_eq!(parsed["type"], "reasoning");
+    assert_eq!(parsed["encrypted_content"], "opaque");
+}
+
+#[tokio::test]
+async fn reasoning_signature_is_captured_from_output_item_done() {
+    let sse = concat!(
+        "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"rs_2\",\"type\":\"reasoning\",\"summary\":[]}}\n\n",
+        "data: {\"type\":\"response.reasoning_summary_text.delta\",\"output_index\":0,\"item_id\":\"rs_2\",\"summary_index\":0,\"delta\":\"step\"}\n\n",
+        "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"rs_2\",\"type\":\"reasoning\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"step\"}],\"encrypted_content\":\"enc\"}}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n"
+    );
+    let events = stream_responses(sse).await;
+    let message = message_of(&events);
+    let signature = match &message.content[0] {
+        ContentBlock::Thinking {
+            signature: Some(signature),
+            ..
+        } => signature,
+        other => panic!("expected signed thinking block, got {other:?}"),
+    };
+    let parsed: serde_json::Value = serde_json::from_str(signature).unwrap();
+    assert_eq!(parsed["id"], "rs_2");
+    assert_eq!(parsed["encrypted_content"], "enc");
+}

@@ -128,7 +128,12 @@ fn responses_request_mapping_full() {
     assert_eq!(body["instructions"], "canonical system");
     assert_eq!(body["max_output_tokens"], 512);
     assert_eq!(body["temperature"], 0.2);
-    assert_eq!(body["reasoning"], json!({"effort": "medium"}));
+    assert_eq!(body["store"], false);
+    assert_eq!(
+        body["reasoning"],
+        json!({"effort": "medium", "summary": "auto"})
+    );
+    assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
     assert!(body.get("max_tokens").is_none());
     assert!(body.get("messages").is_none());
 
@@ -749,4 +754,79 @@ data: {"type":"response.completed","response":{"status":"completed","output":[{"
         &message.content[0],
         ContentBlock::ToolCall { arguments, .. } if arguments == &json!({"path": "a.txt"})
     ));
+}
+
+#[test]
+fn responses_request_replays_reasoning_items_and_requests_encrypted_content() {
+    let reasoning = json!({
+        "id": "rs_1",
+        "type": "reasoning",
+        "summary": [{"type": "summary_text", "text": "step one"}],
+        "encrypted_content": "opaque"
+    });
+    let message = Message::assistant(vec![
+        ContentBlock::Thinking {
+            thinking: "step one".into(),
+            signature: Some(reasoning.to_string()),
+        },
+        ContentBlock::text("calling"),
+        ContentBlock::tool_call("call_1", "read", json!({"path": "a.txt"})),
+    ]);
+    let params = ModelParams {
+        thinking: Some(ThinkingConfig {
+            enabled: true,
+            budget_tokens: None,
+        }),
+        ..Default::default()
+    };
+    let req = request_with_system(None, vec![message], vec![], params);
+    let body = build_responses_request(&req).unwrap();
+    assert_eq!(body["store"], false);
+    assert_eq!(
+        body["reasoning"],
+        json!({"effort": "medium", "summary": "auto"})
+    );
+    assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
+    let input = body["input"].as_array().unwrap();
+    assert_eq!(input.len(), 3);
+    assert_eq!(input[0], reasoning);
+    assert_eq!(
+        input[1],
+        json!({"role": "assistant", "content": [{"type": "output_text", "text": "calling"}]})
+    );
+    assert_eq!(
+        input[2],
+        json!({
+            "type": "function_call",
+            "call_id": "call_1",
+            "name": "read",
+            "arguments": "{\"path\":\"a.txt\"}"
+        })
+    );
+}
+
+#[test]
+fn responses_request_skips_invalid_or_missing_reasoning_signatures() {
+    let message = Message::assistant(vec![
+        ContentBlock::Thinking {
+            thinking: "no signature".into(),
+            signature: None,
+        },
+        ContentBlock::Thinking {
+            thinking: "garbage".into(),
+            signature: Some("not-json".into()),
+        },
+        ContentBlock::Thinking {
+            thinking: "wrong type".into(),
+            signature: Some(json!({"id": "x", "type": "message"}).to_string()),
+        },
+        ContentBlock::text("answer"),
+    ]);
+    let body = build_responses_request(&request(vec![message])).unwrap();
+    let input = body["input"].as_array().unwrap();
+    assert_eq!(input.len(), 1, "{input:?}");
+    assert_eq!(
+        input[0],
+        json!({"role": "assistant", "content": [{"type": "output_text", "text": "answer"}]})
+    );
 }

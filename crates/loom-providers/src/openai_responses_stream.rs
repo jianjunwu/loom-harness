@@ -11,6 +11,9 @@ use crate::shared::{
 struct ResponsesTextState {
     text: String,
     delta_emitted: bool,
+    /// Serialized reasoning item for thinking slots, replayed verbatim in
+    /// later requests (stateless reasoning continuity).
+    signature: Option<String>,
     /// Streamed part text keyed by `summary_index` for reasoning or
     /// `content_index` for message parts. Joined with the provider separator
     /// so streamed and canonical text agree.
@@ -306,6 +309,21 @@ impl ResponsesState {
             return;
         };
         entry.sync_canonical(text, index, events, true);
+    }
+
+    /// Store the canonical reasoning item JSON as the thinking block signature
+    /// so later requests can replay the item (including encrypted content).
+    fn set_thinking_signature(&mut self, key: OutputKey, item: &Value) {
+        let Some(&index) = self.output_slots.get(&key) else {
+            return;
+        };
+        let ResponsesSlot::Thinking(entry) = &mut self.slots[index] else {
+            return;
+        };
+        entry.signature = Some(match entry.signature.take() {
+            Some(existing) => merge_reasoning_signature(&existing, item),
+            None => item.to_string(),
+        });
     }
 
     fn register_tool(
@@ -668,7 +686,8 @@ fn handle_output_item_done(
         "reasoning" => {
             let key = event_output_key(event, SlotKind::Thinking);
             let text = reasoning_item_text(item);
-            state.sync_thinking(key, &text, events);
+            state.sync_thinking(key.clone(), &text, events);
+            state.set_thinking_signature(key, item);
         }
         _ => {}
     }
@@ -699,6 +718,30 @@ fn message_item_text(item: &Value) -> String {
 
 /// Reasoning items carry summaries in `summary` and optional raw reasoning in
 /// `content`; prefer the summary text, matching the Responses stream events.
+/// Merge a terminal reasoning item into a stored signature, filling in
+/// `encrypted_content` that some providers only include in the completed
+/// response output.
+fn merge_reasoning_signature(existing: &str, item: &Value) -> String {
+    let Ok(Value::Object(mut stored)) = serde_json::from_str::<Value>(existing) else {
+        return item.to_string();
+    };
+    if stored.get("encrypted_content").is_none_or(Value::is_null)
+        && let Some(encrypted) = item
+            .get("encrypted_content")
+            .filter(|value| !value.is_null())
+    {
+        stored.insert("encrypted_content".into(), encrypted.clone());
+    }
+    for key in ["id", "type"] {
+        if !stored.contains_key(key)
+            && let Some(value) = item.get(key)
+        {
+            stored.insert(key.into(), value.clone());
+        }
+    }
+    Value::Object(stored).to_string()
+}
+
 fn reasoning_item_text(item: &Value) -> String {
     let parts_text = |field: &str| -> String {
         item.get(field)
@@ -868,7 +911,8 @@ fn finalize_responses(
             match kind {
                 SlotKind::Thinking => {
                     let text = reasoning_item_text(item);
-                    state.set_thinking_silent(key, &text);
+                    state.set_thinking_silent(key.clone(), &text);
+                    state.set_thinking_signature(key, item);
                 }
                 SlotKind::Text => {
                     let text = message_item_text(item);
@@ -893,7 +937,7 @@ fn finalize_responses(
                     let index = content.len();
                     content.push(ContentBlock::Thinking {
                         thinking: entry.text.clone(),
-                        signature: None,
+                        signature: entry.signature.clone(),
                     });
                     events.push(ModelEvent::BlockEnd { index });
                 }

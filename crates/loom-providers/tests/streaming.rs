@@ -268,7 +268,7 @@ data: [DONE]
             content: vec![
                 ContentBlock::Thinking {
                     thinking: "Think hard.".into(),
-                    signature: None,
+                    signature: Some("reasoning_content".into()),
                 },
                 ContentBlock::Text {
                     text: "Hello world".into(),
