@@ -309,9 +309,7 @@ async fn bash_reports_signal_exit_as_128_plus_signal() {
     let dir = tempdir().unwrap();
     let tool = BashTool::new(dir.path());
     let (ctx, _updates) = streaming_ctx();
-    let result = tool
-        .execute(json!({"command": "kill -TERM $$"}), ctx)
-        .await;
+    let result = tool.execute(json!({"command": "kill -TERM $$"}), ctx).await;
     assert!(result.is_error);
     let text = text_of(&result);
     assert!(text.contains("(exit code 143)"), "got: {text}");

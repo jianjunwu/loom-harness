@@ -152,8 +152,7 @@ impl Utf8Decoder {
     fn finish_text(&mut self) -> String {
         self.decode_valid();
         if !self.bytes.is_empty() {
-            self.text
-                .push_str(&String::from_utf8_lossy(&self.bytes));
+            self.text.push_str(&String::from_utf8_lossy(&self.bytes));
             self.bytes.clear();
         }
         self.take_text()
@@ -277,10 +276,7 @@ impl OutputAccumulator {
         let tail = trim_trailing_newlines(&self.text);
         if self.truncated {
             let marker = match &self.full_path {
-                Some(path) => format!(
-                    "... (output truncated; full output: {})",
-                    path.display()
-                ),
+                Some(path) => format!("... (output truncated; full output: {})", path.display()),
                 None => "... (output truncated)".to_string(),
             };
             if tail.is_empty() {
