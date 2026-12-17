@@ -26,6 +26,7 @@ fn threshold_config() -> Config {
     config.compaction = Some(CompactionSettings {
         reserve_ratio: None,
         keep_turns: Some(1),
+        keep_recent_tokens: None,
     });
     config
 }

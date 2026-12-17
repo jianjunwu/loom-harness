@@ -422,6 +422,7 @@ fn compact_session_appends_compaction_entry_and_projection_updates() {
         context_window: 100,
         reserve_ratio: 0.2,
         keep_turns: 1,
+        keep_recent_tokens: 20_000,
     };
     let before = store.load(&id).unwrap();
     let tokens_before = estimate_tokens(&before.project().unwrap());
@@ -479,6 +480,7 @@ fn compact_session_rejects_empty_summary_without_appending() {
         context_window: 100,
         reserve_ratio: 0.2,
         keep_turns: 1,
+        keep_recent_tokens: 20_000,
     };
     let summarizer = MockSummarizer::new("   \n ");
     match block_on(compact_session(&store, &id, &config, &summarizer)) {
@@ -508,6 +510,7 @@ fn compact_session_returns_none_when_not_needed() {
         context_window: 1_000_000,
         reserve_ratio: 0.2,
         keep_turns: 1,
+        keep_recent_tokens: 20_000,
     };
     let summarizer = MockSummarizer::new("SHOULD NOT BE USED");
     let result = block_on(compact_session(&store, &id, &config, &summarizer)).unwrap();
@@ -526,6 +529,7 @@ fn second_compaction_does_not_resummarize_only_synthetic_summary() {
         context_window: 100,
         reserve_ratio: 0.2,
         keep_turns: 1,
+        keep_recent_tokens: 20_000,
     };
     let first = block_on(compact_session(
         &store,
@@ -565,6 +569,7 @@ fn forced_compaction_ignores_threshold() {
         context_window: 1_000_000,
         reserve_ratio: 0.2,
         keep_turns: 1,
+        keep_recent_tokens: 20_000,
     };
     let session = store.load(&id).unwrap();
     assert!(plan_compaction(&session, &config).unwrap().is_none());
@@ -573,6 +578,7 @@ fn forced_compaction_ignores_threshold() {
 
     let too_few_turns = CompactionConfig {
         keep_turns: 3,
+        keep_recent_tokens: 20_000,
         ..config.clone()
     };
     assert!(
@@ -614,6 +620,7 @@ fn branch_summary_does_not_count_as_a_user_turn_boundary() {
         context_window: 1000,
         reserve_ratio: 0.2,
         keep_turns: 2,
+        keep_recent_tokens: 20_000,
     };
     let plan = plan_compaction_forced(&session, &config)
         .unwrap()
@@ -650,6 +657,7 @@ fn compaction_summary_preamble_does_not_create_extra_turn() {
         context_window: 1000,
         reserve_ratio: 0.2,
         keep_turns: 1,
+        keep_recent_tokens: 20_000,
     };
     assert!(
         plan_compaction_forced(&session, &config).unwrap().is_none(),

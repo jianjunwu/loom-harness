@@ -113,7 +113,51 @@ impl CodingCompactionHandler {
     }
 }
 
-const SUMMARIZER_SYSTEM_PROMPT: &str = "You summarize conversations for context compaction. Keep decisions, files changed, commands run, and open tasks; reply with the summary text only.";
+const SUMMARIZER_SYSTEM_PROMPT: &str = "You summarize conversations for context compaction. Do not continue the conversation or answer questions in it; reply with the structured summary text only.
+
+Use this exact format:
+
+## Goal
+[What the user is trying to accomplish]
+
+## Constraints & Preferences
+- [Constraints, preferences, or requirements mentioned by user]
+
+## Progress
+### Done
+- [x] [Completed tasks/changes]
+
+### In Progress
+- [ ] [Current work]
+
+### Blocked
+- [Issues preventing progress, if any]
+
+## Key Decisions
+- **[Decision]**: [Brief rationale]
+
+## Next Steps
+1. [Ordered list of what should happen next]
+
+## Critical Context
+- [Data, paths, examples, or references needed to continue]
+
+Keep each section concise. Preserve exact file paths, function names, and error messages.";
+
+const TURN_PREFIX_SYSTEM_PROMPT: &str = "You summarize the earlier context of an ongoing conversation for context compaction. Later messages are stored separately and do not need to be reconstructed. Do not continue the conversation or answer questions in it; reply with the checkpoint text only.
+
+Use this exact format:
+
+## Original Request
+[What did the user ask for?]
+
+## Progress So Far
+- [Key decisions and work completed in these messages]
+
+## Context Needed to Continue
+- [Information from these messages needed to understand the later work]
+
+Only summarize information explicitly present above. Do not infer or recreate later messages.";
 
 pub struct ProviderSummarizer {
     provider: Arc<dyn ModelProvider>,
@@ -163,6 +207,7 @@ impl ProviderSummarizer {
         &self,
         messages: &[Message],
         instructions: Option<&str>,
+        base_prompt: &str,
         cancel: &CancellationToken,
     ) -> Result<String, LoomError> {
         if cancel.is_cancelled() {
@@ -170,9 +215,9 @@ impl ProviderSummarizer {
         }
         let system = match instructions.map(str::trim) {
             Some(instructions) if !instructions.is_empty() => {
-                format!("{SUMMARIZER_SYSTEM_PROMPT}\n\n{instructions}")
+                format!("{base_prompt}\n\n{instructions}")
             }
-            _ => SUMMARIZER_SYSTEM_PROMPT.to_string(),
+            _ => base_prompt.to_string(),
         };
         let request = ModelRequest {
             model: self.model.clone(),
@@ -243,7 +288,8 @@ impl ProviderSummarizer {
 impl Summarizer for ProviderSummarizer {
     async fn summarize(&self, messages: &[Message]) -> Result<String, LoomError> {
         let cancel = self.cancel.clone().unwrap_or_default();
-        self.summarize_inner(messages, None, &cancel).await
+        self.summarize_inner(messages, None, SUMMARIZER_SYSTEM_PROMPT, &cancel)
+            .await
     }
 
     async fn summarize_with_cancel(
@@ -251,7 +297,8 @@ impl Summarizer for ProviderSummarizer {
         messages: &[Message],
         cancel: &CancellationToken,
     ) -> Result<String, LoomError> {
-        self.summarize_inner(messages, None, cancel).await
+        self.summarize_inner(messages, None, SUMMARIZER_SYSTEM_PROMPT, cancel)
+            .await
     }
 
     async fn summarize_with_instructions_and_cancel(
@@ -260,7 +307,18 @@ impl Summarizer for ProviderSummarizer {
         instructions: Option<&str>,
         cancel: &CancellationToken,
     ) -> Result<String, LoomError> {
-        self.summarize_inner(messages, instructions, cancel).await
+        self.summarize_inner(messages, instructions, SUMMARIZER_SYSTEM_PROMPT, cancel)
+            .await
+    }
+
+    async fn summarize_turn_prefix_with_cancel(
+        &self,
+        messages: &[Message],
+        instructions: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> Result<String, LoomError> {
+        self.summarize_inner(messages, instructions, TURN_PREFIX_SYSTEM_PROMPT, cancel)
+            .await
     }
 }
 
@@ -297,11 +355,15 @@ fn render_message(message: &Message) -> String {
 }
 
 fn truncate_summary_text(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
+    let total_chars = text.chars().count();
+    if total_chars <= max_chars {
         return text.to_string();
     }
     let mut truncated: String = text.chars().take(max_chars).collect();
-    truncated.push_str("... [truncated]");
+    truncated.push_str(&format!(
+        "\n\n[... {} more characters truncated]",
+        total_chars - max_chars
+    ));
     truncated
 }
 

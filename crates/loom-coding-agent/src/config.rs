@@ -321,6 +321,7 @@ impl ProviderModelConfig {
 pub struct CompactionSettings {
     pub reserve_ratio: Option<f64>,
     pub keep_turns: Option<usize>,
+    pub keep_recent_tokens: Option<usize>,
 }
 
 impl Config {
@@ -645,6 +646,7 @@ impl CompactionSettings {
         CompactionSettings {
             reserve_ratio: overlay.reserve_ratio.or(self.reserve_ratio),
             keep_turns: overlay.keep_turns.or(self.keep_turns),
+            keep_recent_tokens: overlay.keep_recent_tokens.or(self.keep_recent_tokens),
         }
     }
 }
@@ -1039,5 +1041,10 @@ pub fn compaction_config(resolved: &ResolvedModel, config: &Config) -> Compactio
             .as_ref()
             .and_then(|settings| settings.keep_turns)
             .unwrap_or(2),
+        keep_recent_tokens: config
+            .compaction
+            .as_ref()
+            .and_then(|settings| settings.keep_recent_tokens)
+            .unwrap_or(20_000),
     }
 }

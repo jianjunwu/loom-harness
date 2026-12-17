@@ -15,8 +15,14 @@ pub struct CompactionConfig {
     pub context_window: usize,
     /// Fraction of the context reserved (unused for input), default 0.2.
     pub reserve_ratio: f64,
-    /// Recent user turns to keep verbatim, default 2.
+    /// Recent user turns to keep verbatim when the transcript fits within
+    /// `keep_recent_tokens`, default 2.
     pub keep_turns: usize,
+    /// Approximate token budget for the kept suffix, default 20000. When the
+    /// transcript exceeds this budget the cut point is chosen by tokens and may
+    /// split the newest user turn at an assistant message so an over-budget
+    /// single turn can still compact. Zero disables the budget fallback.
+    pub keep_recent_tokens: usize,
 }
 
 impl CompactionConfig {
@@ -25,7 +31,13 @@ impl CompactionConfig {
             context_window,
             reserve_ratio: 0.2,
             keep_turns: 2,
+            keep_recent_tokens: 20_000,
         }
+    }
+
+    /// Input token budget available before the reserved output space.
+    pub fn input_budget(&self) -> usize {
+        compaction_threshold(self)
     }
 }
 
@@ -101,6 +113,10 @@ pub struct CompactionPlan {
     /// have no entry id and are skipped; `None` when no kept message is backed.
     pub first_kept_entry_id: Option<EntryId>,
     pub messages_to_summarize: Vec<Message>,
+    /// Early messages of the split user turn summarized separately so the
+    /// original request stays available without keeping the whole turn.
+    pub turn_prefix_messages: Vec<Message>,
+    pub is_split_turn: bool,
     pub kept_messages: Vec<Message>,
     pub estimated_tokens: usize,
 }
@@ -207,14 +223,119 @@ fn build_plan(
         replaces_up_to,
         first_kept_entry_id,
         messages_to_summarize,
+        turn_prefix_messages: Vec::new(),
+        is_split_turn: false,
         kept_messages,
         estimated_tokens,
     }))
 }
 
+/// Plans a compaction cut by the `keep_recent_tokens` suffix budget. The walk
+/// goes newest-to-oldest and stops at the nearest valid cut (a user or
+/// assistant message backed by an entry, never a tool result). A cut on an
+/// assistant message splits its user turn: earlier messages of that turn become
+/// `turn_prefix_messages` and only the suffix from the cut is kept.
+fn plan_with_token_budget(
+    effective: &[(Option<EntryId>, Message)],
+    path: &[&SessionEntry],
+    keep_recent_tokens: usize,
+) -> Option<CompactionPlan> {
+    if keep_recent_tokens == 0 {
+        return None;
+    }
+    let total_tokens: usize = effective
+        .iter()
+        .map(|(_, message)| estimate_message_tokens(message))
+        .sum();
+    if total_tokens <= keep_recent_tokens {
+        return None;
+    }
+    let valid_cuts: Vec<usize> = effective
+        .iter()
+        .enumerate()
+        .filter_map(|(index, (entry_id, message))| {
+            (entry_id.is_some() && matches!(message.role, Role::User | Role::Assistant))
+                .then_some(index)
+        })
+        .collect();
+    if valid_cuts.is_empty() {
+        return None;
+    }
+    let mut accumulated = 0usize;
+    let mut cut_index = None;
+    for index in (0..effective.len()).rev() {
+        let tokens = estimate_message_tokens(&effective[index].1);
+        if tokens == 0 {
+            continue;
+        }
+        accumulated = accumulated.saturating_add(tokens);
+        if accumulated >= keep_recent_tokens {
+            cut_index = Some(
+                valid_cuts
+                    .iter()
+                    .copied()
+                    .find(|&candidate| candidate >= index)
+                    .unwrap_or(*valid_cuts.last().expect("valid cuts non-empty")),
+            );
+            break;
+        }
+    }
+    let cut_index = cut_index?;
+    let cut_message = &effective[cut_index].1;
+    let split_start = (cut_message.role == Role::Assistant)
+        .then(|| {
+            effective[..cut_index].iter().rposition(|(_, message)| {
+                message.role == Role::User && !is_synthetic_summary_message(message)
+            })
+        })
+        .flatten();
+    let is_split_turn = split_start.is_some();
+    let history_end = split_start.unwrap_or(cut_index);
+    let messages_to_summarize: Vec<Message> = effective[..history_end]
+        .iter()
+        .map(|(_, message)| message.clone())
+        .collect();
+    let turn_prefix_messages: Vec<Message> = match split_start {
+        Some(start) => effective[start..cut_index]
+            .iter()
+            .map(|(_, message)| message.clone())
+            .collect(),
+        None => Vec::new(),
+    };
+    if messages_to_summarize.is_empty() && turn_prefix_messages.is_empty() {
+        return None;
+    }
+    let existing_boundary = || {
+        path.iter().rev().find_map(|entry| match &entry.kind {
+            EntryKind::Compaction { replaces_up_to, .. } => Some(replaces_up_to.clone()),
+            _ => None,
+        })
+    };
+    let replaces_up_to = effective[..cut_index]
+        .iter()
+        .rev()
+        .find_map(|(entry_id, _)| entry_id.clone())
+        .or_else(existing_boundary)?;
+    let first_kept_entry_id = effective[cut_index].0.clone();
+    let kept_messages = effective[cut_index..]
+        .iter()
+        .map(|(_, message)| message.clone())
+        .collect();
+    Some(CompactionPlan {
+        replaces_up_to,
+        first_kept_entry_id,
+        messages_to_summarize,
+        turn_prefix_messages,
+        is_split_turn,
+        kept_messages,
+        estimated_tokens: total_tokens,
+    })
+}
+
 fn split_at_plan(
     session: &Session,
     config: &CompactionConfig,
+    use_token_budget: bool,
     split_at: impl FnOnce(&[(Option<EntryId>, Message)], &[Vec<usize>]) -> usize,
 ) -> Result<Option<CompactionPlan>, LoomError> {
     let path = session.current_path()?;
@@ -226,6 +347,11 @@ fn split_at_plan(
         return Ok(None);
     }
 
+    if use_token_budget
+        && let Some(plan) = plan_with_token_budget(&effective, &path, config.keep_recent_tokens)
+    {
+        return Ok(Some(plan));
+    }
     let turns = build_turns(&effective);
     if turns.len() <= config.keep_turns {
         return Ok(None);
@@ -243,7 +369,9 @@ fn plan_compaction_with(
     if !force && !needs_compaction(&projected, config) {
         return Ok(None);
     }
-    split_at_plan(session, config, |_, turns| turns.len() - config.keep_turns)
+    split_at_plan(session, config, true, |_, turns| {
+        turns.len() - config.keep_turns
+    })
 }
 
 /// Plan a partial compaction: summarize the fewest oldest whole turns so the
@@ -255,7 +383,7 @@ pub fn plan_partial_compaction(
     config: &CompactionConfig,
     target_tokens: usize,
 ) -> Result<Option<CompactionPlan>, LoomError> {
-    split_at_plan(session, config, |effective, turns| {
+    split_at_plan(session, config, false, |effective, turns| {
         let max_summable = turns.len() - config.keep_turns;
         let turn_tokens: Vec<usize> = turns
             .iter()
@@ -334,6 +462,18 @@ pub trait Summarizer: Send + Sync {
             cancel,
         )
         .await
+    }
+
+    /// Summary of the early part of a split user turn. Defaults to the ordinary
+    /// summary call; provider-backed summarizers use a dedicated prompt.
+    async fn summarize_turn_prefix_with_cancel(
+        &self,
+        messages: &[Message],
+        instructions: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> Result<String, LoomError> {
+        self.summarize_with_instructions_and_cancel(messages, instructions, cancel)
+            .await
     }
 }
 
@@ -434,21 +574,50 @@ pub async fn compact_session_with_options_and_cancel(
     };
     let projected = session.project()?;
     let tokens_before = estimate_tokens(&projected);
-    let summary = race_cancel(
-        summarizer.summarize_with_instructions_and_cancel(
-            &plan.messages_to_summarize,
-            options.instructions.as_deref(),
+    let summary = if plan.is_split_turn && !plan.turn_prefix_messages.is_empty() {
+        let history_text = if plan.messages_to_summarize.is_empty() {
+            "No prior history.".to_string()
+        } else {
+            let text = race_cancel(
+                summarizer.summarize_with_instructions_and_cancel(
+                    &plan.messages_to_summarize,
+                    options.instructions.as_deref(),
+                    cancel,
+                ),
+                cancel,
+            )
+            .await?;
+            ensure_non_empty_summary(&text)?;
+            text
+        };
+        let turn_prefix_text = race_cancel(
+            summarizer.summarize_turn_prefix_with_cancel(
+                &plan.turn_prefix_messages,
+                options.instructions.as_deref(),
+                cancel,
+            ),
             cancel,
-        ),
-        cancel,
-    )
-    .await?;
+        )
+        .await?;
+        ensure_non_empty_summary(&turn_prefix_text)?;
+        format!("{history_text}\n\n---\n\n**Turn Context (split turn):**\n\n{turn_prefix_text}")
+    } else {
+        let summary = race_cancel(
+            summarizer.summarize_with_instructions_and_cancel(
+                &plan.messages_to_summarize,
+                options.instructions.as_deref(),
+                cancel,
+            ),
+            cancel,
+        )
+        .await?;
+        ensure_non_empty_summary(&summary)?;
+        summary
+    };
     if cancel.is_cancelled() {
         return Err(LoomError::cancel());
     }
-    if summary.trim().is_empty() {
-        return Err(LoomError::session("summarizer returned an empty summary"));
-    }
+    ensure_non_empty_summary(&summary)?;
     // Revalidate the branch under the store's mutation lock so a concurrent
     // leaf switch cannot slip between the check and the append.
     let expected_leaf = session.leaf.clone();
@@ -484,4 +653,11 @@ pub async fn compact_session_with_options_and_cancel(
     entry
         .map(Some)
         .ok_or_else(|| LoomError::session("compaction transaction produced no entry"))
+}
+
+fn ensure_non_empty_summary(summary: &str) -> Result<(), LoomError> {
+    if summary.trim().is_empty() {
+        return Err(LoomError::session("summarizer returned an empty summary"));
+    }
+    Ok(())
 }

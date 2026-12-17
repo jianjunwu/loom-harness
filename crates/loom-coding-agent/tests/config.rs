@@ -34,6 +34,7 @@ max_output_tokens = 8192
 [compaction]
 reserve_ratio = 0.25
 keep_turns = 3
+keep_recent_tokens = 12345
 "#;
 
 fn test_config(toml_str: &str) -> Config {
@@ -64,6 +65,7 @@ fn parse_full_toml() {
     let compaction = config.compaction.clone().expect("compaction");
     assert_eq!(compaction.reserve_ratio, Some(0.25));
     assert_eq!(compaction.keep_turns, Some(3));
+    assert_eq!(compaction.keep_recent_tokens, Some(12345));
 }
 
 #[test]
@@ -790,11 +792,13 @@ fn compaction_config_defaults_and_overrides() {
     assert_eq!(defaults.context_window, 128_000);
     assert_eq!(defaults.reserve_ratio, 0.2);
     assert_eq!(defaults.keep_turns, 2);
+    assert_eq!(defaults.keep_recent_tokens, 20_000);
 
     let config = Config {
         compaction: Some(loom_coding_agent::config::CompactionSettings {
             reserve_ratio: Some(0.35),
             keep_turns: Some(4),
+            keep_recent_tokens: Some(5_000),
         }),
         ..Config::default()
     };
@@ -802,6 +806,7 @@ fn compaction_config_defaults_and_overrides() {
     assert_eq!(overridden.context_window, 128_000);
     assert_eq!(overridden.reserve_ratio, 0.35);
     assert_eq!(overridden.keep_turns, 4);
+    assert_eq!(overridden.keep_recent_tokens, 5_000);
 }
 
 #[test]

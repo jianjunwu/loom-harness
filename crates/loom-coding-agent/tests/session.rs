@@ -336,6 +336,7 @@ async fn compact_forced_summarizes_and_projects() {
     config.compaction = Some(CompactionSettings {
         reserve_ratio: None,
         keep_turns: Some(1),
+        keep_recent_tokens: None,
     });
     let provider = Arc::new(ScriptedProvider::new(vec![
         assistant_text("one"),
@@ -427,6 +428,7 @@ async fn run_turn_auto_compacts_before_model_request() {
     config.compaction = Some(CompactionSettings {
         reserve_ratio: None,
         keep_turns: Some(1),
+        keep_recent_tokens: None,
     });
     let provider = Arc::new(ScriptedProvider::new(vec![
         assistant_text("summary text"),
@@ -1033,4 +1035,47 @@ async fn provider_summarizer_rejects_truncated_and_tool_call_responses() {
         error.message.contains("tool"),
         "tool-call summary must be rejected: {error:?}"
     );
+}
+
+#[tokio::test]
+async fn provider_summarizer_turn_prefix_uses_dedicated_prompt() {
+    let provider = Arc::new(ScriptedProvider::new(vec![assistant_text(
+        "prefix summary",
+    )]));
+    let summarizer =
+        ProviderSummarizer::new(provider.clone(), "test-model", ModelParams::default());
+    let summary = summarizer
+        .summarize_turn_prefix_with_cancel(
+            &[Message::user("hi")],
+            Some("FOCUS_SENTINEL"),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(summary, "prefix summary");
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 1);
+    let system = requests[0].system.as_deref().unwrap_or_default();
+    assert!(system.contains("Original Request"), "{system}");
+    assert!(system.contains("FOCUS_SENTINEL"), "{system}");
+    assert_eq!(requests[0].messages, vec![Message::user("[user]\nhi")]);
+}
+
+#[tokio::test]
+async fn summary_system_prompt_uses_structured_checkpoint_format() {
+    let provider = Arc::new(ScriptedProvider::new(vec![assistant_text("summary")]));
+    let summarizer =
+        ProviderSummarizer::new(provider.clone(), "test-model", ModelParams::default());
+    summarizer.summarize(&[Message::user("hi")]).await.unwrap();
+    let system = provider.requests()[0].system.clone().unwrap_or_default();
+    for heading in [
+        "## Goal",
+        "## Constraints & Preferences",
+        "## Progress",
+        "## Key Decisions",
+        "## Next Steps",
+        "## Critical Context",
+    ] {
+        assert!(system.contains(heading), "missing {heading}: {system}");
+    }
 }

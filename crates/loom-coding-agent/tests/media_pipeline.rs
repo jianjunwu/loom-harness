@@ -290,6 +290,7 @@ async fn overflow_compaction_materializes_artifact_media_in_retried_request() {
     config.compaction = Some(CompactionSettings {
         reserve_ratio: None,
         keep_turns: Some(2),
+        keep_recent_tokens: None,
     });
     let provider = Arc::new(ScriptedProvider::new(vec![
         vec![ModelEvent::Error(loom_core::LoomError::context_overflow(

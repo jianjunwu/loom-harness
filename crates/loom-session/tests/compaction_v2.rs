@@ -4,11 +4,11 @@ use std::sync::Mutex;
 
 use async_trait::async_trait;
 use futures::executor::block_on;
-use loom_core::{LoomError, Message};
+use loom_core::{ContentBlock, LoomError, Message};
 use loom_session::{
     CompactionConfig, CompactionOptions, EntryKind, FileSessionStore, Session, SessionEntry,
     SessionStore, Summarizer, compact_session_with_options, needs_compaction_with_usage,
-    plan_partial_compaction,
+    plan_compaction, plan_compaction_forced, plan_partial_compaction,
 };
 
 struct TempDir {
@@ -150,6 +150,7 @@ fn compacted_first_kept_entry_id_is_recorded_and_projection_is_inclusive() {
         context_window: 100,
         reserve_ratio: 0.2,
         keep_turns: 1,
+        keep_recent_tokens: 20_000,
     };
     let summarizer = CapturingSummarizer::new("SUM");
     let entry = block_on(compact_session_with_options(
@@ -293,6 +294,7 @@ fn options_instructions_reach_summarizer_and_default_method_delegates() {
         context_window: 1_000_000,
         reserve_ratio: 0.2,
         keep_turns: 1,
+        keep_recent_tokens: 20_000,
     };
     let options = CompactionOptions {
         force: true,
@@ -354,6 +356,7 @@ fn options_partial_target_compacts_minimal_prefix() {
         context_window: 1_000_000,
         reserve_ratio: 0.2,
         keep_turns: 1,
+        keep_recent_tokens: 20_000,
     };
     let options = CompactionOptions {
         force: false,
@@ -382,4 +385,313 @@ fn options_partial_target_compacts_minimal_prefix() {
         other => panic!("expected compaction entry, got {other:?}"),
     }
     assert_eq!(summarizer.seen().len(), 6);
+}
+
+fn single_turn_with_tools() -> Session {
+    let text = "x".repeat(400);
+    let tool_result = |id: &str| {
+        Message::tool_results(vec![ContentBlock::tool_result(
+            id,
+            Some("echo".to_string()),
+            vec![ContentBlock::text(text.clone())],
+            false,
+        )])
+    };
+    session_from(
+        vec![
+            message_entry("u1", None, Message::user(text.clone())),
+            message_entry("a1", Some("u1"), Message::assistant_text(text.clone())),
+            message_entry("t1", Some("a1"), tool_result("c1")),
+            message_entry("a2", Some("t1"), Message::assistant_text(text.clone())),
+            message_entry("t2", Some("a2"), tool_result("c2")),
+            message_entry("a3", Some("t2"), Message::assistant_text(text.clone())),
+        ],
+        Some("a3"),
+    )
+}
+
+#[test]
+fn token_budget_compaction_splits_single_oversized_turn() {
+    let session = single_turn_with_tools();
+    let mut config = CompactionConfig::new(600);
+    config.keep_turns = 2;
+    config.keep_recent_tokens = 250;
+
+    let plan = plan_compaction(&session, &config).unwrap().unwrap();
+    assert_eq!(plan.first_kept_entry_id.as_deref(), Some("a2"));
+    assert_eq!(plan.replaces_up_to, "t1");
+    assert!(plan.is_split_turn);
+    assert!(plan.messages_to_summarize.is_empty());
+    assert_eq!(plan.turn_prefix_messages.len(), 3);
+    assert_eq!(plan.turn_prefix_messages[0], Message::user("x".repeat(400)));
+    assert_eq!(plan.kept_messages.len(), 3);
+    assert_eq!(
+        plan.kept_messages[0],
+        Message::assistant_text("x".repeat(400))
+    );
+    assert_eq!(plan.estimated_tokens, 600);
+
+    // A single turn can compact even when keep_turns is larger than the turn
+    // count; the token budget drives the cut instead of whole-turn counting.
+    config.keep_turns = 10;
+    let forced = plan_compaction_forced(&session, &config).unwrap().unwrap();
+    assert_eq!(forced.first_kept_entry_id.as_deref(), Some("a2"));
+    assert!(forced.is_split_turn);
+}
+
+#[test]
+fn token_budget_compaction_cut_never_lands_on_tool_results() {
+    let text = "x".repeat(400);
+    let session = session_from(
+        vec![
+            message_entry("u1", None, Message::user(text.clone())),
+            message_entry("a1", Some("u1"), Message::assistant_text(text.clone())),
+            message_entry(
+                "t1",
+                Some("a1"),
+                Message::tool_results(vec![ContentBlock::tool_result(
+                    "c1",
+                    None,
+                    vec![ContentBlock::text(text.clone())],
+                    false,
+                )]),
+            ),
+        ],
+        Some("t1"),
+    );
+    let mut config = CompactionConfig::new(1_000_000);
+    config.keep_recent_tokens = 100;
+    // Backward scan exceeds the budget on the tool result (t1); the nearest
+    // valid cut at or after it falls back to the last valid cut, which is the
+    // assistant message a1.
+    let plan = plan_compaction_forced(&session, &config).unwrap().unwrap();
+    assert_eq!(plan.first_kept_entry_id.as_deref(), Some("a1"));
+    assert!(plan.is_split_turn);
+    assert_eq!(plan.turn_prefix_messages, vec![Message::user(text)]);
+}
+
+#[test]
+fn token_budget_compaction_with_history_keeps_prior_turns_as_history() {
+    let text = "x".repeat(400);
+    let tool_result = |id: &str| {
+        Message::tool_results(vec![ContentBlock::tool_result(
+            id,
+            Some("echo".to_string()),
+            vec![ContentBlock::text(text.clone())],
+            false,
+        )])
+    };
+    let session = session_from(
+        vec![
+            message_entry("u0", None, Message::user(text.clone())),
+            message_entry("a0", Some("u0"), Message::assistant_text(text.clone())),
+            message_entry("u1", Some("a0"), Message::user(text.clone())),
+            message_entry("a1", Some("u1"), Message::assistant_text(text.clone())),
+            message_entry("t1", Some("a1"), tool_result("c1")),
+            message_entry("a2", Some("t1"), Message::assistant_text(text.clone())),
+            message_entry("t2", Some("a2"), tool_result("c2")),
+            message_entry("a3", Some("t2"), Message::assistant_text(text.clone())),
+        ],
+        Some("a3"),
+    );
+    let mut config = CompactionConfig::new(1_000_000);
+    config.keep_recent_tokens = 250;
+    let plan = plan_compaction_forced(&session, &config).unwrap().unwrap();
+    assert_eq!(plan.first_kept_entry_id.as_deref(), Some("a2"));
+    assert_eq!(plan.replaces_up_to, "t1");
+    assert!(plan.is_split_turn);
+    assert_eq!(plan.messages_to_summarize.len(), 2);
+    assert_eq!(plan.turn_prefix_messages.len(), 3);
+    assert_eq!(plan.messages_to_summarize[0], Message::user(text.clone()));
+    assert_eq!(plan.turn_prefix_messages[0], Message::user(text));
+}
+
+struct SplitSummarizer {
+    calls: Mutex<Vec<(&'static str, Vec<Message>)>>,
+}
+
+impl SplitSummarizer {
+    fn new() -> Self {
+        Self {
+            calls: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+#[async_trait]
+impl Summarizer for SplitSummarizer {
+    async fn summarize(&self, messages: &[Message]) -> Result<String, LoomError> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(("summarize", messages.to_vec()));
+        Ok("HISTORY SUMMARY".to_string())
+    }
+
+    async fn summarize_with_instructions_and_cancel(
+        &self,
+        messages: &[Message],
+        _instructions: Option<&str>,
+        _cancel: &loom_core::CancellationToken,
+    ) -> Result<String, LoomError> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(("history", messages.to_vec()));
+        Ok("HISTORY SUMMARY".to_string())
+    }
+
+    async fn summarize_turn_prefix_with_cancel(
+        &self,
+        messages: &[Message],
+        _instructions: Option<&str>,
+        _cancel: &loom_core::CancellationToken,
+    ) -> Result<String, LoomError> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(("prefix", messages.to_vec()));
+        Ok("PREFIX SUMMARY".to_string())
+    }
+}
+
+#[test]
+fn split_turn_compaction_merges_history_and_turn_prefix_summaries() {
+    let tmp = TempDir::new();
+    let store = FileSessionStore::new(tmp.path().join("sessions"));
+    let session = store.create().unwrap();
+    let id = session.id;
+    let text = "x".repeat(400);
+    let tool_result = |call: &str| {
+        Message::tool_results(vec![ContentBlock::tool_result(
+            call,
+            Some("echo".to_string()),
+            vec![ContentBlock::text(text.clone())],
+            false,
+        )])
+    };
+    append_message(&store, &id, Message::user(text.clone()));
+    append_message(&store, &id, Message::assistant_text(text.clone()));
+    append_message(&store, &id, tool_result("c1"));
+    let a2 = append_message(&store, &id, Message::assistant_text(text.clone()));
+    append_message(&store, &id, tool_result("c2"));
+    append_message(&store, &id, Message::assistant_text(text.clone()));
+
+    let mut config = CompactionConfig::new(1_000_000);
+    config.keep_recent_tokens = 250;
+    let summarizer = SplitSummarizer::new();
+    let entry = block_on(compact_session_with_options(
+        &store,
+        &id,
+        &config,
+        &summarizer,
+        &CompactionOptions {
+            force: true,
+            instructions: None,
+            partial_target_tokens: None,
+        },
+    ))
+    .unwrap()
+    .unwrap();
+    match &entry.kind {
+        EntryKind::Compaction {
+            summary,
+            first_kept_entry_id,
+            ..
+        } => {
+            assert_eq!(
+                summary,
+                "No prior history.\n\n---\n\n**Turn Context (split turn):**\n\nPREFIX SUMMARY"
+            );
+            assert_eq!(first_kept_entry_id.as_deref(), Some(a2.as_str()));
+        }
+        other => panic!("expected compaction entry, got {other:?}"),
+    }
+    let calls = summarizer.calls.lock().unwrap().clone();
+    assert_eq!(
+        calls.len(),
+        1,
+        "{:?}",
+        calls.iter().map(|c| c.0).collect::<Vec<_>>()
+    );
+    assert_eq!(calls[0].0, "prefix");
+    assert_eq!(calls[0].1.len(), 3);
+    let projected = store.load(&id).unwrap().project().unwrap();
+    assert!(projected[0]
+        .content
+        .iter()
+        .any(|block| matches!(block, ContentBlock::Text { text } if text.contains("Turn Context (split turn)"))));
+    assert_eq!(projected.len(), 4);
+}
+
+#[test]
+fn split_turn_compaction_with_prior_history_calls_both_summaries() {
+    let tmp = TempDir::new();
+    let store = FileSessionStore::new(tmp.path().join("sessions"));
+    let session = store.create().unwrap();
+    let id = session.id;
+    let text = "x".repeat(400);
+    append_message(&store, &id, Message::user(text.clone()));
+    append_message(&store, &id, Message::assistant_text(text.clone()));
+    append_message(&store, &id, Message::user(text.clone()));
+    append_message(&store, &id, Message::assistant_text(text.clone()));
+    append_message(
+        &store,
+        &id,
+        Message::tool_results(vec![ContentBlock::tool_result(
+            "c1",
+            None,
+            vec![ContentBlock::text(text.clone())],
+            false,
+        )]),
+    );
+    let a2 = append_message(&store, &id, Message::assistant_text(text.clone()));
+    append_message(
+        &store,
+        &id,
+        Message::tool_results(vec![ContentBlock::tool_result(
+            "c2",
+            None,
+            vec![ContentBlock::text(text.clone())],
+            false,
+        )]),
+    );
+    append_message(&store, &id, Message::assistant_text(text.clone()));
+
+    let mut config = CompactionConfig::new(1_000_000);
+    config.keep_recent_tokens = 250;
+    let summarizer = SplitSummarizer::new();
+    let entry = block_on(compact_session_with_options(
+        &store,
+        &id,
+        &config,
+        &summarizer,
+        &CompactionOptions {
+            force: true,
+            instructions: None,
+            partial_target_tokens: None,
+        },
+    ))
+    .unwrap()
+    .unwrap();
+    match &entry.kind {
+        EntryKind::Compaction {
+            summary,
+            first_kept_entry_id,
+            ..
+        } => {
+            assert_eq!(
+                summary,
+                "HISTORY SUMMARY\n\n---\n\n**Turn Context (split turn):**\n\nPREFIX SUMMARY"
+            );
+            assert_eq!(first_kept_entry_id.as_deref(), Some(a2.as_str()));
+        }
+        other => panic!("expected compaction entry, got {other:?}"),
+    }
+    let calls = summarizer.calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].0, "history");
+    assert_eq!(calls[0].1.len(), 2);
+    assert_eq!(calls[1].0, "prefix");
+    assert_eq!(calls[1].1.len(), 3);
 }

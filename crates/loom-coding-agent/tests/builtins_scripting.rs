@@ -318,6 +318,7 @@ loom.register_middleware{
     config.compaction = Some(CompactionSettings {
         reserve_ratio: None,
         keep_turns: Some(1),
+        keep_recent_tokens: None,
     });
     let provider = Arc::new(ScriptedProvider::new(vec![
         vec![ModelEvent::Error(LoomError::context_overflow(

@@ -484,6 +484,7 @@ async fn compaction_handler_records_first_kept_and_propagates_summarizer_error()
         context_window: 100,
         reserve_ratio: 0.2,
         keep_turns: 1,
+        keep_recent_tokens: 20_000,
     };
 
     let failing_provider = Arc::new(ScriptedProvider::new(vec![vec![ModelEvent::Error(
@@ -572,6 +573,7 @@ async fn usage_above_threshold_triggers_pre_turn_compaction() {
     config.compaction = Some(CompactionSettings {
         reserve_ratio: None,
         keep_turns: Some(1),
+        keep_recent_tokens: None,
     });
     let provider = Arc::new(ScriptedProvider::new(vec![
         assistant_text("summary text"),
@@ -631,6 +633,7 @@ async fn stale_usage_before_last_compaction_is_ignored() {
     config.compaction = Some(CompactionSettings {
         reserve_ratio: None,
         keep_turns: Some(1),
+        keep_recent_tokens: None,
     });
     let provider = Arc::new(ScriptedProvider::new(vec![
         assistant_text("summary text"),
@@ -710,6 +713,7 @@ async fn overflow_error_recovers_by_compacting_and_retrying() {
     config.compaction = Some(CompactionSettings {
         reserve_ratio: None,
         keep_turns: Some(1),
+        keep_recent_tokens: None,
     });
     let provider = Arc::new(ScriptedProvider::new(vec![
         vec![ModelEvent::Error(LoomError::context_overflow(

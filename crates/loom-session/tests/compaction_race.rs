@@ -91,6 +91,7 @@ fn compaction_rejects_append_when_leaf_changes_while_summarizing() {
         context_window: 100,
         reserve_ratio: 0.2,
         keep_turns: 1,
+        keep_recent_tokens: 20_000,
     };
     let options = CompactionOptions {
         force: true,
