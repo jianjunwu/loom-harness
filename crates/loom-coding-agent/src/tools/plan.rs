@@ -105,6 +105,12 @@ impl Tool for ExitPlanModeTool {
             Ok(args) => args,
             Err(err) => return err,
         };
+        if !self.plan.plan_path_is_confined() {
+            return ToolResult::error(format!(
+                "refusing to write plan through a symlinked path: {}",
+                self.plan.plan_path().display()
+            ));
+        }
         if let Err(err) = std::fs::create_dir_all(self.plan.plan_dir()) {
             return ToolResult::error(format!(
                 "failed to create plan directory {}: {err}",
@@ -122,5 +128,35 @@ impl Tool for ExitPlanModeTool {
             "plan saved to {}; plan mode disabled",
             self.plan.plan_path().display()
         ))
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use loom_core::CancellationToken;
+    use std::os::unix::fs::symlink;
+
+    #[tokio::test]
+    async fn exit_plan_mode_refuses_symlinked_plan_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("ws");
+        std::fs::create_dir_all(workspace.join(".loom").join("plans")).unwrap();
+        let outside = dir.path().join("target.txt");
+        std::fs::write(&outside, "keep").unwrap();
+        symlink(&outside, workspace.join(".loom/plans/sess1.md")).unwrap();
+        let plan = PlanModeState::new(&workspace, "sess1");
+        plan.set_active(true);
+        let tool = ExitPlanModeTool::new(plan.clone());
+        let ctx = ToolContext {
+            call_id: "c1".into(),
+            tool_name: "exit_plan_mode".into(),
+            cancel: CancellationToken::new(),
+            updates: None,
+        };
+        let result = tool.execute(json!({"plan": "new plan"}), ctx).await;
+        assert!(result.is_error, "{result:?}");
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep");
+        assert!(plan.is_active(), "failed exit must not leave plan mode");
     }
 }

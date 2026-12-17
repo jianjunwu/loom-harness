@@ -89,6 +89,43 @@ impl PlanModeState {
             Some(contents)
         }
     }
+
+    /// True when `raw_path` resolves lexically inside the plan directory and
+    /// no existing component from the workspace root is a symlink.
+    pub fn allows_write_path(&self, raw_path: &str) -> bool {
+        let resolved = resolve_argument_path(&self.workspace, raw_path);
+        resolved.starts_with(&self.plan_dir) && !path_contains_symlink(&self.workspace, &resolved)
+    }
+
+    /// True when the fixed plan file path has no symlinked component.
+    pub fn plan_path_is_confined(&self) -> bool {
+        self.plan_path.starts_with(&self.plan_dir)
+            && !path_contains_symlink(&self.workspace, &self.plan_path)
+    }
+}
+
+/// Walk existing components below `workspace` and report any symlink, so a
+/// lexical containment check cannot be bypassed by a symlinked plan path.
+fn path_contains_symlink(workspace: &Path, resolved: &Path) -> bool {
+    let Ok(relative) = resolved.strip_prefix(workspace) else {
+        return true;
+    };
+    let mut current = workspace.to_path_buf();
+    for component in relative.components() {
+        match component {
+            Component::Normal(part) => {
+                current.push(part);
+                if std::fs::symlink_metadata(&current)
+                    .is_ok_and(|metadata| metadata.file_type().is_symlink())
+                {
+                    return true;
+                }
+            }
+            Component::CurDir => {}
+            _ => return true,
+        }
+    }
+    false
 }
 
 fn resolve_argument_path(workspace: &Path, raw: &str) -> PathBuf {
@@ -141,8 +178,7 @@ impl PermissionPolicy for CodingPermissionPolicy {
                 else {
                     return PermissionDecision::deny(PLAN_WRITE_DENIED);
                 };
-                let resolved = resolve_argument_path(&self.plan.workspace, raw_path);
-                if resolved.starts_with(self.plan.plan_dir()) {
+                if self.plan.allows_write_path(raw_path) {
                     return PermissionDecision::allow();
                 }
                 return PermissionDecision::deny(PLAN_WRITE_DENIED);
@@ -275,6 +311,49 @@ mod tests {
                 "{tool} missing path"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn active_plan_denies_write_through_symlinked_plan_paths() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("ws");
+        std::fs::create_dir_all(workspace.join(".loom")).unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        symlink(&outside, workspace.join(".loom").join("plans")).unwrap();
+        let plan = PlanModeState::new(&workspace, "sess1");
+        plan.set_active(true);
+        let policy = policy_with_base("bypass", &plan);
+        assert_eq!(
+            policy.evaluate(&request(
+                "write",
+                json!({"path": ".loom/plans/sess1.md"}),
+                false
+            )),
+            PermissionDecision::deny(PLAN_WRITE_DENIED),
+            "symlinked plan directory must not escape the workspace"
+        );
+
+        let workspace = dir.path().join("ws2");
+        std::fs::create_dir_all(workspace.join(".loom").join("plans")).unwrap();
+        let target = dir.path().join("target.txt");
+        std::fs::write(&target, "keep").unwrap();
+        symlink(&target, workspace.join(".loom/plans/sess1.md")).unwrap();
+        let plan = PlanModeState::new(&workspace, "sess1");
+        plan.set_active(true);
+        let policy = policy_with_base("bypass", &plan);
+        assert_eq!(
+            policy.evaluate(&request(
+                "edit",
+                json!({"path": ".loom/plans/sess1.md"}),
+                false
+            )),
+            PermissionDecision::deny(PLAN_WRITE_DENIED),
+            "symlinked plan file must not redirect the write"
+        );
     }
 
     #[test]
