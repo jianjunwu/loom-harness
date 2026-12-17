@@ -326,7 +326,7 @@ id = "mystery-model"
 "#,
     );
     let resolved = resolved_for(&unknown);
-    let env = |_: &str| Some("dummy".to_string());
+    let env = |key: &str| (key == "OPENAI_API_KEY").then(|| "dummy".to_string());
     let error = build_provider_with_env(&unknown, &resolved, &env)
         .err()
         .expect("unknown kind error");
