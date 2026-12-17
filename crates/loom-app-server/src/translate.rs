@@ -4,8 +4,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use loom_core::{
-    AgentEndReason, AgentEvent, ArtifactRef, ContentBlock, LoomError, Role, StopReason, ToolResult,
-    Usage,
+    AgentEndReason, AgentEvent, ArtifactRef, ContentBlock, LoomError, MediaKind, MediaSource, Role,
+    StopReason, ToolResult, Usage,
 };
 use loom_protocol::{MessageDelta, SessionEvent, ToolUpdate, TruncatedOutput};
 use uuid::Uuid;
@@ -122,9 +122,14 @@ impl Translator {
                     self.last_usage = message.usage;
                     self.last_stop_reason = message.stop_reason.clone();
                 }
+                // The wire event must stay under the frame limit even when
+                // the persisted message holds a multi-megabyte tool output or
+                // inline base64 media. Only the transcript keeps the full body.
+                let mut bounded = message.clone();
+                bounded.content = preview_blocks(&message.content, message.role == Role::Tool);
                 vec![SessionEvent::MessageEnd {
                     message_id,
-                    message: message.clone(),
+                    message: bounded,
                 }]
             }
             AgentEvent::ToolExecutionStart {
@@ -331,55 +336,91 @@ fn find_truncation(result: &ToolResult) -> Option<TruncatedOutput> {
 /// the `tool_end` frame stays well under the protocol frame limit. Smaller
 /// results are returned unchanged.
 fn preview_result(result: &ToolResult) -> ToolResult {
-    fn preview_text(text: &str) -> String {
-        if text.len() <= TOOL_PREVIEW_BYTES.saturating_mul(2) {
-            return text.to_string();
-        }
-        // Bound the preview by bytes on UTF-8 char boundaries so multi-byte
-        // text cannot inflate the frame past the documented 32 KiB budget.
-        let mut head_end = TOOL_PREVIEW_BYTES;
-        while head_end > 0 && !text.is_char_boundary(head_end) {
-            head_end -= 1;
-        }
-        let mut tail_start = text.len() - TOOL_PREVIEW_BYTES;
-        while tail_start < text.len() && !text.is_char_boundary(tail_start) {
-            tail_start += 1;
-        }
-        let head = &text[..head_end];
-        let tail = &text[tail_start..];
-        format!(
-            "{head}\n[... output preview truncated: showing first and last {TOOL_PREVIEW_BYTES} bytes; full output is in the session transcript ...]\n{tail}"
-        )
-    }
-
-    fn map_blocks(blocks: &[ContentBlock]) -> Vec<ContentBlock> {
-        blocks
-            .iter()
-            .map(|block| match block {
-                ContentBlock::Text { text } => ContentBlock::Text {
-                    text: preview_text(text),
-                },
-                ContentBlock::ToolResult {
-                    tool_call_id,
-                    tool_name,
-                    content,
-                    is_error,
-                } => ContentBlock::ToolResult {
-                    tool_call_id: tool_call_id.clone(),
-                    tool_name: tool_name.clone(),
-                    content: map_blocks(content),
-                    is_error: *is_error,
-                },
-                other => other.clone(),
-            })
-            .collect()
-    }
-
     ToolResult {
-        content: map_blocks(&result.content),
+        content: preview_blocks(&result.content, true),
         is_error: result.is_error,
         error: result.error.clone(),
     }
+}
+
+/// Bounds the content blocks carried by wire events. Text previews are
+/// opt-in because only tool results are trimmed; oversized inline base64
+/// media is always replaced with a text placeholder so no wire frame can
+/// carry a multi-megabyte payload.
+fn preview_blocks(blocks: &[ContentBlock], preview_text: bool) -> Vec<ContentBlock> {
+    blocks
+        .iter()
+        .map(|block| match block {
+            ContentBlock::Text { text } => ContentBlock::Text {
+                text: if preview_text {
+                    preview_text_value(text)
+                } else {
+                    text.clone()
+                },
+            },
+            ContentBlock::ToolResult {
+                tool_call_id,
+                tool_name,
+                content,
+                is_error,
+            } => ContentBlock::ToolResult {
+                tool_call_id: tool_call_id.clone(),
+                tool_name: tool_name.clone(),
+                content: preview_blocks(content, preview_text),
+                is_error: *is_error,
+            },
+            _ => preview_media(block).unwrap_or_else(|| block.clone()),
+        })
+        .collect()
+}
+
+fn preview_text_value(text: &str) -> String {
+    if text.len() <= TOOL_PREVIEW_BYTES.saturating_mul(2) {
+        return text.to_string();
+    }
+    // Bound the preview by bytes on UTF-8 char boundaries so multi-byte
+    // text cannot inflate the frame past the documented 32 KiB budget.
+    let mut head_end = TOOL_PREVIEW_BYTES;
+    while head_end > 0 && !text.is_char_boundary(head_end) {
+        head_end -= 1;
+    }
+    let mut tail_start = text.len() - TOOL_PREVIEW_BYTES;
+    while tail_start < text.len() && !text.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    let head = &text[..head_end];
+    let tail = &text[tail_start..];
+    format!(
+        "{head}\n[... output preview truncated: showing first and last {TOOL_PREVIEW_BYTES} bytes; full output is in the session transcript ...]\n{tail}"
+    )
+}
+
+fn preview_media(block: &ContentBlock) -> Option<ContentBlock> {
+    let ContentBlock::Media {
+        kind,
+        media_type,
+        source: MediaSource::Base64 { data },
+        ..
+    } = block
+    else {
+        return None;
+    };
+    if data.len() <= TOOL_PREVIEW_BYTES {
+        return None;
+    }
+    let kind = match kind {
+        MediaKind::Image => "image",
+        MediaKind::Audio => "audio",
+        MediaKind::Video => "video",
+        MediaKind::File => "file",
+    };
+    let media_type: String = media_type.chars().take(64).collect();
+    Some(ContentBlock::Text {
+        text: format!(
+            "[... {kind} media block omitted from wire preview: {media_type} ({} base64 bytes) ...]",
+            data.len()
+        ),
+    })
 }
 
 /// Extracts the artifact reference from the output-budget truncation note:
@@ -407,7 +448,7 @@ fn parse_truncation_note(text: &str) -> Option<TruncatedOutput> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use loom_core::{AgentEvent, Message, Role, ToolResult};
+    use loom_core::{AgentEvent, MediaKind, MediaSource, Message, Role, ToolResult};
     use loom_protocol::{MessageDelta as ProtocolDelta, ToolUpdate};
 
     fn translator() -> Translator {
@@ -466,6 +507,119 @@ mod tests {
         assert!(text.ends_with('\u{1F600}'));
         assert!(text.contains("output preview truncated"));
         assert!(std::str::from_utf8(text.as_bytes()).is_ok());
+    }
+
+    fn serialize_wire_len(event: &SessionEvent) -> usize {
+        let params = loom_protocol::SessionEventParams {
+            session_id: "session-1".into(),
+            seq: 1,
+            event_id: "event-1".into(),
+            timestamp: 1,
+            event: event.clone(),
+        };
+        serde_json::to_vec(&params).expect("serialize event").len()
+    }
+
+    #[test]
+    fn oversized_tool_result_message_end_is_wire_bounded() {
+        let huge = "a".repeat(5 * 1024 * 1024);
+        let mut translator = translator();
+        translator.translate(&AgentEvent::TurnStart { turn: 0 });
+        let events = translator.translate(&AgentEvent::MessageEnd {
+            message: Message::tool_results(vec![ContentBlock::tool_result(
+                "c1",
+                Some("read".to_string()),
+                vec![ContentBlock::text(huge)],
+                false,
+            )]),
+        });
+        let [SessionEvent::MessageEnd { message, .. }] = events.as_slice() else {
+            panic!("expected message_end, got {events:?}");
+        };
+        let ContentBlock::ToolResult { content, .. } = &message.content[0] else {
+            panic!("expected tool result block");
+        };
+        let ContentBlock::Text { text } = &content[0] else {
+            panic!("expected text preview");
+        };
+        assert!(text.len() <= TOOL_PREVIEW_BYTES * 2 + 256);
+        assert!(text.contains("output preview truncated"));
+        assert!(
+            serialize_wire_len(&events[0]) < loom_protocol::DEFAULT_MAX_FRAME_BYTES,
+            "serialized message_end exceeds frame limit"
+        );
+
+        let media_len = 5 * 1024 * 1024;
+        let media = ContentBlock::Media {
+            kind: MediaKind::Image,
+            media_type: "image/png".to_string(),
+            source: MediaSource::Base64 {
+                data: "A".repeat(media_len),
+            },
+            name: Some("large.png".to_string()),
+        };
+        let tool_end = translator.translate(&AgentEvent::ToolExecutionEnd {
+            tool_call_id: "c2".to_string(),
+            tool_name: "read".to_string(),
+            result: ToolResult {
+                content: vec![media.clone()],
+                is_error: false,
+                error: None,
+            },
+            is_error: false,
+        });
+        assert!(
+            serialize_wire_len(&tool_end[0]) < loom_protocol::DEFAULT_MAX_FRAME_BYTES,
+            "serialized tool_end exceeds frame limit"
+        );
+        let SessionEvent::ToolEnd { result, .. } = &tool_end[0] else {
+            panic!("expected tool_end");
+        };
+        assert!(matches!(
+            &result.content[0],
+            ContentBlock::Text { text }
+                if text.contains("image/png") && text.contains(&media_len.to_string())
+        ));
+
+        let tool_message_end = translator.translate(&AgentEvent::MessageEnd {
+            message: Message::tool_results(vec![ContentBlock::tool_result(
+                "c2",
+                Some("read".to_string()),
+                vec![media],
+                false,
+            )]),
+        });
+        assert!(
+            serialize_wire_len(&tool_message_end[0]) < loom_protocol::DEFAULT_MAX_FRAME_BYTES,
+            "serialized tool message_end exceeds frame limit"
+        );
+        let SessionEvent::MessageEnd { message, .. } = &tool_message_end[0] else {
+            panic!("expected message_end");
+        };
+        let ContentBlock::ToolResult { content, .. } = &message.content[0] else {
+            panic!("expected tool result block");
+        };
+        assert!(matches!(
+            &content[0],
+            ContentBlock::Text { text }
+                if text.contains("image/png") && text.contains(&media_len.to_string())
+        ));
+
+        // Small media stays untouched on the wire.
+        let small = ContentBlock::Media {
+            kind: MediaKind::Image,
+            media_type: "image/png".to_string(),
+            source: MediaSource::Base64 {
+                data: "AAAA".to_string(),
+            },
+            name: Some("small.png".to_string()),
+        };
+        let small_result = preview_result(&ToolResult {
+            content: vec![small.clone()],
+            is_error: false,
+            error: None,
+        });
+        assert_eq!(small_result.content, vec![small]);
     }
 
     #[test]
