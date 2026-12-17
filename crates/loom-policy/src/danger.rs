@@ -377,7 +377,8 @@ fn writes_raw_block_device(normalized: &str) -> bool {
 }
 
 fn downloads_via_process_substitution(cleaned: &str, tokens: &[&str]) -> bool {
-    let invokes_shell = tokens.first().is_some_and(|token| {
+    let resolved = skip_command_prefix(tokens);
+    let invokes_shell = resolved.first().is_some_and(|token| {
         let name = basename(token);
         is_shell_name(name) || name == "source" || name == "."
     });
@@ -493,8 +494,9 @@ fn is_env_assignment(token: &str) -> bool {
     }
 }
 
-/// Skips wrappers (`env`, `sudo`, `nice`, `xargs`) and their options so the
-/// real command name is inspected for download and shell detection.
+/// Skips wrappers (`env`, `sudo`, `nice`, `xargs`, `nohup`, `exec`, `setsid`,
+/// `time`, `timeout`, `eval`) and their options so the real command name is
+/// inspected for download and shell detection.
 fn skip_command_prefix<'s, 'a>(command: &'s [&'a str]) -> &'s [&'a str] {
     skip_prefix(command, true)
 }
@@ -554,6 +556,31 @@ fn skip_prefix<'s, 'a>(command: &'s [&'a str], skip_sudo: bool) -> &'s [&'a str]
             "sudo" => return &command[index..],
             "nice" => {
                 index = skip_wrapper_options(command, index + 1, &["-n", "--adjustment"]);
+            }
+            "nohup" | "setsid" => {
+                index = skip_wrapper_options(command, index + 1, &[]);
+            }
+            "exec" => {
+                index = skip_wrapper_options(command, index + 1, &["-a"]);
+            }
+            "time" => {
+                index =
+                    skip_wrapper_options(command, index + 1, &["-o", "-f", "--output", "--format"]);
+            }
+            "timeout" => {
+                let mut next = skip_wrapper_options(
+                    command,
+                    index + 1,
+                    &["-s", "--signal", "-k", "--kill-after"],
+                );
+                // Skip the duration operand; the wrapped command follows it.
+                if next < command.len() {
+                    next += 1;
+                }
+                index = next;
+            }
+            "eval" => {
+                index += 1;
             }
             "xargs" => {
                 index = skip_wrapper_options(
