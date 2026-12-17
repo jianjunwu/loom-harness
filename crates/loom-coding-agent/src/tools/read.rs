@@ -184,7 +184,7 @@ impl Tool for ReadTool {
                 "offset {offset} is beyond end of file ({total} lines total)"
             ));
         }
-        let limit = args.limit.unwrap_or(DEFAULT_LIMIT) as usize;
+        let limit = args.limit.unwrap_or(DEFAULT_LIMIT).min(DEFAULT_LIMIT) as usize;
         let start = offset.saturating_sub(1).min(total);
         let end = start.saturating_add(limit).min(total);
         let mut output_lines: Vec<String> = Vec::new();
@@ -226,7 +226,10 @@ impl Tool for ReadTool {
                 ));
             }
         } else if remaining > 0 {
-            output.push_str(&format!("\n... ({remaining} more lines)"));
+            let next_offset = start + consumed_lines + 1;
+            output.push_str(&format!(
+                "\n... ({remaining} more lines; continue with offset={next_offset})"
+            ));
         }
         ToolResult::text(output)
     }

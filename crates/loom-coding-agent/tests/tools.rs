@@ -57,7 +57,10 @@ async fn read_offset_limit_and_truncation_note() {
         )
         .await;
     assert!(!result.is_error);
-    assert_eq!(text_of(&result), "2: line2\n3: line3\n... (2 more lines)");
+    assert_eq!(
+        text_of(&result),
+        "2: line2\n3: line3\n... (2 more lines; continue with offset=4)"
+    );
 
     let result = tool
         .execute(json!({"path": "a.txt", "offset": 4}), ctx("read"))
@@ -675,4 +678,33 @@ fn builtin_tools_declare_read_only_and_concurrency_safety() {
             "{name} must not be concurrency-safe"
         );
     }
+}
+
+#[tokio::test]
+async fn read_caps_explicit_limit_at_default_and_hints_next_offset() {
+    let dir = tempdir().unwrap();
+    let content = (1..=2500)
+        .map(|i| format!("line{i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(dir.path().join("big.txt"), content).unwrap();
+    let tool = ReadTool::new(dir.path());
+    let result = tool
+        .execute(json!({"path": "big.txt", "limit": 5000}), ctx("read"))
+        .await;
+    assert!(!result.is_error, "{result:?}");
+    let text = text_of(&result);
+    assert!(
+        text.contains("\n2000: line2000\n"),
+        "must stop at 2000 lines"
+    );
+    assert!(
+        !text.contains("2001: line2001"),
+        "must not exceed 2000 lines"
+    );
+    assert!(
+        text.ends_with("... (500 more lines; continue with offset=2001)"),
+        "got tail: {}",
+        &text[text.len().saturating_sub(120)..]
+    );
 }
