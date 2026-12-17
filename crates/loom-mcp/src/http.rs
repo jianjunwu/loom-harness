@@ -353,13 +353,6 @@ impl HttpTransport {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(session_id);
     }
 
-    fn clear_session_id(&self) {
-        *self
-            .session_id
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
-    }
-
     fn cancel_context(
         &self,
         method: &str,
@@ -378,7 +371,16 @@ impl HttpTransport {
         let protocol_version = self
             .protocol_version()
             .unwrap_or_else(|| PROTOCOL_VERSION.to_string());
-        let protocol_value = HeaderValue::from_str(&protocol_version)
+        let session_id = self.session_id();
+        self.build_headers_for(session_id.as_deref(), &protocol_version)
+    }
+
+    fn build_headers_for(
+        &self,
+        session_id: Option<&str>,
+        protocol_version: &str,
+    ) -> Result<Vec<(HeaderName, HeaderValue)>, LoomError> {
+        let protocol_value = HeaderValue::from_str(protocol_version)
             .map_err(|e| config_error(format!("invalid mcp protocol version header value: {e}")))?;
         // Later entries replace earlier ones by case-insensitive name, so
         // custom headers win over defaults, session, and OAuth values instead
@@ -401,8 +403,8 @@ impl HttpTransport {
             HeaderName::from_static("mcp-protocol-version"),
             protocol_value,
         );
-        if let Some(session_id) = self.session_id() {
-            let value = HeaderValue::from_str(&session_id)
+        if let Some(session_id) = session_id {
+            let value = HeaderValue::from_str(session_id)
                 .map_err(|e| config_error(format!("invalid mcp session id header value: {e}")))?;
             set_header(&mut headers, HeaderName::from_static(SESSION_HEADER), value);
         }
@@ -425,11 +427,12 @@ impl HttpTransport {
         Ok(headers)
     }
 
-    async fn send(
+    async fn send_inner(
         &self,
         payload: &Value,
         headers: &[(HeaderName, HeaderValue)],
-    ) -> Result<Response, LoomError> {
+        update_session: bool,
+    ) -> Result<(Response, Option<String>), LoomError> {
         let timeout = self.request_timeout();
         let mut request = self.client.post(&self.endpoint);
         for (name, value) in headers {
@@ -439,13 +442,13 @@ impl HttpTransport {
             .await
             .map_err(|_| request_timeout_error("mcp http request failed: request timed out"))?
             .map_err(|e| transport_error("mcp http request failed", &e))?;
-
-        if let Some(session_id) = response
+        let session_id = response
             .headers()
             .get(SESSION_HEADER)
             .and_then(|value| value.to_str().ok())
-        {
-            self.set_session_id(session_id.to_string());
+            .map(str::to_string);
+        if update_session && let Some(session_id) = &session_id {
+            self.set_session_id(session_id.clone());
         }
 
         let status = response.status();
@@ -463,7 +466,42 @@ impl HttpTransport {
                 .map_err(|e| transport_error("mcp http error body read failed", &e))?;
             return Err(status_error(status.as_u16(), retry_after.as_deref(), &body));
         }
-        Ok(response)
+        Ok((response, session_id))
+    }
+
+    async fn send(
+        &self,
+        payload: &Value,
+        headers: &[(HeaderName, HeaderValue)],
+    ) -> Result<Response, LoomError> {
+        self.send_inner(payload, headers, true)
+            .await
+            .map(|(response, _)| response)
+    }
+
+    async fn parse_rpc_response(
+        &self,
+        response: Response,
+        id: u64,
+        token: Option<&Value>,
+        sink: Option<&ProgressSink>,
+    ) -> Result<Value, LoomError> {
+        let is_sse = response
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.to_ascii_lowercase().contains("text/event-stream"));
+        if is_sse {
+            read_sse_response(response, id, token, sink, self.request_timeout()).await
+        } else {
+            let body = tokio::time::timeout(self.request_timeout(), response.text())
+                .await
+                .map_err(|_| request_timeout_error("mcp http body read failed: request timed out"))?
+                .map_err(|e| transport_error("mcp http body read failed", &e))?;
+            let value: Value = serde_json::from_str(&body)
+                .map_err(|e| malformed_json(format!("invalid JSON from mcp http server: {e}")))?;
+            parse_response(id, value)
+        }
     }
 
     async fn send_rpc_request(
@@ -477,31 +515,9 @@ impl HttpTransport {
         let token = progress_token(params);
         let payload = rpc_request(id, method, params.clone());
         let response = self.send(&payload, headers).await?;
-
-        let is_sse = response
-            .headers()
-            .get(CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| value.to_ascii_lowercase().contains("text/event-stream"));
-
-        let result = if is_sse {
-            read_sse_response(
-                response,
-                id,
-                token.as_ref(),
-                sink.as_ref(),
-                self.request_timeout(),
-            )
-            .await?
-        } else {
-            let body = tokio::time::timeout(self.request_timeout(), response.text())
-                .await
-                .map_err(|_| request_timeout_error("mcp http body read failed: request timed out"))?
-                .map_err(|e| transport_error("mcp http body read failed", &e))?;
-            let value: Value = serde_json::from_str(&body)
-                .map_err(|e| malformed_json(format!("invalid JSON from mcp http server: {e}")))?;
-            parse_response(id, value)?
-        };
+        let result = self
+            .parse_rpc_response(response, id, token.as_ref(), sink.as_ref())
+            .await?;
         if method == "initialize" {
             let negotiated = validate_initialize_protocol_version(&result)?;
             self.set_protocol_version(Some(negotiated));
@@ -538,32 +554,29 @@ impl HttpTransport {
 
     async fn reinitialize_once(&self) -> Result<(), LoomError> {
         let _reinit_guard = self.reinit_lock.lock().await;
-        // The old session is gone; drop its header and negotiated protocol
-        // version so initialize starts a fresh handshake. A failed handshake
-        // restores the stale state so a later 404 can still trigger recovery.
-        let previous_session = self.session_id();
-        let previous_protocol = self.protocol_version();
-        self.clear_session_id();
-        self.set_protocol_version(None);
-        let result = async {
-            let id = self.next_id.fetch_add(1, Ordering::SeqCst);
-            let params = initialize_params();
-            let headers = self.build_headers()?;
-            self.send_rpc_request(id, "initialize", &params, None, &headers)
-                .await?;
-            let payload = rpc_notification("notifications/initialized", None);
-            self.send(&payload, &self.build_headers()?).await?;
-            Ok(())
-        }
-        .await;
-        if result.is_err() {
-            *self
-                .session_id
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = previous_session;
-            self.set_protocol_version(previous_protocol);
-        }
-        result
+        // The handshake runs against a fresh session without touching shared
+        // state: concurrent requests keep using the previous session and
+        // protocol version while it is in flight, and only a completed
+        // handshake replaces them. A failed handshake therefore leaves the
+        // prior state intact so a later 404 can still trigger recovery.
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let params = initialize_params();
+        let headers = self.build_headers_for(None, PROTOCOL_VERSION)?;
+        let payload = rpc_request(id, "initialize", params);
+        let (response, session_id) = self.send_inner(&payload, &headers, false).await?;
+        let result = self.parse_rpc_response(response, id, None, None).await?;
+        let negotiated = validate_initialize_protocol_version(&result)?;
+        let headers = self.build_headers_for(session_id.as_deref(), &negotiated)?;
+        let payload = rpc_notification("notifications/initialized", None);
+        let (_, notification_session) = self.send_inner(&payload, &headers, false).await?;
+        let final_session = session_id.or(notification_session);
+        *self
+            .session_id
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = final_session;
+        self.set_protocol_version(Some(negotiated));
+        self.initialized.store(true, Ordering::SeqCst);
+        Ok(())
     }
 }
 
@@ -869,5 +882,95 @@ mod tests {
         assert!(first.await.unwrap().is_ok());
         assert!(second.await.unwrap().is_err());
         assert_eq!(transport.session_id().as_deref(), Some("sess-2"));
+    }
+
+    type SeenRequest = (String, Option<String>, Option<String>);
+
+    #[derive(Clone)]
+    struct HandshakeState {
+        seen: Arc<std::sync::Mutex<Vec<SeenRequest>>>,
+    }
+
+    impl Respond for HandshakeState {
+        fn respond(&self, request: &Request) -> ResponseTemplate {
+            let body: Value = serde_json::from_slice(&request.body).unwrap();
+            let rpc_method = body["method"].as_str().unwrap_or("").to_string();
+            let session = request
+                .headers
+                .get("mcp-session-id")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string);
+            let protocol = request
+                .headers
+                .get("mcp-protocol-version")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string);
+            self.seen
+                .lock()
+                .unwrap()
+                .push((rpc_method.clone(), session, protocol));
+            match rpc_method.as_str() {
+                "initialize" => ResponseTemplate::new(200)
+                    .set_body_json(json!({
+                        "jsonrpc": "2.0",
+                        "id": body["id"],
+                        "result": {
+                            "protocolVersion": PROTOCOL_VERSION,
+                            "capabilities": {},
+                            "serverInfo": {"name": "s", "version": "1"},
+                        }
+                    }))
+                    .insert_header("Mcp-Session-Id", "sess-new")
+                    .set_delay(Duration::from_millis(120)),
+                "notifications/initialized" => ResponseTemplate::new(202),
+                "tools/list" => ResponseTemplate::new(200).set_body_json(json!({
+                    "jsonrpc": "2.0",
+                    "id": body["id"],
+                    "result": {"tools": []},
+                })),
+                _ => ResponseTemplate::new(400),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn reinitialize_keeps_shared_session_available_during_handshake() {
+        let server = MockServer::start().await;
+        let state = HandshakeState {
+            seen: Arc::new(std::sync::Mutex::new(Vec::new())),
+        };
+        Mock::given(method("POST"))
+            .and(path("/mcp"))
+            .respond_with(state.clone())
+            .mount(&server)
+            .await;
+        let transport = Arc::new(HttpTransport::new(HttpConfig::new(format!(
+            "{}/mcp",
+            server.uri()
+        ))));
+        transport.set_session_id("sess-old".to_string());
+        transport.set_protocol_version(Some("2025-11-25".to_string()));
+        transport.initialized.store(true, Ordering::SeqCst);
+
+        let reinit = {
+            let transport = transport.clone();
+            tokio::spawn(async move { transport.reinitialize_once().await })
+        };
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        transport.request("tools/list", json!({})).await.unwrap();
+        reinit.await.unwrap().unwrap();
+
+        let seen = state.seen.lock().unwrap().clone();
+        let list = seen
+            .iter()
+            .find(|(method, _, _)| method == "tools/list")
+            .expect("tools/list request recorded");
+        assert_eq!(list.1.as_deref(), Some("sess-old"), "{seen:?}");
+        assert_eq!(list.2.as_deref(), Some("2025-11-25"), "{seen:?}");
+        assert_eq!(transport.session_id().as_deref(), Some("sess-new"));
+        assert_eq!(
+            transport.protocol_version().as_deref(),
+            Some(PROTOCOL_VERSION)
+        );
     }
 }
