@@ -1,0 +1,258 @@
+//! Slash-command registry, palette filtering, and invocation parsing.
+//!
+//! Built-in commands mirror the coding-agent REPL command set. Server commands
+//! from `command/list` are merged by name, replacing built-ins in place like
+//! extension registrations replace built-ins. The palette only opens while the
+//! composer text is a bare `/name` prefix without whitespace.
+
+use loom_app_client::{CommandInfo, CommandKind};
+
+/// One slash command shown in the palette.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlashCommand {
+    /// Command name without the leading slash.
+    pub name: String,
+    /// Short English description.
+    pub description: String,
+    /// Origin of the command.
+    pub kind: CommandKind,
+}
+
+impl SlashCommand {
+    /// Create a command with an explicit origin kind.
+    pub fn new(name: impl Into<String>, description: impl Into<String>, kind: CommandKind) -> Self {
+        Self {
+            name: name.into(),
+            description: description.into(),
+            kind,
+        }
+    }
+
+    /// Create a built-in command.
+    pub fn builtin(name: impl Into<String>, description: impl Into<String>) -> Self {
+        Self::new(name, description, CommandKind::Builtin)
+    }
+
+    /// Create a command supplied by the app server.
+    pub fn server(
+        name: impl Into<String>,
+        description: impl Into<String>,
+        kind: CommandKind,
+    ) -> Self {
+        Self::new(name, description, kind)
+    }
+
+    /// Build a palette entry from a protocol `CommandInfo`.
+    pub fn from_info(info: &CommandInfo) -> Self {
+        Self::new(info.name.clone(), info.description.clone(), info.kind)
+    }
+}
+
+/// Built-in slash commands in display order, matching the REPL command set.
+pub fn builtin_commands() -> Vec<SlashCommand> {
+    vec![
+        SlashCommand::builtin("model", "Show or switch the model"),
+        SlashCommand::builtin("new", "Start a new session"),
+        SlashCommand::builtin("sessions", "List, resume, rename, or delete sessions"),
+        SlashCommand::builtin("fork", "Fork the session at an entry"),
+        SlashCommand::builtin("compact", "Compact the conversation context"),
+        SlashCommand::builtin("mode", "Show or set the permission mode"),
+        SlashCommand::builtin("plan", "Show the current plan"),
+        SlashCommand::builtin("thinking", "Show or set the thinking level"),
+        SlashCommand::builtin("cost", "Show token usage and estimated cost"),
+        SlashCommand::builtin("init", "Create or update AGENTS.md project instructions"),
+        SlashCommand::builtin("mcp", "Show or manage MCP servers"),
+        SlashCommand::builtin("ext", "Show or manage extension packages"),
+        SlashCommand::builtin("help", "Show keybindings and help"),
+        SlashCommand::builtin("quit", "Exit the application"),
+    ]
+}
+
+/// Merge server commands into built-ins.
+///
+/// A server command whose name equals an existing command replaces it in place
+/// (matching the extension-overrides-builtin rule); other server commands are
+/// appended in input order.
+pub fn merge_commands(
+    builtins: Vec<SlashCommand>,
+    server: impl IntoIterator<Item = SlashCommand>,
+) -> Vec<SlashCommand> {
+    let mut merged = builtins;
+    for command in server {
+        match merged
+            .iter_mut()
+            .find(|existing| existing.name == command.name)
+        {
+            Some(existing) => *existing = command,
+            None => merged.push(command),
+        }
+    }
+    merged
+}
+
+/// Interactive slash-command palette state.
+#[derive(Debug, Clone, Default)]
+pub struct SlashPalette {
+    commands: Vec<SlashCommand>,
+    matches: Vec<SlashCommand>,
+    query: String,
+    selected: usize,
+    active: bool,
+}
+
+impl SlashPalette {
+    /// Create an empty, inactive palette.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Replace the command registry. Re-filters the active query and resets
+    /// selection to the first match.
+    pub fn set_commands(&mut self, commands: Vec<SlashCommand>) {
+        self.commands = commands;
+        if self.active {
+            let query = self.query.clone();
+            self.query.clear();
+            self.apply_query(&query);
+            self.selected = 0;
+        } else {
+            self.matches.clear();
+            self.query.clear();
+            self.selected = 0;
+        }
+    }
+
+    /// Commands available to the palette.
+    pub fn commands(&self) -> &[SlashCommand] {
+        &self.commands
+    }
+
+    /// Whether the palette is currently open.
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    /// Current query after the leading slash.
+    pub fn query(&self) -> &str {
+        &self.query
+    }
+
+    /// Commands matching the current query, prefix matches before substring
+    /// matches, registry order within each group.
+    pub fn matches(&self) -> &[SlashCommand] {
+        &self.matches
+    }
+
+    /// Selected match index (0 when there are no matches).
+    pub fn selected_index(&self) -> usize {
+        self.selected
+    }
+
+    /// Currently selected command, when active with at least one match.
+    pub fn selected(&self) -> Option<&SlashCommand> {
+        if self.active {
+            self.matches.get(self.selected)
+        } else {
+            None
+        }
+    }
+
+    /// Update palette state from the composer display text.
+    ///
+    /// The palette is active only when `text` starts with `/` with no leading
+    /// whitespace and contains no whitespace after the slash. Any other input
+    /// closes the palette and clears the query and matches.
+    pub fn update_from_input(&mut self, text: &str) {
+        let query = text
+            .strip_prefix('/')
+            .filter(|rest| !rest.chars().any(char::is_whitespace));
+        let Some(query) = query else {
+            self.active = false;
+            self.query.clear();
+            self.matches.clear();
+            self.selected = 0;
+            return;
+        };
+        let changed = self.query != query || !self.active;
+        self.active = true;
+        if changed {
+            let query = query.to_string();
+            self.apply_query(&query);
+            self.selected = 0;
+        } else if self.matches.is_empty() || self.selected >= self.matches.len() {
+            self.selected = 0;
+        }
+    }
+
+    fn apply_query(&mut self, query: &str) {
+        self.query = query.to_string();
+        let needle = query.to_lowercase();
+        let mut prefix = Vec::new();
+        let mut substring = Vec::new();
+        for command in &self.commands {
+            let name = command.name.to_lowercase();
+            if name.starts_with(&needle) {
+                prefix.push(command.clone());
+            } else if name.contains(&needle) {
+                substring.push(command.clone());
+            }
+        }
+        prefix.extend(substring);
+        self.matches = prefix;
+    }
+
+    /// Move the selection by `delta` entries, wrapping around the match list.
+    pub fn move_selection(&mut self, delta: isize) {
+        if self.matches.is_empty() {
+            self.selected = 0;
+            return;
+        }
+        let len = self.matches.len() as isize;
+        self.selected = (self.selected as isize + delta).rem_euclid(len) as usize;
+    }
+
+    /// Close the palette and clear query, matches, and selection, keeping the
+    /// command registry.
+    pub fn reset(&mut self) {
+        self.active = false;
+        self.query.clear();
+        self.matches.clear();
+        self.selected = 0;
+    }
+
+    /// Replacement composer text for the selected command, `/{name} ` with a
+    /// trailing space so arguments can be typed immediately. Returns `None`
+    /// when the palette is inactive or has no selected match.
+    pub fn complete(&self) -> Option<String> {
+        let command = self.selected()?;
+        Some(format!("/{} ", command.name))
+    }
+}
+
+/// Parsed slash invocation from submitted composer text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlashInvocation {
+    /// Command name exactly as typed (callers lowercase for lookup).
+    pub name: String,
+    /// Arguments with surrounding whitespace trimmed.
+    pub arguments: String,
+}
+
+/// Parse submitted slash-command text.
+///
+/// Requires a leading `/` followed immediately by a non-empty name token. The
+/// name is the first whitespace-delimited token (case preserved); arguments
+/// are the remainder with `trim()` applied. Returns `None` for non-slash text,
+/// a lone `/`, or whitespace directly after the slash.
+pub fn parse_slash(text: &str) -> Option<SlashInvocation> {
+    let rest = text.strip_prefix('/')?;
+    let split = rest.find(char::is_whitespace).unwrap_or(rest.len());
+    let name = &rest[..split];
+    if name.is_empty() {
+        return None;
+    }
+    Some(SlashInvocation {
+        name: name.to_string(),
+        arguments: rest[split..].trim().to_string(),
+    })
+}

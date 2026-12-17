@@ -11,22 +11,31 @@
 #![allow(clippy::result_large_err)]
 
 pub mod diff;
+pub mod editor;
 pub mod error;
 pub mod frame;
 pub mod highlight;
 pub mod input;
 pub mod markdown;
+pub mod slash;
 pub mod term;
 pub mod theme;
 pub mod tool;
 pub mod width;
 
 pub use diff::{render_file_diff, render_unified_diff};
+pub use editor::{
+    Atom, Composer, ComposerRender, Editor, EditorLayout, LayoutCell, LayoutCellKind, LayoutRow,
+    MAX_HISTORY, MAX_UNDO, PASTE_MAX_CHARS, PASTE_MAX_NEWLINES, PasteBlock, paste_label,
+};
 pub use error::TuiError;
 pub use frame::FrameCoalescer;
 pub use highlight::highlight_code;
 pub use input::{KeyAction, KeyStroke, TermInput, TermKey, convert_event, default_action};
 pub use markdown::{MarkdownCache, render_markdown};
+pub use slash::{
+    SlashCommand, SlashInvocation, SlashPalette, builtin_commands, merge_commands, parse_slash,
+};
 pub use term::{SYNC_BEGIN, SYNC_END, TerminalSession, synchronized_frame};
 pub use theme::{
     Background, OSC11_PROBE_TIMEOUT, Theme, ThemeMode, detect_background_from_env,
