@@ -645,6 +645,9 @@ impl Agent {
                                 break 'stream msg;
                             }
                             ModelEvent::Error(error) => {
+                                if error.kind == ErrorKind::Cancelled {
+                                    break 'run AgentEndReason::Cancelled;
+                                }
                                 record_model_error(&model_span, &error);
                                 yield AgentEvent::Error { error };
                                 break 'run AgentEndReason::Error;
@@ -898,8 +901,29 @@ async fn next_or_cancel(
     futures::pin_mut!(cancel_fut);
     match futures::future::select(next_fut, cancel_fut).await {
         Either::Left((result, _)) => match result {
-            Ok(Some(event)) => NextEvent::Event(event),
-            Ok(None) => NextEvent::Ended,
+            Ok(Some(event)) => {
+                if !cancel.is_cancelled() {
+                    return NextEvent::Event(event);
+                }
+                match event {
+                    // Keep lifecycle closures balanced when cancellation races
+                    // a terminal notice; the next poll drains or cancels.
+                    ModelEvent::RetryEnd { .. } | ModelEvent::CompactionEnd { .. } => {
+                        NextEvent::Event(event)
+                    }
+                    // Cancellation that arrived while the stream was in flight
+                    // wins over the interrupted error, matching `retry.rs`.
+                    ModelEvent::Error(_) => NextEvent::Cancelled,
+                    other => NextEvent::Event(other),
+                }
+            }
+            Ok(None) => {
+                if cancel.is_cancelled() {
+                    NextEvent::Cancelled
+                } else {
+                    NextEvent::Ended
+                }
+            }
             Err(payload) => NextEvent::Panicked(panic_error(ErrorPhase::Stream, what, payload)),
         },
         Either::Right((_, _)) => NextEvent::Cancelled,

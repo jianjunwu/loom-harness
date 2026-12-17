@@ -160,6 +160,16 @@ impl Middleware for RetryMiddleware {
                         }
                     };
                     let Some(first) = first else {
+                        if cancel.is_cancelled() {
+                            if attempt > 0 {
+                                yield ModelEvent::RetryEnd {
+                                    attempt,
+                                    outcome: RetryOutcome::Cancelled,
+                                };
+                            }
+                            yield ModelEvent::Error(LoomError::cancel());
+                            break;
+                        }
                         for event in leading {
                             yield event;
                         }
@@ -241,8 +251,40 @@ impl Middleware for RetryMiddleware {
                                 };
                             }
                             yield other;
-                            while let Some(event) = stream.next().await {
-                                yield event;
+                            loop {
+                                let next_fut = stream.next();
+                                futures::pin_mut!(next_fut);
+                                let cancel_fut = cancel.cancelled();
+                                futures::pin_mut!(cancel_fut);
+                                match futures::future::select(next_fut, cancel_fut).await {
+                                    Either::Left((Some(event), _)) => {
+                                        if cancel.is_cancelled() {
+                                            if matches!(
+                                                event,
+                                                ModelEvent::RetryEnd { .. }
+                                                    | ModelEvent::CompactionEnd { .. }
+                                            ) {
+                                                yield event;
+                                            }
+                                            // For a retried attempt RetryEnd(Succeeded)
+                                            // is already emitted, so cancellation only
+                                            // ends the stream with the cancelled error.
+                                            yield ModelEvent::Error(LoomError::cancel());
+                                            break;
+                                        }
+                                        yield event;
+                                    }
+                                    Either::Left((None, _)) => {
+                                        if cancel.is_cancelled() {
+                                            yield ModelEvent::Error(LoomError::cancel());
+                                        }
+                                        break;
+                                    }
+                                    Either::Right((_, _)) => {
+                                        yield ModelEvent::Error(LoomError::cancel());
+                                        break;
+                                    }
+                                }
                             }
                             break;
                         }
