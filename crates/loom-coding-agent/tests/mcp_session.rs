@@ -517,3 +517,50 @@ async fn mcp_command_remove_project_only_server_reports_nothing_removed() {
     assert!(removed.contains("project config"), "{removed}");
     assert!(session.mcp_statuses()[0].name == "proj");
 }
+
+#[tokio::test]
+async fn mcp_disable_updates_trusted_project_config_entry() {
+    let f = fixture();
+    let project_path = f.workspace.join(".loom").join("mcp.json");
+    write_json(
+        &project_path,
+        &json!({"mcpServers": {"fake": {"command": "python3", "args": [f.script]}}}),
+    );
+    let mut config = test_config();
+    config.trust_project = true;
+    let provider = Arc::new(ScriptedProvider::new(vec![]));
+    let mut session = CodingSession::new_with_provider(&f.workspace, config, provider).unwrap();
+    session.set_user_config_dir(f.user_dir.clone()).unwrap();
+
+    let disabled = output_of(
+        handle_command(&mut session, "/mcp disable fake")
+            .await
+            .unwrap(),
+    );
+    assert!(
+        disabled.contains("disabled MCP server `fake`"),
+        "{disabled}"
+    );
+    assert!(
+        session.mcp_statuses()[0].disabled,
+        "effective state must be disabled after the command"
+    );
+    let raw: Value =
+        serde_json::from_str(&std::fs::read_to_string(&project_path).unwrap()).unwrap();
+    assert_eq!(raw["mcpServers"]["fake"]["disabled"], true);
+    assert!(
+        !user_mcp_config_path(&f.user_dir).exists(),
+        "project-defined server toggles must not create a shadowed user entry"
+    );
+
+    let enabled = output_of(
+        handle_command(&mut session, "/mcp enable fake")
+            .await
+            .unwrap(),
+    );
+    assert!(enabled.contains("enabled MCP server `fake`"), "{enabled}");
+    assert!(!session.mcp_statuses()[0].disabled);
+    let raw: Value =
+        serde_json::from_str(&std::fs::read_to_string(&project_path).unwrap()).unwrap();
+    assert!(raw["mcpServers"]["fake"].get("disabled").is_none());
+}

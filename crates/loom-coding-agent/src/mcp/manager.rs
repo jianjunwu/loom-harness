@@ -229,6 +229,14 @@ impl McpManager {
         Ok(())
     }
 
+    pub(super) fn workspace(&self) -> &std::path::Path {
+        &self.workspace
+    }
+
+    pub(super) fn trust_project(&self) -> bool {
+        self.trust_project
+    }
+
     pub fn user_config_path(&self) -> PathBuf {
         user_mcp_config_path(&self.user_config_dir)
     }

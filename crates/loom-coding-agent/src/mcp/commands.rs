@@ -1,14 +1,30 @@
 //! `/mcp` command handling.
 
+use std::path::PathBuf;
+
 use loom_core::LoomError;
 
 use super::McpCommandOutcome;
 use super::config::{
-    McpServerConfig, add_user_server, config_error, remove_user_server, set_user_server_disabled,
+    McpServerConfig, add_user_server, config_error, load_mcp_file, project_mcp_config_path,
+    remove_user_server, set_user_server_disabled,
 };
 use super::manager::McpManager;
 
 impl McpManager {
+    /// Path of the trusted project config defining `name`, if any. Project
+    /// entries override user entries, so edits must target this file.
+    fn project_server_path(&self, name: &str) -> Result<Option<PathBuf>, LoomError> {
+        if !self.trust_project() {
+            return Ok(None);
+        }
+        let path = project_mcp_config_path(self.workspace());
+        match load_mcp_file(&path)? {
+            Some(settings) if settings.servers.contains_key(name) => Ok(Some(path)),
+            _ => Ok(None),
+        }
+    }
+
     /// Handle `/mcp [list|add|remove|disable|enable|reload]`.
     pub async fn handle_command(&mut self, arg: &str) -> Result<McpCommandOutcome, LoomError> {
         let arg = arg.trim();
@@ -55,6 +71,12 @@ impl McpManager {
         let config: McpServerConfig = serde_json::from_str(json).map_err(|error| {
             config_error(format!("invalid MCP server `{name}` config: {error}"))
         })?;
+        if let Some(project_path) = self.project_server_path(name)? {
+            return Err(config_error(format!(
+                "MCP server `{name}` is defined in project config `{}`; edit or remove it there",
+                project_path.display()
+            )));
+        }
         let path = self.user_config_path();
         let replaced = add_user_server(&path, name, &config)?;
         self.reload()?;
@@ -113,10 +135,25 @@ impl McpManager {
         let Some(effective) = self.settings().servers.get(name).cloned() else {
             return Err(config_error(format!("unknown MCP server: {name}")));
         };
-        let path = self.user_config_path();
+        let path = match self.project_server_path(name)? {
+            Some(path) => path,
+            None => self.user_config_path(),
+        };
         set_user_server_disabled(&path, name, disabled, Some(&effective))?;
         self.reload()?;
         let _ = self.ensure_ready().await;
+        let applied = self
+            .settings()
+            .servers
+            .get(name)
+            .is_some_and(|config| config.disabled == disabled);
+        if !applied {
+            let state = if disabled { "enabled" } else { "disabled" };
+            return Err(config_error(format!(
+                "MCP server `{name}` remains {state} after editing {}; check for a conflicting config entry",
+                path.display()
+            )));
+        }
         let verb = if disabled { "disabled" } else { "enabled" };
         Ok(McpCommandOutcome {
             output: format!(
