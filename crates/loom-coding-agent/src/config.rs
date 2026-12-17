@@ -868,11 +868,20 @@ pub fn resolve_model_with_env(
         )
     });
 
+    let mut params = config.params.clone();
+    // Anthropic requires an explicit max_tokens; without configuration use
+    // the catalog output budget instead of the adapter's small constant.
+    if params.max_tokens.is_none() && provider == "anthropic" {
+        let max_output = info.effective_capabilities().max_output_tokens;
+        if max_output > 0 {
+            params.max_tokens = Some(u32::try_from(max_output).unwrap_or(u32::MAX));
+        }
+    }
     Ok(ResolvedModel {
         model,
         provider,
         base_url,
-        params: config.params.clone(),
+        params,
         info,
     })
 }

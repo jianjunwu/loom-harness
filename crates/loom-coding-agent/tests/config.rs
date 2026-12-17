@@ -3,10 +3,15 @@ use std::collections::BTreeMap;
 use loom_coding_agent::config::{
     Config, DEFAULT_MODEL, FALLBACK_CONTEXT_WINDOW, FALLBACK_MAX_OUTPUT_TOKENS, ModelOverride,
     build_catalog, build_provider, compaction_config, infer_provider_from_id,
-    resolve_model_with_env, resolved_permission_mode,
+    resolve_model_with_env, resolved_permission_mode, resolved_thinking,
 };
-use loom_core::{ModelParams, PermissionMode, ThinkingConfig, ToolChoice};
-use loom_providers::{Modality, ModelCapabilities, ModelCatalog, ModelInfo};
+use loom_core::{
+    CancellationToken, Message, ModelParams, ModelRequest, PermissionMode, ThinkingConfig,
+    ToolChoice,
+};
+use loom_providers::{
+    Modality, ModelCapabilities, ModelCatalog, ModelInfo, build_anthropic_request,
+};
 
 const FULL_TOML: &str = r#"
 model = "claude-sonnet-4-5"
@@ -553,6 +558,60 @@ fn resolve_env_overrides_config() {
     assert_eq!(resolved.info.provider, "anthropic");
     assert_eq!(resolved.info.effective.context_window, 200_000);
     assert_eq!(resolved.info.effective.max_output_tokens, 64_000);
+}
+
+#[test]
+fn resolve_defaults_anthropic_max_tokens_to_catalog_output_limit() {
+    let catalog = ModelCatalog::builtin();
+    let resolved = resolve_model_with_env(
+        &Config {
+            model: Some("claude-sonnet-4-5".to_string()),
+            ..Config::default()
+        },
+        &catalog,
+        &no_env,
+    )
+    .unwrap();
+    assert_eq!(resolved.params.max_tokens, Some(64_000));
+
+    let explicit = resolve_model_with_env(
+        &Config {
+            model: Some("claude-sonnet-4-5".to_string()),
+            params: ModelParams {
+                max_tokens: Some(2048),
+                ..Default::default()
+            },
+            ..Config::default()
+        },
+        &catalog,
+        &no_env,
+    )
+    .unwrap();
+    assert_eq!(explicit.params.max_tokens, Some(2048));
+
+    let thinking_config = Config {
+        model: Some("claude-sonnet-4-5".to_string()),
+        thinking: Some("high".to_string()),
+        ..Config::default()
+    };
+    let mut resolved = resolve_model_with_env(&thinking_config, &catalog, &no_env).unwrap();
+    resolved.params.thinking = resolved_thinking(&thinking_config).unwrap();
+    let body = build_anthropic_request(&ModelRequest {
+        model: resolved.model.clone(),
+        system: None,
+        messages: vec![Message::user("hi")],
+        tools: vec![],
+        params: resolved.params,
+        cancel: CancellationToken::new(),
+    })
+    .unwrap();
+    let max_tokens = body["max_tokens"].as_u64().unwrap();
+    assert_eq!(max_tokens, 64_000);
+    let budget = body["thinking"]["budget_tokens"].as_u64().unwrap();
+    assert!(
+        budget <= max_tokens - 1024,
+        "budget {budget} vs {max_tokens}"
+    );
 }
 
 #[test]
