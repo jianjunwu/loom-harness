@@ -75,6 +75,10 @@ impl Translator {
             AgentEvent::TurnStart { turn } => {
                 self.index.store(*turn, Ordering::SeqCst);
                 self.turn_open = true;
+                // Usage and stop reason belong to the turn that produced the
+                // last assistant message; a new turn must not inherit them.
+                self.last_usage = None;
+                self.last_stop_reason = None;
                 vec![SessionEvent::TurnStart {
                     turn_id: self.turn_id.clone(),
                     index: *turn,
@@ -762,5 +766,73 @@ mod user_message_tests {
             .expect("turn_end event");
         assert_eq!(usage, Some(sample_usage()));
         assert_eq!(stop_reason, Some(StopReason::ToolUse));
+    }
+}
+
+#[cfg(test)]
+mod turn_reset_tests {
+    use super::*;
+    use loom_core::Message;
+
+    #[test]
+    fn turn_start_resets_usage_and_stop_reason_for_the_next_turn() {
+        let mut translator = Translator::new("t1".into(), Arc::new(AtomicUsize::new(0)));
+        translator.translate(&AgentEvent::TurnStart { turn: 0 });
+        translator.translate(&AgentEvent::MessageStart {
+            message: Message::assistant(vec![]),
+        });
+        let mut assistant = Message::assistant_text("hi");
+        assistant.usage = Some(Usage {
+            input_tokens: 12,
+            output_tokens: 3,
+            cache_read_input_tokens: None,
+            cache_creation_input_tokens: None,
+        });
+        assistant.stop_reason = Some(StopReason::ToolUse);
+        translator.translate(&AgentEvent::MessageEnd {
+            message: assistant,
+        });
+        assert!(
+            translator
+                .translate(&AgentEvent::TurnEnd { turn: 0 })
+                .is_empty()
+        );
+
+        let events = translator.translate(&AgentEvent::TurnStart { turn: 1 });
+        assert_eq!(events.len(), 2);
+        assert!(matches!(
+            &events[0],
+            SessionEvent::TurnEnd {
+                index: 0,
+                usage: Some(Usage {
+                    input_tokens: 12,
+                    output_tokens: 3,
+                    ..
+                }),
+                stop_reason: Some(StopReason::ToolUse),
+                ..
+            }
+        ));
+
+        // Turn 1 produces no assistant message; its turn_end must not inherit
+        // turn 0's usage or stop reason.
+        assert!(
+            translator
+                .translate(&AgentEvent::TurnEnd { turn: 1 })
+                .is_empty()
+        );
+        let terminal = translator.translate(&AgentEvent::AgentEnd {
+            reason: AgentEndReason::Completed,
+        });
+        assert_eq!(terminal.len(), 2);
+        assert!(matches!(
+            &terminal[0],
+            SessionEvent::TurnEnd {
+                index: 1,
+                usage: None,
+                stop_reason: None,
+                ..
+            }
+        ));
     }
 }
