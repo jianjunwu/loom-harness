@@ -173,6 +173,9 @@ impl Tool for ReadTool {
             }
         };
 
+        // Keep displayed line 1 identical to the text edit matches against:
+        // edit strips a UTF-8 BOM before matching and restores it on write.
+        let content = content.strip_prefix('\u{feff}').unwrap_or(&content);
         let lines: Vec<&str> = content.lines().collect();
         let total = lines.len();
         let offset = args.offset.unwrap_or(1).max(1) as usize;
