@@ -5,9 +5,10 @@
 //! hook side effects deterministic even when allowed calls execute in parallel.
 //! The stream yields `AgentEvent`s for the loop and terminates with either the
 //! tool-result blocks to append to the transcript or a cancellation/error.
-//! Cancellation and failure still close every started call and return blocks
-//! for every requested call in source order so the transcript never strands a
-//! tool call without a result.
+//! Cancellation and failure still close every started call, synthesize paired
+//! lifecycle events for calls preflight never started, and return blocks for
+//! every requested call in source order so the transcript never strands a tool
+//! call without a result.
 
 use std::sync::Arc;
 
@@ -504,15 +505,34 @@ pub(crate) fn run_tool_batch(
         }
 
         // Close every started call that has no terminal event yet, synthesizing
-        // a cancellation/failure result, then emit source-ordered blocks for
-        // every requested call.
+        // a cancellation/failure result. Calls that preflight aborted before
+        // starting still produce result blocks, so match the MaxTokens branch
+        // and emit synthetic start/end lifecycle events without hooks. Then
+        // emit source-ordered blocks for every requested call.
         for index in 0..count {
-            if started[index] && !ended[index] {
+            let call = &calls[index];
+            if !started[index] {
                 let result = results[index]
                     .clone()
                     .unwrap_or_else(|| terminal_result(&end));
                 results[index] = Some(result.clone());
-                let call = &calls[index];
+                yield ToolBatchEvent::Event(AgentEvent::ToolExecutionStart {
+                    tool_call_id: call.id.clone(),
+                    tool_name: call.name.clone(),
+                    arguments: call.arguments.clone(),
+                });
+                let is_error = result.is_error;
+                yield ToolBatchEvent::Event(AgentEvent::ToolExecutionEnd {
+                    tool_call_id: call.id.clone(),
+                    tool_name: call.name.clone(),
+                    result,
+                    is_error,
+                });
+            } else if !ended[index] {
+                let result = results[index]
+                    .clone()
+                    .unwrap_or_else(|| terminal_result(&end));
+                results[index] = Some(result.clone());
                 yield ToolBatchEvent::Event(AgentEvent::ToolExecutionEnd {
                     tool_call_id: call.id.clone(),
                     tool_name: call.name.clone(),
