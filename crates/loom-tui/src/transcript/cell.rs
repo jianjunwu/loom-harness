@@ -1,0 +1,179 @@
+//! Transcript cell types and per-cell rendered-line caches.
+
+use ratatui::text::Line;
+use serde_json::Value;
+
+use crate::markdown::MarkdownCache;
+use crate::theme::Theme;
+use crate::tool::ToolStatus;
+
+/// One ordered piece of an assistant message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AssistantPart {
+    /// Assistant-visible Markdown text.
+    Text(String),
+    /// Model thinking text, shown only when `thinking_visible` is enabled.
+    Thinking(String),
+}
+
+/// Severity level of a transcript notice line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoticeLevel {
+    /// Informational lifecycle line.
+    Dim,
+    /// Retry or warning line.
+    Warning,
+    /// Successful lifecycle line.
+    Success,
+    /// Failed lifecycle line.
+    Error,
+}
+
+/// Visible content of one transcript cell.
+#[derive(Debug)]
+pub enum CellKind {
+    /// User prompt text with media placeholders rendered beneath it.
+    User {
+        /// Prompt text blocks joined with newlines.
+        text: String,
+        /// Media placeholder labels such as `[image: name]`.
+        attachments: Vec<String>,
+    },
+    /// Assistant response made of ordered text and thinking parts.
+    Assistant {
+        /// Ordered text and thinking parts.
+        parts: Vec<AssistantPart>,
+        /// Persistent Markdown cache for streaming text parts.
+        markdown: MarkdownCache,
+    },
+    /// One tool invocation and its streamed or final output.
+    Tool {
+        /// Protocol call id used to match updates and results.
+        call_id: String,
+        /// Tool name as reported by the model.
+        name: String,
+        /// Raw JSON arguments, or `null` when no start event was seen.
+        arguments: Value,
+        /// Accumulated or final output text.
+        output: String,
+        /// Running or finished status.
+        status: ToolStatus,
+        /// Whether the tool call failed.
+        is_error: bool,
+        /// Wall-clock duration when known.
+        duration_ms: Option<u64>,
+        /// Whether upstream output was truncated.
+        truncated: bool,
+    },
+    /// Compaction summary message rendered under a dim header.
+    CompactionSummary {
+        /// Summary Markdown extracted after the protocol prefix.
+        text: String,
+        /// Markdown cache for the summary body.
+        markdown: MarkdownCache,
+    },
+    /// Branch summary message rendered under a dim header.
+    BranchSummary {
+        /// Summary Markdown extracted after the protocol prefix.
+        text: String,
+        /// Markdown cache for the summary body.
+        markdown: MarkdownCache,
+    },
+    /// Lifecycle or warning notice line.
+    Notice {
+        /// Notice text.
+        text: String,
+        /// Visual severity level.
+        level: NoticeLevel,
+    },
+    /// Session-level error line.
+    Error {
+        /// Error message text.
+        message: String,
+    },
+}
+
+/// How transcript cells are rendered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RenderOptions {
+    /// Whether tool output is shown expanded instead of collapsed.
+    pub tools_expanded: bool,
+    /// Whether assistant thinking parts are visible.
+    pub thinking_visible: bool,
+}
+
+/// Cached rendered lines for one cell under a specific render configuration.
+#[derive(Debug)]
+struct CachedLines {
+    width: usize,
+    theme: Theme,
+    options: RenderOptions,
+    lines: Vec<Line<'static>>,
+}
+
+/// One transcript entry with a cached rendering of its content.
+///
+/// The cached lines are invalidated whenever the cell mutates or when width,
+/// theme, or options change. A per-cell render counter is exposed for cache
+/// tests.
+#[derive(Debug)]
+pub struct Cell {
+    pub(crate) kind: CellKind,
+    cache: Option<CachedLines>,
+    revision: u64,
+    render_count: u64,
+}
+
+impl Cell {
+    pub(crate) fn new(kind: CellKind) -> Self {
+        Self {
+            kind,
+            cache: None,
+            revision: 0,
+            render_count: 0,
+        }
+    }
+
+    /// Visible content of this cell.
+    pub fn kind(&self) -> &CellKind {
+        &self.kind
+    }
+
+    /// Mutation revision; bumped every time the cached lines are invalidated.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Number of times this cell's content has been rendered from scratch.
+    pub fn render_count(&self) -> u64 {
+        self.render_count
+    }
+
+    pub(crate) fn invalidate(&mut self) {
+        self.cache = None;
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    pub(crate) fn ensure_lines(&mut self, width: usize, theme: &Theme, options: RenderOptions) {
+        let fresh = self.cache.as_ref().is_some_and(|cached| {
+            cached.width == width && cached.theme == *theme && cached.options == options
+        });
+        if fresh {
+            return;
+        }
+        let lines = super::render::render_cell(&mut self.kind, width, theme, options);
+        self.cache = Some(CachedLines {
+            width,
+            theme: *theme,
+            options,
+            lines,
+        });
+        self.render_count += 1;
+    }
+
+    pub(crate) fn cached_lines(&self) -> &[Line<'static>] {
+        self.cache
+            .as_ref()
+            .map_or(&[], |cached| cached.lines.as_slice())
+    }
+}

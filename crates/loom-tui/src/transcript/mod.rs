@@ -1,0 +1,800 @@
+//! Transcript document model for the terminal UI.
+//!
+//! A [`Transcript`] owns ordered display cells derived from protocol snapshots
+//! and live `session/event` notifications, plus streaming state and viewport
+//! scroll state. Cells cache their rendered lines per width, theme, and
+//! [`RenderOptions`]; the viewport renderer clones only the visible window.
+
+mod cell;
+mod render;
+
+pub use cell::{AssistantPart, Cell, CellKind, NoticeLevel, RenderOptions};
+
+use std::collections::HashMap;
+
+use loom_core::{
+    CompactionOutcome, CompactionTrigger, ContentBlock, LoomError, MediaKind, Message,
+    RetryOutcome, Role, ToolResult,
+};
+use loom_protocol::{MessageDelta, SessionEvent, Snapshot, ToolUpdate};
+use serde_json::Value;
+
+use crate::markdown::MarkdownCache;
+use crate::tool::ToolStatus;
+use crate::width::sanitize_text;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PartKind {
+    Text,
+    Thinking,
+}
+
+/// Block-index slot mapping a streaming block index to an assistant part.
+#[derive(Debug, Clone, Copy)]
+enum BlockSlot {
+    Empty,
+    Part { kind: PartKind, index: usize },
+}
+
+#[derive(Debug)]
+struct ActiveMessage {
+    message_id: String,
+    cell_index: usize,
+    blocks: Vec<BlockSlot>,
+}
+
+/// Metrics captured by the most recent viewport render.
+#[derive(Debug, Clone, Copy, Default)]
+struct Viewport {
+    width: usize,
+    height: usize,
+    total: usize,
+}
+
+/// Ordered transcript cells plus streaming and viewport scroll state.
+///
+/// The transcript starts in follow-tail mode. Scrolling up leaves follow mode;
+/// new content while not following sets the unseen-output marker and keeps the
+/// current top offset stable. Rendering only clamps that offset when the
+/// document shrinks and never jumps back to the tail on its own.
+#[derive(Debug)]
+pub struct Transcript {
+    cells: Vec<Cell>,
+    tool_cells: HashMap<String, usize>,
+    active: Option<ActiveMessage>,
+    follow: bool,
+    top: usize,
+    unseen_output: bool,
+    viewport: Viewport,
+}
+
+impl Transcript {
+    /// Create an empty transcript following the tail.
+    pub fn new() -> Self {
+        Self {
+            cells: Vec::new(),
+            tool_cells: HashMap::new(),
+            active: None,
+            follow: true,
+            top: 0,
+            unseen_output: false,
+            viewport: Viewport::default(),
+        }
+    }
+
+    /// Reconstruct a transcript from a protocol session snapshot.
+    pub fn from_snapshot(snapshot: &Snapshot) -> Self {
+        let mut transcript = Self::new();
+        transcript.replace_snapshot(snapshot);
+        transcript
+    }
+
+    /// Replace the transcript contents from a snapshot.
+    ///
+    /// The scroll state resets to following the tail with the unseen marker
+    /// cleared; the stored viewport width and height stay for scrolling until
+    /// the next render. Entry ids, session info, and pending interactions are
+    /// ignored.
+    pub fn replace_snapshot(&mut self, snapshot: &Snapshot) {
+        self.cells.clear();
+        self.tool_cells.clear();
+        self.active = None;
+        self.follow = true;
+        self.top = 0;
+        self.unseen_output = false;
+        self.viewport.total = 0;
+        for entry in &snapshot.messages {
+            self.push_snapshot_message(&entry.message);
+        }
+    }
+
+    /// Ordered cells currently in the transcript.
+    pub fn cells(&self) -> &[Cell] {
+        &self.cells
+    }
+
+    fn push_snapshot_message(&mut self, message: &Message) {
+        match message.role {
+            Role::System => {}
+            Role::User => {
+                let kind = user_cell_kind(message);
+                self.cells.push(Cell::new(kind));
+            }
+            Role::Assistant => {
+                let parts = assistant_parts(&message.content);
+                self.cells.push(Cell::new(CellKind::Assistant {
+                    parts,
+                    markdown: MarkdownCache::new(),
+                }));
+                for block in &message.content {
+                    if let ContentBlock::ToolCall {
+                        id,
+                        name,
+                        arguments,
+                    } = block
+                    {
+                        let index = self.cells.len();
+                        self.cells.push(Cell::new(CellKind::Tool {
+                            call_id: id.clone(),
+                            name: name.clone(),
+                            arguments: arguments.clone(),
+                            output: String::new(),
+                            status: ToolStatus::Running,
+                            is_error: false,
+                            duration_ms: None,
+                            truncated: false,
+                        }));
+                        self.tool_cells.insert(id.clone(), index);
+                    }
+                }
+            }
+            Role::Tool => {
+                for block in &message.content {
+                    if let ContentBlock::ToolResult {
+                        tool_call_id,
+                        tool_name,
+                        content,
+                        is_error,
+                    } = block
+                    {
+                        let output = extract_content_output(content);
+                        if let Some(&index) = self.tool_cells.get(tool_call_id) {
+                            if let CellKind::Tool {
+                                output: cell_output,
+                                status,
+                                is_error: cell_error,
+                                ..
+                            } = &mut self.cells[index].kind
+                            {
+                                *cell_output = output;
+                                *status = ToolStatus::Done;
+                                *cell_error = *is_error;
+                            }
+                            self.cells[index].invalidate();
+                        } else {
+                            let index = self.cells.len();
+                            self.cells.push(Cell::new(CellKind::Tool {
+                                call_id: tool_call_id.clone(),
+                                name: tool_name.clone().unwrap_or_else(|| "tool".to_string()),
+                                arguments: Value::Null,
+                                output,
+                                status: ToolStatus::Done,
+                                is_error: *is_error,
+                                duration_ms: None,
+                                truncated: false,
+                            }));
+                            self.tool_cells.insert(tool_call_id.clone(), index);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Apply one live session event.
+    ///
+    /// Returns `true` when the transcript changed. A change while not
+    /// following the tail sets the unseen-output marker.
+    pub fn apply_event(&mut self, event: &SessionEvent) -> bool {
+        let changed = self.apply_event_inner(event);
+        if changed && !self.follow {
+            self.unseen_output = true;
+        }
+        changed
+    }
+
+    fn apply_event_inner(&mut self, event: &SessionEvent) -> bool {
+        match event {
+            SessionEvent::MessageStart {
+                message_id, role, ..
+            } => {
+                if *role != Role::Assistant {
+                    return false;
+                }
+                let cell_index = self.push_assistant_cell();
+                self.active = Some(ActiveMessage {
+                    message_id: message_id.clone(),
+                    cell_index,
+                    blocks: Vec::new(),
+                });
+                true
+            }
+            SessionEvent::MessageDelta { message_id, delta } => self.apply_delta(message_id, delta),
+            SessionEvent::MessageEnd {
+                message_id,
+                message,
+                ..
+            } => self.apply_message_end(message_id, message),
+            SessionEvent::ToolStart {
+                tool_call_id,
+                tool_name,
+                arguments,
+            } => {
+                self.apply_tool_start(tool_call_id, tool_name, arguments);
+                true
+            }
+            SessionEvent::ToolUpdate {
+                tool_call_id,
+                update,
+                ..
+            } => self.apply_tool_update(tool_call_id, update),
+            SessionEvent::ToolEnd {
+                tool_call_id,
+                tool_name,
+                result,
+                is_error,
+                error,
+                duration_ms,
+                truncated,
+            } => {
+                self.apply_tool_end(
+                    tool_call_id,
+                    tool_name,
+                    result,
+                    *is_error,
+                    error.as_ref(),
+                    *duration_ms,
+                    truncated.is_some(),
+                );
+                true
+            }
+            SessionEvent::RetryStart {
+                attempt,
+                delay_ms,
+                reason,
+                status_code,
+                provider_code,
+            } => {
+                let text = retry_start_text(
+                    *attempt,
+                    *delay_ms,
+                    &reason.message,
+                    *status_code,
+                    provider_code.as_deref(),
+                );
+                self.push_notice(text, NoticeLevel::Warning);
+                true
+            }
+            SessionEvent::RetryEnd { attempt, outcome } => {
+                let (level, text) = match outcome {
+                    RetryOutcome::Succeeded => {
+                        (NoticeLevel::Success, format!("retry {attempt} succeeded"))
+                    }
+                    RetryOutcome::Cancelled => {
+                        (NoticeLevel::Dim, format!("retry {attempt} cancelled"))
+                    }
+                    RetryOutcome::Exhausted => {
+                        (NoticeLevel::Error, format!("retry {attempt} failed"))
+                    }
+                };
+                self.push_notice(text, level);
+                true
+            }
+            SessionEvent::CompactionStart { trigger } => {
+                self.push_notice(
+                    format!("compacting context ({})", describe_trigger(trigger)),
+                    NoticeLevel::Dim,
+                );
+                true
+            }
+            SessionEvent::CompactionEnd {
+                trigger,
+                outcome,
+                error,
+                ..
+            } => {
+                let trigger = describe_trigger(trigger);
+                let (level, text) = match outcome {
+                    CompactionOutcome::Compacted => (
+                        NoticeLevel::Success,
+                        format!("compaction complete ({trigger})"),
+                    ),
+                    CompactionOutcome::Skipped => {
+                        (NoticeLevel::Dim, format!("compaction skipped ({trigger})"))
+                    }
+                    CompactionOutcome::Failed => {
+                        let reason = error
+                            .as_ref()
+                            .map_or("unknown error", |error| error.message.as_str());
+                        (
+                            NoticeLevel::Error,
+                            format!("compaction failed ({trigger}): {reason}"),
+                        )
+                    }
+                };
+                self.push_notice(text, level);
+                true
+            }
+            SessionEvent::Error { error, .. } => {
+                self.cells.push(Cell::new(CellKind::Error {
+                    message: error.message.clone(),
+                }));
+                true
+            }
+            SessionEvent::AgentStart
+            | SessionEvent::AgentEnd { .. }
+            | SessionEvent::StateChanged { .. }
+            | SessionEvent::TurnStart { .. }
+            | SessionEvent::TurnEnd { .. }
+            | SessionEvent::InteractionPending { .. }
+            | SessionEvent::InteractionResolved { .. } => false,
+        }
+    }
+
+    fn push_assistant_cell(&mut self) -> usize {
+        let index = self.cells.len();
+        self.cells.push(Cell::new(CellKind::Assistant {
+            parts: Vec::new(),
+            markdown: MarkdownCache::new(),
+        }));
+        index
+    }
+
+    fn push_notice(&mut self, text: String, level: NoticeLevel) {
+        self.cells.push(Cell::new(CellKind::Notice { text, level }));
+    }
+
+    fn ensure_active_cell(&mut self, message_id: &str) -> usize {
+        if let Some(active) = self.active.as_ref()
+            && active.message_id == message_id
+        {
+            return active.cell_index;
+        }
+        let cell_index = self.push_assistant_cell();
+        self.active = Some(ActiveMessage {
+            message_id: message_id.to_string(),
+            cell_index,
+            blocks: Vec::new(),
+        });
+        cell_index
+    }
+
+    fn apply_delta(&mut self, message_id: &str, delta: &MessageDelta) -> bool {
+        let (index, text, kind) = match delta {
+            MessageDelta::TextDelta { index, delta } => (*index, delta.as_str(), PartKind::Text),
+            MessageDelta::ThinkingDelta { index, delta } => {
+                (*index, delta.as_str(), PartKind::Thinking)
+            }
+            MessageDelta::ThinkingSignatureDelta { .. }
+            | MessageDelta::ToolCallStart { .. }
+            | MessageDelta::ToolCallArgsDelta { .. }
+            | MessageDelta::BlockEnd { .. } => return false,
+        };
+        if text.is_empty() {
+            return false;
+        }
+        let cell_index = self.ensure_active_cell(message_id);
+        let active = self
+            .active
+            .as_mut()
+            .expect("active message set by ensure_active_cell");
+        while active.blocks.len() <= index {
+            active.blocks.push(BlockSlot::Empty);
+        }
+        let slot = &mut active.blocks[index];
+        let parts = match &mut self.cells[cell_index].kind {
+            CellKind::Assistant { parts, .. } => parts,
+            _ => return false,
+        };
+        match *slot {
+            BlockSlot::Empty => {
+                let part_index = parts.len();
+                parts.push(match kind {
+                    PartKind::Text => AssistantPart::Text(text.to_string()),
+                    PartKind::Thinking => AssistantPart::Thinking(text.to_string()),
+                });
+                *slot = BlockSlot::Part {
+                    kind,
+                    index: part_index,
+                };
+            }
+            BlockSlot::Part {
+                kind: existing_kind,
+                index: part_index,
+            } => {
+                if existing_kind == kind {
+                    match &mut parts[part_index] {
+                        AssistantPart::Text(existing) => existing.push_str(text),
+                        AssistantPart::Thinking(existing) => existing.push_str(text),
+                    }
+                } else {
+                    parts[part_index] = match kind {
+                        PartKind::Text => AssistantPart::Text(text.to_string()),
+                        PartKind::Thinking => AssistantPart::Thinking(text.to_string()),
+                    };
+                    *slot = BlockSlot::Part {
+                        kind,
+                        index: part_index,
+                    };
+                }
+            }
+        }
+        self.cells[cell_index].invalidate();
+        true
+    }
+
+    fn apply_message_end(&mut self, message_id: &str, message: &Message) -> bool {
+        match message.role {
+            Role::User => {
+                self.cells.push(Cell::new(user_cell_kind(message)));
+                true
+            }
+            Role::Assistant => {
+                let parts = assistant_parts(&message.content);
+                let reuse = self
+                    .active
+                    .as_ref()
+                    .filter(|active| active.message_id == message_id)
+                    .map(|active| active.cell_index);
+                if let Some(index) = reuse {
+                    if let CellKind::Assistant {
+                        parts: cell_parts, ..
+                    } = &mut self.cells[index].kind
+                    {
+                        *cell_parts = parts;
+                    }
+                    self.cells[index].invalidate();
+                } else {
+                    self.cells.push(Cell::new(CellKind::Assistant {
+                        parts,
+                        markdown: MarkdownCache::new(),
+                    }));
+                }
+                self.active = None;
+                true
+            }
+            Role::Tool | Role::System => false,
+        }
+    }
+
+    fn apply_tool_start(&mut self, tool_call_id: &str, tool_name: &str, arguments: &Value) {
+        if let Some(&index) = self.tool_cells.get(tool_call_id) {
+            if let CellKind::Tool {
+                name,
+                arguments: cell_arguments,
+                output,
+                status,
+                is_error,
+                duration_ms,
+                truncated,
+                ..
+            } = &mut self.cells[index].kind
+            {
+                *name = tool_name.to_string();
+                *cell_arguments = arguments.clone();
+                output.clear();
+                *status = ToolStatus::Running;
+                *is_error = false;
+                *duration_ms = None;
+                *truncated = false;
+            }
+            self.cells[index].invalidate();
+        } else {
+            let index = self.cells.len();
+            self.cells.push(Cell::new(CellKind::Tool {
+                call_id: tool_call_id.to_string(),
+                name: tool_name.to_string(),
+                arguments: arguments.clone(),
+                output: String::new(),
+                status: ToolStatus::Running,
+                is_error: false,
+                duration_ms: None,
+                truncated: false,
+            }));
+            self.tool_cells.insert(tool_call_id.to_string(), index);
+        }
+    }
+
+    fn apply_tool_update(&mut self, tool_call_id: &str, update: &ToolUpdate) -> bool {
+        let delta = match update {
+            ToolUpdate::StdoutDelta { delta } | ToolUpdate::StderrDelta { delta } => delta.as_str(),
+            ToolUpdate::Progress { .. } => return false,
+        };
+        if delta.is_empty() {
+            return false;
+        }
+        let Some(&index) = self.tool_cells.get(tool_call_id) else {
+            return false;
+        };
+        let changed = if let CellKind::Tool { output, .. } = &mut self.cells[index].kind {
+            output.push_str(delta);
+            true
+        } else {
+            false
+        };
+        if changed {
+            self.cells[index].invalidate();
+        }
+        changed
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_tool_end(
+        &mut self,
+        tool_call_id: &str,
+        tool_name: &str,
+        result: &ToolResult,
+        is_error: bool,
+        error: Option<&LoomError>,
+        duration_ms: Option<u64>,
+        truncated: bool,
+    ) {
+        let extracted = extract_content_output(&result.content);
+        let output = if extracted.is_empty() {
+            if let Some(message) = error
+                .map(|error| error.message.as_str())
+                .or_else(|| result.error.as_ref().map(|error| error.message.as_str()))
+            {
+                message.to_string()
+            } else {
+                extracted
+            }
+        } else {
+            extracted
+        };
+        let is_error = is_error || result.is_error;
+        if let Some(&index) = self.tool_cells.get(tool_call_id) {
+            if let CellKind::Tool {
+                output: cell_output,
+                status,
+                is_error: cell_error,
+                duration_ms: cell_duration,
+                truncated: cell_truncated,
+                ..
+            } = &mut self.cells[index].kind
+            {
+                *cell_output = output;
+                *status = ToolStatus::Done;
+                *cell_error = is_error;
+                *cell_duration = duration_ms;
+                *cell_truncated = truncated;
+            }
+            self.cells[index].invalidate();
+        } else {
+            let index = self.cells.len();
+            self.cells.push(Cell::new(CellKind::Tool {
+                call_id: tool_call_id.to_string(),
+                name: tool_name.to_string(),
+                arguments: Value::Null,
+                output,
+                status: ToolStatus::Done,
+                is_error,
+                duration_ms,
+                truncated,
+            }));
+            self.tool_cells.insert(tool_call_id.to_string(), index);
+        }
+    }
+
+    /// Scroll the viewport up by `rows` rows.
+    ///
+    /// Scrolling up from follow mode leaves follow and moves up from the
+    /// bottom; before any render the document height is zero so this keeps the
+    /// top at zero while leaving follow mode.
+    pub fn scroll_up(&mut self, rows: usize) {
+        if rows == 0 {
+            return;
+        }
+        let max_top = self.viewport.total.saturating_sub(self.viewport.height);
+        if self.follow {
+            self.follow = false;
+            self.top = max_top.saturating_sub(rows);
+        } else {
+            self.top = self.top.saturating_sub(rows).min(max_top);
+        }
+    }
+
+    /// Scroll the viewport down by `rows` rows, resuming follow at the bottom.
+    pub fn scroll_down(&mut self, rows: usize) {
+        if rows == 0 || self.follow {
+            return;
+        }
+        let max_top = self.viewport.total.saturating_sub(self.viewport.height);
+        let next = self.top.saturating_add(rows);
+        if next >= max_top {
+            self.top = max_top;
+            self.follow = true;
+            self.unseen_output = false;
+        } else {
+            self.top = next;
+        }
+    }
+
+    /// Scroll to the top of the document and leave follow mode.
+    pub fn scroll_top(&mut self) {
+        self.follow = false;
+        self.top = 0;
+    }
+
+    /// Scroll to the bottom, resume follow mode, and clear the unseen marker.
+    pub fn scroll_bottom(&mut self) {
+        self.follow = true;
+        self.top = self.viewport.total.saturating_sub(self.viewport.height);
+        self.unseen_output = false;
+    }
+
+    /// Whether the viewport is following the tail.
+    pub fn is_following(&self) -> bool {
+        self.follow
+    }
+
+    /// Whether new content arrived while the viewport was scrolled up.
+    pub fn has_unseen_output(&self) -> bool {
+        self.unseen_output
+    }
+
+    /// Top document row of the viewport from the last render or scroll.
+    pub fn viewport_offset(&self) -> usize {
+        self.top
+    }
+
+    /// Total document rows from the last render.
+    pub fn viewport_total(&self) -> usize {
+        self.viewport.total
+    }
+
+    /// Viewport width from the last render.
+    pub fn viewport_width(&self) -> usize {
+        self.viewport.width
+    }
+
+    /// Viewport height from the last render.
+    pub fn viewport_height(&self) -> usize {
+        self.viewport.height
+    }
+}
+
+impl Default for Transcript {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn media_placeholder(kind: MediaKind, name: Option<&str>) -> String {
+    match kind {
+        MediaKind::Image => match name {
+            Some(name) if !name.is_empty() => {
+                let name = sanitize_text(name).replace('\n', " ");
+                format!("[image: {name}]")
+            }
+            _ => "[image]".to_string(),
+        },
+        MediaKind::Audio => "[media: audio]".to_string(),
+        MediaKind::Video => "[media: video]".to_string(),
+        MediaKind::File => "[media: file]".to_string(),
+    }
+}
+
+fn user_cell_kind(message: &Message) -> CellKind {
+    let mut texts = Vec::new();
+    let mut attachments = Vec::new();
+    for block in &message.content {
+        match block {
+            ContentBlock::Text { text } => {
+                if !text.is_empty() {
+                    texts.push(text.as_str());
+                }
+            }
+            ContentBlock::Media { kind, name, .. } => {
+                attachments.push(media_placeholder(*kind, name.as_deref()));
+            }
+            _ => {}
+        }
+    }
+    let joined = texts.join("\n");
+    if let Some(summary) = joined.strip_prefix("[compaction summary]\n") {
+        return CellKind::CompactionSummary {
+            text: summary.to_string(),
+            markdown: MarkdownCache::new(),
+        };
+    }
+    if joined == "[compaction summary]" {
+        return CellKind::CompactionSummary {
+            text: String::new(),
+            markdown: MarkdownCache::new(),
+        };
+    }
+    if let Some(summary) = joined.strip_prefix("[branch summary]\n") {
+        return CellKind::BranchSummary {
+            text: summary.to_string(),
+            markdown: MarkdownCache::new(),
+        };
+    }
+    if joined == "[branch summary]" {
+        return CellKind::BranchSummary {
+            text: String::new(),
+            markdown: MarkdownCache::new(),
+        };
+    }
+    CellKind::User {
+        text: joined,
+        attachments,
+    }
+}
+
+fn assistant_parts(content: &[ContentBlock]) -> Vec<AssistantPart> {
+    let mut parts = Vec::new();
+    for block in content {
+        match block {
+            ContentBlock::Text { text } if !text.trim().is_empty() => {
+                parts.push(AssistantPart::Text(text.clone()));
+            }
+            ContentBlock::Thinking { thinking, .. } if !thinking.trim().is_empty() => {
+                parts.push(AssistantPart::Thinking(thinking.clone()));
+            }
+            _ => {}
+        }
+    }
+    parts
+}
+
+fn extract_content_output(content: &[ContentBlock]) -> String {
+    let mut parts = Vec::new();
+    for block in content {
+        match block {
+            ContentBlock::Text { text } => {
+                if !text.is_empty() {
+                    parts.push(text.clone());
+                }
+            }
+            ContentBlock::Media { kind, name, .. } => {
+                parts.push(media_placeholder(*kind, name.as_deref()));
+            }
+            _ => {}
+        }
+    }
+    parts.join("\n")
+}
+
+fn retry_start_text(
+    attempt: u32,
+    delay_ms: u64,
+    message: &str,
+    status_code: Option<u16>,
+    provider_code: Option<&str>,
+) -> String {
+    let mut text = format!("retry {attempt} in {delay_ms} ms: {message}");
+    let mut details = Vec::new();
+    if let Some(code) = status_code {
+        details.push(format!("status {code}"));
+    }
+    if let Some(code) = provider_code
+        && !code.is_empty()
+    {
+        details.push(code.to_string());
+    }
+    if !details.is_empty() {
+        text.push_str(&format!(" ({})", details.join(", ")));
+    }
+    text
+}
+
+fn describe_trigger(trigger: &CompactionTrigger) -> String {
+    match trigger {
+        CompactionTrigger::Threshold { estimated_tokens } => {
+            format!("auto threshold: {estimated_tokens} tokens")
+        }
+        CompactionTrigger::Overflow { attempt } => format!("overflow attempt {attempt}"),
+        CompactionTrigger::Manual => "manual".to_string(),
+    }
+}

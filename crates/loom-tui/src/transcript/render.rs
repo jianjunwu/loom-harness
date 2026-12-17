@@ -1,0 +1,388 @@
+//! Transcript cell and viewport rendering to ratatui lines.
+
+use ratatui::style::Style;
+use ratatui::text::{Line, Span};
+
+use crate::markdown::MarkdownCache;
+use crate::theme::Theme;
+use crate::tool::{ToolStatus, ToolView, render_tool};
+use crate::width::{display_width, sanitize_text, truncate_to_width, wrap_line};
+
+use super::{AssistantPart, CellKind, NoticeLevel, RenderOptions, Transcript};
+
+const COMPACTION_HEADER: &str = "── compaction summary ──";
+const BRANCH_HEADER: &str = "── branch summary ──";
+
+struct ToolFields<'a> {
+    name: &'a str,
+    arguments: &'a serde_json::Value,
+    output: &'a str,
+    status: ToolStatus,
+    is_error: bool,
+    duration_ms: Option<u64>,
+    truncated: bool,
+}
+
+/// Render one cell's kind into styled lines fitting `width`.
+pub(crate) fn render_cell(
+    kind: &mut CellKind,
+    width: usize,
+    theme: &Theme,
+    options: RenderOptions,
+) -> Vec<Line<'static>> {
+    match kind {
+        CellKind::User { text, attachments } => render_user(text, attachments, width, theme),
+        CellKind::Assistant { parts, markdown } => {
+            render_assistant(parts, markdown, width, theme, options)
+        }
+        CellKind::Tool {
+            name,
+            arguments,
+            output,
+            status,
+            is_error,
+            duration_ms,
+            truncated,
+            ..
+        } => {
+            let fields = ToolFields {
+                name,
+                arguments,
+                output,
+                status: *status,
+                is_error: *is_error,
+                duration_ms: *duration_ms,
+                truncated: *truncated,
+            };
+            render_tool_lines(&fields, options.tools_expanded, theme, width)
+        }
+        CellKind::CompactionSummary { text, markdown } => {
+            render_summary(COMPACTION_HEADER, text, markdown, width, theme)
+        }
+        CellKind::BranchSummary { text, markdown } => {
+            render_summary(BRANCH_HEADER, text, markdown, width, theme)
+        }
+        CellKind::Notice { text, level } => render_notice(text, *level, width, theme),
+        CellKind::Error { message } => render_error(message, width, theme),
+    }
+}
+
+fn emit_prefixed(
+    spans: Vec<Span<'static>>,
+    first_prefix: &str,
+    cont_prefix: &str,
+    prefix_style: Style,
+    width: usize,
+) -> Vec<Line<'static>> {
+    let width = width.max(1);
+    let prefix_width = display_width(first_prefix).max(display_width(cont_prefix));
+    if first_prefix.is_empty() && cont_prefix.is_empty() {
+        return wrap_line(Line::from(spans), width);
+    }
+    // When the prefixed content area is too narrow for a wrapped row, wrap the
+    // prefix together with the content so no line exceeds the viewport width.
+    if prefix_width >= width || width - prefix_width < 2 {
+        let mut all = Vec::new();
+        if !first_prefix.is_empty() {
+            all.push(Span::styled(first_prefix.to_string(), prefix_style));
+        }
+        all.extend(spans);
+        return wrap_line(Line::from(all), width);
+    }
+    let rows = wrap_line(Line::from(spans), width - prefix_width);
+    rows.into_iter()
+        .enumerate()
+        .map(|(index, row)| {
+            let prefix = if index == 0 {
+                first_prefix
+            } else {
+                cont_prefix
+            };
+            let mut new_spans = Vec::with_capacity(row.spans.len() + 1);
+            if !prefix.is_empty() {
+                new_spans.push(Span::styled(prefix.to_string(), prefix_style));
+            }
+            new_spans.extend(row.spans);
+            let mut line = Line::from(new_spans);
+            line.style = row.style;
+            line.alignment = row.alignment;
+            line
+        })
+        .collect()
+}
+
+fn render_user(
+    text: &str,
+    attachments: &[String],
+    width: usize,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    let cleaned = sanitize_text(text);
+    let has_text = !cleaned.trim().is_empty();
+    let mut out = Vec::new();
+    if has_text {
+        out.extend(emit_prefixed(
+            vec![Span::styled(cleaned, theme.user)],
+            "› ",
+            "  ",
+            theme.user,
+            width,
+        ));
+    }
+    let mut pending_marker = !has_text;
+    for attachment in attachments {
+        let cleaned = sanitize_text(attachment);
+        if cleaned.trim().is_empty() {
+            continue;
+        }
+        let first = if pending_marker { "› " } else { "  " };
+        let prefix_style = if pending_marker {
+            theme.user
+        } else {
+            theme.dim
+        };
+        pending_marker = false;
+        out.extend(emit_prefixed(
+            vec![Span::styled(cleaned, theme.dim)],
+            first,
+            "  ",
+            prefix_style,
+            width,
+        ));
+    }
+    out
+}
+
+fn render_assistant(
+    parts: &[AssistantPart],
+    markdown: &mut MarkdownCache,
+    width: usize,
+    theme: &Theme,
+    options: RenderOptions,
+) -> Vec<Line<'static>> {
+    let mut chunks: Vec<Vec<Line<'static>>> = Vec::new();
+    for part in parts {
+        let lines = match part {
+            AssistantPart::Text(text) => {
+                if text.trim().is_empty() {
+                    Vec::new()
+                } else {
+                    markdown.render(text, width, theme)
+                }
+            }
+            AssistantPart::Thinking(thinking) => {
+                if !options.thinking_visible {
+                    Vec::new()
+                } else {
+                    let cleaned = sanitize_text(thinking);
+                    if cleaned.trim().is_empty() {
+                        Vec::new()
+                    } else {
+                        emit_prefixed(
+                            vec![Span::styled(cleaned, theme.thinking)],
+                            "▸ ",
+                            "  ",
+                            theme.thinking,
+                            width,
+                        )
+                    }
+                }
+            }
+        };
+        if !lines.is_empty() {
+            chunks.push(lines);
+        }
+    }
+    let mut out = Vec::new();
+    for (index, chunk) in chunks.into_iter().enumerate() {
+        if index > 0 {
+            out.push(Line::default());
+        }
+        out.extend(chunk);
+    }
+    out
+}
+
+fn render_tool_lines(
+    fields: &ToolFields<'_>,
+    expanded: bool,
+    theme: &Theme,
+    width: usize,
+) -> Vec<Line<'static>> {
+    let (marker, marker_style) = match (fields.status, fields.is_error) {
+        (ToolStatus::Running, _) => ("… ", theme.dim),
+        (ToolStatus::Done, false) => ("✓ ", theme.success),
+        (ToolStatus::Done, true) => ("✗ ", theme.error),
+    };
+    let output = if fields.output.is_empty() && fields.status == ToolStatus::Running {
+        None
+    } else {
+        Some(fields.output)
+    };
+    let view = ToolView {
+        name: fields.name,
+        arguments: fields.arguments,
+        status: fields.status,
+        output,
+        is_error: fields.is_error,
+        duration_ms: fields.duration_ms,
+        truncated: fields.truncated,
+    };
+    let inner = width.saturating_sub(2);
+    // With fewer than two content columns a prefix plus wrapped content cannot
+    // fit reliably, so emit the marker on its own line and render at full width.
+    if inner <= 1 {
+        let marker_text = truncate_to_width(marker, width).to_string();
+        let mut out = vec![Line::from(Span::styled(marker_text, marker_style))];
+        out.extend(render_tool(&view, expanded, theme, width));
+        return out;
+    }
+    let rendered = render_tool(&view, expanded, theme, inner);
+    if rendered.is_empty() {
+        return vec![Line::from(Span::styled(marker.to_string(), marker_style))];
+    }
+    let mut out = Vec::with_capacity(rendered.len());
+    for (index, mut line) in rendered.into_iter().enumerate() {
+        let prefix = if index == 0 {
+            Span::styled(marker.to_string(), marker_style)
+        } else {
+            Span::raw("  ")
+        };
+        let mut spans = Vec::with_capacity(line.spans.len() + 1);
+        spans.push(prefix);
+        spans.extend(line.spans);
+        line.spans = spans;
+        out.push(line);
+    }
+    out
+}
+
+fn render_summary(
+    header: &str,
+    text: &str,
+    markdown: &mut MarkdownCache,
+    width: usize,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    let header_line = Line::from(Span::styled(header.to_string(), theme.dim)).style(theme.dim);
+    let mut out = wrap_line(header_line, width);
+    if !text.trim().is_empty() {
+        let summary = markdown.render(text, width, theme);
+        if !summary.is_empty() {
+            out.extend(summary);
+        }
+    }
+    out
+}
+
+fn render_notice(
+    text: &str,
+    level: NoticeLevel,
+    width: usize,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    let cleaned = sanitize_text(text);
+    if cleaned.trim().is_empty() {
+        return Vec::new();
+    }
+    let style = match level {
+        NoticeLevel::Dim => theme.dim,
+        NoticeLevel::Warning => theme.warning,
+        NoticeLevel::Success => theme.success,
+        NoticeLevel::Error => theme.error,
+    };
+    wrap_line(Line::from(Span::styled(cleaned, style)).style(style), width)
+}
+
+fn render_error(message: &str, width: usize, theme: &Theme) -> Vec<Line<'static>> {
+    let cleaned = sanitize_text(message);
+    emit_prefixed(
+        vec![Span::styled(cleaned, theme.error)],
+        "error: ",
+        "       ",
+        theme.error,
+        width,
+    )
+}
+
+impl Transcript {
+    /// Render the visible viewport of the transcript.
+    ///
+    /// Each cell's cached lines are ensured for `(width, theme, options)`;
+    /// non-empty cells are separated by one blank line. Exactly the viewport
+    /// rows are returned (fewer when the document is shorter); the caller pads.
+    /// Following the tail shows the last `height` rows, otherwise the stored top
+    /// offset is clamped to the document bounds.
+    pub fn render_visible(
+        &mut self,
+        width: usize,
+        height: usize,
+        theme: &Theme,
+        options: RenderOptions,
+    ) -> Vec<Line<'static>> {
+        let width = width.max(1);
+        for cell in &mut self.cells {
+            cell.ensure_lines(width, theme, options);
+        }
+
+        let mut total = 0usize;
+        let mut nonempty_cells = 0usize;
+        for cell in &self.cells {
+            let len = cell.cached_lines().len();
+            if len == 0 {
+                continue;
+            }
+            if nonempty_cells > 0 {
+                total += 1;
+            }
+            total += len;
+            nonempty_cells += 1;
+        }
+
+        let max_top = total.saturating_sub(height);
+        let start = if self.follow {
+            max_top
+        } else {
+            self.top.min(max_top)
+        };
+        self.top = start;
+        if self.follow {
+            self.unseen_output = false;
+        }
+        let end = start.saturating_add(height).min(total);
+        self.viewport = super::Viewport {
+            width,
+            height,
+            total,
+        };
+
+        let mut out = Vec::new();
+        if end <= start {
+            return out;
+        }
+        let mut cursor = 0usize;
+        let mut first = true;
+        for cell in &self.cells {
+            let lines = cell.cached_lines();
+            if lines.is_empty() {
+                continue;
+            }
+            if !first {
+                if cursor >= start && cursor < end {
+                    out.push(Line::default());
+                }
+                cursor += 1;
+            }
+            first = false;
+            let cell_start = cursor;
+            let cell_end = cell_start + lines.len();
+            let from = start.max(cell_start);
+            let to = end.min(cell_end);
+            if from < to {
+                out.extend(lines[from - cell_start..to - cell_start].iter().cloned());
+            }
+            cursor = cell_end;
+        }
+        out
+    }
+}

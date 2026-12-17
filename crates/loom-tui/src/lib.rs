@@ -21,6 +21,7 @@ pub mod slash;
 pub mod term;
 pub mod theme;
 pub mod tool;
+pub mod transcript;
 pub mod width;
 
 pub use diff::{render_file_diff, render_unified_diff};
@@ -42,6 +43,7 @@ pub use theme::{
     parse_osc11_background, query_background_from_terminal, resolve_theme,
 };
 pub use tool::{ToolStatus, ToolView, render_tool, render_tool_call, render_tool_output};
+pub use transcript::{AssistantPart, Cell, CellKind, NoticeLevel, RenderOptions, Transcript};
 pub use width::{
     display_width, sanitize_text, truncate_to_width, truncate_with_ellipsis, wrap_line, wrap_text,
 };
