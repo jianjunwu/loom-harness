@@ -34,23 +34,6 @@ impl ModelProvider for CommandOnlyProvider {
     }
 }
 
-/// Resolves the configured model and builds a provider, mirroring the
-/// app-server's resolution rules: an explicit model must exist in the catalog
-/// and ignores `LOOM_MODEL`; otherwise environment overrides apply.
-fn resolve_headless_provider(
-    config: &mut Config,
-    requested_model: Option<&str>,
-) -> Result<Arc<dyn ModelProvider>, LoomError> {
-    let catalog = config::build_catalog(config);
-    let resolved = crate::session::resolve_requested_model_with_env(
-        config,
-        &catalog,
-        requested_model,
-        &|key| std::env::var(key).ok(),
-    )?;
-    config::build_provider_with_config(config, &resolved)
-}
-
 fn fail(error: impl std::fmt::Display) -> i32 {
     eprintln!("error: {error}");
     1
@@ -170,29 +153,39 @@ async fn run_print(workspace: PathBuf, parsed: CliArgs, prompt: String) -> i32 {
         config.permission_mode = Some(mode.clone());
     }
     let command_only = prompt.trim_start().starts_with('/');
-    let provider: Arc<dyn ModelProvider> = if command_only {
-        let catalog = config::build_catalog(&config);
-        if let Err(error) = crate::session::resolve_requested_model_with_env(
-            &mut config,
-            &catalog,
-            parsed.model.as_deref(),
-            &|key| std::env::var(key).ok(),
-        ) {
-            return fail(error);
-        }
-        Arc::new(CommandOnlyProvider)
-    } else {
-        match resolve_headless_provider(&mut config, parsed.model.as_deref()) {
-            Ok(provider) => provider,
-            Err(error) => return fail(error),
-        }
+    let catalog = config::build_catalog(&config);
+    let resolved = match crate::session::resolve_requested_model_with_env(
+        &mut config,
+        &catalog,
+        parsed.model.as_deref(),
+        &|key| std::env::var(key).ok(),
+    ) {
+        Ok(resolved) => resolved,
+        Err(error) => return fail(error),
     };
-    let session = match parsed.session.as_deref() {
-        Some(id) if parsed.model.is_some() => {
-            CodingSession::resume_with_provider_explicit_model(&workspace, config, id, provider)
+    let session = if command_only {
+        // Slash commands never call the model; use a provider that errors on
+        // any attempted model call so headless mode works without API keys.
+        let provider: Arc<dyn ModelProvider> = Arc::new(CommandOnlyProvider);
+        match parsed.session.as_deref() {
+            Some(id) if parsed.model.is_some() => {
+                CodingSession::resume_with_provider_explicit_model(&workspace, config, id, provider)
+            }
+            Some(id) => CodingSession::resume_with_provider(&workspace, config, id, provider),
+            None => CodingSession::new_with_provider(&workspace, config, provider),
         }
-        Some(id) => CodingSession::resume_with_provider(&workspace, config, id, provider),
-        None => CodingSession::new_with_provider(&workspace, config, provider),
+    } else {
+        match parsed.session.as_deref() {
+            Some(id) if parsed.model.is_some() => {
+                CodingSession::resume_with_config_and_resolved_explicit_model(
+                    &workspace, config, id, resolved,
+                )
+            }
+            Some(id) => {
+                CodingSession::resume_with_config_and_resolved(&workspace, config, id, resolved)
+            }
+            None => CodingSession::new_with_config_and_resolved(&workspace, config, resolved),
+        }
     };
     let mut session = match session {
         Ok(session) => session,

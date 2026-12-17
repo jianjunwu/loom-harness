@@ -467,6 +467,9 @@ impl CodingSession {
                 {
                     resolved = persisted_resolved;
                     config.model = Some(resolved.model.clone());
+                    // Keep the config provider in sync so later model switches
+                    // resolve from the persisted provider rather than a stale one.
+                    config.provider = Some(resolved.provider.clone());
                 }
             }
         }

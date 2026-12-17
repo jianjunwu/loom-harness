@@ -180,22 +180,6 @@ impl SessionBackend for CodingSessionBackend {
     }
 }
 
-/// Resolves the model/provider for a session request and normalizes the
-/// config so `CodingSession`'s own resolution picks the same model.
-fn resolve_provider(
-    config: &mut Config,
-    catalog: &loom_providers::ModelCatalog,
-    requested_model: Option<String>,
-) -> Result<Arc<dyn ModelProvider>, LoomError> {
-    let resolved = crate::session::resolve_requested_model_with_env(
-        config,
-        catalog,
-        requested_model.as_deref(),
-        &|key| std::env::var(key).ok(),
-    )?;
-    config::build_provider_with_config(config, &resolved)
-}
-
 /// Builds the backend factory used by `serve`: creates new sessions or
 /// resumes persisted ones in `workspace` under the layered config.
 pub fn app_server_factory(
@@ -206,49 +190,73 @@ pub fn app_server_factory(
     Arc::new(move |request: BackendRequest| {
         let mut session_config = config.clone();
         let catalog = config::build_catalog(&session_config);
-        let provider = match &provider_override {
-            Some(provider) => {
-                if let Some(model) = &request.model
-                    && catalog.get(model).is_none()
-                {
-                    return Err(LoomError::new(
-                        ErrorKind::InvalidRequest,
-                        format!("unknown model: {model}"),
-                    ));
-                }
-                if let Some(model) = &request.model {
-                    session_config.model = Some(model.clone());
-                }
-                provider.clone()
+        if let Some(provider) = &provider_override {
+            if let Some(model) = &request.model
+                && catalog.get(model).is_none()
+            {
+                return Err(LoomError::new(
+                    ErrorKind::InvalidRequest,
+                    format!("unknown model: {model}"),
+                ));
             }
-            None => resolve_provider(&mut session_config, &catalog, request.model.clone())?,
-        };
-        match request.session_id {
-            Some(session_id) => {
-                let session = if request.model.is_some() {
+            if let Some(model) = &request.model {
+                session_config.model = Some(model.clone());
+            }
+            let session = match request.session_id {
+                Some(session_id) if request.model.is_some() => {
                     CodingSession::resume_with_provider_explicit_model(
                         workspace.clone(),
                         session_config,
                         &session_id,
-                        provider,
-                    )
-                } else {
-                    CodingSession::resume_with_provider(
-                        workspace.clone(),
-                        session_config,
-                        &session_id,
-                        provider,
+                        provider.clone(),
                     )
                 }
-                .map_err(map_missing_session)?;
-                Ok(Box::new(CodingSessionBackend { session }))
+                Some(session_id) => CodingSession::resume_with_provider(
+                    workspace.clone(),
+                    session_config,
+                    &session_id,
+                    provider.clone(),
+                ),
+                None => CodingSession::new_with_provider(
+                    workspace.clone(),
+                    session_config,
+                    provider.clone(),
+                ),
             }
-            None => {
-                let session =
-                    CodingSession::new_with_provider(workspace.clone(), session_config, provider)?;
-                Ok(Box::new(CodingSessionBackend { session }))
-            }
+            .map_err(map_missing_session)?;
+            return Ok(Box::new(CodingSessionBackend { session }));
         }
+        // Real providers are built by CodingSession from the resolved model so
+        // set_model and persisted ModelChange select the matching adapter.
+        let resolved = crate::session::resolve_requested_model_with_env(
+            &mut session_config,
+            &catalog,
+            request.model.as_deref(),
+            &|key| std::env::var(key).ok(),
+        )?;
+        let session = match request.session_id {
+            Some(session_id) if request.model.is_some() => {
+                CodingSession::resume_with_config_and_resolved_explicit_model(
+                    workspace.clone(),
+                    session_config,
+                    &session_id,
+                    resolved,
+                )
+            }
+            Some(session_id) => CodingSession::resume_with_config_and_resolved(
+                workspace.clone(),
+                session_config,
+                &session_id,
+                resolved,
+            ),
+            None => CodingSession::new_with_config_and_resolved(
+                workspace.clone(),
+                session_config,
+                resolved,
+            ),
+        }
+        .map_err(map_missing_session)?;
+        Ok(Box::new(CodingSessionBackend { session }))
     })
 }
 

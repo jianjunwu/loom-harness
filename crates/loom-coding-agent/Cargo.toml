@@ -48,6 +48,7 @@ libc = "0.2"
 loom-testing = { path = "../loom-testing" }
 loom-protocol = { path = "../loom-protocol", features = ["io"] }
 tempfile = "3"
+wiremock = "0.6"
 
 [[test]]
 name = "builtins_scripting"

@@ -960,6 +960,7 @@ dependencies = [
  "tokio",
  "toml",
  "uuid",
+ "wiremock",
 ]
 
 [[package]]
