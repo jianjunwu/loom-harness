@@ -371,7 +371,7 @@ async fn bash_captures_stderr_after_stdout() {
 }
 
 #[tokio::test]
-async fn bash_timeout_kills_command() {
+async fn bash_rejects_zero_timeout() {
     let dir = tempdir().unwrap();
     let tool = BashTool::new(dir.path());
     let start = Instant::now();
@@ -380,7 +380,7 @@ async fn bash_timeout_kills_command() {
         .await;
     assert!(result.is_error);
     let text = text_of(&result);
-    assert!(text.contains("timed out"), "got: {text}");
+    assert!(text.contains("greater than 0"), "got: {text}");
     assert!(start.elapsed() < Duration::from_secs(3));
 }
 

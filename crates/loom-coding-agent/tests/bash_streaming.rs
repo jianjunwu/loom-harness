@@ -144,7 +144,7 @@ async fn bash_streams_large_output_past_flush_threshold() {
 }
 
 #[tokio::test]
-async fn bash_final_output_still_truncates_at_output_budget() {
+async fn bash_final_output_keeps_tail_and_spills_full_output() {
     let dir = tempdir().unwrap();
     let tool = BashTool::new(dir.path());
     let (ctx, _updates) = streaming_ctx();
@@ -154,16 +154,17 @@ async fn bash_final_output_still_truncates_at_output_budget() {
             ctx,
         )
         .await;
-    assert!(!result.is_error);
+    assert!(!result.is_error, "{result:?}");
     let final_text = text_of(&result);
-    assert!(
-        final_text.ends_with("\n... (output truncated)"),
-        "{final_text}"
-    );
-    assert_eq!(
-        final_text.chars().count(),
-        30_000 + "\n... (output truncated)".chars().count()
-    );
+    let prefix = "... (output truncated; full output: ";
+    assert!(final_text.starts_with(prefix), "{final_text}");
+    let rest = final_text.strip_prefix(prefix).unwrap();
+    let (path, body) = rest.split_once(")\n").expect("marker close");
+    let full = std::fs::read_to_string(path).expect("full output file");
+    assert_eq!(full.chars().count(), 40_000);
+    assert_eq!(body.chars().count(), 30_000);
+    assert!(body.chars().all(|ch| ch == 'a'));
+    let _ = std::fs::remove_file(path);
 }
 
 #[tokio::test]
@@ -260,4 +261,58 @@ async fn bash_cancel_while_running_stops_child() {
         started.elapsed() < std::time::Duration::from_secs(3),
         "cancelled command must not wait for the child"
     );
+}
+
+#[tokio::test]
+async fn bash_preserves_stdout_stderr_arrival_order() {
+    let dir = tempdir().unwrap();
+    let tool = BashTool::new(dir.path());
+    let (ctx, _updates) = streaming_ctx();
+    let result = tool
+        .execute(
+            json!({"command": "printf A; sleep 0.1; printf B 1>&2; sleep 0.1; printf C; sleep 0.1; printf D 1>&2"}),
+            ctx,
+        )
+        .await;
+    assert!(!result.is_error, "{result:?}");
+    assert_eq!(text_of(&result), "ABCD");
+}
+
+#[tokio::test]
+async fn bash_streaming_updates_are_bounded_by_output_budget() {
+    let dir = tempdir().unwrap();
+    let tool = BashTool::new(dir.path());
+    let (ctx, mut updates) = streaming_ctx();
+    let result = tool
+        .execute(
+            json!({"command": "head -c 100000 /dev/zero | tr '\\0' 'b'"}),
+            ctx,
+        )
+        .await;
+    assert!(!result.is_error, "{result:?}");
+    let mut streamed = String::new();
+    while let Ok(update) = updates.try_recv() {
+        if kind_of(&update) == "stdout_delta" {
+            streamed.push_str(update["delta"].as_str().unwrap_or_default());
+        }
+    }
+    assert!(
+        streamed.chars().count() <= 30_000 + "... (output truncated)".chars().count(),
+        "streamed updates exceeded the output cap: {} chars",
+        streamed.chars().count()
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_reports_signal_exit_as_128_plus_signal() {
+    let dir = tempdir().unwrap();
+    let tool = BashTool::new(dir.path());
+    let (ctx, _updates) = streaming_ctx();
+    let result = tool
+        .execute(json!({"command": "kill -TERM $$"}), ctx)
+        .await;
+    assert!(result.is_error);
+    let text = text_of(&result);
+    assert!(text.contains("(exit code 143)"), "got: {text}");
 }
