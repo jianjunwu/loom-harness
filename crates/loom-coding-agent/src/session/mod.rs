@@ -184,6 +184,48 @@ impl CodingSession {
         )
     }
 
+    /// Builds a session from an already loaded config, resolved model, and
+    /// explicit provider without re-resolving model/provider environment.
+    pub fn new_with_provider_and_resolved(
+        workspace: impl Into<PathBuf>,
+        config: Config,
+        resolved: ResolvedModel,
+        provider: Arc<dyn ModelProvider>,
+    ) -> Result<Self, LoomError> {
+        let catalog = config::build_catalog(&config);
+        Self::create_with(
+            workspace.into(),
+            config,
+            catalog,
+            resolved,
+            Some(provider.clone()),
+            Some(provider),
+        )
+    }
+
+    /// Resumes a session with an already resolved model and explicit provider
+    /// without re-resolving model/provider environment.
+    pub fn resume_with_provider_and_resolved(
+        workspace: impl Into<PathBuf>,
+        config: Config,
+        session_id: &str,
+        resolved: ResolvedModel,
+        provider: Arc<dyn ModelProvider>,
+        honor_persisted_model: bool,
+    ) -> Result<Self, LoomError> {
+        let catalog = config::build_catalog(&config);
+        Self::resume_with(
+            workspace.into(),
+            config,
+            catalog,
+            session_id,
+            resolved,
+            Some(provider.clone()),
+            Some(provider),
+            honor_persisted_model,
+        )
+    }
+
     /// Builds a session from an already loaded config and a resolved model,
     /// preserving the extension-aware provider selection used by the REPL.
     pub fn new_with_config_and_resolved(

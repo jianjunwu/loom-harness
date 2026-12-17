@@ -154,27 +154,48 @@ async fn run_print(workspace: PathBuf, parsed: CliArgs, prompt: String) -> i32 {
     }
     let command_only = prompt.trim_start().starts_with('/');
     let catalog = config::build_catalog(&config);
-    let resolved = match crate::session::resolve_requested_model_with_env(
-        &mut config,
-        &catalog,
-        parsed.model.as_deref(),
-        &|key| std::env::var(key).ok(),
-    ) {
-        Ok(resolved) => resolved,
-        Err(error) => return fail(error),
-    };
     let session = if command_only {
-        // Slash commands never call the model; use a provider that errors on
-        // any attempted model call so headless mode works without API keys.
+        // Slash commands never call the model; resolve a placeholder model
+        // without consulting model/provider environment overrides and use a
+        // provider that errors on any attempted model call.
+        if let Some(model) = &parsed.model {
+            config.model = Some(model.clone());
+        }
+        let resolved = match config::resolve_model_with_env(&config, &catalog, &|key| match key {
+            "LOOM_MODEL" | "LOOM_PROVIDER" | "LOOM_BASE_URL" => None,
+            _ => std::env::var(key).ok(),
+        }) {
+            Ok(resolved) => resolved,
+            Err(_) => match config::resolve_model_with_env(&Config::default(), &catalog, &|_| None)
+            {
+                Ok(resolved) => resolved,
+                Err(error) => return fail(error),
+            },
+        };
         let provider: Arc<dyn ModelProvider> = Arc::new(CommandOnlyProvider);
         match parsed.session.as_deref() {
-            Some(id) if parsed.model.is_some() => {
-                CodingSession::resume_with_provider_explicit_model(&workspace, config, id, provider)
-            }
-            Some(id) => CodingSession::resume_with_provider(&workspace, config, id, provider),
-            None => CodingSession::new_with_provider(&workspace, config, provider),
+            Some(id) => CodingSession::resume_with_provider_and_resolved(
+                &workspace,
+                config,
+                id,
+                resolved,
+                provider,
+                parsed.model.is_none(),
+            ),
+            None => CodingSession::new_with_provider_and_resolved(
+                &workspace, config, resolved, provider,
+            ),
         }
     } else {
+        let resolved = match crate::session::resolve_requested_model_with_env(
+            &mut config,
+            &catalog,
+            parsed.model.as_deref(),
+            &|key| std::env::var(key).ok(),
+        ) {
+            Ok(resolved) => resolved,
+            Err(error) => return fail(error),
+        };
         match parsed.session.as_deref() {
             Some(id) if parsed.model.is_some() => {
                 CodingSession::resume_with_config_and_resolved_explicit_model(

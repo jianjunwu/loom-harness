@@ -356,3 +356,41 @@ loom.register_command{
         serde_json::json!({"type": "command_result", "name": "hello", "output": "hi bob"})
     );
 }
+
+#[test]
+fn binary_headless_slash_commands_ignore_invalid_model_env_and_flag() {
+    let env = CliEnv::new();
+    env.write_resource(
+        "prompts/review.md",
+        "---\ndescription: Review\n---\nReview $1 now.\n",
+    );
+    let output = Command::new(env!("CARGO_BIN_EXE_loom"))
+        .args(["-p", "/review src"])
+        .current_dir(&env.workspace)
+        .env("HOME", &env.home)
+        .env("LOOM_CONFIG_DIR", &env.config_dir)
+        .env("LOOM_MODEL", "no-such-model")
+        .env("LOOM_PROVIDER", "bogus-provider")
+        .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("OPENAI_API_KEY")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "Review src now.\n"
+    );
+
+    let output = env.run(&["-p", "/review src", "--model", "no-such-model"]);
+    assert!(
+        output.status.success(),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
