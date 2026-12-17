@@ -37,6 +37,9 @@ pub const COMMAND_RUN: &str = "command/run";
 pub const EXTENSION_LIST: &str = "extension/list";
 pub const EXTENSION_RELOAD: &str = "extension/reload";
 
+pub const FILES_SEARCH: &str = "files/search";
+pub const FILES_SEARCH_CANCEL: &str = "files/search/cancel";
+
 /// Server-to-client notification carrying a [`crate::SessionEventParams`].
 pub const SESSION_EVENT: &str = "session/event";
 
@@ -73,4 +76,6 @@ pub const ALL: &[&str] = &[
     COMMAND_RUN,
     EXTENSION_LIST,
     EXTENSION_RELOAD,
+    FILES_SEARCH,
+    FILES_SEARCH_CANCEL,
 ];

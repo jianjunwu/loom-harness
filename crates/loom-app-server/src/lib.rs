@@ -18,6 +18,7 @@ pub mod error;
 pub mod handlers;
 pub mod journal;
 pub mod runtime;
+pub mod search;
 pub mod server;
 pub mod translate;
 pub mod turn;

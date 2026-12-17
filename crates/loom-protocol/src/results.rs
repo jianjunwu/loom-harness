@@ -359,3 +359,30 @@ pub struct ArtifactReadResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_offset: Option<usize>,
 }
+
+/// One ranked workspace file match. `path` is workspace-relative with `/`
+/// separators; `indices` are character indices into `path` for the matched
+/// characters, used by clients for highlighting.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileSearchMatch {
+    pub path: String,
+    pub score: i64,
+    #[serde(default)]
+    pub indices: Vec<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileSearchResult {
+    pub search_id: String,
+    pub query: String,
+    #[serde(default)]
+    pub matches: Vec<FileSearchMatch>,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileSearchCancelResult {
+    pub search_id: String,
+    pub cancelled: bool,
+}

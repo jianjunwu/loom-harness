@@ -10,22 +10,23 @@ use loom_protocol::methods;
 use loom_protocol::params::{
     ArtifactReadParams, AttachmentAbortParams, AttachmentBeginParams, AttachmentChunkParams,
     AttachmentCommitParams, ClientInfo, CommandListParams, CommandRunParams, ExtensionListParams,
-    ExtensionReloadParams, InitializeParams, InitializeResult, InteractionResolveParams,
-    ModelListParams, PromptContent, SessionCancelParams, SessionCompactParams, SessionCreateParams,
-    SessionDeleteParams, SessionForkParams, SessionHistoryParams, SessionLoadParams,
-    SessionPlanParams, SessionPromptParams, SessionSetModelParams, SessionSetNameParams,
+    ExtensionReloadParams, FileSearchCancelParams, FileSearchParams, InitializeParams,
+    InitializeResult, InteractionResolveParams, ModelListParams, PromptContent,
+    SessionCancelParams, SessionCompactParams, SessionCreateParams, SessionDeleteParams,
+    SessionForkParams, SessionHistoryParams, SessionLoadParams, SessionPlanParams,
+    SessionPromptParams, SessionSetModelParams, SessionSetNameParams,
     SessionSetPermissionModeParams, SessionSetThinkingParams, SessionSubscribeParams,
     SessionSwitchLeafParams, SessionTreeParams, StreamingBehavior,
 };
 use loom_protocol::results::{
     ArtifactReadResult, AttachmentAbortResult, AttachmentBeginResult, AttachmentBeginState,
     AttachmentChunkResult, AttachmentCommitResult, CommandListResult, CommandRunResult,
-    ExtensionListResult, ExtensionReloadResult, InteractionResolveResult, ModelListResult,
-    SessionCancelResult, SessionCompactResult, SessionDeleteResult, SessionForkResult,
-    SessionHistoryResult, SessionIdResult, SessionListResult, SessionLoadResult, SessionPlanResult,
-    SessionPromptResult, SessionSetModelResult, SessionSetNameResult,
-    SessionSetPermissionModeResult, SessionSetThinkingResult, SessionSubscribeResult,
-    SessionSwitchLeafResult, SessionTreeResult,
+    ExtensionListResult, ExtensionReloadResult, FileSearchCancelResult, FileSearchResult,
+    InteractionResolveResult, ModelListResult, SessionCancelResult, SessionCompactResult,
+    SessionDeleteResult, SessionForkResult, SessionHistoryResult, SessionIdResult,
+    SessionListResult, SessionLoadResult, SessionPlanResult, SessionPromptResult,
+    SessionSetModelResult, SessionSetNameResult, SessionSetPermissionModeResult,
+    SessionSetThinkingResult, SessionSubscribeResult, SessionSwitchLeafResult, SessionTreeResult,
 };
 use loom_protocol::{
     DEFAULT_MAX_FRAME_BYTES, FrameError, PROTOCOL_VERSION, SessionEventParams, parse_frame_bytes,
@@ -624,6 +625,39 @@ impl AppClient {
             methods::EXTENSION_RELOAD,
             Some(&ExtensionReloadParams {
                 session_id: session_id.to_string(),
+            }),
+        )
+        .await
+    }
+
+    /// Searches workspace file paths for `query` under `search_id`. The server
+    /// returns ranked workspace-relative matches bounded by `limit` (default
+    /// 50, maximum 200).
+    pub async fn files_search(
+        &self,
+        search_id: &str,
+        query: &str,
+        limit: Option<u32>,
+    ) -> Result<FileSearchResult, ClientError> {
+        let params = FileSearchParams {
+            search_id: search_id.to_string(),
+            query: query.to_string(),
+            limit,
+        };
+        self.request_typed(methods::FILES_SEARCH, Some(&params))
+            .await
+    }
+
+    /// Cancels an in-flight `files/search`; returns `cancelled: false` when
+    /// the id is unknown or already finished.
+    pub async fn files_search_cancel(
+        &self,
+        search_id: &str,
+    ) -> Result<FileSearchCancelResult, ClientError> {
+        self.request_typed(
+            methods::FILES_SEARCH_CANCEL,
+            Some(&FileSearchCancelParams {
+                search_id: search_id.to_string(),
             }),
         )
         .await

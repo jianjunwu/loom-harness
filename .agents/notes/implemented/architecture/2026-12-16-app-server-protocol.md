@@ -19,7 +19,8 @@ framework baseline in
 protocol with command/extension discovery and reload methods and an `api_version`
 field in the initialize result. The
 [TUI frontend and app client](2026-12-17-tui-frontend-and-app-client.md) note
-adds `session/set_thinking` (30 methods total), `loom-app-client`, snapshot
+adds `session/set_thinking` and workspace file search (`files/search`,
+`files/search/cancel`; 32 methods total), `loom-app-client`, snapshot
 `info`/`state_changed` and context usage, structured user-input options, and
 `approved_always` persistence.
 
@@ -39,7 +40,8 @@ adds `session/set_thinking` (30 methods total), `loom-app-client`, snapshot
 - **`loom-app-server`**: host library — connection/request dispatch, session
   registry, translation of core events to protocol events, permission and
   user-input broker bridge, attachment/blob plumbing, durable journal,
-  `session/event` emission. It depends on `loom-core`, `loom-protocol`, and
+  bounded workspace file search (`search.rs`), `session/event` emission. It
+  depends on `loom-core`, `loom-protocol`, and
   `loom-session` only, never on `loom-coding-agent`. Host integration is a
   `SessionBackend` trait (session id, model, store, permission broker,
   user-input broker, steering handle, `run_turn`, `compact`, plus default
@@ -100,7 +102,7 @@ tool_output }, media: [image, audio, video, file], steering: ["steer",
 "follow_up"], compaction_events, retry_events, methods, durable_journal } }`.
 `api_version` is the extension host API version supported by the server
 (absent or zero from older servers that do not host extensions). `methods`
-lists every request method in `loom_protocol::methods::ALL` (30 methods);
+lists every request method in `loom_protocol::methods::ALL` (32 methods);
 `durable_journal` is true only when `ServerConfig::journal_dir` is set.
 `PROTOCOL_VERSION` remains 1; added fields/methods are advertised through
 snapshot info and `capabilities.methods` for feature detection. A
@@ -208,7 +210,8 @@ trigger includes `manual`.
 `interaction/resolve`,
 `attachment/begin`, `attachment/chunk`, `attachment/commit`,
 `attachment/abort`, `artifact/read`, `command/list`, `command/run`,
-`extension/list`, `extension/reload`, plus `session/event` notifications. A
+`extension/list`, `extension/reload`, `files/search`, `files/search/cancel`,
+plus `session/event` notifications. A
 prompt attachment item flattens `AttachmentRef` alongside its `type` tag; the
 server verifies the referenced blob exists before building
 `MediaSource::Artifact` input.
@@ -271,6 +274,35 @@ an unregistered session returns `session_not_found`. `session/set_model`,
   the session on demand.
 - `extension/reload { session_id }` requires an idle session and returns
   `{ reloaded }`.
+
+### Workspace file search
+
+`loom-app-server::search` and `handlers/files.rs` implement session-free,
+on-demand workspace path search through `ServerConfig.workspace.root`:
+
+- `files/search { search_id, query, limit? }` validates non-empty
+  `search_id`, query length at most 512 bytes, and `limit` 1..=200 (default
+  50), returning structured `-32602` reasons `empty_search_id`,
+  `query_too_long`, and `invalid_limit`. A whitespace query returns an empty
+  success without walking; a missing or non-directory workspace returns
+  `-32003` (`workspace_not_configured`, `workspace_root_invalid`).
+- Traversal runs on a blocking worker thread with `SearchLimits` defaults of
+  50,000 entries, depth 32, and 2 seconds; it never follows symlinks or reads
+  file contents, skips `.git`, `.loom`, `node_modules`, `target`, and hidden
+  entries unless the query starts with `.`, and applies workspace plus nested
+  `.gitignore` rules (last match wins, negation, anchors, directory-only,
+  `*`/`?`/`**`). Results are ranked by case-insensitive subsequence score with
+  basename/prefix preference, sorted by score then path, carry character
+  `indices` into workspace-relative `/` paths, and set `truncated` when
+  bounded by `limit` or traversal limits.
+- `ConnectionState.searches` tracks active ids per connection as
+  `CancellationToken`s. `files/search/cancel { search_id }` removes and
+  cancels an active token, returning `cancelled: true` (the in-flight search
+  maps `LoomError::cancel` to `-32004`), and returns `cancelled: false`
+  idempotently for unknown/finished ids. Duplicate active ids are rejected
+  with `-32003` (`search_already_active`) rather than cancelling the prior
+  search so a late cancel cannot target a newer one. A drop guard removes
+  completed/failed searches and connection shutdown cancels all active ones.
 
 ### Concurrency, prompt, cancel and compaction semantics
 
@@ -441,12 +473,18 @@ a single workspace is simpler; multi-workspace routing stays deferred.
   `session_state.rs` (`state_changed` metadata, thinking updates),
   `commands.rs` (`command/list`,
   `command/run`, `extension/list`, `extension/reload` and idle-session rules),
-  `usage_summary.rs` (snapshot usage totals), and `streaming.rs` (bounded
-  outbound backpressure without drops); protocol `commands_wire` tests
-  round-trip the command/extension wire types.
+  `usage_summary.rs` (snapshot usage totals), `search_loader.rs` (ranking,
+  indices, gitignore and skip rules, symlink escapes, truncation, cancelled
+  tokens), `workspace_search.rs` (wire results, limits, invalid params and
+  workspace state, session-free/active-turn search, cancel registry), and
+  `streaming.rs` (bounded outbound backpressure without drops); protocol
+  `commands_wire` and `files_search_wire` tests round-trip the
+  command/extension and file-search wire types.
 - `crates/loom-app-client/tests/*` drive the typed client over in-memory duplex
-  streams (client flow, cursors/state helpers, attachment upload, mock peer);
-  `crates/loom-tui/tests/*` cover rendering snapshots and app state.
+  streams (client flow, cursors/state helpers, attachment upload, file
+  search, mock peer); `crates/loom-tui/tests/*` cover rendering snapshots and
+  app state. `crates/loom-coding-agent/tests/app_server_components.rs` also
+  exercises workspace file search through the in-process duplex.
 - `crates/loom-coding-agent/tests/app_server_e2e.rs`, `app_server_flows.rs`,
   `app_server_errors.rs`, and `app_server_usage.rs` drive the real `loom
   --app-server` binary/backend over in-memory duplex pipes with

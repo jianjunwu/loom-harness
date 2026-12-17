@@ -45,10 +45,11 @@ crates/                Cargo workspace members (crates/*, edition 2024, resolver
   loom-ext/            Extension manifest/api version/capabilities, generation registry, host/api/lifecycle/types
   loom-packages/       Package sources (local/git/archive/registry index), PackageManager, lockfile, consent
   loom-script/         Lua extension layer on loom-ext: per-generation actor VM, hooks/middleware/tools/etc., behind `scripting`
-  loom-protocol/       Wire-only JSON-RPC 2.0 app-server protocol (envelope, LF codec, 30 methods, error codes,
+  loom-protocol/       Wire-only JSON-RPC 2.0 app-server protocol (envelope, LF codec, 32 methods, error codes,
                        params/results, SessionEvent, initialize protocol_version/api_version)
   loom-app-server/     App-server host library (dispatch, runtime snapshots, durable journal, event translation,
-                       broker bridge, attachments, commands/extensions, handlers/control.rs)
+                       broker bridge, attachments, commands/extensions, bounded workspace file search,
+                       handlers/control.rs, search.rs)
   loom-app-client/     App-server protocol client: typed methods, event stream, session cursor, pending interactions,
                        attachment upload (client.rs, events.rs, cursor.rs, interactions.rs, error.rs)
   loom-tui/            Coding-agent terminal frontend: terminal engine/drawing, input and keymap, theme, width/wrapping,
@@ -465,12 +466,13 @@ frontends.
   `loom-protocol` depends only on `loom-core` contracts (+ serde/thiserror and
   optional tokio `io`); `loom-app-server` depends on core/protocol/session, not
   on the coding agent.
-- App-server has 30 request methods, including control (`model/list`,
+- App-server has 32 request methods, including control (`model/list`,
   `session/list`, `session/set_model`, `session/set_permission_mode`,
   `session/set_thinking`, `session/fork`, `session/tree`,
   `session/history`, `session/switch_leaf`, `session/plan`, `session/set_name`,
-  `session/delete`), commands (`command/list`, `command/run`), and extensions
-  (`extension/list`, `extension/reload`). Control and command/extension
+  `session/delete`), commands (`command/list`, `command/run`), extensions
+  (`extension/list`, `extension/reload`), and workspace file search
+  (`files/search`, `files/search/cancel`). Control and command/extension
   mutations go through default `SessionBackend` hooks and require an idle
   session; `command/list`/`extension/list` are read-only and load on demand.
   `command/list` kinds are `extension`, `skill`, `template`, `builtin`;
@@ -478,7 +480,7 @@ frontends.
   and extension metadata/errors; `extension/reload` reports `reloaded`.
   `initialize` advertises `protocol_version` (1), `api_version`
   (`loom_protocol::EXTENSION_API_VERSION`, 1) in its result, `capabilities.methods`
-  (all 30 methods), `durable_journal`, and optional `workspace`
+  (all 32 methods), `durable_journal`, and optional `workspace`
   (`WorkspaceInfo { root, name? }`, set via `ServerConfig::with_workspace`;
   coding-agent `app_server_components` reports the workspace path and
   directory basename, and unset servers omit the field). Snapshots carry `info: SessionInfo`
@@ -495,6 +497,23 @@ frontends.
   `ContextUsage` rides `info.context`, assistant `message_end`, `turn_end`, and
   successful manual `compaction_end`; `session/list` entries include
   `updated_at` (Unix ms) and latest branch `model`, sorted newest first.
+- Workspace file search (`loom-app-server::search` and `handlers/files.rs`)
+  runs on demand with no persistent index and no session, using
+  `ServerConfig.workspace.root` as the boundary (`-32003` when unconfigured or
+  not a directory). Traversal runs on a blocking worker thread with bounds of
+  50,000 entries, depth 32, and 2 seconds, skips symlinks, `.git`, `.loom`,
+  `node_modules`, `target`, and hidden entries unless the query starts with
+  `.`, and applies workspace and nested `.gitignore` rules (negation, anchors,
+  directory-only patterns, `*`/`?`/`**` globs) without reading file contents.
+  Matching is a case-insensitive subsequence with basename/prefix scoring and
+  character `indices` into workspace-relative `/` paths; results are sorted by
+  score then path and bounded by `limit` (default 50, max 200, query max 512
+  bytes). Per-connection `ConnectionState.searches` tracks active ids as
+  cancellation tokens; `files/search/cancel` removes and cancels a token,
+  duplicate active ids are rejected with `-32003`
+  (`details.reason: "search_already_active"`), completed or failed searches
+  clean up via a drop guard, and connection shutdown cancels all active
+  searches.
 - App-server durable journal is opt-in via `ServerConfig::with_journal_dir`
   (`<dir>/<session_id>.jsonl` + `<session_id>.epoch` + `<session_id>.seq`,
   bounded by `max_journal_events` with atomic rewrite, malformed tail truncated
@@ -536,7 +555,8 @@ frontends.
   typed client methods. `loom-app-client::connect_stream` splits a duplex
   stream, spawns reader/writer tasks, surfaces protocol errors as
   `ClientError`, exposes `initialize`, session create/subscribe/load/resume,
-  control/command/extension/history methods, interaction resolution, and
+  control/command/extension/history methods, workspace file search
+  (`files_search`/`files_search_cancel`), interaction resolution, and
   attachment upload; callers must subscribe with the snapshot cursor before consuming
   live events. Tests use `loom_tui` snapshot/`TestBackend`-style frame checks
   for rendering and a `portable-pty` + `vt100` + wiremock end-to-end test in

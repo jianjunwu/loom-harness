@@ -61,7 +61,7 @@ Responses are `{"jsonrpc":"2.0","id":1,"result":{...}}` or
 | `-32603` | internal error | Unexpected server or backend failure |
 | `-32001` | not initialized | Any non-`initialize` request before the handshake |
 | `-32002` | session not found | Unknown session id, unregistered session, or missing resource such as an unknown command |
-| `-32003` | invalid state | Duplicate `initialize`, mutation during a running turn, prompt during compaction |
+| `-32003` | invalid state | Duplicate `initialize`, mutation during a running turn, prompt during compaction, duplicate active file search id, missing or invalid workspace |
 | `-32004` | cancelled | Operation was cancelled |
 | `-32005` | timed out | Operation timed out |
 | `-32006` | unsupported media | Media type not supported |
@@ -133,7 +133,8 @@ Result:
   accepted `streaming_behavior` values.
 - `methods` enumerates every request method in `loom_protocol::methods::ALL`
   for feature detection, including `session/set_thinking`, `command/list`,
-  `command/run`, `extension/list`, and `extension/reload`.
+  `command/run`, `extension/list`, `extension/reload`, `files/search`, and
+  `files/search/cancel`.
 - `durable_journal` is true only when the host configured a journal directory
   (`ServerConfig::with_journal_dir`). The reference CLI `--app-server` enables
   it under `<workspace>/.loom/sessions/journal` together with the file session
@@ -750,6 +751,83 @@ Result:
 `next_offset` is present while more bytes remain. Read failures and missing
 blobs return `-32008`.
 
+## Workspace file search
+
+Workspace file search does not require a session and works while a turn is
+running. It requires `ServerConfig.workspace` to be configured and point at an
+existing directory; otherwise the request fails with `-32003` invalid state
+whose `details.reason` is `workspace_not_configured` or
+`workspace_root_invalid`. Search is an on-demand, bounded directory walk over
+paths only: no persistent index is kept and file contents are never read.
+
+### `files/search`
+
+Params: `{"search_id": "<id>", "query": "<text>", "limit": 50}` (`limit` is
+optional and defaults to `DEFAULT_FILE_SEARCH_LIMIT`, 50).
+
+Result:
+
+```json
+{
+  "search_id": "s1",
+  "query": "main",
+  "matches": [
+    {"path": "src/main.rs", "score": 176, "indices": [4, 5, 6, 7]}
+  ],
+  "truncated": false
+}
+```
+
+- `search_id` must be non-empty after trimming. While a search with that id is
+  active on the connection, another `files/search` with the same id fails with
+  `-32003` (`details.reason: "search_already_active"`) and leaves the active
+  search running. Completed, cancelled, and failed ids can be reused.
+- `query` must be at most 512 bytes (`MAX_FILE_SEARCH_QUERY_BYTES`). An empty
+  or whitespace-only query returns an empty successful result (`matches: []`,
+  `truncated: false`) without walking the workspace. The result echoes the
+  original `query` string.
+- `limit` must be 1..=200 (`MAX_FILE_SEARCH_LIMIT`); `0` and values over 200
+  fail with `-32602` invalid params (`details.reason: "invalid_limit"`). A
+  whitespace `search_id` fails with `details.reason: "empty_search_id"`, and an
+  over-long query fails with `details.reason: "query_too_long"`; another
+  invalid or missing field fails with `-32602`.
+- `path` is workspace-relative with `/` separators. Only regular files are
+  returned. Symlinks are never followed and symlinked files or directories are
+  skipped, so results cannot escape the workspace root.
+- `.git`, `.loom`, `node_modules`, and `target` entries are always skipped.
+  Dotfiles and dot-directories are skipped unless the trimmed query starts with
+  `.`. Workspace and nested `.gitignore` files are honored: parent rules come
+  before nested rules and the last matching rule wins; `!` negates a pattern,
+  a leading `/` or an embedded `/` anchors it to its `.gitignore` directory, a
+  trailing `/` matches directories only, an unanchored pattern matches
+  basenames, and `*`/`?` stay within a path segment while `**` crosses segments
+  (`**/` also matches zero segments). Symlinked and oversized `.gitignore`
+  files are ignored.
+- Matching is a case-insensitive subsequence search over the path, preferring a
+  basename match and scoring prefix, consecutive, and segment-start matches
+  higher. `score` is the integer relevance rank; results are sorted by score
+  descending then `path` ascending and bounded by `limit`. `indices` are
+  character indices into `path` for the matched characters (for client
+  highlighting), not byte offsets.
+- `truncated` is true when more matches existed beyond `limit` or traversal
+  hit a bound (50,000 visited entries, depth 32 below the root, or 2 seconds).
+  Traversal checks the search token throughout and stops on cancellation.
+
+### `files/search/cancel`
+
+Params: `{"search_id": "<id>"}`.
+
+Result: `{"search_id": "<id>", "cancelled": true}`.
+
+- Cancels an active search with that id and returns `cancelled: true`. The
+  cancelled search responds promptly with `-32004` cancelled and structured
+  `error.data` kind `cancelled`.
+- Returns `cancelled: false` idempotently when the id is unknown, already
+  finished, or already cancelled. A whitespace `search_id` fails with `-32602`
+  (`details.reason: "empty_search_id"`).
+- Closing the connection cancels all active searches on it. Searches do not
+  block or require a session, and their ids are scoped per connection.
+
 ## `session/event` notifications
 
 Every session event is one notification:
@@ -948,6 +1026,7 @@ These are host-library knobs on `ServerConfig`, not wire fields:
 - `server_name` / `server_version` — reported in `initialize`.
 - `workspace` — optional `WorkspaceInfo { root, name? }` reported in
   `initialize`; set with `ServerConfig::with_workspace` and omitted when unset.
+  `files/search` requires it and uses `root` as its boundary.
 
 The host binds the coding agent through the `SessionBackend` trait and
 `BackendFactory`: `SessionBackend` exposes `session_id`, `model`, `store`,
@@ -976,3 +1055,6 @@ bridge, and attachment staging live in `loom-app-server`.
 | Attachment chunk decoded size | 512 KiB |
 | Attachment chunks | 64 |
 | Tool preview on the wire | 32 KiB head+tail |
+| File search query bytes | 512 |
+| File search matches | 50 default, 200 max |
+| File search traversal | 50,000 entries, depth 32, 2 seconds |

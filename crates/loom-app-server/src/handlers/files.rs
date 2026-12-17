@@ -1,18 +1,27 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use loom_core::{CancellationToken, ErrorKind, LoomError};
+use loom_protocol::error_codes;
 use loom_protocol::jsonrpc::{Request, RpcError};
 use loom_protocol::params::{
     ArtifactReadParams, AttachmentAbortParams, AttachmentBeginParams, AttachmentChunkParams,
-    AttachmentCommitParams,
+    AttachmentCommitParams, DEFAULT_FILE_SEARCH_LIMIT, FileSearchCancelParams, FileSearchParams,
+    MAX_FILE_SEARCH_LIMIT, MAX_FILE_SEARCH_QUERY_BYTES,
 };
-use loom_protocol::results::{ArtifactReadResult, AttachmentAbortResult};
-use serde_json::Value;
+use loom_protocol::results::{
+    ArtifactReadResult, AttachmentAbortResult, FileSearchCancelResult, FileSearchResult,
+};
+use serde_json::{Value, json};
 
 use super::{parse_params, to_value};
-use crate::error::storage_error;
-use crate::server::ConnectionState;
+use crate::error::{internal_error, map_loom_error, storage_error};
+use crate::search::{SearchLimits, search_workspace};
+use crate::server::{ActiveSearch, ConnectionState};
 
 pub(super) async fn attachment_begin(
     state: &Arc<ConnectionState>,
@@ -92,5 +101,178 @@ pub(super) async fn artifact_read(
         data_base64: STANDARD.encode(bytes),
         total_bytes,
         next_offset,
+    })
+}
+
+fn invalid_params(message: impl Into<String>, details: Value) -> RpcError {
+    map_loom_error(
+        LoomError::new(ErrorKind::InvalidRequest, message).with_details(details),
+        error_codes::INTERNAL_ERROR,
+    )
+}
+
+fn invalid_workspace_state(message: impl Into<String>, details: Value) -> RpcError {
+    RpcError::with_error_info(
+        error_codes::INVALID_STATE,
+        LoomError::new(ErrorKind::InvalidRequest, message).with_details(details),
+    )
+}
+
+fn lock_searches(
+    state: &ConnectionState,
+) -> std::sync::MutexGuard<'_, HashMap<String, ActiveSearch>> {
+    state
+        .searches
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Removes the search's own registration on every exit path, including
+/// cancellation errors, handler aborts, and panics. The id check prevents a
+/// cancelled search from removing a newer search that reused the same id.
+struct SearchGuard<'a> {
+    state: &'a ConnectionState,
+    search_id: String,
+    id: u64,
+}
+
+impl Drop for SearchGuard<'_> {
+    fn drop(&mut self) {
+        let mut searches = lock_searches(self.state);
+        if searches
+            .get(&self.search_id)
+            .is_some_and(|active| active.id == self.id)
+        {
+            searches.remove(&self.search_id);
+        }
+    }
+}
+
+pub(super) async fn file_search(
+    state: &Arc<ConnectionState>,
+    request: &Request,
+) -> Result<Value, RpcError> {
+    let params: FileSearchParams = parse_params(request)?;
+    if params.search_id.trim().is_empty() {
+        return Err(invalid_params(
+            "search_id must not be empty",
+            json!({"reason": "empty_search_id"}),
+        ));
+    }
+    if params.query.len() > MAX_FILE_SEARCH_QUERY_BYTES {
+        return Err(invalid_params(
+            format!("query must be at most {MAX_FILE_SEARCH_QUERY_BYTES} bytes"),
+            json!({
+                "reason": "query_too_long",
+                "max_query_bytes": MAX_FILE_SEARCH_QUERY_BYTES,
+                "query_bytes": params.query.len(),
+            }),
+        ));
+    }
+    let limit = params.limit.unwrap_or(DEFAULT_FILE_SEARCH_LIMIT);
+    if limit == 0 || limit > MAX_FILE_SEARCH_LIMIT {
+        return Err(invalid_params(
+            format!("limit must be between 1 and {MAX_FILE_SEARCH_LIMIT}"),
+            json!({
+                "reason": "invalid_limit",
+                "limit": limit,
+                "min": 1,
+                "max": MAX_FILE_SEARCH_LIMIT,
+            }),
+        ));
+    }
+    let Some(workspace) = state.config.workspace.as_ref() else {
+        return Err(invalid_workspace_state(
+            "workspace is not configured",
+            json!({"reason": "workspace_not_configured"}),
+        ));
+    };
+    let root = PathBuf::from(&workspace.root);
+    if !root.is_dir() {
+        return Err(invalid_workspace_state(
+            "workspace root is not a directory",
+            json!({"reason": "workspace_root_invalid", "root": workspace.root}),
+        ));
+    }
+    let token = CancellationToken::new();
+    let id = state.next_search_id.fetch_add(1, Ordering::SeqCst);
+    {
+        let mut searches = lock_searches(state);
+        if searches.contains_key(&params.search_id) {
+            // Duplicate active ids are rejected rather than cancelling the
+            // prior search, so a late cancel can never target a newer search.
+            return Err(invalid_workspace_state(
+                format!("file search already active: {}", params.search_id),
+                json!({
+                    "reason": "search_already_active",
+                    "search_id": params.search_id,
+                }),
+            ));
+        }
+        searches.insert(
+            params.search_id.clone(),
+            ActiveSearch {
+                id,
+                token: token.clone(),
+            },
+        );
+    }
+    let _guard = SearchGuard {
+        state,
+        search_id: params.search_id.clone(),
+        id,
+    };
+    if params.query.trim().is_empty() {
+        return to_value(FileSearchResult {
+            search_id: params.search_id,
+            query: params.query,
+            matches: Vec::new(),
+            truncated: false,
+        });
+    }
+    let query = params.query.clone();
+    let search_token = token.clone();
+    let outcome = tokio::task::spawn_blocking(move || {
+        search_workspace(
+            &root,
+            &query,
+            limit as usize,
+            &search_token,
+            &SearchLimits::default(),
+        )
+    })
+    .await
+    .map_err(|error| internal_error(format!("file search task failed: {error}")))?
+    .map_err(|error| map_loom_error(error, error_codes::INTERNAL_ERROR))?;
+    to_value(FileSearchResult {
+        search_id: params.search_id,
+        query: params.query,
+        matches: outcome.matches,
+        truncated: outcome.truncated,
+    })
+}
+
+pub(super) async fn file_search_cancel(
+    state: &Arc<ConnectionState>,
+    request: &Request,
+) -> Result<Value, RpcError> {
+    let params: FileSearchCancelParams = parse_params(request)?;
+    if params.search_id.trim().is_empty() {
+        return Err(invalid_params(
+            "search_id must not be empty",
+            json!({"reason": "empty_search_id"}),
+        ));
+    }
+    let active = lock_searches(state).remove(&params.search_id);
+    let cancelled = match active {
+        Some(active) => {
+            active.token.cancel();
+            true
+        }
+        None => false,
+    };
+    to_value(FileSearchCancelResult {
+        search_id: params.search_id,
+        cancelled,
     })
 }

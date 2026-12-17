@@ -17,6 +17,13 @@ pub const DEFAULT_SESSION_HISTORY_LIMIT: u32 = 100;
 /// Hard maximum limit accepted by `session/history`.
 pub const MAX_SESSION_HISTORY_LIMIT: u32 = 500;
 
+/// Default number of ranked matches returned by `files/search`.
+pub const DEFAULT_FILE_SEARCH_LIMIT: u32 = 50;
+/// Hard maximum limit accepted by `files/search`.
+pub const MAX_FILE_SEARCH_LIMIT: u32 = 200;
+/// Maximum accepted `files/search` query length in bytes.
+pub const MAX_FILE_SEARCH_QUERY_BYTES: usize = 512;
+
 fn default_protocol_version() -> u32 {
     PROTOCOL_VERSION
 }
@@ -298,6 +305,22 @@ pub struct AttachmentCommitParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttachmentAbortParams {
     pub upload_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileSearchParams {
+    /// Client-chosen id used to cancel this search while it is in flight.
+    pub search_id: String,
+    pub query: String,
+    /// Maximum ranked matches to return; omitted means
+    /// [`DEFAULT_FILE_SEARCH_LIMIT`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileSearchCancelParams {
+    pub search_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

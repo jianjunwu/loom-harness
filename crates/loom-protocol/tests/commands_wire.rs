@@ -274,6 +274,8 @@ fn method_names_are_listed_for_feature_detection() {
     assert_eq!(methods::SESSION_TREE, "session/tree");
     assert_eq!(methods::SESSION_HISTORY, "session/history");
     assert_eq!(methods::SESSION_SWITCH_LEAF, "session/switch_leaf");
+    assert_eq!(methods::FILES_SEARCH, "files/search");
+    assert_eq!(methods::FILES_SEARCH_CANCEL, "files/search/cancel");
     for method in [
         methods::COMMAND_LIST,
         methods::COMMAND_RUN,
@@ -283,13 +285,15 @@ fn method_names_are_listed_for_feature_detection() {
         methods::SESSION_TREE,
         methods::SESSION_HISTORY,
         methods::SESSION_SWITCH_LEAF,
+        methods::FILES_SEARCH,
+        methods::FILES_SEARCH_CANCEL,
     ] {
         assert!(
             methods::ALL.contains(&method),
             "methods::ALL missing {method}"
         );
     }
-    assert_eq!(methods::ALL.len(), 30);
+    assert_eq!(methods::ALL.len(), 32);
 }
 
 #[test]

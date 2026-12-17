@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use loom_artifacts::BlobStore;
 use loom_core::{CancellationToken, ErrorKind, ErrorPhase, LoomError};
@@ -83,6 +83,13 @@ impl ServerConfig {
     }
 }
 
+/// One registered in-flight workspace file search.
+#[derive(Debug, Clone)]
+pub struct ActiveSearch {
+    pub id: u64,
+    pub token: CancellationToken,
+}
+
 /// One outbound JSON line. Responses and notifications share one ordered queue
 /// so protocol ordering and backpressure apply uniformly.
 #[derive(Debug, Clone)]
@@ -110,6 +117,12 @@ pub struct ConnectionState {
     /// until storage removal finishes.
     pub deleting_sessions: tokio::sync::Mutex<HashSet<String>>,
     pub uploads: tokio::sync::Mutex<HashMap<String, Upload>>,
+    /// Active workspace file searches keyed by client `search_id`. Removing an
+    /// entry cancels its traversal token; `ActiveSearch::id` lets a finishing
+    /// search clean up only its own registration after a cancel-and-reuse of
+    /// the same id.
+    pub searches: std::sync::Mutex<HashMap<String, ActiveSearch>>,
+    pub(crate) next_search_id: AtomicU64,
     initialized: AtomicBool,
     /// Cancelled when the connection stops reading so queued outbound sends
     /// release any runtime state locks they hold, letting shutdown cancel and
@@ -130,6 +143,8 @@ impl ConnectionState {
             sessions: tokio::sync::Mutex::new(HashMap::new()),
             deleting_sessions: tokio::sync::Mutex::new(HashSet::new()),
             uploads: tokio::sync::Mutex::new(HashMap::new()),
+            searches: std::sync::Mutex::new(HashMap::new()),
+            next_search_id: AtomicU64::new(0),
             initialized: AtomicBool::new(false),
             outbound_close: CancellationToken::new(),
         }
@@ -313,6 +328,17 @@ async fn handle_incoming_request(state: Arc<ConnectionState>, request: Request) 
 }
 
 async fn shutdown(state: &Arc<ConnectionState>) {
+    // Stop in-flight workspace searches so blocking traversal threads release
+    // promptly and cannot outlive the connection.
+    {
+        let mut searches = state
+            .searches
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for (_, active) in searches.drain() {
+            active.token.cancel();
+        }
+    }
     let runtimes: Vec<Arc<SessionRuntime>> =
         state.sessions.lock().await.values().cloned().collect();
     let mut tasks = Vec::new();

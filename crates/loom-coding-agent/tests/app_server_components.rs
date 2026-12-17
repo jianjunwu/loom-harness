@@ -165,4 +165,30 @@ async fn shared_components_drive_in_process_server_with_stdio_configuration() {
     // The journal directory is rooted under the workspace session store so
     // in-process and stdio servers share durable replay state.
     assert_eq!(journal_dir, sessions_dir(&ws).join("journal"));
+
+    // Workspace file search is served by the shared components' workspace
+    // metadata over the in-process duplex.
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+    std::fs::write(ws.join("src/lib.rs"), "pub fn lib() {}\n").unwrap();
+    let (mut client, _handle) = spawn_components(&ws, test_config());
+    let initialized = client.initialize().await;
+    assert_eq!(
+        initialized["workspace"]["root"],
+        json!(ws.display().to_string())
+    );
+    let found = client
+        .call(
+            "files/search",
+            json!({"search_id": "smoke", "query": "lib", "limit": 5}),
+        )
+        .await;
+    assert_eq!(found["search_id"], "smoke");
+    assert_eq!(found["query"], "lib");
+    assert_eq!(found["truncated"], false);
+    assert_eq!(found["matches"][0]["path"], "src/lib.rs");
+    assert_eq!(found["matches"][0]["indices"], json!([4, 5, 6]));
+    let cancelled = client
+        .call("files/search/cancel", json!({"search_id": "smoke"}))
+        .await;
+    assert_eq!(cancelled, json!({"search_id": "smoke", "cancelled": false}));
 }

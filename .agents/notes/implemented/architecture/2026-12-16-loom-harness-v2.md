@@ -126,20 +126,21 @@ Subsystem details live in:
   mapping, handoff thinking filtering, and media request validation/capability
   gating.
 - `crates/loom-protocol` — wire-only JSON-RPC 2.0 app-server protocol: envelope,
-  LF codec, 30 methods (session, control, interaction, attachment, artifact,
-  model catalog, command, extension), error codes, params/results,
+  LF codec, 32 methods (session, control, interaction, attachment, artifact,
+  model catalog, command, extension, file search), error codes, params/results,
   `InitializeResult` with `protocol_version`/`api_version`, snapshot
   `info`/`messages`/usage summaries, `state_changed`, and streaming
   `SessionEvent` types (depends on `loom-core` contracts only).
 - `crates/loom-app-server` — app-server host library: connection/session
   dispatch, event translation/journal/snapshots, permission and user-input
   broker bridge, control-method handlers (`handlers/control.rs`), command and
-  extension handlers, durable journal (`journal.rs`), attachment staging, and
-  artifact reads.
+  extension handlers, bounded workspace file search (`search.rs`, session-free
+  and cancellable per connection), durable journal (`journal.rs`), attachment
+  staging, and artifact reads.
 - `crates/loom-app-client` — typed protocol client over any async duplex stream:
   multiplexed requests, `EventStream` notifications, `SessionCursor`,
-  `PendingInteractions`, and attachment upload (depends on `loom-core`/
-  `loom-protocol` only).
+  `PendingInteractions`, attachment upload, and workspace file search
+  (depends on `loom-core`/`loom-protocol` only).
 - `crates/loom-tui` — coding-agent terminal frontend: terminal engine/input/
   theme/frame/width, editor/composer, markdown/syntax/diff/tool renderers,
   transcript/view/modals, app state/effects, and async runner (depends on
