@@ -9,6 +9,44 @@ use loom_session::{EntryKind, SessionStore, resolve_interaction};
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
+/// Resolves a pending interaction as cancelled if the request future is
+/// dropped before it records a resolution (for example when a turn is
+/// cancelled while the client is still deciding).
+struct PendingInteractionGuard {
+    store: Arc<dyn SessionStore>,
+    session_id: String,
+    interaction_id: String,
+    armed: bool,
+}
+
+impl PendingInteractionGuard {
+    fn new(store: Arc<dyn SessionStore>, session_id: String, interaction_id: String) -> Self {
+        Self {
+            store,
+            session_id,
+            interaction_id,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PendingInteractionGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = resolve_interaction(
+                self.store.as_ref(),
+                &self.session_id,
+                &self.interaction_id,
+                InteractionResolution::denied(Some("cancelled".to_string())),
+            );
+        }
+    }
+}
+
 /// One approval prompt delivered from the broker to an interactive client.
 pub struct ApprovalRequest {
     pub request: PermissionRequest,
@@ -73,6 +111,11 @@ impl PermissionBroker for ChannelPermissionBroker {
                 "failed to record pending interaction: {error}"
             ));
         }
+        let mut guard = PendingInteractionGuard::new(
+            self.store.clone(),
+            session_id.clone(),
+            interaction_id.clone(),
+        );
 
         let (respond_to, response) = oneshot::channel();
         let approval = ApprovalRequest {
@@ -91,6 +134,7 @@ impl PermissionBroker for ChannelPermissionBroker {
                 Err(_) => PermissionDecision::deny("approval client disconnected"),
             }
         };
+        guard.disarm();
 
         let resolution = match &decision {
             PermissionDecision::Allow => InteractionResolution::approved(),
@@ -161,6 +205,11 @@ impl UserInputBroker for ChannelUserInputBroker {
                 format!("failed to record pending interaction: {error}"),
             ));
         }
+        let mut guard = PendingInteractionGuard::new(
+            self.store.clone(),
+            session_id.clone(),
+            interaction_id.clone(),
+        );
 
         let (respond_to, response) = oneshot::channel();
         let request = UserInputRequest {
@@ -177,6 +226,7 @@ impl UserInputBroker for ChannelUserInputBroker {
                 Err(_) => Err("interactive client disconnected".to_string()),
             }
         };
+        guard.disarm();
 
         let resolution = match &outcome {
             Ok(answer) => InteractionResolution::answered(answer.clone()),

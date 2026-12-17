@@ -4,6 +4,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
+use std::task::Context;
 
 use futures::stream;
 use loom_coding_agent::approval::ChannelUserInputBroker;
@@ -279,4 +280,37 @@ async fn channel_user_input_broker_persists_pending_and_denied_resolution() {
         InteractionResolution::denied(Some("no input available".to_string()))
     );
     assert!(pending_interactions(&loaded).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn cancelled_user_input_request_resolves_pending_interaction_as_denied() {
+    let (_dir, workspace) = make_workspace();
+    let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(sessions_dir(&workspace)));
+    let created = store.create().unwrap();
+    let session_id = Arc::new(Mutex::new(created.id.clone()));
+    let (broker, mut rx) = ChannelUserInputBroker::new(store.clone(), session_id);
+    let mut prompt_fut = broker.request_user_input("Which file?");
+    let waker = futures::task::noop_waker();
+    let mut cx = Context::from_waker(&waker);
+    assert!(prompt_fut.as_mut().poll(&mut cx).is_pending());
+
+    let request = rx.try_recv().expect("user input forwarded to client");
+    let interaction_id = request.interaction_id.clone();
+    let loaded = store.load(&created.id).unwrap();
+    assert_eq!(pending_interactions(&loaded).unwrap().len(), 1);
+
+    drop(prompt_fut);
+
+    let loaded = store.load(&created.id).unwrap();
+    assert!(pending_interactions(&loaded).unwrap().is_empty());
+    assert_eq!(
+        loaded.entries.iter().find_map(|entry| match &entry.kind {
+            EntryKind::InteractionResolved {
+                interaction_id: id,
+                resolution,
+            } if *id == interaction_id => Some(resolution.clone()),
+            _ => None,
+        }),
+        Some(InteractionResolution::denied(Some("cancelled".to_string())))
+    );
 }
