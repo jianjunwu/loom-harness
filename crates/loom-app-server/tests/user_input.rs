@@ -62,12 +62,14 @@ async fn user_input_answer_resolves_waiter_and_persists_idempotently() {
 
     let interaction = wait_for_pending(&mut client).await;
     let interaction_id = interaction.id.clone();
-    let InteractionKind::UserInput { prompt } = &interaction.kind else {
+    let InteractionKind::UserInput { prompt, options } = &interaction.kind else {
         panic!("expected user input interaction");
     };
     assert_eq!(prompt, "which file?");
+    assert!(options.is_empty());
     let wire = serde_json::to_value(&interaction).unwrap();
     assert_eq!(wire["kind"]["type"], "user_input");
+    assert!(wire["kind"].get("options").is_none());
 
     // Pending was persisted before the notification.
     let session = env.store().load(&session_id).unwrap();
@@ -271,4 +273,53 @@ async fn loading_session_resolves_stale_pending_user_input_without_events() {
         )
         .await;
     assert_eq!(already["status"], "already_resolved");
+}
+
+#[tokio::test]
+async fn structured_user_input_options_survive_pending_event_and_snapshot() {
+    let env = TestEnv::new(vec![RunBehavior::UserInputOptions {
+        prompt: "which file?".to_string(),
+        options: vec!["a.rs".to_string(), "b.rs".to_string()],
+    }]);
+    let (mut client, _handle) = spawn_server(&env);
+    client.initialize().await;
+    let session_id = create_session(&mut client).await;
+    client
+        .call(
+            "session/prompt",
+            prompt_params(&session_id, "ask the user", "follow_up"),
+        )
+        .await;
+
+    let interaction = wait_for_pending(&mut client).await;
+    let InteractionKind::UserInput { prompt, options } = &interaction.kind else {
+        panic!("expected user input interaction");
+    };
+    assert_eq!(prompt, "which file?");
+    assert_eq!(options, &vec!["a.rs".to_string(), "b.rs".to_string()]);
+
+    let loaded = client
+        .call("session/load", json!({"session_id": session_id}))
+        .await;
+    assert_eq!(
+        loaded["snapshot"]["pending_interactions"][0]["kind"],
+        json!({
+            "type": "user_input",
+            "prompt": "which file?",
+            "options": ["a.rs", "b.rs"]
+        })
+    );
+
+    let resolved = client
+        .call(
+            "interaction/resolve",
+            json!({
+                "interaction_id": interaction.id,
+                "resolution": {"type": "answered", "answer": "a.rs"}
+            }),
+        )
+        .await;
+    assert_eq!(resolved["status"], "resolved");
+    client.until_agent_end().await;
+    assert_eq!(input_results(&env), vec![Ok("a.rs".to_string())]);
 }

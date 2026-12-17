@@ -84,8 +84,23 @@ impl PermissionBroker for ProtocolPermissionBroker {
 #[async_trait]
 impl UserInputBroker for ProtocolPermissionBroker {
     async fn request_user_input(&self, prompt: &str) -> Result<String, LoomError> {
+        self.ask_user_input(prompt, &[]).await
+    }
+
+    async fn request_user_input_with_options(
+        &self,
+        prompt: &str,
+        options: &[String],
+    ) -> Result<String, LoomError> {
+        self.ask_user_input(prompt, options).await
+    }
+}
+
+impl ProtocolPermissionBroker {
+    async fn ask_user_input(&self, prompt: &str, options: &[String]) -> Result<String, LoomError> {
         let interaction_id = Uuid::new_v4().simple().to_string();
-        let interaction = PendingInteraction::user_input(interaction_id.clone(), prompt);
+        let interaction =
+            PendingInteraction::user_input_with_options(interaction_id.clone(), prompt, options);
         let (tx, rx) = oneshot::channel();
         // Register the waiter and persist the pending entry under the
         // interaction lock so resolution paths cannot miss the waiter or

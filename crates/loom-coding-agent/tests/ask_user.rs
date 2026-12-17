@@ -165,8 +165,9 @@ async fn repl_ask_user_prints_prompt_and_returns_answer_to_model() {
         })
         .expect("pending user-input interaction entry");
     match &pending.kind {
-        InteractionKind::UserInput { prompt } => {
+        InteractionKind::UserInput { prompt, options } => {
             assert_eq!(prompt, "Which file?\n- a.rs\n- b.rs");
+            assert!(options.is_empty());
         }
         other => panic!("unexpected interaction kind: {other:?}"),
     }
@@ -261,7 +262,8 @@ async fn channel_user_input_broker_persists_pending_and_denied_resolution() {
     assert_eq!(
         pending.kind,
         InteractionKind::UserInput {
-            prompt: "Which file?".to_string()
+            prompt: "Which file?".to_string(),
+            options: Vec::new(),
         }
     );
     let resolution = loaded

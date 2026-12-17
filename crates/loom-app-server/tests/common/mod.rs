@@ -95,6 +95,10 @@ pub enum RunBehavior {
         tool_name: String,
     },
     UserInput,
+    UserInputOptions {
+        prompt: String,
+        options: Vec<String>,
+    },
     WaitCancel,
     Gated {
         started: Arc<Notify>,
@@ -363,6 +367,44 @@ impl SessionBackend for TestBackend {
                     .clone()
                     .expect("user input broker installed");
                 let outcome = broker.request_user_input("which file?").await;
+                self.hooks
+                    .user_input_results
+                    .lock()
+                    .unwrap()
+                    .push(match &outcome {
+                        Ok(answer) => Ok(answer.clone()),
+                        Err(error) => Err(error.message.clone()),
+                    });
+                let text = match &outcome {
+                    Ok(answer) => format!("answer: {answer}"),
+                    Err(error) => format!("error: {}", error.message),
+                };
+                let message = assistant_with_usage(&text, usage);
+                emit(AgentEvent::MessageEnd {
+                    message: message.clone(),
+                });
+                self.append_assistant(&message)?;
+                emit(AgentEvent::TurnEnd { turn: 0 });
+                let reason = if cancel.is_cancelled() {
+                    AgentEndReason::Cancelled
+                } else {
+                    AgentEndReason::Completed
+                };
+                emit(AgentEvent::AgentEnd {
+                    reason: reason.clone(),
+                });
+                Ok(reason)
+            }
+            RunBehavior::UserInputOptions { prompt, options } => {
+                emit(AgentEvent::AgentStart);
+                emit(AgentEvent::TurnStart { turn: 0 });
+                let broker = self
+                    .user_input_broker
+                    .clone()
+                    .expect("user input broker installed");
+                let outcome = broker
+                    .request_user_input_with_options(&prompt, &options)
+                    .await;
                 self.hooks
                     .user_input_results
                     .lock()

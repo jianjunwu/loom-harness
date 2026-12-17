@@ -25,20 +25,6 @@ impl AskUserTool {
     }
 }
 
-/// Compose the prompt sent to the broker: the question followed by option
-/// bullets when the model supplied choices.
-fn compose_prompt(question: &str, options: &[String]) -> String {
-    if options.is_empty() {
-        return question.to_string();
-    }
-    let mut prompt = question.to_string();
-    for option in options {
-        prompt.push_str("\n- ");
-        prompt.push_str(option);
-    }
-    prompt
-}
-
 #[async_trait]
 impl Tool for AskUserTool {
     fn name(&self) -> &str {
@@ -85,8 +71,10 @@ impl Tool for AskUserTool {
         let Some(broker) = broker else {
             return ToolResult::error("no interactive client available to answer questions");
         };
-        let prompt = compose_prompt(&args.question, &args.options);
-        match broker.request_user_input(&prompt).await {
+        match broker
+            .request_user_input_with_options(&args.question, &args.options)
+            .await
+        {
             Ok(answer) => ToolResult::text(answer),
             Err(error) => ToolResult::error(format!("user input failed: {error}")),
         }

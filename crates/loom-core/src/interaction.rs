@@ -17,6 +17,9 @@ pub enum InteractionKind {
     },
     UserInput {
         prompt: String,
+        /// Optional choices the client may offer alongside free-form input.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        options: Vec<String>,
     },
 }
 
@@ -53,10 +56,19 @@ impl PendingInteraction {
     }
 
     pub fn user_input(id: impl Into<String>, prompt: impl Into<String>) -> Self {
+        Self::user_input_with_options(id, prompt, Vec::<String>::new())
+    }
+
+    pub fn user_input_with_options(
+        id: impl Into<String>,
+        prompt: impl Into<String>,
+        options: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
         Self::new(
             id,
             InteractionKind::UserInput {
                 prompt: prompt.into(),
+                options: options.into_iter().map(Into::into).collect(),
             },
         )
     }
@@ -102,4 +114,25 @@ impl InteractionResolution {
 #[async_trait]
 pub trait UserInputBroker: Send + Sync {
     async fn request_user_input(&self, prompt: &str) -> Result<String, LoomError>;
+
+    /// Ask a question with optional selectable choices.
+    ///
+    /// The default implementation composes the choices into the prompt text so
+    /// brokers that only render plain text keep working; interactive clients
+    /// that support structured choices should override it.
+    async fn request_user_input_with_options(
+        &self,
+        prompt: &str,
+        options: &[String],
+    ) -> Result<String, LoomError> {
+        if options.is_empty() {
+            return self.request_user_input(prompt).await;
+        }
+        let mut composed = prompt.to_string();
+        for option in options {
+            composed.push_str("\n- ");
+            composed.push_str(option);
+        }
+        self.request_user_input(&composed).await
+    }
 }

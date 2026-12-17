@@ -231,6 +231,28 @@ fn pending_interaction_and_resolution_roundtrip_and_optional_fields() {
     );
     assert!(matches!(input.kind, InteractionKind::UserInput { .. }));
 
+    let input_with_options =
+        PendingInteraction::user_input_with_options("p4", "Which file?", ["a.rs", "b.rs"]);
+    assert_roundtrip(&input_with_options);
+    assert_eq!(
+        serde_json::to_value(&input_with_options).unwrap(),
+        json!({
+            "id": "p4",
+            "kind": {
+                "type": "user_input",
+                "prompt": "Which file?",
+                "options": ["a.rs", "b.rs"]
+            }
+        })
+    );
+    // Empty options stay omitted on the wire.
+    let empty_options =
+        PendingInteraction::user_input_with_options("p5", "Which?", Vec::<&str>::new());
+    assert_eq!(
+        serde_json::to_value(&empty_options).unwrap(),
+        json!({"id": "p5", "kind": {"type": "user_input", "prompt": "Which?"}})
+    );
+
     let approved = InteractionResolution::approved();
     assert_roundtrip(&approved);
     assert_eq!(
