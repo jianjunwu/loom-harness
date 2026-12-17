@@ -409,10 +409,26 @@ fn run_git_command(mut command: Command) -> PackageResult<Output> {
 /// exhaust disk or inodes while extracting.
 const MAX_ARCHIVE_ENTRIES: usize = 10_000;
 const MAX_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
+/// Every entry adds a 512-byte header and up to 511 bytes of padding, plus EOF
+/// blocks. The decompressed stream is capped separately so padding and metadata
+/// that `tar::Entries` consumes internally still count as expansion.
+const MAX_ARCHIVE_STREAM_BYTES: u64 =
+    MAX_ARCHIVE_BYTES + (MAX_ARCHIVE_ENTRIES as u64) * 1024 + 2048;
 
 fn extract_tar_gz(bytes: &[u8], destination: &Path) -> PackageResult<()> {
-    let decoder = GzDecoder::new(Cursor::new(bytes));
-    let mut archive = tar::Archive::new(decoder);
+    let mut decoder = GzDecoder::new(Cursor::new(bytes));
+    let mut tar_bytes = Vec::new();
+    let mut limited = (&mut decoder).take(MAX_ARCHIVE_STREAM_BYTES + 1);
+    limited
+        .read_to_end(&mut tar_bytes)
+        .map_err(|error| invalid_request(format!("failed to read tar.gz archive: {error}")))?;
+    if tar_bytes.len() as u64 > MAX_ARCHIVE_STREAM_BYTES {
+        return Err(invalid_request(format!(
+            "tar.gz archive expands beyond the {MAX_ARCHIVE_BYTES} byte limit"
+        )));
+    }
+    validate_raw_archive_bounds(&tar_bytes)?;
+    let mut archive = tar::Archive::new(Cursor::new(tar_bytes.as_slice()));
     let entries = archive
         .entries()
         .map_err(|error| invalid_request(format!("failed to read tar.gz archive: {error}")))?;
@@ -487,6 +503,39 @@ fn extract_tar_gz(bytes: &[u8], destination: &Path) -> PackageResult<()> {
                 path.display()
             )));
         }
+    }
+    Ok(())
+}
+
+/// `tar::Entries` swallows GNU longname/longlink and PAX extension headers
+/// while assembling the next member, so the regular loop never sees them. Count
+/// and cap every raw entry (including extension headers and their payload)
+/// before extraction so those headers cannot bypass the archive bounds.
+fn validate_raw_archive_bounds(tar_bytes: &[u8]) -> PackageResult<()> {
+    let mut archive = tar::Archive::new(Cursor::new(tar_bytes));
+    let entries = archive
+        .entries()
+        .map(|entries| entries.raw(true))
+        .map_err(|error| invalid_request(format!("failed to read tar.gz archive: {error}")))?;
+    let mut entry_count = 0usize;
+    let mut total_bytes: u64 = 0;
+    for entry in entries {
+        entry_count += 1;
+        if entry_count > MAX_ARCHIVE_ENTRIES {
+            return Err(invalid_request(format!(
+                "tar.gz archive has more than {MAX_ARCHIVE_ENTRIES} entries"
+            )));
+        }
+        let entry = entry.map_err(|error| {
+            invalid_request(format!("failed to read tar.gz archive entry: {error}"))
+        })?;
+        let size = entry.size();
+        if total_bytes.saturating_add(size) > MAX_ARCHIVE_BYTES {
+            return Err(invalid_request(format!(
+                "tar.gz archive expands beyond the {MAX_ARCHIVE_BYTES} byte limit"
+            )));
+        }
+        total_bytes += size;
     }
     Ok(())
 }
@@ -571,6 +620,52 @@ mod tests {
         gzip(&builder.into_inner().unwrap())
     }
 
+    fn tar_with_oversized_extension_header(payload: u64) -> Vec<u8> {
+        let mut extension = tar::Header::new_gnu();
+        extension.set_size(payload);
+        extension.set_mode(0o644);
+        extension.set_entry_type(tar::EntryType::GNULongName);
+        extension.set_path("extension").unwrap();
+        extension.set_cksum();
+        let mut file = tar::Header::new_gnu();
+        file.set_size(2);
+        file.set_mode(0o644);
+        file.set_entry_type(tar::EntryType::Regular);
+        file.set_path("ok.txt").unwrap();
+        file.set_cksum();
+        let padding = (512 - payload % 512) % 512;
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(extension.as_bytes()).unwrap();
+        std::io::copy(&mut ZeroReader(payload), &mut encoder).unwrap();
+        encoder.write_all(&vec![0u8; padding as usize]).unwrap();
+        encoder.write_all(file.as_bytes()).unwrap();
+        encoder.write_all(b"hi").unwrap();
+        encoder.write_all(&vec![0u8; 512 + 1024 - 2]).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    fn tar_with_extension_header_per_directory(count: usize) -> Vec<u8> {
+        let mut builder = tar::Builder::new(Vec::new());
+        for i in 0..count {
+            let name = format!("d{i}");
+            let mut extension = tar::Header::new_gnu();
+            extension.set_size(name.len() as u64);
+            extension.set_mode(0o644);
+            extension.set_entry_type(tar::EntryType::GNULongName);
+            extension.set_path("extension").unwrap();
+            extension.set_cksum();
+            builder.append(&extension, name.as_bytes()).unwrap();
+            let mut directory = tar::Header::new_gnu();
+            directory.set_size(0);
+            directory.set_mode(0o755);
+            directory.set_entry_type(tar::EntryType::Directory);
+            directory.set_path(&name).unwrap();
+            directory.set_cksum();
+            builder.append(&directory, &[][..]).unwrap();
+        }
+        gzip(&builder.into_inner().unwrap())
+    }
+
     fn temp_parent() -> PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -582,6 +677,34 @@ mod tests {
         ));
         fs::create_dir_all(&path).unwrap();
         path
+    }
+
+    #[test]
+    fn archive_extension_header_payload_is_bounded_and_staging_is_cleaned() {
+        let parent = temp_parent();
+        let staging = StagingDir::new_in(&parent).unwrap();
+        let staging_path = staging.path().to_path_buf();
+        let archive = tar_with_oversized_extension_header(MAX_ARCHIVE_BYTES + 1);
+        let error = extract_tar_gz(&archive, staging.path()).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidRequest, "{error:?}");
+        assert!(error.to_string().contains("expands beyond"), "{error:?}");
+        drop(staging);
+        assert!(!staging_path.exists(), "failed staging dir must be removed");
+        let _ = fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn archive_extension_headers_count_toward_entry_limit() {
+        let parent = temp_parent();
+        let staging = StagingDir::new_in(&parent).unwrap();
+        let staging_path = staging.path().to_path_buf();
+        let archive = tar_with_extension_header_per_directory(MAX_ARCHIVE_ENTRIES / 2 + 1);
+        let error = extract_tar_gz(&archive, staging.path()).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidRequest, "{error:?}");
+        assert!(error.to_string().contains("entries"), "{error:?}");
+        drop(staging);
+        assert!(!staging_path.exists(), "failed staging dir must be removed");
+        let _ = fs::remove_dir_all(&parent);
     }
 
     #[test]
