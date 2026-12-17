@@ -1019,5 +1019,5 @@ async fn durable_journal_does_not_persist_tool_updates() {
         .await;
     let events = second.until_agent_end().await;
     assert_eq!(events.first().unwrap().seq, 12);
-    let _ = handle;
+    drop(handle);
 }
