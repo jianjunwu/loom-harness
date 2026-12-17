@@ -648,3 +648,17 @@ async fn local_file_registry_supports_offline_installs() {
     let error = RegistryIndex::parse("{\"packages\": 42}").unwrap_err();
     assert_eq!(error.kind(), ErrorKind::InvalidRequest);
 }
+
+#[test]
+fn registry_resolve_skips_invalid_semver_versions() {
+    let index = RegistryIndex::parse(
+        r#"{"packages":[{"name":"demo","versions":[
+            {"version":"1.0.0","source":"local:/x"},
+            {"version":"not-semver","source":"local:/y"},
+            {"version":"1.2.0","source":"local:/z"}
+        ]}]}"#,
+    )
+    .unwrap();
+    let version = index.resolve("demo", None).unwrap();
+    assert_eq!(version.version, "1.2.0");
+}

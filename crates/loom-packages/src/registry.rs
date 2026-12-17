@@ -164,12 +164,10 @@ impl RegistryIndex {
         }
         let mut best: Option<(Version, &RegistryVersion)> = None;
         for candidate in &package.versions {
-            let parsed = Version::parse(&candidate.version).map_err(|error| {
-                invalid_request(format!(
-                    "registry version `{}` for package `{name}` is not valid semver: {error}",
-                    candidate.version
-                ))
-            })?;
+            // A malformed entry must not block selecting among the valid ones.
+            let Ok(parsed) = Version::parse(&candidate.version) else {
+                continue;
+            };
             if best
                 .as_ref()
                 .is_none_or(|(best_version, _)| parsed > *best_version)
@@ -177,8 +175,18 @@ impl RegistryIndex {
                 best = Some((parsed, candidate));
             }
         }
-        best.map(|(_, version)| version.clone())
-            .ok_or_else(|| not_found(format!("package `{name}` has no versions in registry")))
+        if let Some((_, version)) = best {
+            return Ok(version.clone());
+        }
+        if package.versions.is_empty() {
+            Err(not_found(format!(
+                "package `{name}` has no versions in registry"
+            )))
+        } else {
+            Err(invalid_request(format!(
+                "package `{name}` has no valid semver versions in registry"
+            )))
+        }
     }
 }
 
