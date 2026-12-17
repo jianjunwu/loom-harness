@@ -639,6 +639,10 @@ fn spawn_mcp_http_server() -> (
         while !stop_server.load(Ordering::SeqCst) {
             match listener.accept() {
                 Ok((mut stream, _)) => {
+                    // Accepted sockets can inherit nonblocking mode on some
+                    // platforms; the per-connection reader expects blocking I/O
+                    // with a read timeout.
+                    stream.set_nonblocking(false).unwrap();
                     stream
                         .set_read_timeout(Some(Duration::from_secs(5)))
                         .unwrap();
