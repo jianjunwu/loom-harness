@@ -184,6 +184,20 @@ impl Theme {
         }
     }
 
+    /// Whether the palette background is light.
+    ///
+    /// Uses the same channel-weighted luminance threshold as OSC 11 parsing
+    /// (0.299 R + 0.587 G + 0.114 B >= 0.5). Non-RGB backgrounds fall back to
+    /// dark, which matches the default theme mode.
+    pub fn is_light(&self) -> bool {
+        let Some(Color::Rgb(red, green, blue)) = self.base.bg else {
+            return false;
+        };
+        let luminance =
+            (0.299 * f64::from(red) + 0.587 * f64::from(green) + 0.114 * f64::from(blue)) / 255.0;
+        luminance >= 0.5
+    }
+
     /// Resolve a mode to a concrete palette.
     ///
     /// `Auto` uses `background` when provided and otherwise falls back to the
@@ -617,5 +631,18 @@ mod tests {
         let env = env_with(&[("TERM_BACKGROUND", "light")]);
         assert_eq!(resolve_theme(ThemeMode::Dark, &env, false), Theme::dark());
         assert_eq!(resolve_theme(ThemeMode::Light, &env, false), Theme::light());
+    }
+
+    #[test]
+    fn is_light_matches_palette_background_luminance() {
+        assert!(!Theme::dark().is_light());
+        assert!(Theme::light().is_light());
+        let mut theme = Theme::dark();
+        theme.base.bg = Some(Color::Rgb(9, 9, 9));
+        assert!(!theme.is_light());
+        theme.base.bg = Some(Color::Rgb(250, 250, 250));
+        assert!(theme.is_light());
+        theme.base.bg = None;
+        assert!(!theme.is_light());
     }
 }
