@@ -96,24 +96,36 @@ async fn read_detects_image_type_from_magic_bytes_over_extension() {
 }
 
 #[tokio::test]
-async fn read_falls_back_to_extension_when_content_is_empty() {
+async fn read_does_not_treat_empty_or_invalid_image_files_as_media() {
     let dir = tempdir().unwrap();
     fs::write(dir.path().join("empty.jpg"), b"").unwrap();
+    fs::write(dir.path().join("fake.png"), "not an image\nline two\n").unwrap();
+    fs::write(dir.path().join("garbage.jpg"), [0x00, 0x01, 0x02, 0xff]).unwrap();
     let tool = ReadTool::new(dir.path());
-    let result = tool.execute(json!({"path": "empty.jpg"}), ctx()).await;
-    assert!(!result.is_error, "{result:?}");
-    match &result.content[0] {
-        ContentBlock::Media {
-            media_type, source, ..
-        } => {
-            assert_eq!(media_type, "image/jpeg");
-            match source {
-                MediaSource::Base64 { data } => assert_eq!(data, ""),
-                other => panic!("expected base64 source, got {other:?}"),
-            }
-        }
-        other => panic!("expected media block, got {other:?}"),
-    }
+
+    let empty = tool.execute(json!({"path": "empty.jpg"}), ctx()).await;
+    assert!(!empty.is_error, "{empty:?}");
+    assert!(
+        !empty
+            .content
+            .iter()
+            .any(|block| matches!(block, ContentBlock::Media { .. })),
+        "empty jpg must not become image media: {empty:?}"
+    );
+    assert_eq!(text_of(&empty), "");
+
+    let fake = tool.execute(json!({"path": "fake.png"}), ctx()).await;
+    assert!(!fake.is_error, "{fake:?}");
+    assert_eq!(text_of(&fake), "1: not an image\n2: line two");
+
+    let garbage = tool.execute(json!({"path": "garbage.jpg"}), ctx()).await;
+    assert!(
+        !garbage
+            .content
+            .iter()
+            .any(|block| matches!(block, ContentBlock::Media { .. })),
+        "invalid jpg must not become image media: {garbage:?}"
+    );
 }
 
 #[tokio::test]

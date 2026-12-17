@@ -48,17 +48,6 @@ impl ReadTool {
     }
 }
 
-fn extension_media_type(path: &Path) -> Option<&'static str> {
-    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-    match ext.as_str() {
-        "png" => Some("image/png"),
-        "jpg" | "jpeg" => Some("image/jpeg"),
-        "gif" => Some("image/gif"),
-        "webp" => Some("image/webp"),
-        _ => None,
-    }
-}
-
 fn magic_media_type(path: &Path) -> Option<&'static str> {
     let mut file = File::open(path).ok()?;
     let mut header = [0u8; 12];
@@ -79,11 +68,11 @@ fn magic_media_type(path: &Path) -> Option<&'static str> {
     None
 }
 
-/// Image media type for a path: content magic wins so mislabelled extensions
-/// still route to the right MIME type; the extension is the fallback for empty
-/// or truncated files.
+/// Image media type for a path: only a recognised content signature counts as
+/// an image, so empty or bogus files with an image extension are read as text
+/// instead of being sent to the provider as invalid media.
 fn detect_image_media_type(path: &Path) -> Option<&'static str> {
-    magic_media_type(path).or_else(|| extension_media_type(path))
+    magic_media_type(path)
 }
 
 fn read_image(full_path: &Path, args_path: &str, max_image_bytes: usize) -> Option<ToolResult> {
