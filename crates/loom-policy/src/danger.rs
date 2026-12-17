@@ -195,26 +195,67 @@ fn basename(token: &str) -> &str {
     token.rsplit('/').next().unwrap_or(token)
 }
 
+/// Lexically resolves `.`/`..` segments so traversal spellings such as
+/// `/tmp/..` or `/etc/../usr` are compared by their resolved path. Home
+/// anchors (`~`, `~root`, `$HOME`, `${HOME}`) that are popped by `..` resolve
+/// to the filesystem root conservatively.
+fn normalize_target(token: &str) -> String {
+    let mut absolute = token.starts_with('/');
+    let mut anchored = false;
+    let mut stack: Vec<&str> = Vec::new();
+    for (index, part) in token.split('/').enumerate() {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." {
+            match stack.pop() {
+                Some("..") => {
+                    stack.push("..");
+                    if !absolute {
+                        stack.push("..");
+                    }
+                }
+                Some(_) => {
+                    if stack.is_empty() && anchored {
+                        absolute = true;
+                    }
+                }
+                None => {
+                    if !absolute {
+                        stack.push("..");
+                    }
+                }
+            }
+            continue;
+        }
+        if index == 0 && matches!(part, "~" | "~root" | "$home" | "${home}") {
+            anchored = true;
+        }
+        stack.push(part);
+    }
+    let mut normalized = String::new();
+    if absolute {
+        normalized.push('/');
+    }
+    normalized.push_str(&stack.join("/"));
+    if normalized.is_empty() && absolute {
+        normalized.push('/');
+    }
+    normalized
+}
+
 fn is_root_or_home_target(token: &str) -> bool {
+    let normalized = normalize_target(token);
     matches!(
-        token,
+        normalized.as_str(),
         "/" | "/*"
-            | "//"
-            | "//*"
-            | "/."
-            | "/./"
-            | "/./*"
             | "~"
-            | "~/"
             | "~/*"
             | "~root"
-            | "~root/"
             | "~root/*"
             | "$home"
-            | "$home/"
             | "$home/*"
             | "${home}"
-            | "${home}/"
             | "${home}/*"
     )
 }
@@ -225,9 +266,10 @@ const SYSTEM_DIR_PREFIXES: [&str; 13] = [
 ];
 
 fn is_system_dir_target(token: &str) -> bool {
+    let normalized = normalize_target(token);
     SYSTEM_DIR_PREFIXES.iter().any(|root| {
-        token == *root
-            || token
+        normalized == *root
+            || normalized
                 .strip_prefix(root)
                 .is_some_and(|rest| rest.starts_with('/'))
     })

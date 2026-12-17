@@ -397,6 +397,56 @@ fn flags_wrapped_process_substitutions() {
 }
 
 #[test]
+fn flags_path_traversal_to_root_and_system_targets() {
+    for command in [
+        "rm -rf /tmp/..",
+        "rm -rf /etc/..",
+        "rm -rf /usr/bin/../..",
+        "rm -rf /a/../../",
+        "rm -rf ~/..",
+        "rm -rf $HOME/..",
+        "chmod -R 777 /tmp/..",
+        "chmod -R 777 /etc/..",
+    ] {
+        let expected = if command.starts_with("chmod") {
+            "recursive permission change on root"
+        } else {
+            "recursive removal of root or home"
+        };
+        assert_eq!(
+            reason_for(command).as_deref(),
+            Some(expected),
+            "command: {command}"
+        );
+    }
+    for command in [
+        "rm -rf /tmp/../etc",
+        "rm -rf /var/log/..",
+        "rm -rf /home/../etc",
+        "chmod -R 777 /tmp/../usr",
+    ] {
+        let expected = if command.starts_with("chmod") {
+            "recursive permission change on root"
+        } else {
+            "recursive removal of system directory"
+        };
+        assert_eq!(
+            reason_for(command).as_deref(),
+            Some(expected),
+            "command: {command}"
+        );
+    }
+    for command in [
+        "rm -rf /tmp/../tmp/foo",
+        "rm -rf /etc/../tmp",
+        "rm -rf ~/project/../build",
+        "chmod -R 777 /tmp/../tmp/foo",
+    ] {
+        assert_eq!(reason_for(command), None, "command: {command}");
+    }
+}
+
+#[test]
 fn ignores_benign_lookalikes() {
     for command in [
         "grep -r rm /",
