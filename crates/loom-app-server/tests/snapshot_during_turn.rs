@@ -348,3 +348,97 @@ async fn snapshot_during_turn_does_not_duplicate_pending_message_end() {
          for a message already in the snapshot"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn snapshot_keeps_duplicate_pending_prompt_distinct_from_persisted_copy() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("sessions");
+    let store_root = root.clone();
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let shared_started = started.clone();
+    let shared_release = release.clone();
+    let factory: BackendFactory = Arc::new(move |request: BackendRequest| {
+        let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(root.clone()));
+        let session_id = match &request.session_id {
+            Some(id) => {
+                store.load(id)?;
+                id.clone()
+            }
+            None => store.create()?.id,
+        };
+        Ok(Box::new(GatedPersistBackend {
+            session_id,
+            store,
+            started: shared_started.clone(),
+            release: shared_release.clone(),
+        }))
+    });
+    let config = ServerConfig::new(Arc::new(MemoryBlobStore::default()));
+    let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+    let (server_read, server_write) = tokio::io::split(server_io);
+    let _handle =
+        tokio::spawn(async move { serve(server_read, server_write, config, factory).await });
+    let mut client = TestClient::new(client_io);
+    client.initialize().await;
+    let session_id = create_session(&mut client).await;
+    let store = FileSessionStore::new(store_root);
+    store
+        .append(
+            &session_id,
+            EntryKind::Message {
+                message: Message::user("duplicate prompt"),
+            },
+        )
+        .unwrap();
+
+    client
+        .call(
+            "session/prompt",
+            prompt_params(&session_id, "duplicate prompt", "follow_up"),
+        )
+        .await;
+    tokio::time::timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("backend turn started");
+
+    let count_prompts = |snapshot: &serde_json::Value| {
+        snapshot["messages"]
+            .as_array()
+            .map(|messages| {
+                messages
+                    .iter()
+                    .filter(|message| {
+                        message["role"] == "user"
+                            && message["content"].as_array().is_some_and(|blocks| {
+                                blocks
+                                    .iter()
+                                    .any(|block| block["text"] == "duplicate prompt")
+                            })
+                    })
+                    .count()
+            })
+            .unwrap_or(0)
+    };
+    let load = client
+        .call("session/load", json!({"session_id": session_id}))
+        .await;
+    assert_eq!(
+        count_prompts(&load["snapshot"]),
+        2,
+        "snapshot must keep the pending duplicate alongside the persisted copy: {load}"
+    );
+
+    release.notify_one();
+    tokio::time::timeout(Duration::from_secs(2), client.until_agent_end())
+        .await
+        .expect("turn events");
+    let final_load = client
+        .call("session/load", json!({"session_id": session_id}))
+        .await;
+    assert_eq!(
+        count_prompts(&final_load["snapshot"]),
+        2,
+        "persisted duplicate must replace the pending copy exactly once: {final_load}"
+    );
+}

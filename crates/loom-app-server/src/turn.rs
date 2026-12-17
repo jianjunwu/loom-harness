@@ -6,7 +6,10 @@ use loom_protocol::SessionEvent;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-use crate::runtime::{ActiveTurnState, PauseRequest, RuntimeShared, RuntimeState, SessionRuntime};
+use crate::runtime::{
+    ActiveTurnState, PauseRequest, PendingUserMessage, RuntimeShared, RuntimeState, SessionRuntime,
+    projected_store_messages, reconcile_pending_user_messages,
+};
 use crate::translate::Translator;
 
 /// Emits the user message start/end pair for a prompt or queued follow-up
@@ -38,7 +41,26 @@ pub async fn emit_user_message_locked(
             },
         )
         .await;
-    state.pending_user_messages.push(message);
+    let projection = projected_store_messages(shared);
+    let persisted_before = projection
+        .as_deref()
+        .map(|messages| {
+            messages
+                .iter()
+                .filter(|candidate| *candidate == &message)
+                .count()
+        })
+        .unwrap_or(0);
+    if let Some(messages) = projection.as_deref() {
+        state.pending_user_messages = reconcile_pending_user_messages(
+            std::mem::take(&mut state.pending_user_messages),
+            messages,
+        );
+    }
+    state.pending_user_messages.push(PendingUserMessage {
+        message,
+        persisted_before,
+    });
 }
 
 /// Spawns the turn task into the runtime outside the async helper so awaiting

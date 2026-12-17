@@ -62,6 +62,57 @@ pub struct RuntimeShared {
     deleting: AtomicBool,
 }
 
+/// A synthesized user message awaiting persistence in the session store.
+#[derive(Debug, Clone)]
+pub struct PendingUserMessage {
+    pub message: Message,
+    /// Occurrences of `message` in the store projection when this synthetic
+    /// message was emitted, before the backend persisted this copy.
+    pub persisted_before: usize,
+}
+
+/// Drops pending synthetic user messages that are now present in the store
+/// projection, matching by per-message occurrence counts so identical
+/// duplicate prompts stay distinct from copies persisted earlier.
+pub fn reconcile_pending_user_messages(
+    pending: Vec<PendingUserMessage>,
+    store_messages: &[Message],
+) -> Vec<PendingUserMessage> {
+    let mut remaining = Vec::new();
+    let mut matched: Vec<(Message, usize)> = Vec::new();
+    for entry in pending {
+        let store_count = store_messages
+            .iter()
+            .filter(|candidate| **candidate == entry.message)
+            .count();
+        let already_matched = matched
+            .iter()
+            .find(|(message, _)| *message == entry.message)
+            .map(|(_, count)| *count)
+            .unwrap_or(0);
+        if store_count > entry.persisted_before.saturating_add(already_matched) {
+            match matched
+                .iter_mut()
+                .find(|(message, _)| *message == entry.message)
+            {
+                Some((_, count)) => *count += 1,
+                None => matched.push((entry.message.clone(), 1)),
+            }
+        } else {
+            remaining.push(entry);
+        }
+    }
+    remaining
+}
+
+pub(crate) fn projected_store_messages(shared: &RuntimeShared) -> Option<Vec<Message>> {
+    shared
+        .store
+        .load(&shared.session_id)
+        .ok()
+        .and_then(|session| session.project().ok())
+}
+
 pub struct RuntimeState {
     /// Fixed for the lifetime of this runtime unless restored from a durable
     /// journal. A process restart without a durable journal (or a new runtime
@@ -79,8 +130,11 @@ pub struct RuntimeState {
     pub active: Option<ActiveTurnState>,
     pub follow_ups: VecDeque<QueuedTurn>,
     /// Synthesized user messages whose `message_end` events already advanced
-    /// `seq` but which the backend has not persisted to the store yet.
-    pub pending_user_messages: Vec<Message>,
+    /// `seq` but which the backend has not persisted to the store yet. Each
+    /// entry records how many copies of the same message were already in the
+    /// store projection when it was emitted so duplicate prompts can still be
+    /// matched to their own persisted copies.
+    pub pending_user_messages: Vec<PendingUserMessage>,
     pub waiters: HashMap<String, oneshot::Sender<PermissionDecision>>,
     pub input_waiters: HashMap<String, oneshot::Sender<InteractionResolution>>,
     pub compacting: bool,
@@ -407,21 +461,13 @@ impl SessionRuntime {
         // A synthesized user message_end may have advanced seq before the
         // backend persisted the input. Keep those messages in the snapshot so
         // every message covered by snapshot.seq is present, dropping them once
-        // the store projection contains the matching persisted message.
-        let mut cursor = 0;
-        let mut pending = Vec::new();
-        for message in std::mem::take(&mut state.pending_user_messages) {
-            if let Some(offset) = messages[cursor..]
-                .iter()
-                .position(|candidate| candidate == &message)
-            {
-                cursor += offset + 1;
-            } else {
-                pending.push(message);
-            }
-        }
-        for message in &pending {
-            messages.push(message.clone());
+        // the store projection contains the matching persisted copy.
+        let pending = reconcile_pending_user_messages(
+            std::mem::take(&mut state.pending_user_messages),
+            &messages,
+        );
+        for entry in &pending {
+            messages.push(entry.message.clone());
         }
         state.pending_user_messages = pending;
         let pending_interactions = loom_session::pending_interactions(&session)?;
