@@ -6,9 +6,10 @@ use async_trait::async_trait;
 use futures::executor::block_on;
 use loom_core::{ContentBlock, ErrorKind, LoomError, Message, Role};
 use loom_session::{
-    CompactionConfig, EntryKind, FileSessionStore, Session, SessionEntry, SessionStore, Summarizer,
-    compact_session, compact_session_forced, estimate_message_tokens, estimate_tokens,
-    needs_compaction, plan_compaction, plan_compaction_forced,
+    CompactionConfig, CompactionOptions, EntryKind, FileSessionStore, Session, SessionEntry,
+    SessionStore, Summarizer, compact_session, compact_session_forced,
+    compact_session_with_options, estimate_message_tokens, estimate_tokens, needs_compaction,
+    plan_compaction, plan_compaction_forced, plan_partial_compaction,
 };
 use serde_json::json;
 
@@ -261,37 +262,98 @@ fn plan_compaction_groups_leading_non_user_messages_into_first_turn() {
 }
 
 #[test]
-fn plan_compaction_only_summary_falls_back_to_existing_boundary() {
-    let summary_text = "s".repeat(500);
-    let entries = vec![
-        message_entry("s0", None, Message::system("sys")),
-        message_entry("u1", Some("s0"), Message::user("u1")),
-        message_entry("a1", Some("u1"), Message::assistant_text("a1")),
-        SessionEntry::new(
-            "c1",
-            Some("a1".to_string()),
+fn synthetic_summary_only_session_is_not_recompacted_with_keep_turns_zero() {
+    let tmp = TempDir::new();
+    let store = FileSessionStore::new(tmp.path().join("sessions"));
+    let id = store.create().unwrap().id;
+    store
+        .append(
+            &id,
+            EntryKind::Message {
+                message: Message::user("u1"),
+            },
+        )
+        .unwrap();
+    let a1 = store
+        .append(
+            &id,
+            EntryKind::Message {
+                message: Message::assistant_text("a1"),
+            },
+        )
+        .unwrap();
+    store
+        .append(
+            &id,
             EntryKind::Compaction {
-                summary: summary_text.clone(),
-                replaces_up_to: "a1".to_string(),
+                summary: "s".repeat(500),
+                replaces_up_to: a1.id.clone(),
                 tokens_before: Some(5),
                 first_kept_entry_id: None,
             },
-        ),
-    ];
-    let s = session_from(entries, Some("c1"));
-    let mut config = CompactionConfig::new(100);
-    config.keep_turns = 0;
-
-    let plan = plan_compaction(&s, &config).unwrap().unwrap();
-    assert_eq!(plan.replaces_up_to, "a1");
-    assert_eq!(plan.first_kept_entry_id, None);
+        )
+        .unwrap();
+    let session = store.load(&id).unwrap();
     assert_eq!(
-        plan.messages_to_summarize,
+        session.project().unwrap(),
         vec![Message::user(format!(
-            "[compaction summary]\n{summary_text}"
+            "[compaction summary]\n{}",
+            "s".repeat(500)
         ))]
     );
-    assert!(plan.kept_messages.is_empty());
+    let config = CompactionConfig {
+        context_window: 1,
+        reserve_ratio: 0.0,
+        keep_turns: 0,
+        keep_recent_tokens: 20_000,
+    };
+
+    assert!(
+        plan_compaction_forced(&session, &config).unwrap().is_none(),
+        "synthetic-only session must not be forced-compacted"
+    );
+    assert!(
+        plan_partial_compaction(&session, &config, 1)
+            .unwrap()
+            .is_none(),
+        "synthetic-only session must not be partially compacted"
+    );
+
+    let summarizer = MockSummarizer::new("SHOULD NOT BE USED");
+    let forced = CompactionOptions {
+        force: true,
+        ..CompactionOptions::default()
+    };
+    assert!(
+        block_on(compact_session_with_options(
+            &store,
+            &id,
+            &config,
+            &summarizer,
+            &forced,
+        ))
+        .unwrap()
+        .is_none()
+    );
+    let partial = CompactionOptions {
+        partial_target_tokens: Some(1),
+        ..CompactionOptions::default()
+    };
+    assert!(
+        block_on(compact_session_with_options(
+            &store,
+            &id,
+            &config,
+            &summarizer,
+            &partial,
+        ))
+        .unwrap()
+        .is_none()
+    );
+    assert!(summarizer.seen().is_empty());
+    let after = store.load(&id).unwrap();
+    assert_eq!(after.entries.len(), 3);
+    assert_eq!(after.leaf.as_deref(), Some(after.entries[2].id.as_str()));
 }
 
 struct TempDir {

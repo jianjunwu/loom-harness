@@ -342,8 +342,15 @@ fn split_at_plan(
     let effective = effective_messages(&path)?;
 
     // v2 projection never contains System messages, so an empty effective
-    // transcript means there is nothing to compact.
-    if effective.is_empty() {
+    // transcript means there is nothing to compact. Likewise a transcript made
+    // only of synthetic summaries (for example after a compaction that kept no
+    // backed messages) must not re-summarize its own summary, regardless of
+    // `keep_turns`.
+    if effective.is_empty()
+        || effective
+            .iter()
+            .all(|(_, message)| is_synthetic_summary_message(message))
+    {
         return Ok(None);
     }
 
