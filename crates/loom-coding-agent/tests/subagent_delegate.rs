@@ -806,3 +806,23 @@ async fn delegate_child_prompt_respects_parent_session_workspace_trust() {
         "{trusted_parent}"
     );
 }
+
+#[tokio::test]
+async fn delegate_tool_declares_sequential_mutating_metadata() {
+    use loom_core::{ExecutionMode, Tool};
+
+    let dir = tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let provider = Arc::new(ScriptedProvider::new(vec![]));
+    let session = CodingSession::new_with_provider(&workspace, test_config(), provider).unwrap();
+    let delegate = session
+        .toolkit()
+        .all_tools()
+        .into_iter()
+        .find(|tool| tool.name() == "delegate")
+        .expect("delegate tool");
+    assert!(!delegate.is_read_only());
+    assert_eq!(delegate.execution_mode(), ExecutionMode::Sequential);
+    assert!(!delegate.is_concurrency_safe());
+}
