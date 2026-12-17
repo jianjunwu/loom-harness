@@ -18,6 +18,7 @@ pub async fn emit_user_message_locked(
     input: &AgentInput,
 ) {
     let message_id = Uuid::new_v4().simple().to_string();
+    let message = input.to_user_message();
     shared
         .emit_locked(
             state,
@@ -33,10 +34,11 @@ pub async fn emit_user_message_locked(
             state,
             SessionEvent::MessageEnd {
                 message_id,
-                message: input.to_user_message(),
+                message: message.clone(),
             },
         )
         .await;
+    state.pending_user_messages.push(message);
 }
 
 /// Spawns the turn task into the runtime outside the async helper so awaiting

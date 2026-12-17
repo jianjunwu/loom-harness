@@ -237,5 +237,7 @@ async fn steer_targets_active_turn_and_follow_ups_queue_in_order() {
         .call("session/load", json!({"session_id": session_id}))
         .await;
     assert_eq!(load["snapshot"]["status"], "idle");
-    assert_eq!(load["snapshot"]["messages"].as_array().unwrap().len(), 6);
+    // The synthesized steer message_end is covered by the snapshot seq, so the
+    // snapshot keeps it even though this scripted backend never stored it.
+    assert_eq!(load["snapshot"]["messages"].as_array().unwrap().len(), 7);
 }

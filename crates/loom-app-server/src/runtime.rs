@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use loom_core::{
-    AgentInput, CancellationToken, InteractionResolution, LoomError, PermissionDecision,
+    AgentInput, CancellationToken, InteractionResolution, LoomError, Message, PermissionDecision,
 };
 use loom_protocol::methods;
 use loom_protocol::results::{CommandInfo, ExtensionInfo, ModelSummary};
@@ -78,6 +78,9 @@ pub struct RuntimeState {
     pub usage: Option<SessionUsageSummary>,
     pub active: Option<ActiveTurnState>,
     pub follow_ups: VecDeque<QueuedTurn>,
+    /// Synthesized user messages whose `message_end` events already advanced
+    /// `seq` but which the backend has not persisted to the store yet.
+    pub pending_user_messages: Vec<Message>,
     pub waiters: HashMap<String, oneshot::Sender<PermissionDecision>>,
     pub input_waiters: HashMap<String, oneshot::Sender<InteractionResolution>>,
     pub compacting: bool,
@@ -249,6 +252,7 @@ impl RuntimeShared {
                 usage,
                 active: None,
                 follow_ups: VecDeque::new(),
+                pending_user_messages: Vec::new(),
                 waiters: HashMap::new(),
                 input_waiters: HashMap::new(),
                 compacting: false,
@@ -397,9 +401,29 @@ impl SessionRuntime {
 
     /// Builds a snapshot from the locked runtime state; callers hold the state
     /// lock so the snapshot is consistent with journal/seq.
-    pub fn snapshot_locked(&self, state: &RuntimeState) -> Result<Snapshot, LoomError> {
+    pub fn snapshot_locked(&self, state: &mut RuntimeState) -> Result<Snapshot, LoomError> {
         let session = self.shared.store.load(&self.shared.session_id)?;
-        let messages = session.project()?;
+        let mut messages = session.project()?;
+        // A synthesized user message_end may have advanced seq before the
+        // backend persisted the input. Keep those messages in the snapshot so
+        // every message covered by snapshot.seq is present, dropping them once
+        // the store projection contains the matching persisted message.
+        let mut cursor = 0;
+        let mut pending = Vec::new();
+        for message in std::mem::take(&mut state.pending_user_messages) {
+            if let Some(offset) = messages[cursor..]
+                .iter()
+                .position(|candidate| candidate == &message)
+            {
+                cursor += offset + 1;
+            } else {
+                pending.push(message);
+            }
+        }
+        for message in &pending {
+            messages.push(message.clone());
+        }
+        state.pending_user_messages = pending;
         let pending_interactions = loom_session::pending_interactions(&session)?;
         Ok(Snapshot {
             session_id: self.shared.session_id.clone(),

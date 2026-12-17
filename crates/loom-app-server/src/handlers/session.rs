@@ -152,9 +152,9 @@ async fn try_load(
     let runtime = load_or_get(state, &params.session_id).await?;
     let pause = runtime.pause_active_turn().await;
     let snapshot = {
-        let runtime_state = runtime.shared.state.lock().await;
+        let mut runtime_state = runtime.shared.state.lock().await;
         runtime
-            .snapshot_locked(&runtime_state)
+            .snapshot_locked(&mut runtime_state)
             .map_err(map_session_error)?
     };
     let value = to_value(SessionLoadResult { snapshot })?;
@@ -258,9 +258,9 @@ async fn try_subscribe(
     // emit lock until the response and any replayed events are enqueued so no
     // later message_end can duplicate messages already in the snapshot.
     let pause = runtime.pause_active_turn().await;
-    let runtime_state = shared.state.lock().await;
+    let mut runtime_state = shared.state.lock().await;
     let snapshot = runtime
-        .snapshot_locked(&runtime_state)
+        .snapshot_locked(&mut runtime_state)
         .map_err(map_session_error)?;
     let replay = replay_events(&runtime_state, log_epoch, after_seq);
     let replayed = replay.is_some();
