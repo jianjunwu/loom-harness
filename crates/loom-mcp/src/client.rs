@@ -172,8 +172,8 @@ impl McpClient {
             .take()
     }
 
-    /// Per-request timeout applied to every request and exposed to the agent
-    /// loop as the adapter tool's timeout.
+    /// Idle timeout applied to every request, reset whenever a progress
+    /// notification arrives for it.
     pub fn request_timeout(&self) -> Duration {
         self.request_timeout
     }

@@ -76,10 +76,12 @@ impl Tool for McpToolAdapter {
         self.parameters.clone()
     }
 
-    /// The client's request timeout doubles as the tool timeout so the agent
-    /// loop and the transport agree on when a call is abandoned.
+    /// Leave the deadline to the client's progress-aware idle timeout.
+    /// Returning the static request timeout here would make the agent loop
+    /// enforce a fixed whole-call deadline and kill calls whose progress
+    /// notifications keep them alive.
     fn timeout(&self) -> Option<Duration> {
-        Some(self.client.request_timeout())
+        None
     }
 
     /// Remote MCP tools may mutate arbitrary server-side state, so they opt

@@ -347,8 +347,9 @@ Still planned: later `loom-tui` and `loom-app` frontends.
   `search`, `shell`, `planning`; omitted means default-active groups; unknown
   names are a config error). `tool_search` activates matching groups for the
   current session only, shared across derived toolkits (`with_tool`).
-- MCP lives in `loom-mcp`, not core; adapters default to sequential execution,
-  expose a configurable request timeout (default 120 s) as `Tool::timeout()`,
+- MCP lives in `loom-mcp`, not core; adapters default to sequential execution
+  and leave `Tool::timeout()` unset so the client's configurable idle request
+  timeout (default 120 s, reset by `notifications/progress`) owns the deadline,
   classify JSON-RPC/transport/HTTP errors, forward `notifications/progress` as
   tool updates, stream SSE responses incrementally (returning on the matching
   response without waiting for EOF), run a background stdio reader so idle

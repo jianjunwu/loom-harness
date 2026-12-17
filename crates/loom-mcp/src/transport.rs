@@ -12,8 +12,8 @@ use tokio::sync::mpsc::UnboundedReceiver;
 pub use crate::http::{HttpConfig, HttpTransport, OAuthConfig, OAuthToken, OAuthTokenStore};
 pub use crate::stdio::{StdioConfig, StdioTransport};
 
-/// Default timeout for one MCP request, shared by stdio and HTTP transports
-/// and surfaced through [`loom_core::Tool::timeout`] by the tool adapter.
+/// Default idle timeout for one MCP request, reset by progress notifications
+/// and shared by stdio and HTTP transports.
 pub const DEFAULT_REQUEST_TIMEOUT_MS: u64 = 120_000;
 
 pub(crate) const PROTOCOL_VERSION: &str = "2025-06-18";

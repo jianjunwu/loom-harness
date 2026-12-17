@@ -4,13 +4,18 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::{MockTransport, initialize_result};
+use futures::StreamExt;
+use loom_core::agent::Agent;
+use loom_core::event::{AgentEndReason, AgentEvent, ModelEvent};
+use loom_core::message::{ContentBlock, Message};
 use loom_core::{
-    CancellationToken, ContentBlock, ErrorKind, ExecutionMode, LoomError, Tool, ToolContext,
-    ToolResult, ToolUpdateSender,
+    CancellationToken, ErrorKind, ExecutionMode, LoomError, Tool, ToolContext, ToolResult,
+    ToolUpdateSender,
 };
 use loom_mcp::{
-    DEFAULT_REQUEST_TIMEOUT_MS, McpClient, McpTool, McpToolAdapter, adapt_tools, select_tools,
+    McpClient, McpTool, McpToolAdapter, ProgressSink, Transport, adapt_tools, select_tools,
 };
+use loom_testing::ScriptedProvider;
 use serde_json::{Value, json};
 
 fn tool(name: &str, description: Option<&str>, schema: Value) -> McpTool {
@@ -71,10 +76,7 @@ async fn metadata_forwarding_and_prefix() {
     assert_eq!(adapter.description(), "Search docs");
     assert_eq!(adapter.parameters(), schema);
     assert_eq!(adapter.execution_mode(), ExecutionMode::Sequential);
-    assert_eq!(
-        adapter.timeout(),
-        Some(Duration::from_millis(DEFAULT_REQUEST_TIMEOUT_MS))
-    );
+    assert_eq!(adapter.timeout(), None);
 
     let prefixed = McpToolAdapter::new(
         client.clone(),
@@ -90,7 +92,7 @@ async fn metadata_forwarding_and_prefix() {
 }
 
 #[tokio::test]
-async fn adapter_timeout_tracks_client_request_timeout() {
+async fn adapter_has_no_static_tool_timeout() {
     let transport = Arc::new(MockTransport::new(|method, _params| match method {
         "initialize" => Ok(initialize_result("mock", "0.1.0")),
         _ => Ok(json!({})),
@@ -100,7 +102,95 @@ async fn adapter_timeout_tracks_client_request_timeout() {
         .unwrap()
         .with_request_timeout(Duration::from_millis(1500));
     let adapter = McpToolAdapter::new(Arc::new(client), tool("slow", None, json!({})));
-    assert_eq!(adapter.timeout(), Some(Duration::from_millis(1500)));
+    assert_eq!(adapter.timeout(), None);
+}
+
+struct ProgressingSlowTransport {
+    tick: Duration,
+    ticks: usize,
+}
+
+#[async_trait::async_trait]
+impl Transport for ProgressingSlowTransport {
+    async fn request(&self, method: &str, params: Value) -> Result<Value, LoomError> {
+        self.request_with_progress(method, params, None).await
+    }
+
+    async fn request_with_progress(
+        &self,
+        method: &str,
+        params: Value,
+        sink: Option<ProgressSink>,
+    ) -> Result<Value, LoomError> {
+        match method {
+            "initialize" => Ok(initialize_result("slow", "1")),
+            "tools/call" => {
+                let token = params["_meta"]["progressToken"].clone();
+                for index in 1..=self.ticks {
+                    tokio::time::sleep(self.tick).await;
+                    if let Some(sink) = &sink {
+                        sink(json!({"progressToken": token, "progress": index}));
+                    }
+                }
+                Ok(json!({"content": [{"type": "text", "text": "done"}], "isError": false}))
+            }
+            other => panic!("unexpected method {other}"),
+        }
+    }
+
+    async fn notify(&self, _method: &str, _params: Option<Value>) -> Result<(), LoomError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn progress_notifications_extend_tool_timeout_in_agent_loop() {
+    let transport = Arc::new(ProgressingSlowTransport {
+        // 8 ticks of 20 ms exceed the 100 ms idle timeout, while each gap
+        // between progress notifications stays well below it.
+        tick: Duration::from_millis(20),
+        ticks: 8,
+    });
+    let client = Arc::new(
+        McpClient::from_transport_with_timeout(transport, Duration::from_millis(100))
+            .await
+            .unwrap(),
+    );
+    let adapter = McpToolAdapter::new(client, tool("slow", None, json!({})));
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        vec![ModelEvent::Message(Message::assistant(vec![
+            ContentBlock::tool_call("c1", "slow", json!({})),
+        ]))],
+        vec![ModelEvent::Message(Message::assistant_text("all done"))],
+    ]));
+    let agent = Agent::builder(provider, "m")
+        .tool(Arc::new(adapter))
+        .build();
+    let events: Vec<AgentEvent> = agent
+        .run(vec![], "go", CancellationToken::new())
+        .collect()
+        .await;
+    let end = events
+        .iter()
+        .find_map(|event| match event {
+            AgentEvent::ToolExecutionEnd {
+                result, is_error, ..
+            } => Some((result.clone(), *is_error)),
+            _ => None,
+        })
+        .expect("tool execution end event");
+    assert!(
+        !end.1,
+        "tool call failed instead of succeeding after progress: {:?}",
+        end.0.error
+    );
+    assert_eq!(end.0.content, vec![ContentBlock::text("done")]);
+    assert!(matches!(
+        events.last(),
+        Some(AgentEvent::AgentEnd {
+            reason: AgentEndReason::Completed
+        })
+    ));
 }
 
 #[tokio::test]
@@ -246,10 +336,7 @@ async fn adapt_and_select_tools() {
     assert_eq!(adapted[0].description(), "A");
     assert_eq!(adapted[0].parameters(), json!({}));
     assert_eq!(adapted[0].execution_mode(), ExecutionMode::Sequential);
-    assert_eq!(
-        adapted[0].timeout(),
-        Some(Duration::from_millis(DEFAULT_REQUEST_TIMEOUT_MS))
-    );
+    assert_eq!(adapted[0].timeout(), None);
 }
 
 #[test]
