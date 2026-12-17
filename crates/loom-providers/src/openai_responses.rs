@@ -477,7 +477,7 @@ fn responses_media_part(
     match source {
         MediaSource::Base64 { data } => Ok(json!({
             "type": "input_image",
-            "image_url": format!("data:{media_type};base64,{data}"),
+            "image_url": format!("data:{media_type};base64,{}", crate::images::trimmed_base64(data)),
         })),
         MediaSource::Url { url } => Ok(json!({
             "type": "input_image",

@@ -635,7 +635,7 @@ fn anthropic_media_block(
             "source": {
                 "type": "base64",
                 "media_type": media_type,
-                "data": data,
+                "data": crate::images::trimmed_base64(data),
             }
         })),
         (MediaKind::Image, MediaSource::Url { url }) => Ok(json!({
@@ -651,7 +651,7 @@ fn anthropic_media_block(
                 "source": {
                     "type": "base64",
                     "media_type": PDF_MEDIA_TYPE,
-                    "data": data,
+                    "data": crate::images::trimmed_base64(data),
                 }
             }))
         }

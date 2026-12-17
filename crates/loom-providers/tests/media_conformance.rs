@@ -4,8 +4,8 @@ use loom_core::{
 };
 use loom_providers::{
     ANTHROPIC_MEDIA_LIMITS, MediaLimits, Modality, ModelCapabilities, ModelCatalog,
-    OPENAI_MEDIA_LIMITS, build_anthropic_request, build_openai_request, media_kind_to_modality,
-    validate_request_capabilities, validate_request_media,
+    OPENAI_MEDIA_LIMITS, build_anthropic_request, build_openai_request, build_responses_request,
+    media_kind_to_modality, validate_request_capabilities, validate_request_media,
 };
 use serde_json::json;
 
@@ -109,6 +109,53 @@ fn openai_maps_image_base64_and_url() {
             {
                 "type": "image_url",
                 "image_url": {"url": "https://example.com/a.png"}
+            }
+        ])
+    );
+}
+
+#[test]
+fn providers_trim_ascii_whitespace_from_base64_media_payloads() {
+    let req = text_request(vec![
+        ContentBlock::image("image/png", "  YWJj\n\t"),
+        media(MediaKind::File, "application/pdf", base64("\nJVBERg==  ")),
+    ]);
+
+    let anthropic = build_anthropic_request(&req).unwrap();
+    assert_eq!(
+        anthropic["messages"][0]["content"],
+        json!([
+            {
+                "type": "image",
+                "source": {"type": "base64", "media_type": "image/png", "data": "YWJj"}
+            },
+            {
+                "type": "document",
+                "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERg=="}
+            }
+        ])
+    );
+
+    let image_req = text_request(vec![ContentBlock::image("image/png", "  YWJj\n\t")]);
+
+    let openai = build_openai_request(&image_req).unwrap();
+    assert_eq!(
+        openai["messages"][0]["content"],
+        json!([
+            {
+                "type": "image_url",
+                "image_url": {"url": "data:image/png;base64,YWJj"}
+            }
+        ])
+    );
+
+    let responses = build_responses_request(&image_req).unwrap();
+    assert_eq!(
+        responses["input"][0]["content"],
+        json!([
+            {
+                "type": "input_image",
+                "image_url": "data:image/png;base64,YWJj"
             }
         ])
     );

@@ -575,7 +575,7 @@ fn openai_media_part(
         MediaSource::Base64 { data } => Ok(json!({
             "type": "image_url",
             "image_url": {
-                "url": format!("data:{media_type};base64,{data}")
+                "url": format!("data:{media_type};base64,{}", crate::images::trimmed_base64(data))
             }
         })),
         MediaSource::Url { url } => Ok(json!({

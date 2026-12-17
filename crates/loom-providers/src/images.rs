@@ -149,8 +149,14 @@ fn is_valid_http_url(url: &str) -> bool {
     !rest.is_empty() && !url.chars().any(char::is_whitespace)
 }
 
+/// Strip ASCII whitespace from base64 payloads so validation and wire encoding
+/// agree on the same normalized data.
+pub(crate) fn trimmed_base64(data: &str) -> &str {
+    data.trim_matches(|c: char| c.is_ascii_whitespace())
+}
+
 fn validate_base64(data: &str, max_bytes: Option<usize>, label: &str) -> Result<(), LoomError> {
-    let trimmed = data.trim_matches(|c: char| c.is_ascii_whitespace());
+    let trimmed = trimmed_base64(data);
     if trimmed.is_empty() {
         return Err(unsupported(format!("invalid {label} data: empty")));
     }
