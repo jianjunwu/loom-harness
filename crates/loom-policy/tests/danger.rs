@@ -501,3 +501,13 @@ fn ignores_chmod_in_non_command_positions() {
         assert_eq!(reason_for(command), None, "command: {command}");
     }
 }
+
+#[test]
+fn allows_dd_file_copies() {
+    for command in [
+        "dd if=input.bin of=output.bin",
+        "dd if=backup.img of=copy.img bs=4M",
+    ] {
+        assert_eq!(reason_for(command), None, "command: {command}");
+    }
+}

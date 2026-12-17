@@ -49,7 +49,13 @@ fn analyze_command(command: &str, depth: usize) -> Option<String> {
         return Some("filesystem formatting".to_string());
     }
     if segments.iter().any(|segment| {
-        command_name(segment) == Some("dd") && segment.iter().any(|token| token.starts_with("if="))
+        command_name(segment) == Some("dd")
+            && segment.iter().any(|token| token.starts_with("if="))
+            && segment.iter().any(|token| {
+                token
+                    .strip_prefix("of=")
+                    .is_some_and(|target| raw_device_name(target).is_some())
+            })
     }) {
         return Some("raw disk write with dd".to_string());
     }
