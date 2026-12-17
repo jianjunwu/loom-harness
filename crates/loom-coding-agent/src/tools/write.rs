@@ -5,6 +5,7 @@ use loom_core::{ExecutionMode, Tool, ToolContext, ToolResult, parse_tool_args, s
 use schemars::JsonSchema;
 use serde::Deserialize;
 
+use super::file_lock::with_file_mutation_lock;
 use super::resolve_path;
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -55,16 +56,19 @@ impl Tool for WriteTool {
             Err(err) => return err,
         };
         let full_path = resolve_path(&self.root, &args.path);
-        let path = &args.path;
-        if let Some(parent) = full_path.parent()
-            && let Err(err) = std::fs::create_dir_all(parent)
-        {
-            return ToolResult::error(format!("failed to write {path}: {err}"));
-        }
-        if let Err(err) = std::fs::write(&full_path, args.content.as_bytes()) {
-            return ToolResult::error(format!("failed to write {path}: {err}"));
-        }
-        let bytes = args.content.len();
-        ToolResult::text(format!("wrote {bytes} bytes to {path}"))
+        with_file_mutation_lock(&full_path, async {
+            let path = &args.path;
+            if let Some(parent) = full_path.parent()
+                && let Err(err) = std::fs::create_dir_all(parent)
+            {
+                return ToolResult::error(format!("failed to write {path}: {err}"));
+            }
+            if let Err(err) = std::fs::write(&full_path, args.content.as_bytes()) {
+                return ToolResult::error(format!("failed to write {path}: {err}"));
+            }
+            let bytes = args.content.len();
+            ToolResult::text(format!("wrote {bytes} bytes to {path}"))
+        })
+        .await
     }
 }

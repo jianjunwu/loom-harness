@@ -5,6 +5,7 @@ use loom_core::{ExecutionMode, Tool, ToolContext, ToolResult, parse_tool_args, s
 use schemars::JsonSchema;
 use serde::Deserialize;
 
+use super::file_lock::with_file_mutation_lock;
 use super::resolve_path;
 
 const UTF8_BOM: char = '\u{feff}';
@@ -94,6 +95,7 @@ impl Tool for EditTool {
             Err(err) => return err,
         };
         let full_path = resolve_path(&self.root, &args.path);
+        with_file_mutation_lock(&full_path, async {
         let path = &args.path;
         let content = match std::fs::read_to_string(&full_path) {
             Ok(content) => content,
@@ -141,5 +143,7 @@ impl Tool for EditTool {
             return ToolResult::error(format!("failed to write {path}: {err}"));
         }
         ToolResult::text(format!("edited {path} ({replacements} replacement(s))"))
+        })
+        .await
     }
 }
