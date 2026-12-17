@@ -10,7 +10,7 @@ use loom_policy::{PermissionRule, escape_glob};
 use loom_session::EntryKind;
 
 use crate::approval::{ApprovalRequest, UserInputRequest};
-use crate::attachments::build_input;
+use crate::attachments::try_build_input;
 use crate::frontend::ext_commands::{self, OpOutcome};
 use crate::frontend::headless::OutputFormat;
 use crate::frontend::render::Renderer;
@@ -808,7 +808,13 @@ pub async fn run_repl_with_lines_mode<W: Write>(
             trimmed.to_string()
         };
 
-        let input = build_input(&turn_text, &workspace, blob_store.as_ref()).await;
+        let input = match try_build_input(&turn_text, &workspace, blob_store.as_ref()).await {
+            Ok(input) => input,
+            Err(error) => {
+                writeln_out(&out, &format!("error: {error}"));
+                continue;
+            }
+        };
         let mut new_rules: Vec<PermissionRule> = Vec::new();
         let turn_result = {
             let cancel = CancellationToken::new();
@@ -866,17 +872,28 @@ pub async fn run_repl_with_lines_mode<W: Write>(
                                         let trimmed = line.trim();
                                         if trimmed == "/quit" {
                                             cancel.cancel();
-                                        } else if !trimmed.is_empty() {
-                                            if let Some(steer) = &steer {
-                                                let input = build_input(
-                                                    trimmed,
-                                                    &workspace,
-                                                    blob_store.as_ref(),
-                                                )
-                                                .await;
-                                                steer.steer(input);
+                                        } else if !trimmed.is_empty()
+                                            && let Some(steer) = &steer
+                                        {
+                                            match try_build_input(
+                                                trimmed,
+                                                &workspace,
+                                                blob_store.as_ref(),
+                                            )
+                                            .await
+                                            {
+                                                Ok(input) => {
+                                                    steer.steer(input);
+                                                    writeln_out(
+                                                        &out,
+                                                        "(queued steering input)",
+                                                    );
+                                                }
+                                                Err(error) => writeln_out(
+                                                    &out,
+                                                    &format!("error: {error}"),
+                                                ),
                                             }
-                                            writeln_out(&out, "(queued steering input)");
                                         }
                                     }
                                 }

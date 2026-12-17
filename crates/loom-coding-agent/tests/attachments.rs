@@ -279,3 +279,43 @@ async fn attachment_to_text_only_model_fails_before_provider_without_retry() {
         "media failure must not reach the retry middleware"
     );
 }
+
+struct Capture(std::rc::Rc<std::cell::RefCell<Vec<u8>>>);
+
+impl std::io::Write for Capture {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.borrow_mut().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn repl_reports_attachment_error_without_sending_turn() {
+    let dir = tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let path = workspace.join("huge.png");
+    let file = std::fs::File::create(&path).unwrap();
+    file.set_len(20 * 1024 * 1024 + 1).unwrap();
+    let provider = Arc::new(ScriptedProvider::new(vec![vec![ModelEvent::Message(
+        Message::assistant_text("unreachable"),
+    )]]));
+    let session =
+        CodingSession::new_with_provider(&workspace, vision_config(), provider.clone()).unwrap();
+    let buffer = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let lines = stream::iter(vec!["look @huge.png".to_string()]);
+    run_repl_with_lines(session, lines, Capture(buffer.clone()))
+        .await
+        .unwrap();
+    let output = String::from_utf8_lossy(&buffer.borrow()).into_owned();
+    assert!(output.contains("error: attachment"), "{output}");
+    assert!(output.contains("exceeds maximum size"), "{output}");
+    assert!(
+        provider.requests().is_empty(),
+        "attachment errors must not be sent to the model as a prompt"
+    );
+}
