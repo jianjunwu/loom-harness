@@ -3,8 +3,13 @@
 The app-server protocol lets a client drive a loom session over a single
 bidirectional stdio connection. It is a strict JSON-RPC 2.0 protocol with
 snake_case fields, defined by the wire-only `loom-protocol` crate and served by
-the `loom-app-server` host library. The reference host is
+the `loom-app-server` host library. The `loom-app-client` crate implements the
+typed client over any async stream; the reference host is
 `cargo run -p loom-coding-agent -- --app-server [--workspace DIR]`.
+
+`PROTOCOL_VERSION` remains `1`; shapes such as `Snapshot` and
+`SessionEvent` gained fields in place, and clients feature-detect methods
+through `initialize` `capabilities.methods`.
 
 In app-server mode stdout carries protocol frames only; diagnostics go to
 stderr. A malformed request is answered with a JSON-RPC error response, while
@@ -15,7 +20,8 @@ only errors returned from `session/prompt`, `session/cancel`, and
 
 Related notes: [JSON-RPC app-server protocol](../.agents/notes/implemented/architecture/2026-12-16-app-server-protocol.md),
 [Permission model](../.agents/notes/implemented/architecture/2026-12-16-permission-model.md),
-and [Error taxonomy and retry](../.agents/notes/implemented/architecture/2026-12-16-error-taxonomy-and-retry.md).
+[Error taxonomy and retry](../.agents/notes/implemented/architecture/2026-12-16-error-taxonomy-and-retry.md),
+and [TUI frontend and app client](../.agents/notes/implemented/architecture/2026-12-17-tui-frontend-and-app-client.md).
 
 ## Transport and framing
 
@@ -120,8 +126,8 @@ Result:
 - `media` lists `MediaKind` values accepted by the host; `steering` lists the
   accepted `streaming_behavior` values.
 - `methods` enumerates every request method in `loom_protocol::methods::ALL`
-  for feature detection, including `command/list`, `command/run`,
-  `extension/list`, and `extension/reload`.
+  for feature detection, including `session/set_thinking`, `command/list`,
+  `command/run`, `extension/list`, and `extension/reload`.
 - `durable_journal` is true only when the host configured a journal directory
   (`ServerConfig::with_journal_dir`). The reference CLI `--app-server` enables
   it under `<workspace>/.loom/sessions/journal` together with the file session
@@ -132,9 +138,10 @@ Result:
 A session must be registered on the connection before prompting, cancelling, or
 compacting it: `session/create`, `session/load`, `session/subscribe`, or
 `session/resume` register it. `session/set_model`,
-`session/set_permission_mode`, `session/fork`, `session/plan`, `command/list`,
-`command/run`, `extension/list`, and `extension/reload` load the session on
-demand through the backend factory. `session/prompt`, `session/cancel`, and `session/compact` do
+`session/set_permission_mode`, `session/set_thinking`, `session/fork`,
+`session/plan`, `command/list`, `command/run`, `extension/list`, and
+`extension/reload` load the session on demand through the backend factory.
+`session/prompt`, `session/cancel`, and `session/compact` do
 not and return `-32002` for an unregistered session.
 
 ### `session/create`
@@ -254,14 +261,21 @@ Result:
 {
   "sessions": [
     {"session_id": "<id>", "name": "optional", "leaf": "<entry id>",
-     "entry_count": 12, "message_count": 8}
+     "entry_count": 12, "message_count": 8,
+     "updated_at": 1760000000000, "model": "claude-sonnet-4-5"}
   ]
 }
 ```
 
 `name` reflects the latest `session`-namespaced custom entry written by
-`session/set_name`. Requires a session store (configured via
-`ServerConfig::with_store`, or inherited from any registered runtime).
+`session/set_name`. `model` is the latest model on the session's current branch
+(most recent `ModelChange` entry, or the model on the latest usage record when
+the session never switched models). `updated_at` is the store-reported last
+modification time in Unix milliseconds. Both fields are optional and omitted
+when unknown. Entries are sorted newest first by `updated_at` (entries with a
+timestamp before those without), then by `session_id`. Requires a session store
+(configured via `ServerConfig::with_store`, or inherited from any registered
+runtime).
 
 ### `session/set_model`
 
@@ -277,6 +291,17 @@ Params: `{"session_id": "<id>", "mode": "default"|"accept-edits"|"bypass"|"dont-
 
 Requires an idle session. Result:
 `{"session_id": "<id>", "mode": "<mode>"}`. Unknown modes fail with `-32602`.
+
+### `session/set_thinking`
+
+Params: `{"session_id": "<id>", "level": "<level>"}` (for the coding agent:
+`off`, `low`, `medium`, `high`).
+
+Requires an idle session and a non-empty level (an empty or whitespace-only
+level fails with `-32602`). Result:
+`{"session_id": "<id>", "thinking_level": "<effective level>"}`. The backend
+resolves and persists the effective level; the server reports it in `info`
+through a `state_changed` event. Unknown levels are rejected by the backend.
 
 ### `session/fork`
 
@@ -366,6 +391,9 @@ Result:
   trigger), `template` (prompt template), or `builtin` (host built-in).
 - `description` defaults to the empty string; `source` and `argument_hint` are
   optional and omitted when absent.
+- The coding-agent backend reports its built-in extension-registered commands
+  through the same listing, for example `mcp` with kind `extension` and source
+  `builtin`; `command/run` executes them through the same path as the REPL.
 
 ### `command/run`
 
@@ -488,11 +516,15 @@ or for user input:
 ```json
 {"type": "interaction_pending", "interaction": {
   "id": "<interaction id>",
-  "kind": {"type": "user_input", "prompt": "Which branch?"}
+  "kind": {"type": "user_input", "prompt": "Which branch?", "options": ["main", "feature"]}
 }}
 ```
 
-`UserInput` has no `call_id`/`tool_name`/`arguments` fields.
+`UserInput` has no `call_id`/`tool_name`/`arguments` fields. `options` is
+optional and omitted when empty; the coding-agent `ask_user` tool forwards its
+structured `options` array so clients can render selectable choices alongside
+free-form input. Brokers that only implement the plain prompt method compose
+options into the prompt text as `- choice` lines.
 
 ### `interaction/resolve`
 
@@ -505,6 +537,8 @@ Params:
 `resolution` is one of:
 
 - `{"type": "approved"}` — allow a tool approval
+- `{"type": "approved_always"}` — allow a tool approval and remember a matching
+  allow rule
 - `{"type": "denied", "reason": "optional reason"}` — deny a tool approval or user input
 - `{"type": "answered", "answer": "text"}` — answer a user-input prompt
 
@@ -517,8 +551,20 @@ Resolution searches loaded session runtimes, so the session must be open on the
 connection. Resolution semantics are fail-closed:
 
 - For a tool approval, `answered` is treated as a denial.
-- For user input, `approved` is an error and `denied` becomes a tool error with
-  the reason text.
+- For user input, `approved` and `approved_always` are errors and `denied`
+  becomes a tool error with the reason text.
+- `approved_always` is valid only for a tool approval and requires the backend
+  to implement `ApprovalRecorder` (`approval_recorder()`); otherwise the resolve
+  fails with `-32602` and the interaction remains pending. Before resolving, the
+  host calls `remember_tool_approval` to persist a rule and obtain a
+  `RememberedApproval` matcher; a persistence failure returns an error without
+  resolving or emitting `interaction_resolved` (fail-closed). The matcher is
+  retained on the runtime so later permission requests that match it are
+  auto-allowed before a pending interaction is created. The coding-agent
+  recorder writes an allow rule to the user config (escaping glob
+  metacharacters in `command`/`path` arguments) and queues it for the next run,
+  matching REPL `always` behavior; repeated identical approvals do not duplicate
+  the rule.
 - Persistence failure before emitting `interaction_pending` denies the approval
   (or fails the user-input request) without emitting an event.
 - A dropped waiter denies the approval (or fails the user-input request).
@@ -636,10 +682,10 @@ Every session event is one notification:
 | `agent_start` | — | The backend run began |
 | `agent_end` | `reason` | Run ended (`completed`, `cancelled`, `max_turns`, `error`) |
 | `turn_start` | `turn_id`, `index` | A turn started |
-| `turn_end` | `turn_id`, `index`, optional `usage`, `stop_reason`, `reason` | Turn terminal; `reason` appears only on the terminal `turn_end` of a cancelled or errored run |
+| `turn_end` | `turn_id`, `index`, optional `usage`, `stop_reason`, `reason`, `context` | Turn terminal; `reason` appears only on the terminal `turn_end` of a cancelled or errored run; `context` is the latest slice of the context-window usage |
 | `message_start` | `message_id`, `role`, `turn_id` | A message began (assistant messages, and synthesized user messages for prompts, accepted steers, and follow-ups) |
 | `message_delta` | `message_id`, `delta` | Streaming delta for an assistant message |
-| `message_end` | `message_id`, `message` | Completed transcript message |
+| `message_end` | `message_id`, `message`, optional `context` | Completed transcript message; `context` appears on assistant messages when the backend reports context-window usage |
 | `tool_start` | `tool_call_id`, `tool_name`, `arguments` | Tool call began |
 | `tool_update` | `tool_call_id`, `tool_name`, `update` | Transient tool progress (`stdout_delta`, `stderr_delta`, `progress`), never persisted or replayed |
 | `tool_end` | `tool_call_id`, `tool_name`, `result`, `is_error`, optional `error`, `duration_ms`, `truncated` | Tool call finished |
@@ -648,7 +694,8 @@ Every session event is one notification:
 | `retry_start` | `attempt`, `delay_ms`, `reason`, optional `status_code`, `provider_code` | Retry scheduled after a retryable leading model error |
 | `retry_end` | `attempt`, `outcome` | Retry attempt finished (`succeeded`, `exhausted`, `cancelled`) |
 | `compaction_start` | `trigger` | Compaction began; trigger is `{"type":"threshold","estimated_tokens":N}`, `{"type":"overflow","attempt":N}`, or `{"type":"manual"}` |
-| `compaction_end` | `trigger`, `outcome`, optional `error` | Compaction finished (`compacted`, `skipped`, `failed`) |
+| `compaction_end` | `trigger`, `outcome`, optional `error`, `context` | Compaction finished (`compacted`, `skipped`, `failed`); `context` is present when the backend reports usage after a successful manual compaction |
+| `state_changed` | `info` | Visible session metadata changed (see `SessionInfo` below) |
 | `error` | `error`, optional `turn_id` | Runtime error (structured `LoomError`) |
 
 `message_delta.delta` is block-indexed:
@@ -690,7 +737,17 @@ not leak into the next turn.
   "seq": 42,
   "status": "idle",
   "active_turn": {"turn_id": "...", "index": 2},
-  "messages": [],
+  "info": {
+    "name": "optional",
+    "model": "claude-sonnet-4-5",
+    "permission_mode": "default",
+    "thinking_level": "medium",
+    "plan": {"active": false},
+    "context": {"prompt_tokens": 1200, "context_window": 200000}
+  },
+  "messages": [
+    {"entry_id": "<entry id>", "message": {"role": "user", "content": []}}
+  ],
   "pending_interactions": [],
   "usage": {
     "input_tokens": 1200,
@@ -698,24 +755,42 @@ not leak into the next turn.
     "cache_read_input_tokens": 0,
     "cache_creation_input_tokens": 100,
     "cost_usd": 0.02
-  },
-  "model": "claude-sonnet-4-5"
+  }
 }
 ```
 
+- `info: SessionInfo` carries the session's visible metadata: optional `name`,
+  `model`, `permission_mode`, `thinking_level`, `plan:
+  {active, contents?}`, and `context: {prompt_tokens, context_window}?`. Absent
+  fields are omitted. `model` is no longer a top-level snapshot field; read it
+  from `info.model`.
 - `messages` is the projected model-visible transcript (compaction applied,
-  never containing `System` messages). It includes accepted synthesized user
-  messages for prompts, steers, and follow-ups whose `message_end` events are
-  covered by `seq` even when the backend has not yet persisted them to the
-  session store.
+  never containing `System` messages), each item as
+  `{entry_id?: string, message}`. `entry_id` is the session-store entry backing
+  the message; synthesized user messages for prompts, steers, and follow-ups
+  covered by `seq` but not yet persisted carry no `entry_id`.
 - `active_turn` is present only while a turn is running.
 - `pending_interactions` lists persisted unresolved interactions, which must be
   resolved with `interaction/resolve`.
+- `context` (`ContextUsage`: `prompt_tokens`, `context_window`) reports the
+  latest context-window usage from the backend's latest usage record. It
+  appears in `info.context` and on `message_end` (assistant), `turn_end`, and
+  successful manual `compaction_end` events when both usage and window are
+  known; the runtime also updates `info.context` from those events. It is
+  distinct from the snapshot `usage` lifetime totals below.
 - `usage` is the backend's session usage summary when available:
   aggregate input/output/cache-read/cache-creation tokens across the session's
   current branch, plus `cost_usd` when the backend can price them (the coding
   agent computes it from the model catalog). The summary is refreshed when the
   runtime is created and after each turn.
+
+`state_changed` carries a fresh `SessionInfo` and is emitted only when visible
+metadata changes on control calls and lifecycle refreshes: `session/set_model`,
+`session/set_permission_mode`, `session/set_thinking`, `session/fork`,
+`session/plan`, `session/set_name`, and the runtime refresh after a turn or
+successful manual compaction. Clients apply it as a replacement for their
+stored `info`; context updates folded in from turn events may arrive without a
+separate `state_changed`.
 
 ## Durable journal
 
@@ -769,14 +844,17 @@ These are host-library knobs on `ServerConfig`, not wire fields:
 The host binds the coding agent through the `SessionBackend` trait and
 `BackendFactory`: `SessionBackend` exposes `session_id`, `model`, `store`,
 permission and user-input broker slots, a steering handle, `run_turn`,
-`compact`, and optional control hooks (`set_model`, `set_permission_mode`,
+`compact`, and optional control hooks (`session_info`, `context_window`,
+`context_usage`, `set_model`, `set_permission_mode`, `set_thinking_level`,
 `fork`, `plan`, `models`, `usage_summary`, `list_commands`, `run_command`,
-`list_extensions`, `reload_extensions`); the default implementations fail with
-an unsupported-operation error or return empty state (the default `run_command`
-returns a `not_found` error for every command and `reload_extensions` returns
-`false`). Wire types live in
-`loom-protocol`; the host runtime, journal, translator, broker bridge, and
-attachment staging live in `loom-app-server`.
+`list_extensions`, `reload_extensions`, `approval_recorder`); the default
+implementations return empty metadata or an unsupported-operation error (the
+default `run_command` returns a `not_found` error for every command,
+`reload_extensions` returns `false`, and `approval_recorder` returns `None`,
+which rejects `approved_always`). `ApprovalRecorder::remember_tool_approval`
+persists a remembered approval and returns a `RememberedApproval` matcher. Wire
+types live in `loom-protocol`; the host runtime, journal, translator, broker
+bridge, and attachment staging live in `loom-app-server`.
 
 ## Limits at a glance
 

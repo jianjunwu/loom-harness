@@ -16,8 +16,12 @@ and attachment contract from
 framework baseline in
 [Loom harness v2 architecture](2026-12-16-loom-harness-v2.md). The
 [minimal core redesign](2026-12-16-minimal-core-redesign.md) extends the
-protocol with command/extension discovery and reload methods (26 methods total)
-and an `api_version` field in the initialize result.
+protocol with command/extension discovery and reload methods and an `api_version`
+field in the initialize result. The
+[TUI frontend and app client](2026-12-17-tui-frontend-and-app-client.md) note
+adds `session/set_thinking` (27 methods total), `loom-app-client`, snapshot
+`info`/`state_changed` and context usage, structured user-input options, and
+`approved_always` persistence.
 
 ## Decision
 
@@ -39,9 +43,13 @@ and an `api_version` field in the initialize result.
   `loom-session` only, never on `loom-coding-agent`. Host integration is a
   `SessionBackend` trait (session id, model, store, permission broker,
   user-input broker, steering handle, `run_turn`, `compact`, plus default
-  control hooks `set_model`, `set_permission_mode`, `fork`, `plan`, `models`,
+  control hooks `set_model`, `set_permission_mode`, `set_thinking_level`,
+  `fork`, `plan`, `models`, `session_info`, `context_window`, `context_usage`,
   `usage_summary`, `list_commands`, `run_command`, `list_extensions`,
-  `reload_extensions`) plus `SteerSink` and a `BackendFactory`.
+  `reload_extensions`, and `approval_recorder`) plus `SteerSink` and a
+  `BackendFactory`. `ApprovalRecorder::remember_tool_approval` returns a
+  `RememberedApproval` matcher that auto-allows matching calls in the same
+  runtime.
 - **Reference binary**: `loom --app-server [--workspace <dir>]` in
   `loom-coding-agent` (which depends on `loom-app-server`) through
   `app_server_factory`, reusing the existing config, session, tools,
@@ -92,8 +100,10 @@ tool_output }, media: [image, audio, video, file], steering: ["steer",
 "follow_up"], compaction_events, retry_events, methods, durable_journal } }`.
 `api_version` is the extension host API version supported by the server
 (absent or zero from older servers that do not host extensions). `methods`
-lists every request method in `loom_protocol::methods::ALL` (26 methods);
-`durable_journal` is true only when `ServerConfig::journal_dir` is set. A
+lists every request method in `loom_protocol::methods::ALL` (27 methods);
+`durable_journal` is true only when `ServerConfig::journal_dir` is set.
+`PROTOCOL_VERSION` remains 1; added fields/methods are advertised through
+snapshot info and `capabilities.methods` for feature detection. A
 mismatched version returns `-32600 invalid_request` with
 `details.supported_protocol_versions: [1]`; a duplicate `initialize` returns
 `-32003 invalid_state`; absent capability fields mean false.
@@ -103,13 +113,13 @@ mismatched version returns `-32600 invalid_request` with
 One server notification method, `session/event`, with params
 `{ session_id, seq, event_id, timestamp, event: { type, ... } }` where
 `timestamp` is Unix milliseconds and `event_id` is a protocol-level UUID. The
-protocol owns a 17-variant `SessionEvent` enum decoupled from core `AgentEvent`
+protocol owns an 18-variant `SessionEvent` enum decoupled from core `AgentEvent`
 (with core emitting the missing facts). Event types, snake_case:
 
 - lifecycle: `agent_start`, `agent_end { reason }`
-- turn: `turn_start { turn_id, index }`, `turn_end { turn_id, index, usage?, stop_reason?, reason? }`
+- turn: `turn_start { turn_id, index }`, `turn_end { turn_id, index, usage?, context?, stop_reason?, reason? }`
 - message: `message_start { message_id, role, turn_id }`,
-  `message_delta { message_id, delta }`, `message_end { message_id, message }`
+  `message_delta { message_id, delta }`, `message_end { message_id, message, usage?, context? }`
 - tools: `tool_start { tool_call_id, tool_name, arguments }`,
   `tool_update { tool_call_id, tool_name, update }`,
   `tool_end { tool_call_id, tool_name, result, is_error, error?, duration_ms?, truncated? }`
@@ -118,8 +128,14 @@ protocol owns a 17-variant `SessionEvent` enum decoupled from core `AgentEvent`
 - retry: `retry_start { attempt, delay_ms, reason, status_code?, provider_code? }`,
   `retry_end { attempt, outcome: succeeded | exhausted | cancelled }`
 - compaction: `compaction_start { trigger }`,
-  `compaction_end { trigger, outcome: compacted | skipped | failed, error? }`
+  `compaction_end { trigger, outcome: compacted | skipped | failed, context?, error? }`
+- state: `state_changed { info }` when visible `SessionInfo` changes through
+  control calls or the post-turn/manual-compaction refresh
 - failure: `error { error, turn_id? }`
+
+`ContextUsage { prompt_tokens, context_window }` is carried on `info.context`
+and the optional `context` fields above for assistant `message_end`,
+`turn_end`, and successful manual `compaction_end`.
 
 Deltas are block-indexed: the protocol owns its `MessageDelta`:
 `text_delta { index, delta }`, `thinking_delta { index, delta }`,
@@ -172,11 +188,14 @@ trigger includes `manual`.
   events; when replay is impossible the snapshot from the session log is the
   fallback.
 - Snapshot: `{ session_id, log_epoch, seq, status: idle | running,
-  active_turn?, messages, pending_interactions, usage?, model? }`, where
-  `messages` is the projected model-visible transcript (system-free,
-  post-compaction) and `usage` is the optional `SessionUsageSummary`
-  (input/output/cache-read/cache-creation tokens plus optional `cost_usd`)
-  refreshed from the backend at runtime creation and after each turn.
+  active_turn?, info: SessionInfo, messages: [{ entry_id?, message }],
+  pending_interactions, usage? }`, where `info` holds name, model, permission
+  mode, thinking level, plan state, and optional context usage; `messages` is
+  the projected model-visible transcript (system-free, post-compaction) and
+  pending synthesized messages have no `entry_id`; and `usage` is the optional
+  `SessionUsageSummary` (input/output/cache-read/cache-creation tokens plus
+  optional `cost_usd`) refreshed from the backend at runtime creation and after
+  each turn.
 
 ### Methods
 
@@ -184,8 +203,9 @@ trigger includes `manual`.
 `session/subscribe`, `session/resume`, `session/prompt { session_id, content:
 [{ type: "text", text } | { type: "attachment", ... }], streaming_behavior:
 "steer" | "follow_up" }`, `session/cancel`, `session/compact`, `session/list`,
-`session/set_model`, `session/set_permission_mode`, `session/fork`,
-`session/plan`, `session/set_name`, `session/delete`, `interaction/resolve`,
+`session/set_model`, `session/set_permission_mode`, `session/set_thinking`,
+`session/fork`, `session/plan`, `session/set_name`, `session/delete`,
+`interaction/resolve`,
 `attachment/begin`, `attachment/chunk`, `attachment/commit`,
 `attachment/abort`, `artifact/read`, `command/list`, `command/run`,
 `extension/list`, `extension/reload`, plus `session/event` notifications. A
@@ -203,12 +223,15 @@ implements them through the default `SessionBackend` hooks:
   the host's `models` source, the first registered runtime's backend, or an
   empty list.
 - `session/list {}` returns stored session summaries with the latest
-  `session`-namespaced custom entry name, leaf, entry/message counts; it
-  requires a configured store or a registered runtime's store.
-- `session/set_model { session_id, model }` and `session/set_permission_mode
-  { session_id, mode }` load the session on demand, require an idle session,
-  validate non-empty model / builtin mode (`default`, `accept-edits`, `bypass`,
-  `dont-ask`), and update the runtime model.
+  `session`-namespaced custom entry name, leaf, entry/message counts,
+  `updated_at` (Unix ms), and latest branch `model`, sorted newest first then
+  by id; it requires a configured store or a registered runtime's store.
+- `session/set_model { session_id, model }`, `session/set_permission_mode
+  { session_id, mode }`, and `session/set_thinking { session_id, level }` load
+  the session on demand, require an idle session, validate non-empty model /
+  builtin mode (`default`, `accept-edits`, `bypass`, `dont-ask`) / thinking
+  level (empty is `-32602`), and update per-session state; effective values are
+  persisted and advertised through `state_changed`.
 - `session/fork { session_id, from_entry_id? }` requires an idle session and
   returns the resulting `leaf`.
 - `session/plan { session_id, active? }` queries or toggles plan mode and
@@ -228,8 +251,8 @@ implements them through the default `SessionBackend` hooks:
 `session/prompt`, `session/cancel`, and `session/compact` operate only on a
 session already registered on the connection by create/load/subscribe/resume;
 an unregistered session returns `session_not_found`. `session/set_model`,
-`session/set_permission_mode`, `session/fork`, and `session/plan` load the
-session on demand.
+`session/set_permission_mode`, `session/set_thinking`, `session/fork`, and
+`session/plan` load the session on demand.
 
 ### Commands and extensions
 
@@ -288,14 +311,18 @@ session on demand.
 
 - Pending interactions are a persisted, projected queue; clients call
   `interaction/resolve { interaction_id, resolution }` reusing core
-  `InteractionResolution` (`Approved | Denied | Answered`). Result
+  `InteractionResolution` (`Approved | ApprovedAlways | Denied | Answered`).
+  Result
   `{ interaction_id, status: "resolved" | "already_resolved" | "unknown" }` is
   idempotent and never a JSON-RPC error. Resolution searches the connection's
   loaded session runtimes, resolves through `loom_session::resolve_interaction`
   (persisted once), and maps by kind: for tool approval `Approved` → allow,
-  `Denied` → deny, `Answered` → deny ("unexpected answer for tool approval");
-  for user input `Answered` → answer, `Denied` → tool error, `Approved` → tool
-  error.
+  `ApprovedAlways` → require a backend `ApprovalRecorder` (otherwise
+  `-32602`), call `remember_tool_approval` fail-closed before persisting the
+  resolution, and allow; `Denied` → deny, `Answered` → deny ("unexpected answer
+  for tool approval"); for user input `Answered` → answer, `Denied` → tool
+  error, `Approved`/`ApprovedAlways` → tool error. `InteractionKind::UserInput`
+  carries optional `options`, omitted on the wire when empty.
 - `ProtocolPermissionBroker` implements both `PermissionBroker` and
   `UserInputBroker`. It registers a oneshot waiter and persists the
   `PendingInteraction` entry (`tool_approval` or `user_input`) before emitting
@@ -333,9 +360,9 @@ on the producer side (Bash output in ~30 ms windows).
 
 **ZCode V4 snapshot/delta row-projection state machine.** Topic subscriptions
 with snapshot/delta frames and a closed set of row/state patch operations are a
-heavy frontend state machine with no loom client yet attached. Ordered events
-with `seq` plus snapshot replay give the same reconnect guarantees with a
-fraction of the surface.
+heavy frontend state machine that no loom client needed; the shipped
+`loom-app-client` consumes ordered events with `seq` plus snapshot replay,
+which gives the same reconnect guarantees with a fraction of the surface.
 
 **ZCode envelope without `jsonrpc` or pi's custom `{id?,type}` RPC lines.**
 Both are JSON-RPC-shaped but non-standard, so standard tooling, error codes and
@@ -404,25 +431,34 @@ a single workspace is simpler; multi-workspace routing stays deferred.
   thinking/text/tool events, compact, cancel), `subscribe_resume.rs` (replay
   from `after_seq`, snapshot fallback on stale epoch/gap, durable journal and
   epoch replay, stale pending cleanup), `steering.rs` (steer and follow-up
-  queuing), `approvals.rs` (persisted pending, idempotent resolution, cancel
-  denial), `user_input.rs` (persisted user-input interactions, fail-closed
-  paths), `attachments.rs` (upload limits, sha256, commit, abort,
-  `artifact/read`), `control.rs` (`model/list`, `session/list`, `set_model`,
-  `set_permission_mode`, `fork`, `plan`, `set_name`, `delete`), `commands.rs`
-  (`command/list`, `command/run`, `extension/list`, `extension/reload` and
-  idle-session rules), `usage_summary.rs` (snapshot usage totals), and
-  `streaming.rs` (bounded outbound backpressure without drops); protocol
-  `commands_wire` tests round-trip the command/extension wire types.
+  queuing), `approvals.rs` (persisted pending, idempotent resolution,
+  cancel denial), `always_allow.rs` (`approved_always` recorder behavior,
+  fail-closed without a recorder, same-runtime auto-allow), `user_input.rs`
+  (persisted user-input interactions, options, fail-closed paths),
+  `attachments.rs` (upload limits, sha256, commit, abort, `artifact/read`),
+  `control.rs` (`model/list`, `session/list`, `set_model`,
+  `set_permission_mode`, `set_thinking`, `fork`, `plan`, `set_name`, `delete`),
+  `session_state.rs` (`state_changed` metadata, thinking updates),
+  `commands.rs` (`command/list`,
+  `command/run`, `extension/list`, `extension/reload` and idle-session rules),
+  `usage_summary.rs` (snapshot usage totals), and `streaming.rs` (bounded
+  outbound backpressure without drops); protocol `commands_wire` tests
+  round-trip the command/extension wire types.
+- `crates/loom-app-client/tests/*` drive the typed client over in-memory duplex
+  streams (client flow, cursors/state helpers, attachment upload, mock peer);
+  `crates/loom-tui/tests/*` cover rendering snapshots and app state.
 - `crates/loom-coding-agent/tests/app_server_e2e.rs`, `app_server_flows.rs`,
   `app_server_errors.rs`, and `app_server_usage.rs` drive the real `loom
   --app-server` binary/backend over in-memory duplex pipes with
   `ScriptedProvider` against a tempfile workspace, covering protocol flows,
   control methods, error mapping, usage summaries, and the REPL session-store
   sharing; `repl.rs` covers CLI argument parsing (`--app-server`,
-  `--workspace`, `--resume` rejection, headless conflicts).
+  `--workspace`, `--resume` rejection, headless conflicts); `tui_frontend.rs`
+  and `tui_e2e.rs` cover the in-process TUI connection and PTY flows.
 - `loom-core` stays free of I/O and protocol types; `loom-app-server` does not
-  depend on `loom-coding-agent`. `docs/protocol.md` documents the user-facing
-  protocol surface.
+  depend on `loom-coding-agent`; `loom-protocol` stays wire-only and
+  `loom-app-client` depends only on `loom-core`/`loom-protocol`.
+  `docs/protocol.md` documents the user-facing protocol surface.
 
 ## Deferred
 

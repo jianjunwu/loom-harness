@@ -36,7 +36,11 @@ supersedes this note: structured output, subagent runtime, and `ScriptedProvider
 moved out of core into `loom-structured`, `loom-subagent`, and `loom-testing`;
 extension packages ship through `loom-packages`/`/ext`/`loom ext`; the protocol
 grows to 26 methods with command/extension discovery and `api_version`;
-coding-agent built-ins are registered through `loom-ext`.
+coding-agent built-ins are registered through `loom-ext`. The
+[TUI frontend and app client](2026-12-17-tui-frontend-and-app-client.md) note
+adds `loom-app-client`/`loom-tui`, `session/set_thinking` (27 methods total),
+snapshot `info`/`state_changed` and context usage, structured user-input
+options, and `approved_always` persistence.
 
 ## Decision
 
@@ -86,17 +90,23 @@ the rule to the user config after the turn via `add_permission_rule`.
 ### User input and `ask_user`
 
 Core adds `UserInputBroker::request_user_input`, `PendingInteraction::user_input`,
-`InteractionKind::UserInput`, and `InteractionResolution::Answered`.
+`InteractionKind::UserInput`, and `InteractionResolution::Answered`;
+`request_user_input_with_options` and `InteractionKind::UserInput { prompt,
+options }` carry structured choices (options omitted when empty).
 `ask_user` (sequential, read-only, not concurrency-safe) accepts a question and
-optional options, requires an installed broker, and turns broker failure into a
-tool error. In the coding agent, `ChannelUserInputBroker` persists the pending
-interaction, prompts the REPL, and persists the resolution like approvals,
-failing closed on persistence errors, missing interaction entries, disconnect,
-or EOF. The app-server `ProtocolPermissionBroker` implements both
-`PermissionBroker` and `UserInputBroker`, serving both over
-`interaction_pending` / `interaction/resolve` with the same idempotent resolve
-statuses and stale-pending cleanup (`"session resumed after interruption"`)
-used for approvals.
+optional options, forwards them to the broker, requires an installed broker,
+and turns broker failure into a tool error. In the coding agent,
+`ChannelUserInputBroker` persists the pending interaction, prompts the REPL,
+and persists the resolution like approvals, failing closed on persistence
+errors, missing interaction entries, disconnect, or EOF; text-only surfaces
+compose options as `- choice` bullets. The app-server
+`ProtocolPermissionBroker` implements both `PermissionBroker` and
+`UserInputBroker`, serving both over `interaction_pending` /
+`interaction/resolve` with the same idempotent resolve statuses and stale-pending
+cleanup (`"session resumed after interruption"`) used for approvals;
+`approved_always` persists an allow rule through the backend `ApprovalRecorder`
+before resolving (failing closed when absent) and retains a
+`RememberedApproval` matcher for same-runtime auto-allow.
 
 ### Context instruction files and prompt templates
 
@@ -176,13 +186,15 @@ parsed as raw JSON, a fenced ```json block, or the span from first `{` to last
 `loom-protocol` adds `model/list`, `session/list`, `session/set_model`,
 `session/set_permission_mode`, `session/fork`, `session/plan`,
 `session/set_name`, and `session/delete`; the redesign adds `command/list`,
-`command/run`, `extension/list`, and `extension/reload` (26 request methods
-total). `loom-app-server` implements them via default `SessionBackend` hooks,
-requiring idle sessions for mutations; session names are persisted as a custom
-entry in the `session` namespace. `initialize` capabilities advertise `methods`
-(all request methods), `api_version`, and `durable_journal`; snapshots include
-`usage: Option<SessionUsageSummary>` refreshed from the backend at runtime
-creation and after each turn. The journal is still always kept in memory and
+`command/run`, `extension/list`, and `extension/reload`, and the TUI note adds
+`session/set_thinking` (27 request methods total). `loom-app-server`
+implements them via default `SessionBackend` hooks, requiring idle sessions for
+mutations; session names are persisted as a custom entry in the `session`
+namespace. `initialize` capabilities advertise `methods` (all request methods),
+`api_version`, and `durable_journal`; snapshots include `info: SessionInfo`,
+`messages: Vec<SnapshotMessage>`, and `usage: Option<SessionUsageSummary>`
+refreshed from the backend at runtime creation and after each turn, and visible
+metadata changes emit `state_changed`. The journal is still always kept in memory and
 bounded by `max_journal_events` (default 4096); when the host configures
 `ServerConfig::with_journal_dir` (the reference CLI `--app-server` enables it
 under `<workspace>/.loom/sessions/journal` alongside the file session store and
@@ -335,8 +347,11 @@ runtime dependencies into libraries and force a logging policy on hosts.
 Libraries only emit cheap debug spans; applications install and filter their
 own subscriber/exporter.
 
-**Deferred surfaces: TUI/web apps, hosted package marketplace, Google/Bedrock
-adapters.** `loom-tui`/`loom-app` remain future frontends; the minimal core
+**Deferred surfaces: web apps, hosted package marketplace, Google/Bedrock
+adapters.** The terminal frontend ships as `loom-tui` with `loom-app-client`
+(see [TUI frontend and app client](2026-12-17-tui-frontend-and-app-client.md));
+`loom-coding-agent` is the only in-repo application and other hosts (web or
+otherwise) are built downstream on the harness crates. The minimal core
 redesign ships a package installer (`loom-packages`, `/ext`, `loom ext`) with
 installs from local/git/archive/registry-index sources and capability consent,
 while a hosted marketplace and dependency resolution remain deferred; provider
@@ -405,18 +420,20 @@ now; WASM extension runtimes remain deferred.
 - `cargo test -p loom-protocol` and `cargo test -p loom-app-server` cover the
   methods (including commands/extensions), capabilities/`api_version`, journal
   replay, usage summaries, and user input.
+- `cargo test -p loom-app-client` and `cargo test -p loom-tui` cover the client
+  over duplex streams and TUI rendering/state; coding-agent PTY tests in
+  `tests/tui_e2e.rs` exercise the real TUI and `--repl` fallback.
 - `cargo test --workspace --all-features` (or
   `cargo test -p loom-coding-agent --features scripting`) covers context files,
   permission rules, `ask_user`, packages/extensions/commands, headless
   CLI/output, MCP config/manager/session, subagent delegation, custom
-  providers, thinking/cost, and config settings.
+  providers, thinking/cost, config settings, and TUI/PTY flows.
 - `cargo run -p loom-evals -- evals/` runs the committed offline scenarios.
 - `docs/protocol.md` documents the wire surface for clients.
 
 ## Deferred
 
 - Sandboxed tool execution and stronger isolation boundaries.
-- TUI (`loom-tui`) and application (`loom-app`) frontends.
 - Hosted package marketplace and dependency resolution beyond the shipped
   `loom-packages` installer (`/ext`, `loom ext`).
 - WASM extension tier.
@@ -436,6 +453,7 @@ now; WASM extension runtimes remain deferred.
 - [Compaction and tool context](2026-12-16-compaction-and-tool-context.md)
 - [MCP client](../feature/2026-12-16-mcp-client.md)
 - [JSON-RPC app-server protocol](2026-12-16-app-server-protocol.md)
+- [TUI frontend and app client](2026-12-17-tui-frontend-and-app-client.md)
 - [Error taxonomy and retry](2026-12-16-error-taxonomy-and-retry.md)
 - [Multimodal media contract](2026-12-16-multimodal-media-contract.md)
 - [Protocol user documentation](../../../../docs/protocol.md)

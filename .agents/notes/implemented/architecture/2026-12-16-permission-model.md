@@ -30,8 +30,11 @@ permission gate) and `StopReason::MaxTokens` tool calls that never execute.
   `PermissionBroker` is an async `request_approval(&PermissionRequest)` point.
   A broker returning `Ask` is treated as fail-closed by the loop.
 - `UserInputBroker` is an async `request_user_input(prompt) -> Result<String,
-  LoomError>` point. `InteractionKind` carries both `tool_approval` and
-  `user_input { prompt }`, and `PendingInteraction::user_input` builds
+  LoomError>` point, plus `request_user_input_with_options(prompt, options)`
+  whose default composes `- choice` prompt lines so text-only brokers keep
+  working. `InteractionKind` carries both `tool_approval` and
+  `user_input { prompt, options }` (`options` omitted on the wire when empty);
+  `PendingInteraction::user_input` and `user_input_with_options` build
   user-input queue entries; brokers own pending persistence and must fail
   closed when no client can answer.
 - `Tool` exposes `is_read_only()` (default false) and
@@ -151,15 +154,25 @@ may rewrite the result.
   also deny.
 - `ChannelUserInputBroker` implements `UserInputBroker` with the same persisted
   interaction pattern (`PendingInteraction::user_input`, `InteractionKind::
-  UserInput { prompt }`), forwarding a `UserInputRequest` and awaiting an answer;
-  absent/disconnected clients, failed persistence, or a `Denied` resolution
-  return a `LoomError` so the tool call fails closed. The `ask_user` tool
-  (`crates/loom-coding-agent/src/tools/ask_user.rs`, schema `{ question,
+  UserInput { prompt, options }`), forwarding a `UserInputRequest` and awaiting
+  an answer; absent/disconnected clients, failed persistence, or a `Denied`
+  resolution return a `LoomError` so the tool call fails closed. The `ask_user`
+  tool (`crates/loom-coding-agent/src/tools/ask_user.rs`, schema `{ question,
   options? }`, sequential, read-only metadata, not concurrency safe) reads the
-  session's shared broker slot at execution time, composes the question with
-  `- option` bullets, returns the answer text, errors `"no interactive client
-  available to answer questions"` when no broker is installed, and wraps broker
-  failures as `"user input failed: …"`.
+  session's shared broker slot at execution time, calls
+  `request_user_input_with_options` (text-only brokers compose `- option`
+  bullets), returns the answer text, errors `"no interactive client available
+  to answer questions"` when no broker is installed, and wraps broker failures
+  as `"user input failed: …"`.
+- The app-server `ProtocolPermissionBroker` serves the same persisted
+  interactions over the wire. `interaction/resolve` accepts `approved_always`
+  only for tool approvals, requires a backend `ApprovalRecorder` (otherwise
+  `-32602`), calls `remember_tool_approval` fail-closed before persisting the
+  resolution, and retains the returned `RememberedApproval` matcher so matching
+  permission requests in the same runtime auto-allow before creating a pending
+  interaction. The coding-agent recorder writes the same escaped
+  `always_allow_rule` as the REPL into the user config (deduplicating repeated
+  rules) and queues it for the session.
 - The REPL installs the channel permission broker and
   `install_interactive_user_input` broker for the session and runs a `select!`
   loop during a turn: approval requests print `approve tool <name> <args>
@@ -191,7 +204,12 @@ may rewrite the result.
   plan-mode policy paths, plan tools, approval flow, `/mode`, `/plan`, and
   interaction persistence; `permission_rules.rs` covers user-layer rule
   loading, config precedence, and rule matcher behavior; `ask_user.rs` covers
-  broker installation, answers, and fail-closed paths. Tests are offline.
+  broker installation, answers, and fail-closed paths; app-server tests cover
+  `approved_always` persistence/auto-allow and user-input options. Tests are
+  offline.
+- TUI permission surfaces: `loom-tui` modal/picker tests cover approval choices
+  and `ask_user` option selection; the coding-agent PTY test covers the real
+  TUI path against the in-process app server.
 
 ## Alternatives considered
 
@@ -235,3 +253,9 @@ layer, and the REPL's always-allow persistence writes there.
 - Typed glob matchers let users express safe command/path exceptions without
   broad tool-level allows, while literal always-allow rules escape
   metacharacters so one approved command does not become a wildcard rule.
+
+## Related
+
+- [JSON-RPC app-server protocol](2026-12-16-app-server-protocol.md)
+- [TUI frontend and app client](2026-12-17-tui-frontend-and-app-client.md)
+- [Harness completion](2026-12-16-harness-completion.md)

@@ -63,11 +63,13 @@ crates/                Cargo workspace members (crates/*, edition 2024, resolver
   loom-ext/            Extension manifest/api version/capabilities, generation registry, host/api/lifecycle
   loom-packages/       Package sources (local/git/archive/registry index), PackageManager, lockfile, consent
   loom-script/         Lua extension layer on loom-ext: per-generation actor VM, behind `scripting`
-  loom-protocol/       Wire-only JSON-RPC 2.0 app-server protocol (envelope, LF codec, 26 methods, errors)
+  loom-protocol/       Wire-only JSON-RPC 2.0 app-server protocol (envelope, LF codec, 27 methods, errors)
   loom-app-server/     App-server host library (dispatch, snapshots, durable journal, translations, handlers)
+  loom-app-client/     App-server protocol client (typed methods, event stream, cursor, interactions, attachments)
+  loom-tui/            Coding-agent terminal frontend: terminal engine, renderers, editor, transcript, app state/modals, runner
   loom-providers/      Anthropic/OpenAI Chat/OpenAI Responses adapters, auth/OAuth, catalog, tokens, pricing
   loom-session/        JSONL schema v2 store + migration, projection, compaction v2, media budget, microcompact
-  loom-coding-agent/   Reference CLI/library (`loom`): runtime, built-in extension layer, base tools, REPL, headless, app-server
+  loom-coding-agent/   Reference CLI/library (`loom`): runtime, built-in extension layer, base tools, TUI (in-process app server), line REPL, headless, app-server
   loom-policy/         Permission rule engine (globs, escape_glob), dangerous-command heuristic, GuardedTool
   loom-resources/      SKILL.md / prompt template discovery with project trust, SkillTool, package resources
   loom-mcp/            MCP client (stdio + streamable HTTP, OAuth token-store trait, timeouts, progress)
@@ -79,8 +81,12 @@ tools/                 new_agent_note.py, verify_agent_notes.py, check_file_size
 .github/workflows/     checks.yml (Rust checks, Agent Notes, file-size gates)
 ```
 
-Still planned: later `loom-tui` and `loom-app` frontends. Full per-file layout,
-including `loom-core/src` modules, is in
+`loom-coding-agent` is the only application in this workspace and is complete:
+it ships the `loom` CLI with the `loom-tui` terminal frontend, line REPL,
+headless mode, extension CLI, and app-server entry. Future applications
+(personal assistants, voice assistants, and other hosts) are built on the
+harness crates outside this repository rather than as additional in-repo
+frontends. Full per-file layout, including `loom-core/src` modules, is in
 [docs/architecture.md#repository-layout](docs/architecture.md#repository-layout).
 
 ## Toolchain
@@ -100,9 +106,12 @@ cargo test -p loom-ext
 cargo test -p loom-packages
 cargo test -p loom-protocol
 cargo test -p loom-app-server
+cargo test -p loom-app-client
+cargo test -p loom-tui
 cargo test --test agent_loop              # loop behavior
 cargo test --test contract                # type/serde contracts
 cargo test -p loom-coding-agent --features scripting
+cargo run -p loom-coding-agent -- [--workspace DIR]       # TUI on a TTY; --repl for line REPL
 cargo run -p loom-coding-agent -- --app-server [--workspace DIR]
 cargo run -p loom-coding-agent -- -p "prompt" [--output-format text|json]
 cargo run -p loom-coding-agent -- ext list|search|install|remove|update ...
@@ -176,13 +185,14 @@ contract set, configuration surface, and pitfalls are in
 - Media accounting constants and token estimators live in `loom-compaction`; the context media cap replaces older images only in the request projection, never in session entries.
 - Cancellation flows through `CancellationToken` into model streams, tools, compaction/summarizer calls, and approval requests; cancel ends with `agent_end` reason=cancelled.
 - Hooks run in registration order; middleware is an onion chain (first added is outermost). Transform hooks and middleware errors fail closed; notification/lifecycle errors are recorded on the extension and swallowed.
-- Permission and user input fail closed: an unresolved `Ask`, a broker failure, or a missing broker denies/errors. Permission rules, `permission_mode`, `trust_project`, and `[packages].registry` come only from the user config layer; the coding-agent default `permission_mode` is `bypass` when omitted.
+- Permission and user input fail closed: an unresolved `Ask`, a broker failure, or a missing broker denies/errors. Permission rules, `permission_mode`, `trust_project`, `[ui]` (`theme`), and `[packages].registry` come only from the user config layer; the coding-agent default `permission_mode` is `bypass` when omitted.
 - The JSONL session log is the source of truth; v2 projection is System-free; compaction uses inclusive `first_kept_entry_id` (legacy `replaces_up_to` is exclusive). Microcompaction is request-only and never persisted.
 - Extension generations are immutable: a callback or registration holding a stale generation fails with `stale extension generation`; missing capability requirements fail closed at load.
 - Package trust and consent fail closed: project packages under `.loom/packages` require `trust_project`; installs/updates that add capabilities need exact consent; package management never edits permission rules.
 - Coding-agent built-in capabilities live in a built-in extension layer (`builtin:*`); later same-name Lua/package registrations replace built-ins deterministically; hooks and middlewares keep built-in order ahead of Lua.
 - MCP lives in `loom-mcp`, not core; project MCP config loads only with `trust_project`; MCP adapters default to sequential execution.
-- App-server runtime failures travel as `session/event` notifications, never as JSON-RPC error responses. `loom-protocol` depends only on `loom-core`; `loom-app-server` does not depend on the coding agent.
+- App-server runtime failures travel as `session/event` notifications, never as JSON-RPC error responses. `loom-protocol` depends only on `loom-core` and stays wire-only (no client runtime); `loom-app-server` does not depend on the coding agent.
+- The TUI talks to the coding-agent runtime only through `loom-app-client` and the app-server protocol (in-process duplex in `loom`); `loom-tui` never depends on `loom-coding-agent`. The `loom` CLI defaults to the TUI only when stdin and stdout are terminals and `--repl`/`--app-server`/`--print`/help/version are absent; `--repl` or redirected streams use the line REPL. The TUI restores the terminal (alternate screen, raw mode, panic hook) on exit.
 - Context instruction files ignore symlinks and non-regular files; workspace/ancestor `SYSTEM.md` and `APPEND_SYSTEM.md` require `trust_project`; the combined `AGENTS.md` body is capped at 32 KiB.
 - Libraries only emit `tracing` debug spans (`agent.run`, `agent.turn`, `model.call`, `tool.call`, `provider.request`); hosts install any subscriber or exporter.
 
@@ -234,11 +244,19 @@ contract set, configuration surface, and pitfalls are in
   usage_summary}.rs`; `crates/loom-app-server/tests/*` drive
   `ScriptedProvider`-backed sessions over in-memory duplex pipes; coding-agent
   `app_server_*.rs` cover the real `--app-server` entry point.
+- App client and TUI: `crates/loom-app-client/tests/*` cover typed methods,
+  event streams, cursors, interactions, and attachments over in-memory duplex
+  pipes; `crates/loom-tui` tests cover rendering snapshots/`TestBackend`-style
+  frames, editor/input, markdown/tool/diff renderers, modal keys, and app
+  state; coding-agent `tests/tui_frontend.rs` covers in-process connect and
+  shutdown, and `tests/tui_e2e.rs` drives the real binary through a
+  `portable-pty` terminal with `vt100` screen assertions and wiremock SSE
+  provider responses (TUI default, `--repl` fallback, alternate-screen restore).
 - Coding-agent tests cover headless CLI/output, permission rules and ask_user,
   context files, MCP wiring, subagent delegation, provider kinds/thinking/cost,
   packages and extensions, media and attachments, plan mode, `tool_search`,
   prompt sections, session features, retry, timeouts, backend methods, config,
-  and REPL/e2e flows.
+  TUI/PTY flows, and REPL/e2e flows.
 - Evals: `crates/loom-evals` tests cover scenario parsing and runner
   expectations; `evals/*.toml` run with `cargo run -p loom-evals -- evals/`.
 - Feature-gated Lua tests run with

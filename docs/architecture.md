@@ -45,16 +45,24 @@ crates/                Cargo workspace members (crates/*, edition 2024, resolver
   loom-ext/            Extension manifest/api version/capabilities, generation registry, host/api/lifecycle/types
   loom-packages/       Package sources (local/git/archive/registry index), PackageManager, lockfile, consent
   loom-script/         Lua extension layer on loom-ext: per-generation actor VM, hooks/middleware/tools/etc., behind `scripting`
-  loom-protocol/       Wire-only JSON-RPC 2.0 app-server protocol (envelope, LF codec, 26 methods, error codes,
+  loom-protocol/       Wire-only JSON-RPC 2.0 app-server protocol (envelope, LF codec, 27 methods, error codes,
                        params/results, SessionEvent, initialize protocol_version/api_version)
   loom-app-server/     App-server host library (dispatch, runtime snapshots, durable journal, event translation,
                        broker bridge, attachments, commands/extensions, handlers/control.rs)
+  loom-app-client/     App-server protocol client: typed methods, event stream, session cursor, pending interactions,
+                       attachment upload (client.rs, events.rs, cursor.rs, interactions.rs, error.rs)
+  loom-tui/            Coding-agent terminal frontend: terminal engine/drawing, input and keymap, theme, width/wrapping,
+                       editor/composer, markdown and syntax highlighting, diff and tool renderers, transcript cells,
+                       view/footer/modals, app state/effects/modal keys, async runner (lib.rs, term.rs, input.rs, theme.rs,
+                       frame.rs, width.rs, editor.rs, markdown.rs, highlight.rs, diff.rs, tool.rs, slash.rs, app/, view/,
+                       transcript/, run/)
   loom-providers/      Anthropic/OpenAI Chat/OpenAI Responses adapters (single-attempt classified errors, SSE, debug spans),
                        auth/OAuth refresh, catalog refresh, token counters, media matrix/capability gating, Retry-After parsing, pricing
   loom-session/        JSONL schema v2 store (create/load/list/append/fork/delete) + migration, projection, compaction v2,
                        context media budget, prompt snapshots, interactions, usage/totals, microcompact, branch summaries
   loom-coding-agent/   Reference CLI/library (`loom`): runtime/session/config/built-in extension layer/MCP/packages/media/approval,
-                       built-in base tools (read/write/edit/bash/glob/grep), REPL, headless --print, --app-server, `loom ext`
+                       built-in base tools (read/write/edit/bash/glob/grep), TUI frontend (in-process app server),
+                       line REPL, headless --print, --app-server, `loom ext`
   loom-policy/         Permission rule engine (command/path globs, escape_glob), dangerous-command heuristic, GuardedTool
   loom-resources/      SKILL.md / prompt template discovery with project trust, template render/render_args, SkillTool,
                        manifest-bundled package resources (load_package_resources)
@@ -69,7 +77,12 @@ tools/                 new_agent_note.py, verify_agent_notes.py,
 .github/workflows/     checks.yml (Rust checks, Agent Notes, file-size gates)
 ```
 
-Still planned: later `loom-tui` and `loom-app` frontends.
+`loom-coding-agent` is the only application in this workspace and is complete:
+it ships the `loom` CLI with the terminal UI frontend (`loom-tui`), line REPL,
+headless mode, extension CLI, and app-server entry. Future applications
+(personal assistants, voice assistants, and other hosts) are built on the
+harness crates outside this repository rather than as additional in-repo
+frontends.
 
 ## Architecture invariants
 
@@ -326,9 +339,12 @@ Still planned: later `loom-tui` and `loom-app` frontends.
   built-ins deterministically, built-in hooks run before Lua hooks, built-in
   middlewares keep the established order ahead of Lua middlewares, and resource
   precedence is disk < package-bundled < extension-registered. The library
-  runtime modules are embeddable; frontend modules under `frontend/` (`repl`,
-  `headless`, `cli`, `ext_cli`, `ext_commands`, `render`, `app_server`) and
-  `main.rs` are thin frontends over the runtime API.
+  runtime modules are embeddable; frontend modules under `frontend/` (`tui`,
+  `repl`, `headless`, `cli`, `ext_cli`, `ext_commands`, `render`,
+  `app_server`) and `main.rs` are thin frontends over the runtime API. The TUI
+  frontend starts the app server in-process over a duplex stream with the same
+  `app_server_components` as `--app-server`, connects `loom-app-client`, and
+  awaits or aborts the server task on exit so no task outlives the process.
 - Skills are metadata-first (`SKILL.md` frontmatter, body loaded by the `Skill`
   tool); injected metadata and tool output include each skill directory with
   guidance to resolve relative paths against it; project resources under `.loom/` load only when `trust_project` is
@@ -393,11 +409,19 @@ Still planned: later `loom-tui` and `loom-app` frontends.
   mode fallback and dangerous-command escalation. REPL `a`/`always` answers
   create an allow rule whose `command`/`path` is literalized with `escape_glob`,
   auto-allow matching calls in the same turn, and persist to the user config
-  after the turn. `trust_project`, `permission_mode`, and `[packages].registry`
-  are user-layer only.
-- User input is a fail-closed broker seam: core defines `UserInputBroker` and
-  `PendingInteraction::user_input`; the `ask_user` tool errors without a
-  broker; `ChannelUserInputBroker` persists the pending/resolved interaction
+  after the turn. The app-server `approved_always` resolution uses the
+  backend's `ApprovalRecorder` to persist the same rule immediately, fails
+  closed when no recorder is available or persistence fails, and retains the
+  resulting `RememberedApproval` matcher so matching permission requests in the
+  same runtime auto-allow before creating a pending interaction. `trust_project`,
+  `permission_mode`, `[ui]` (`theme`), and `[packages].registry` are
+  user-layer only.
+- User input is a fail-closed broker seam: core defines `UserInputBroker`,
+  `PendingInteraction::user_input`, and `request_user_input_with_options`;
+  `InteractionKind::UserInput` carries optional structured `options` (omitted
+  when empty) and the `ask_user` tool forwards its choices; text-only brokers
+  compose options as `- choice` prompt lines. The `ask_user` tool errors without
+  a broker; `ChannelUserInputBroker` persists the pending/resolved interaction
   like approvals, and app-server's `ProtocolPermissionBroker` serves both
   permission and user-input requests over `interaction_pending` /
   `interaction/resolve`.
@@ -441,20 +465,26 @@ Still planned: later `loom-tui` and `loom-app` frontends.
   `loom-protocol` depends only on `loom-core` contracts (+ serde/thiserror and
   optional tokio `io`); `loom-app-server` depends on core/protocol/session, not
   on the coding agent.
-- App-server has 26 request methods, including control (`model/list`,
+- App-server has 27 request methods, including control (`model/list`,
   `session/list`, `session/set_model`, `session/set_permission_mode`,
-  `session/fork`, `session/plan`, `session/set_name`, `session/delete`),
-  commands (`command/list`, `command/run`), and extensions (`extension/list`,
-  `extension/reload`). Control and command/extension mutations go through
-  default `SessionBackend` hooks and require an idle session;
-  `command/list`/`extension/list` are read-only and load on demand.
+  `session/set_thinking`, `session/fork`, `session/plan`, `session/set_name`,
+  `session/delete`), commands (`command/list`, `command/run`), and extensions
+  (`extension/list`, `extension/reload`). Control and command/extension
+  mutations go through default `SessionBackend` hooks and require an idle
+  session; `command/list`/`extension/list` are read-only and load on demand.
   `command/list` kinds are `extension`, `skill`, `template`, `builtin`;
   `command/run` returns text output; `extension/list` returns the generation
   and extension metadata/errors; `extension/reload` reports `reloaded`.
   `initialize` advertises `protocol_version` (1), `api_version`
   (`loom_protocol::EXTENSION_API_VERSION`, 1) in its result, `capabilities.methods`
-  (all 26 methods), and `durable_journal`; snapshots carry
-  `usage: Option<SessionUsageSummary>` refreshed from the backend.
+  (all 27 methods), and `durable_journal`. Snapshots carry `info: SessionInfo`
+  (name, model, permission mode, thinking level, plan state, context usage)
+  and `messages: Vec<SnapshotMessage { entry_id?, message }>` (pending
+  synthesized messages have no `entry_id`), plus `usage: Option<SessionUsageSummary>`
+  refreshed from the backend; visible metadata changes emit `state_changed`.
+  `ContextUsage` rides `info.context`, assistant `message_end`, `turn_end`, and
+  successful manual `compaction_end`; `session/list` entries include
+  `updated_at` (Unix ms) and latest branch `model`, sorted newest first.
 - App-server durable journal is opt-in via `ServerConfig::with_journal_dir`
   (`<dir>/<session_id>.jsonl` + `<session_id>.epoch` + `<session_id>.seq`,
   bounded by `max_journal_events` with atomic rewrite, malformed tail truncated
@@ -476,6 +506,33 @@ Still planned: later `loom-tui` and `loom-app` frontends.
   `turn_start`. The reference CLI `--app-server` enables the journal under
   `.loom/sessions/journal` together with the file session store and model
   catalog.
+- Frontends: the `loom` binary opens the `loom-tui` terminal UI by default only
+  when stdin and stdout are both terminals and none of `--repl`, `--app-server`,
+  `--print`, `--help`, or `--version` is set; `--repl` or redirected streams
+  fall back to the line REPL, and `--resume`, `--model`, and
+  `--permission-mode` apply to both interactive paths. `loom-tui` talks to the
+  coding-agent runtime only through `loom-app-client` over the app-server
+  protocol (in-process duplex in `loom`) and never depends on
+  `loom-coding-agent`; `loom-protocol` stays wire-only with no client runtime,
+  and `loom-app-client` depends only on `loom-core`/`loom-protocol`. The TUI
+  enters the alternate screen with raw mode and bracketed paste, restores the
+  terminal on normal exit, error, or panic hook, and resolves `[ui] theme`
+  before entering the terminal.
+- TUI layering and `loom-app-client` contract: `loom-tui` separates terminal
+  engine/drawing (`term`, `frame`, `width`, `input`, `theme`), renderers
+  (`markdown`, `highlight`, `diff`, `tool`, `slash`, `view`, `transcript`),
+  and app logic (`app` state/effects/modal keys, `run` async runner); the
+  runner only receives `AppClient` + `EventStream` and drives effects through
+  typed client methods. `loom-app-client::connect_stream` splits a duplex
+  stream, spawns reader/writer tasks, surfaces protocol errors as
+  `ClientError`, exposes `initialize`, session create/subscribe/load/resume,
+  control/command/extension methods, interaction resolution, and attachment
+  upload; callers must subscribe with the snapshot cursor before consuming
+  live events. Tests use `loom_tui` snapshot/`TestBackend`-style frame checks
+  for rendering and a `portable-pty` + `vt100` + wiremock end-to-end test in
+  `loom-coding-agent` (redirected streams also exercise the line REPL
+  fallback) with temp HOME/config/workspace and per-command env so the parent
+  process environment is untouched.
 - Headless `--print`/`-p` runs one turn with fail-closed approvals, defaults to
   `--output-format text`, emits one `SessionEventParams` JSON line per event in
   `json` mode, resumes an existing session via `--session`, and exits 0 only on
@@ -532,7 +589,8 @@ secrets come from env vars (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or
 `[models.<id>]`, `[providers.<name>]`, `[permissions]` (user layer only),
 `[retry]`, `[tools]` (`default_timeout_ms`, per-tool `timeouts`,
 `active_groups`), `[media]`, `[subagent]`, `[compaction]`, `[packages]`
-(`registry`, user layer only), `permission_mode` (user layer only),
+(`registry`, user layer only), `[ui]` (`theme`: `auto`, `dark`, `light`;
+user layer only, project `[ui]` is ignored), `permission_mode` (user layer only),
 `trust_project` (user layer only), `max_turns`, `output_budget_chars`. MCP
 servers use `mcp.json` (user `<config_dir>/mcp.json` plus trusted project
 `.loom/mcp.json`); instruction files are `AGENTS.md`, `SYSTEM.md`,
@@ -576,8 +634,8 @@ servers use `mcp.json` (user `<config_dir>/mcp.json` plus trusted project
   `permission_mode` is `bypass` when omitted. The dangerous-command heuristic
   is advisory only, not a security boundary, and escalates allow/read-only
   rules to Ask/Deny (explicit deny wins; bypass skips it). `trust_project`,
-  `permission_mode`, and `[packages].registry` come only from the user config
-  layer, never project config.
+  `permission_mode`, `[ui]` (`theme`), and `[packages].registry` come only from
+  the user config layer, never project config.
 - Context-window usage is `Usage::prompt_tokens()` (input plus cache
   read/creation; the OpenAI adapter normalizes its inclusive `prompt_tokens`
   to exclusive input); `latest_usage` resets at compaction and `migrate_entry`
@@ -650,11 +708,16 @@ servers use `mcp.json` (user `<config_dir>/mcp.json` plus trusted project
   fail the gate.
 - Permission rules come only from the user config layer; project
   `.loom/config.toml` cannot define `permissions`, `permission_mode`,
-  `trust_project`, or `[packages].registry` (merge preserves the user layer).
+  `[ui]` (`theme`), `trust_project`, or `[packages].registry` (merge preserves
+  the user layer).
   Always-allow rules from the REPL escape glob metacharacters in `command`
   (bash) and `path` arguments and are written to the user config after the
-  turn; they auto-allow matching calls in the same turn. First matching rule
-  wins, so an earlier deny rule beats a later allow.
+  turn; they auto-allow matching calls in the same turn. The app-server
+  `approved_always` resolution requires a backend `ApprovalRecorder`, persists
+  the escaped rule before resolving (failing closed otherwise), and keeps the
+  `RememberedApproval` matcher so matching requests in the same runtime
+  auto-allow. First matching rule wins, so an earlier deny rule beats a later
+  allow.
 - User input is fail-closed: `ask_user` without a broker returns a tool error;
   persistence failure, disconnect, dropped waiter, or a non-answer resolution
   becomes an error, and a stale pending interaction from a prior process is
@@ -729,3 +792,19 @@ servers use `mcp.json` (user `<config_dir>/mcp.json` plus trusted project
   reload, or model switches.
 - `CLAUDE.md` is a symlink to `AGENTS.md` and `.claude` points at `.agents`;
   edit through the real paths.
+- TUI frontend boundaries: `loom-tui` depends on `loom-protocol` and
+  `loom-app-client`, never on `loom-coding-agent`; all runtime effects go
+  through app-server methods and the event stream. The coding-agent TUI entry
+  uses `app_server_components` and an in-process duplex so `--app-server` and
+  the TUI share one host setup. Shutdown drops the client/event stream, awaits
+  the server task for a bounded 1 s timeout, then aborts it; a TUI error is
+  preferred over a server error. `loom` enters the TUI only when stdin and
+  stdout are both TTYs and `--repl`/`--app-server`/`--print`/help/version are
+  absent, so redirected or piped streams keep the line REPL.
+- TUI theme resolution happens before terminal startup from user config `[ui]
+  .theme` (`auto` probes the terminal if needed); project `[ui]` is ignored.
+  Tests pin `theme = "dark"` so no OSC 11 probe is emitted. The terminal
+  session emits alternate-screen enter/leave (`\x1b[?1049h`/`\x1b[?1049l`) and
+  restores raw mode on drop/panic; Ctrl+D quits the composer, Enter submits.
+  `session/list` ordering, events, and pending interactions come from the
+  protocol; the TUI must not reconstruct session state from local guesses.

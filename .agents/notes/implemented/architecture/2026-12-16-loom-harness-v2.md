@@ -34,8 +34,11 @@ are removed, and the protocol adds command/extension methods.
 
 `loom-harness` ships the v2 architecture generation: a framework layer of
 contracts and libraries, with minimal reference consumers for vertical
-validation. Product-grade TUI, channels/IM gateways, cron services, and
-multi-tenant servers stay downstream of this repository.
+validation. Channels/IM gateways, cron services, and multi-tenant servers stay
+downstream of this repository. `loom-coding-agent` is the only in-repo
+application; the terminal frontend ships as `loom-tui` with
+`loom-app-client`, and future hosts are built downstream on the harness crates
+(see [TUI frontend and app client](2026-12-17-tui-frontend-and-app-client.md)).
 
 Subsystem details live in:
 
@@ -49,12 +52,15 @@ Subsystem details live in:
 - [Error taxonomy and retry](2026-12-16-error-taxonomy-and-retry.md)
 - [JSON-RPC app-server protocol](2026-12-16-app-server-protocol.md)
 - [Harness completion: rules, user input, MCP wiring, controls, headless and delegation](2026-12-16-harness-completion.md)
+- [TUI frontend and app client](2026-12-17-tui-frontend-and-app-client.md)
 - [User-facing app-server protocol reference](../../../../docs/protocol.md)
 
 ### Scope and breaking changes
 
-- v2 is the framework layer only: contracts, libraries, and minimal reference
-  validation; no product TUI/app/channel/scheduler implementations.
+- v2 is the framework layer plus the reference coding agent and its terminal
+  frontend (`loom-coding-agent` + `loom-tui`); channel/IM gateways,
+  schedulers, and other product hosts are downstream, not in-repo
+  implementations.
 - Breaking changes to v1 contracts were taken in place (`AgentEvent`, `Hook`,
   `Message`/`ContentBlock`, `Tool`, `ModelProvider`, `LoomError`, session
   entries); no compatibility alias layer is kept (legacy `image` JSON and v1
@@ -120,16 +126,24 @@ Subsystem details live in:
   mapping, handoff thinking filtering, and media request validation/capability
   gating.
 - `crates/loom-protocol` — wire-only JSON-RPC 2.0 app-server protocol: envelope,
-  LF codec, 26 methods (session, control, interaction, attachment, artifact,
+  LF codec, 27 methods (session, control, interaction, attachment, artifact,
   model catalog, command, extension), error codes, params/results,
-  `InitializeResult` with `protocol_version`/`api_version`, snapshot usage
-  summary and streaming `SessionEvent` types (depends on `loom-core` contracts
-  only).
+  `InitializeResult` with `protocol_version`/`api_version`, snapshot
+  `info`/`messages`/usage summaries, `state_changed`, and streaming
+  `SessionEvent` types (depends on `loom-core` contracts only).
 - `crates/loom-app-server` — app-server host library: connection/session
   dispatch, event translation/journal/snapshots, permission and user-input
   broker bridge, control-method handlers (`handlers/control.rs`), command and
   extension handlers, durable journal (`journal.rs`), attachment staging, and
   artifact reads.
+- `crates/loom-app-client` — typed protocol client over any async duplex stream:
+  multiplexed requests, `EventStream` notifications, `SessionCursor`,
+  `PendingInteractions`, and attachment upload (depends on `loom-core`/
+  `loom-protocol` only).
+- `crates/loom-tui` — coding-agent terminal frontend: terminal engine/input/
+  theme/frame/width, editor/composer, markdown/syntax/diff/tool renderers,
+  transcript/view/modals, app state/effects, and async runner (depends on
+  `loom-app-client`/`loom-protocol`/`loom-core`, never on the coding agent).
 - `crates/loom-policy` — permission rule engine with command/path globs and
   escaping, dangerous-command heuristic, and guarded tool wrapper.
 - `crates/loom-resources` — `SKILL.md` and prompt-template discovery with
@@ -141,8 +155,8 @@ Subsystem details live in:
   built-in `builtin:*` extensions through `loom-ext`, extensions/commands,
   packages with `/ext` and `loom ext`, MCP wiring, subagent delegation, blob
   store, media middleware, resources, compaction/microcompaction, permissions,
-  model/provider configuration) plus thin REPL, headless `--print`, and
-  `--app-server` frontends.
+  model/provider configuration) plus thin TUI (default on a TTY, in-process
+  app server), line REPL, headless `--print`, and `--app-server` frontends.
 - `crates/loom-evals` — offline scenario runner built on `loom-testing`
   (`ScriptedProvider`) with built-in test tools, TOML scenario expectations,
   and the `loom-eval` binary; `evals/` holds shipped scenarios.
@@ -434,18 +448,19 @@ with fresh child sessions and optional git worktrees, the extension host with
 `<config_dir>/packages` or trusted `.loom/packages`, headless
 `--print`/`--output-format` (slash commands run through the session command
 path), and `loom --app-server` serving the JSON-RPC protocol over stdio in the
-same workspace. `trust_project`, `permission_mode`, `permissions`, and
-`[packages].registry` are taken only from the user config layer; the project
-`.loom/config.toml` layer cannot grant trust, weaken permission mode, or define
-permission rules. `LOOM_CONFIG_DIR` overrides the user resource directory
-(instruction files, skills, prompts, extensions, packages, `mcp.json`,
-`mcp-auth.json`) while the user `config.toml` path stays
-`~/.config/loom/config.toml`. The library keeps the runtime modules; `repl`,
-`headless`, `app_server`, `render`, and `main.rs` are thin frontends.
+same workspace. `trust_project`, `permission_mode`, `permissions`, `[ui]`
+(`theme`), and `[packages].registry` are taken only from the user config layer;
+the project `.loom/config.toml` layer cannot grant trust, weaken permission
+mode, define permission rules, or set UI theme. `LOOM_CONFIG_DIR` overrides the
+user resource directory (instruction files, skills, prompts, extensions,
+packages, `mcp.json`, `mcp-auth.json`) while the user `config.toml` path stays
+`~/.config/loom/config.toml`. The library keeps the runtime modules; `tui`,
+`repl`, `headless`, `app_server`, `render`, and `main.rs` are thin frontends.
 See [Permission model](2026-12-16-permission-model.md),
 [Compaction and tool context](2026-12-16-compaction-and-tool-context.md),
 [MCP client](../feature/2026-12-16-mcp-client.md),
-[JSON-RPC app-server protocol](2026-12-16-app-server-protocol.md), and
+[JSON-RPC app-server protocol](2026-12-16-app-server-protocol.md),
+[TUI frontend and app client](2026-12-17-tui-frontend-and-app-client.md), and
 [Minimal core redesign](2026-12-16-minimal-core-redesign.md).
 
 ### Personal-assistant scope
@@ -509,11 +524,13 @@ as in v1; heavy or opinionated implementations live in separate crates
   including feature-gated Lua integration tests, `loom-protocol` wire tests,
   `loom-app-server` in-memory pipe tests (handshake, control methods, commands,
   extension listings/reload, durable journal replay, user input, usage
-  summaries), `loom-evals` scenario-runner tests, `loom-artifacts`/
+  summaries), `loom-app-client` duplex client tests, `loom-tui` rendering and
+  app-state tests, `loom-evals` scenario-runner tests, `loom-artifacts`/
   `loom-compaction`/`loom-structured`/`loom-subagent`/`loom-testing` crate
   tests, and coding-agent integration suites (`permission_rules`, `ask_user`,
   `context_files`, `packages`, `tool_search`, `headless`, `mcp_*`,
-  `subagent_delegate`, `thinking_cost`, `custom_providers`).
+  `subagent_delegate`, `thinking_cost`, `custom_providers`, `tui_frontend`,
+  `tui_e2e` PTY flows).
 - `cargo fmt --all -- --check`,
   `cargo clippy --workspace --all-targets --all-features -- -D warnings`, and
   `cargo test --workspace --all-features` run in the CI `rust` job.
@@ -536,7 +553,6 @@ as in v1; heavy or opinionated implementations live in separate crates
   in `loom-packages`.
 - Channels/IM gateways, cron service, and multi-tenancy (personal assistants
   are a separate project).
-- `loom-tui` and `loom-app` frontends.
 - WASM extension runtime.
 - Audio/video provider encoding, automatic image resize, blob store and
   worktree garbage collection, provider URL fetching, and mid-stream model

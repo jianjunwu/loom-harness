@@ -188,15 +188,19 @@ ahead of Lua hooks/middlewares; resource precedence is disk < package-bundled
 
 The library retains the embeddable runtime modules (session/config, tools,
 built-ins, extensions, MCP, packages, permissions, prompt, media, compaction),
-while frontend modules under `frontend/` (`repl`, `headless`, `cli`, `ext_cli`,
-`ext_commands`, `render`, `app_server`) and `main.rs` are thin frontends.
+while frontend modules under `frontend/` (`tui`, `repl`, `headless`, `cli`,
+`ext_cli`, `ext_commands`, `render`, `app_server`) and `main.rs` are thin
+frontends. The [TUI frontend and app client](2026-12-17-tui-frontend-and-app-client.md)
+note adds `loom-tui`/`loom-app-client`, the terminal frontend default on a TTY,
+and the `session/set_thinking`/state-metadata/always-allow protocol additions.
 `main.rs` parses CLI arguments and dispatches; slash-command headless prompts
 run through the session command path without a model call.
 
 ### Protocol extensions
 
-`loom-protocol` now defines 26 request methods, adding `command/list`,
-`command/run`, `extension/list`, and `extension/reload`. `initialize` results
+`loom-protocol` now defines 27 request methods, adding `command/list`,
+`command/run`, `extension/list`, `extension/reload`, and (with the TUI note)
+`session/set_thinking`. `initialize` results
 include `api_version` alongside `protocol_version`. `command/list` exposes
 `extension`, `skill`, `template`, and `builtin` kinds; `command/run` returns
 text output; `extension/list` returns the generation plus extension metadata
@@ -330,9 +334,11 @@ token refreshes/retries in this change.
   host manifests/capabilities/registry/host, package sources/lockfile/consent,
   and Lua hooks/middleware/lifecycle/stale generations/resources.
 - Protocol and app-server tests cover wire formats, commands, extension
-  listings/reload, handshake versions, and session flows; coding-agent tests
-  cover built-in listings/overrides, package management (`/ext` and `loom ext`),
-  headless command execution, and provider configuration.
+  listings/reload, handshake versions, and session flows; `loom-app-client` and
+  `loom-tui` tests cover the client over duplex streams and TUI rendering/state;
+  coding-agent tests cover built-in listings/overrides, package management
+  (`/ext` and `loom ext`), headless command execution, provider configuration,
+  and PTY TUI/--repl flows.
 - `python3 tools/verify_agent_notes.py`, `python3 tools/check_file_size.py`,
   and `python3 -m unittest discover -s tools/tests -p 'test_*.py'` validate
   documentation, the file-size ratchet, and gate tooling.
@@ -344,7 +350,6 @@ token refreshes/retries in this change.
 - Audio/video provider encoding, automatic image resize/recompression, and
   provider URL fetching.
 - Automatic 401 token refresh/retry in the model loop.
-- `loom-tui` and `loom-app` frontends.
 - Mid-run subagent mailboxes, team orchestration, and durable workflows.
 - Personal-assistant channels/IM gateways, cron scheduling, and multi-tenancy
   (separate project).
@@ -363,6 +368,7 @@ token refreshes/retries in this change.
 - [Multimodal media contract](2026-12-16-multimodal-media-contract.md)
 - [Error taxonomy and retry](2026-12-16-error-taxonomy-and-retry.md)
 - [JSON-RPC app-server protocol](2026-12-16-app-server-protocol.md)
+- [TUI frontend and app client](2026-12-17-tui-frontend-and-app-client.md)
 - [Harness completion](2026-12-16-harness-completion.md)
 - [MCP client](../feature/2026-12-16-mcp-client.md)
 - [User-facing app-server protocol reference](../../../../docs/protocol.md)
