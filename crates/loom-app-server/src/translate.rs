@@ -705,7 +705,10 @@ mod user_message_tests {
     fn user_messages_are_filtered_and_tool_messages_keep_turn_usage() {
         let mut translator = Translator::new("t1".into(), Arc::new(AtomicUsize::new(0)));
         let started = translator.translate(&AgentEvent::TurnStart { turn: 1 });
-        assert!(matches!(started.as_slice(), [SessionEvent::TurnStart { .. }]));
+        assert!(matches!(
+            started.as_slice(),
+            [SessionEvent::TurnStart { .. }]
+        ));
 
         let user = Message::user("hello");
         translator.translate(&AgentEvent::MessageStart {
@@ -753,7 +756,7 @@ mod user_message_tests {
             .find_map(|event| match event {
                 SessionEvent::TurnEnd {
                     usage, stop_reason, ..
-                } => Some((usage.clone(), stop_reason.clone())),
+                } => Some((*usage, stop_reason.clone())),
                 _ => None,
             })
             .expect("turn_end event");

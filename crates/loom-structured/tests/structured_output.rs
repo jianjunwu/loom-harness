@@ -430,13 +430,13 @@ impl<'de> Deserialize<'de> for StrictAnswer {
     {
         let value = Value::deserialize(deserializer)?;
         let answer = match value.get("answer").and_then(Value::as_i64) {
-            Some(answer) if answer != 0 && (i32::MIN as i64..=i32::MAX as i64).contains(&answer) => {
+            Some(answer)
+                if answer != 0 && (i32::MIN as i64..=i32::MAX as i64).contains(&answer) =>
+            {
                 answer as i32
             }
             _ => {
-                return Err(serde::de::Error::custom(
-                    "answer must be a non-zero i32",
-                ));
+                return Err(serde::de::Error::custom("answer must be a non-zero i32"));
             }
         };
         Ok(StrictAnswer { answer })

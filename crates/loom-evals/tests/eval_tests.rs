@@ -282,10 +282,8 @@ fn collect_toml_files_runs_explicit_file_as_is_and_rejects_symlinks() {
     {
         use std::os::unix::fs::symlink;
         let id = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
-        let link = std::env::temp_dir().join(format!(
-            "loom-evals-link-{}-{id}.toml",
-            std::process::id()
-        ));
+        let link =
+            std::env::temp_dir().join(format!("loom-evals-link-{}-{id}.toml", std::process::id()));
         let _ = std::fs::remove_file(&link);
         symlink(&file.path, &link).unwrap();
         let error = collect_toml_files(&link).unwrap_err();

@@ -2,9 +2,7 @@ mod app_server_support;
 
 use std::sync::Arc;
 
-use app_server_support::{
-    create_session, spawn_server, test_config, text_prompt, text_response,
-};
+use app_server_support::{create_session, spawn_server, test_config, text_prompt, text_response};
 use loom_core::Role;
 use loom_protocol::SessionEvent;
 use loom_testing::ScriptedProvider;

@@ -47,9 +47,5 @@ pub fn resolve_interaction(
             resolution: resolution.clone(),
         }))
     })?;
-    entry.ok_or_else(|| {
-        LoomError::session(format!(
-            "interaction is not pending: {interaction_id}"
-        ))
-    })
+    entry.ok_or_else(|| LoomError::session(format!("interaction is not pending: {interaction_id}")))
 }

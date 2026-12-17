@@ -5,9 +5,7 @@ use std::thread;
 
 use loom_core::{InteractionResolution, LoomError, PendingInteraction};
 use loom_session::entry::{EntryId, EntryKind, SessionEntry};
-use loom_session::{
-    FileSessionStore, Session, SessionStore, SessionSummary, resolve_interaction,
-};
+use loom_session::{FileSessionStore, Session, SessionStore, SessionSummary, resolve_interaction};
 
 struct TempDir {
     path: PathBuf,
@@ -118,8 +116,10 @@ fn concurrent_resolve_interaction_succeeds_once() {
             )
         }));
     }
-    let results: Vec<Result<SessionEntry, LoomError>> =
-        handles.into_iter().map(|handle| handle.join().unwrap()).collect();
+    let results: Vec<Result<SessionEntry, LoomError>> = handles
+        .into_iter()
+        .map(|handle| handle.join().unwrap())
+        .collect();
 
     let successes = results.iter().filter(|result| result.is_ok()).count();
     assert_eq!(successes, 1, "exactly one resolve must win: {results:?}");

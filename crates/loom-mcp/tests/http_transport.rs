@@ -868,7 +868,11 @@ async fn custom_headers_replace_defaults_session_and_oauth_headers() {
             .iter()
             .map(|value| value.to_str().unwrap())
             .collect();
-        assert_eq!(values.len(), 1, "expected one `{name}` header, got {values:?}");
+        assert_eq!(
+            values.len(),
+            1,
+            "expected one `{name}` header, got {values:?}"
+        );
         values[0].to_string()
     };
     assert_eq!(single("authorization"), "Bearer custom");

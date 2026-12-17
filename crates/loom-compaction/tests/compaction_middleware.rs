@@ -177,8 +177,7 @@ fn estimate_request_tokens_includes_tool_definitions() {
         }],
         ..sample_request(vec![])
     };
-    let expected_chars =
-        "search".len() + "search docs".len() + parameters.to_string().len();
+    let expected_chars = "search".len() + "search docs".len() + parameters.to_string().len();
     assert_eq!(
         estimate_request_tokens(&request),
         expected_chars.div_ceil(4)

@@ -187,13 +187,14 @@ impl FileSessionStore {
             .and_then(|name| name.to_str())
             .unwrap_or("session");
         let temp = parent.join(format!("{name}.tmp-{}", Uuid::new_v4().simple()));
-        write_file_atomically(path, &temp, bytes, |temp, bytes| fs::write(temp, bytes))
-            .map_err(|err| {
+        write_file_atomically(path, &temp, bytes, |temp, bytes| fs::write(temp, bytes)).map_err(
+            |err| {
                 LoomError::session(format!(
                     "failed to replace session file {}: {err}",
                     path.display()
                 ))
-            })
+            },
+        )
     }
 
     fn append_raw_lines(
@@ -576,12 +577,11 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("session.jsonl");
         let temp = dir.join("session.jsonl.tmp");
-        let error =
-            write_file_atomically(&path, &temp, b"data", |temp, bytes| {
-                fs::write(temp, &bytes[..1])?;
-                Err(std::io::Error::other("disk full"))
-            })
-            .unwrap_err();
+        let error = write_file_atomically(&path, &temp, b"data", |temp, bytes| {
+            fs::write(temp, &bytes[..1])?;
+            Err(std::io::Error::other("disk full"))
+        })
+        .unwrap_err();
         assert!(error.to_string().contains("disk full"));
         assert!(!temp.exists(), "partial temp file must be removed");
         assert!(!path.exists());

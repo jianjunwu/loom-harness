@@ -108,8 +108,10 @@ fn concurrent_prompt_snapshot_compare_and_append_is_serialized() {
             record_prompt_snapshot(store.as_ref(), &session_id, prompt, &sections, &tools)
         }));
     }
-    let results: Vec<Result<Option<SessionEntry>, LoomError>> =
-        handles.into_iter().map(|handle| handle.join().unwrap()).collect();
+    let results: Vec<Result<Option<SessionEntry>, LoomError>> = handles
+        .into_iter()
+        .map(|handle| handle.join().unwrap())
+        .collect();
     for result in &results {
         assert!(result.is_ok(), "snapshot failed: {result:?}");
         assert!(result.as_ref().unwrap().is_some());
@@ -134,9 +136,7 @@ fn concurrent_prompt_snapshot_compare_and_append_is_serialized() {
         .count();
     let changed_count = snapshots
         .iter()
-        .filter(|(sections, tools_changed)| {
-            sections.as_deref() == Some(&[][..]) && *tools_changed
-        })
+        .filter(|(sections, tools_changed)| sections.as_deref() == Some(&[][..]) && *tools_changed)
         .count();
     assert_eq!(
         (first_count, changed_count),

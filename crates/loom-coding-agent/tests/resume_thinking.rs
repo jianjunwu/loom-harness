@@ -30,8 +30,7 @@ async fn resume_keeps_top_level_thinking_level_and_budget_clamp() {
         ..Config::default()
     };
     let provider = Arc::new(ScriptedProvider::new(vec![]));
-    let session =
-        CodingSession::new_with_provider(&workspace, config.clone(), provider).unwrap();
+    let session = CodingSession::new_with_provider(&workspace, config.clone(), provider).unwrap();
     let session_id = session.session_id().to_string();
     drop(session);
 

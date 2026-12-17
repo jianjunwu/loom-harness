@@ -39,9 +39,7 @@ fn seed_two_turns(session: &CodingSession, workspace: &std::path::Path) {
         Message::user("u2"),
         Message::assistant_text("a2"),
     ] {
-        store
-            .append(&id, EntryKind::Message { message })
-            .unwrap();
+        store.append(&id, EntryKind::Message { message }).unwrap();
     }
 }
 
@@ -70,7 +68,14 @@ async fn preturn_threshold_compaction_emits_compacted_events_before_assistant() 
 
     let start_pos = events
         .iter()
-        .position(|event| matches!(event, AgentEvent::CompactionStart { trigger: CompactionTrigger::Threshold { .. } }))
+        .position(|event| {
+            matches!(
+                event,
+                AgentEvent::CompactionStart {
+                    trigger: CompactionTrigger::Threshold { .. }
+                }
+            )
+        })
         .expect("pre-turn threshold compaction_start event");
     let end_pos = events
         .iter()

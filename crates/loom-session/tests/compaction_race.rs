@@ -59,7 +59,12 @@ impl Summarizer for ReleaseSummarizer {
         if let Some(sender) = self.started.lock().unwrap().take() {
             let _ = sender.send(());
         }
-        let receiver = self.release.lock().unwrap().take().expect("release receiver");
+        let receiver = self
+            .release
+            .lock()
+            .unwrap()
+            .take()
+            .expect("release receiver");
         let _ = receiver.await;
         Ok("branch summary".into())
     }

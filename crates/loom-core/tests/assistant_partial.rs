@@ -17,10 +17,7 @@ struct FailModelCallEndHook;
 impl Hook for FailModelCallEndHook {
     async fn on_event(&self, event: &HookEvent) -> Result<(), LoomError> {
         if matches!(event, HookEvent::ModelCallEnd { .. }) {
-            return Err(LoomError::new(
-                ErrorKind::Internal,
-                "model end hook failed",
-            ));
+            return Err(LoomError::new(ErrorKind::Internal, "model end hook failed"));
         }
         Ok(())
     }
@@ -38,9 +35,7 @@ fn deep_object(depth: usize) -> Value {
 fn interrupted_assistant_message_preserves_all_blocks_and_structured_arguments() {
     let arguments = deep_object(160);
     let mut original = Message::assistant(vec![
-        ContentBlock::Text {
-            text: "hi".into(),
-        },
+        ContentBlock::Text { text: "hi".into() },
         ContentBlock::ToolCall {
             id: "c1".into(),
             name: "t".into(),

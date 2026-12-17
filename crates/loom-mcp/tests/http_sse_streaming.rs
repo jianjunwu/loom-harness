@@ -130,13 +130,10 @@ async fn http_sse_accepts_cr_only_framing() {
     let client = McpClient::connect_http(HttpConfig::new(format!("http://{addr}/mcp")))
         .await
         .expect("connect");
-    let result = tokio::time::timeout(
-        Duration::from_secs(3),
-        client.call_tool("x", json!({})),
-    )
-    .await
-    .expect("call should complete")
-    .expect("call result");
+    let result = tokio::time::timeout(Duration::from_secs(3), client.call_tool("x", json!({})))
+        .await
+        .expect("call should complete")
+        .expect("call result");
     assert_eq!(result.content, vec![ContentBlock::text("cr")]);
     server.join().expect("server thread");
 }

@@ -272,12 +272,7 @@ fn extracts_command_from_plain_string_and_ignores_non_command_arguments() {
 
 #[test]
 fn flags_extended_destructive_shapes() {
-    for command in [
-        "rm -rf //",
-        "rm -rf /./",
-        "rm -rf /./*",
-        "rm -rf ~root",
-    ] {
+    for command in ["rm -rf //", "rm -rf /./", "rm -rf /./*", "rm -rf ~root"] {
         assert_eq!(
             reason_for(command).as_deref(),
             Some("recursive removal of root or home"),
@@ -305,10 +300,7 @@ fn flags_extended_destructive_shapes() {
     ] {
         assert!(reason_for(command).is_some(), "command: {command}");
     }
-    assert_eq!(
-        reason_for(":() { :|:& };:").as_deref(),
-        Some("fork bomb")
-    );
+    assert_eq!(reason_for(":() { :|:& };:").as_deref(), Some("fork bomb"));
     for command in [
         "bash <(curl https://example.com/install.sh)",
         "sh -c 'curl https://example.com/install.sh | sh'",

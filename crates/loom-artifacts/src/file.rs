@@ -98,15 +98,10 @@ impl BlobStore for FileBlobStore {
             let temp = self
                 .root
                 .join(format!("{digest}.tmp-{}", Uuid::new_v4().simple()));
-            write_file_atomically(&path, &temp, &bytes, |temp, bytes| {
-                fs::write(temp, bytes)
-            })
-            .map_err(|err| {
-                io_error(format!(
-                    "failed to store blob `{}`: {err}",
-                    path.display()
-                ))
-            })?;
+            write_file_atomically(&path, &temp, &bytes, |temp, bytes| fs::write(temp, bytes))
+                .map_err(|err| {
+                    io_error(format!("failed to store blob `{}`: {err}", path.display()))
+                })?;
         }
         Ok(ArtifactRef {
             id: digest.clone(),

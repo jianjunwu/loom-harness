@@ -659,14 +659,8 @@ for raw in sys.stdin:
     })
     .await
     .expect("concurrent requests must not serialize behind a lock");
-    assert_eq!(
-        first.unwrap().content,
-        vec![ContentBlock::text("first")]
-    );
-    assert_eq!(
-        second.unwrap().content,
-        vec![ContentBlock::text("second")]
-    );
+    assert_eq!(first.unwrap().content, vec![ContentBlock::text("first")]);
+    assert_eq!(second.unwrap().content, vec![ContentBlock::text("second")]);
     drop(client);
     drop(dir);
 }
@@ -730,15 +724,14 @@ for raw in sys.stdin:
     let client = client.with_request_timeout(Duration::from_millis(150));
     let mut notifications = client.take_notifications().expect("notification stream");
     let sink: ProgressSink = Arc::new(|_| {});
-    let (progress_result, other_result) =
-        tokio::time::timeout(Duration::from_secs(2), async {
-            tokio::join!(
-                client.call_tool_with_progress("progress", json!({}), Some(sink)),
-                client.call_tool("other", json!({})),
-            )
-        })
-        .await
-        .expect("requests must complete within the test window");
+    let (progress_result, other_result) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(
+            client.call_tool_with_progress("progress", json!({}), Some(sink)),
+            client.call_tool("other", json!({})),
+        )
+    })
+    .await
+    .expect("requests must complete within the test window");
     assert_eq!(
         progress_result.unwrap().content,
         vec![ContentBlock::text("first ok")],
@@ -756,12 +749,14 @@ for raw in sys.stdin:
         }
     };
     assert_eq!(
-        notification.params["requestId"],
-        notification.params["other_id"],
+        notification.params["requestId"], notification.params["other_id"],
         "cancel must target the timed-out request id: {:?}",
         notification.params
     );
-    assert_ne!(notification.params["requestId"], notification.params["first_id"]);
+    assert_ne!(
+        notification.params["requestId"],
+        notification.params["first_id"]
+    );
     drop(client);
     drop(dir);
 }

@@ -37,7 +37,11 @@ fn assert_truncated_message(events: &[ModelEvent]) {
             _ => None,
         })
         .expect("expected terminal message");
-    assert_eq!(message.stop_reason, Some(StopReason::MaxTokens), "{events:?}");
+    assert_eq!(
+        message.stop_reason,
+        Some(StopReason::MaxTokens),
+        "{events:?}"
+    );
     let tool_call = message
         .content
         .iter()
@@ -96,9 +100,6 @@ async fn openai_responses_truncated_tool_arguments_become_max_tokens_message() {
         .mount(&server)
         .await;
     let provider = OpenAiResponsesProvider::from_api_key("test-key").with_base_url(server.uri());
-    let events: Vec<ModelEvent> = provider
-        .stream(stream_request("gpt-4.1"))
-        .collect()
-        .await;
+    let events: Vec<ModelEvent> = provider.stream(stream_request("gpt-4.1")).collect().await;
     assert_truncated_message(&events);
 }

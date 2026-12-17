@@ -684,7 +684,10 @@ data: {"type":"response.completed","response":{"status":"completed","output":[{"
             matches!(event, ModelEvent::ToolCallArgsDelta { index: 0, .. }).then_some(pos)
         })
         .collect();
-    assert!(!delta_positions.is_empty(), "args deltas must be forwarded: {events:?}");
+    assert!(
+        !delta_positions.is_empty(),
+        "args deltas must be forwarded: {events:?}"
+    );
     assert!(
         delta_positions.iter().all(|pos| *pos > start_pos),
         "args deltas must follow ToolCallStart: {events:?}"

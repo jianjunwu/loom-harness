@@ -359,7 +359,9 @@ fn zero_delay_retry_does_not_retry_after_cancel() {
     );
     let (next, calls) = make_next(vec![
         vec![ModelEvent::Error(LoomError::provider("transient"))],
-        vec![ModelEvent::Message(Message::assistant_text("should not run"))],
+        vec![ModelEvent::Message(Message::assistant_text(
+            "should not run",
+        ))],
     ]);
     let cancel = CancellationToken::new();
     let mut req = request();
@@ -408,7 +410,7 @@ fn cancel_during_inflight_error_reports_cancelled() {
     });
     let mut req = request();
     req.cancel = cancel.clone();
-    let mut stream = block_on(middleware.model_call(req, next));
+    let stream = block_on(middleware.model_call(req, next));
     let cancel_now = cancel.clone();
     let events = block_on(async {
         let collect = stream.collect::<Vec<_>>();
@@ -463,7 +465,8 @@ fn cancel_during_retry_attempt_error_emits_retry_end_cancelled() {
         cancel.cancel();
     };
     let collect = stream.collect::<Vec<_>>();
-    let (events, ()) = block_on(async { futures::future::join(collect, cancel_after_started).await });
+    let (events, ()) =
+        block_on(async { futures::future::join(collect, cancel_after_started).await });
 
     assert_eq!(
         events,

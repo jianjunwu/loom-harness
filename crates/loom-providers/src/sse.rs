@@ -51,13 +51,10 @@ impl SseDecoder {
     /// so a CRLF split across chunks is not mistaken for two line endings.
     fn scan_lines(&mut self, eof: bool, events: &mut Vec<String>) {
         let mut start = 0;
-        loop {
-            let Some(rel) = self.buffer[start..]
-                .iter()
-                .position(|&b| b == b'\n' || b == b'\r')
-            else {
-                break;
-            };
+        while let Some(rel) = self.buffer[start..]
+            .iter()
+            .position(|&b| b == b'\n' || b == b'\r')
+        {
             let line_end = start + rel;
             let terminator = self.buffer[line_end];
             let next_start = if terminator == b'\r' {

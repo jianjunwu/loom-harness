@@ -8,8 +8,8 @@ use futures::future::Either;
 use serde_json::{Value, json};
 
 use loom_core::{
-    Agent, AgentEndReason, AgentEvent, CancellationToken, ContentBlock, ErrorKind, Hook,
-    LoomError, Message, ModelEvent, Tool, ToolCallContext, ToolContext, ToolResult,
+    Agent, AgentEndReason, AgentEvent, CancellationToken, ContentBlock, ErrorKind, Hook, LoomError,
+    Message, ModelEvent, Tool, ToolCallContext, ToolContext, ToolResult,
 };
 use loom_testing::ScriptedProvider;
 
@@ -185,7 +185,9 @@ fn after_tool_call_is_bounded_by_cancellation() {
     futures::pin_mut!(combined, guard);
     let events = match block_on(futures::future::select(combined, guard)) {
         Either::Left((events, _)) => events,
-        Either::Right(_) => panic!("tool call ignored cancellation while after_tool_call was pending"),
+        Either::Right(_) => {
+            panic!("tool call ignored cancellation while after_tool_call was pending")
+        }
     };
 
     assert_eq!(

@@ -23,22 +23,20 @@ pub fn dangerous_command_reason(arguments: &Value) -> Option<String> {
     if is_recursive_rm_matching(&segments, is_system_dir_target) {
         return Some("recursive removal of system directory".to_string());
     }
-    if pipes_download_into_shell(&items)
-        || downloads_via_process_substitution(&cleaned, &tokens)
-    {
+    if pipes_download_into_shell(&items) || downloads_via_process_substitution(&cleaned, &tokens) {
         return Some("pipes downloaded content into a shell".to_string());
     }
     if is_sudo_command(&segments) {
         return Some("privilege escalation via sudo".to_string());
     }
-    if segments.iter().any(|segment| {
-        command_name(segment).is_some_and(is_mkfs_command)
-    }) {
+    if segments
+        .iter()
+        .any(|segment| command_name(segment).is_some_and(is_mkfs_command))
+    {
         return Some("filesystem formatting".to_string());
     }
     if segments.iter().any(|segment| {
-        command_name(segment) == Some("dd")
-            && segment.iter().any(|token| token.starts_with("if="))
+        command_name(segment) == Some("dd") && segment.iter().any(|token| token.starts_with("if="))
     }) {
         return Some("raw disk write with dd".to_string());
     }
@@ -236,7 +234,9 @@ fn is_system_dir_target(token: &str) -> bool {
 }
 
 fn command_name<'a>(segment: &'a [&'a str]) -> Option<&'a str> {
-    skip_command_prefix(segment).first().map(|token| basename(token))
+    skip_command_prefix(segment)
+        .first()
+        .map(|token| basename(token))
 }
 
 /// Arguments after a shell's `-c` flag when the segment invokes a shell with
@@ -326,9 +326,7 @@ fn is_sudo_command(segments: &[Vec<&str>]) -> bool {
         is_shell_name(name)
             && shell_c_payload(rest).is_some_and(|payload| segment_uses_sudo(payload, depth - 1))
     }
-    segments
-        .iter()
-        .any(|segment| segment_uses_sudo(segment, 4))
+    segments.iter().any(|segment| segment_uses_sudo(segment, 4))
 }
 
 fn raw_device_name(token: &str) -> Option<&str> {
@@ -346,10 +344,10 @@ fn raw_device_name(token: &str) -> Option<&str> {
 fn writes_raw_block_device(normalized: &str) -> bool {
     let mut redirect = false;
     for token in normalized.split_whitespace() {
-        if let Some(target) = token.strip_prefix("of=") {
-            if raw_device_name(target).is_some() {
-                return true;
-            }
+        if let Some(target) = token.strip_prefix("of=")
+            && raw_device_name(target).is_some()
+        {
+            return true;
         }
         if let Some(index) = token.find('>') {
             let after = &token[index + 1..];

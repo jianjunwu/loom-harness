@@ -818,9 +818,7 @@ async fn next_or_cancel(
         futures::pin_mut!(next_fut);
         return match next_fut.now_or_never() {
             Some(Ok(Some(event @ ModelEvent::RetryEnd { .. })))
-            | Some(Ok(Some(event @ ModelEvent::CompactionEnd { .. }))) => {
-                NextEvent::Event(event)
-            }
+            | Some(Ok(Some(event @ ModelEvent::CompactionEnd { .. }))) => NextEvent::Event(event),
             Some(Err(payload)) => {
                 NextEvent::Panicked(panic_error(ErrorPhase::Stream, what, payload))
             }

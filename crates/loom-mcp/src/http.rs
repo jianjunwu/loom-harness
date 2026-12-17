@@ -158,11 +158,7 @@ impl HttpConfig {
     }
 }
 
-fn set_header(
-    headers: &mut Vec<(HeaderName, HeaderValue)>,
-    name: HeaderName,
-    value: HeaderValue,
-) {
+fn set_header(headers: &mut Vec<(HeaderName, HeaderValue)>, name: HeaderName, value: HeaderValue) {
     if let Some(existing) = headers
         .iter_mut()
         .find(|(existing, _)| existing.as_str().eq_ignore_ascii_case(name.as_str()))
@@ -703,13 +699,10 @@ async fn read_sse_response(
             break;
         };
         pending.extend_from_slice(&chunk);
-        loop {
-            let Some(pos) = pending
-                .iter()
-                .position(|byte| *byte == b'\n' || *byte == b'\r')
-            else {
-                break;
-            };
+        while let Some(pos) = pending
+            .iter()
+            .position(|byte| *byte == b'\n' || *byte == b'\r')
+        {
             let terminator = pending[pos];
             let next = if terminator == b'\r' {
                 if pos + 1 >= pending.len() {
