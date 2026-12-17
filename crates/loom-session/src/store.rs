@@ -201,6 +201,7 @@ impl FileSessionStore {
         path: &Path,
         contents: &str,
         valid_bytes: usize,
+        force_rewrite: bool,
         lines: &[String],
     ) -> Result<(), LoomError> {
         let mut buffer = String::new();
@@ -208,8 +209,9 @@ impl FileSessionStore {
             buffer.push_str(line);
             buffer.push('\n');
         }
-        let needs_normalize =
-            valid_bytes != contents.len() || (!contents.is_empty() && !contents.ends_with('\n'));
+        let needs_normalize = force_rewrite
+            || valid_bytes != contents.len()
+            || (!contents.is_empty() && !contents.ends_with('\n'));
         if needs_normalize {
             let mut normalized = String::from(&contents[..valid_bytes]);
             if !normalized.is_empty() && !normalized.ends_with('\n') {
@@ -244,30 +246,63 @@ impl FileSessionStore {
             .clone()
     }
 
-    fn read_contents(&self, id: &str) -> Result<String, LoomError> {
+    fn read_contents(&self, id: &str) -> Result<(String, bool), LoomError> {
         validate_session_id(id)?;
         let path = self.session_path(id);
-        match fs::read_to_string(&path) {
-            Ok(contents) => Ok(contents),
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
             Err(err) if err.kind() == ErrorKind::NotFound => {
-                Err(LoomError::session(format!("session not found: {id}")))
+                return Err(LoomError::session(format!("session not found: {id}")));
             }
-            Err(err) => Err(LoomError::session(format!(
-                "failed to read session file {}: {err}",
-                path.display()
-            ))),
+            Err(err) => {
+                return Err(LoomError::session(format!(
+                    "failed to read session file {}: {err}",
+                    path.display()
+                )));
+            }
+        };
+        match String::from_utf8(bytes) {
+            Ok(contents) => Ok((contents, false)),
+            Err(err) => {
+                // An interrupted append can truncate the final line in the
+                // middle of a multi-byte UTF-8 sequence. Invalid bytes limited
+                // to the unterminated last line are recoverable; anything else
+                // (including invalid bytes in newline-terminated lines) is not.
+                let valid_up_to = err.utf8_error().valid_up_to();
+                let bytes = err.into_bytes();
+                let tail = &bytes[valid_up_to..];
+                if tail.is_empty() || tail.contains(&b'\n') {
+                    return Err(LoomError::session(format!(
+                        "failed to read session file {}: stream did not contain valid UTF-8",
+                        path.display()
+                    )));
+                }
+                let valid_prefix = &bytes[..valid_up_to];
+                let line_start = valid_prefix
+                    .iter()
+                    .rposition(|&byte| byte == b'\n')
+                    .map(|index| index + 1)
+                    .unwrap_or(0);
+                let contents = std::str::from_utf8(&bytes[..line_start]).map_err(|err| {
+                    LoomError::session(format!(
+                        "failed to read session file {}: {err}",
+                        path.display()
+                    ))
+                })?;
+                Ok((contents.to_string(), true))
+            }
         }
     }
 
     fn load_unlocked(&self, id: &str) -> Result<Session, LoomError> {
-        let contents = self.read_contents(id)?;
+        let (contents, _) = self.read_contents(id)?;
         Self::load_from_contents(id, &contents)
     }
 
-    fn load_for_mutation(&self, id: &str) -> Result<(Session, String, usize), LoomError> {
-        let contents = self.read_contents(id)?;
+    fn load_for_mutation(&self, id: &str) -> Result<(Session, String, usize, bool), LoomError> {
+        let (contents, recovered) = self.read_contents(id)?;
         let (session, valid_bytes) = Self::parse_contents(id, &contents)?;
-        Ok((session, contents, valid_bytes))
+        Ok((session, contents, valid_bytes, recovered))
     }
 
     fn generate_entry_id(session: &Session) -> EntryId {
@@ -284,6 +319,7 @@ impl FileSessionStore {
         id: &str,
         contents: &str,
         valid_bytes: usize,
+        force_rewrite: bool,
         entry: SessionEntry,
     ) -> Result<SessionEntry, LoomError> {
         let leaf = LeafRecord::new(entry.id.clone());
@@ -292,6 +328,7 @@ impl FileSessionStore {
             &path,
             contents,
             valid_bytes,
+            force_rewrite,
             &[entry.to_json_line(), leaf.to_json_line()],
         )?;
         Ok(entry)
@@ -432,7 +469,7 @@ impl SessionStore for FileSessionStore {
         let path = self.session_path(id);
         let lock = self.session_lock(&path);
         let _guard = lock.lock().unwrap_or_else(|err| err.into_inner());
-        let (session, contents, valid_bytes) = self.load_for_mutation(id)?;
+        let (session, contents, valid_bytes, force_rewrite) = self.load_for_mutation(id)?;
         if let Some(leaf) = session.leaf.as_deref()
             && session.get(leaf).is_none()
         {
@@ -443,7 +480,7 @@ impl SessionStore for FileSessionStore {
         let parent_id = session.leaf.clone();
         let entry_id = Self::generate_entry_id(&session);
         let entry = SessionEntry::new(entry_id, parent_id, kind);
-        self.append_entry_lines(id, &contents, valid_bytes, entry)
+        self.append_entry_lines(id, &contents, valid_bytes, force_rewrite, entry)
     }
 
     fn append_transaction(
@@ -455,7 +492,7 @@ impl SessionStore for FileSessionStore {
         let path = self.session_path(id);
         let lock = self.session_lock(&path);
         let _guard = lock.lock().unwrap_or_else(|err| err.into_inner());
-        let (session, contents, valid_bytes) = self.load_for_mutation(id)?;
+        let (session, contents, valid_bytes, force_rewrite) = self.load_for_mutation(id)?;
         if let Some(leaf) = session.leaf.as_deref()
             && session.get(leaf).is_none()
         {
@@ -469,7 +506,7 @@ impl SessionStore for FileSessionStore {
         let parent_id = session.leaf.clone();
         let entry_id = Self::generate_entry_id(&session);
         let entry = SessionEntry::new(entry_id, parent_id, kind);
-        self.append_entry_lines(id, &contents, valid_bytes, entry)
+        self.append_entry_lines(id, &contents, valid_bytes, force_rewrite, entry)
             .map(Some)
     }
 
@@ -483,7 +520,7 @@ impl SessionStore for FileSessionStore {
         let path = self.session_path(id);
         let lock = self.session_lock(&path);
         let _guard = lock.lock().unwrap_or_else(|err| err.into_inner());
-        let (session, contents, valid_bytes) = self.load_for_mutation(id)?;
+        let (session, contents, valid_bytes, force_rewrite) = self.load_for_mutation(id)?;
         if session.get(parent_id).is_none() {
             return Err(LoomError::session(format!(
                 "unknown parent entry: {parent_id}"
@@ -491,7 +528,7 @@ impl SessionStore for FileSessionStore {
         }
         let entry_id = Self::generate_entry_id(&session);
         let entry = SessionEntry::new(entry_id, Some(parent_id.clone()), kind);
-        self.append_entry_lines(id, &contents, valid_bytes, entry)
+        self.append_entry_lines(id, &contents, valid_bytes, force_rewrite, entry)
     }
 
     fn set_leaf(&self, id: &str, leaf: &EntryId) -> Result<(), LoomError> {
@@ -499,12 +536,18 @@ impl SessionStore for FileSessionStore {
         let path = self.session_path(id);
         let lock = self.session_lock(&path);
         let _guard = lock.lock().unwrap_or_else(|err| err.into_inner());
-        let (session, contents, valid_bytes) = self.load_for_mutation(id)?;
+        let (session, contents, valid_bytes, force_rewrite) = self.load_for_mutation(id)?;
         if session.get(leaf).is_none() {
             return Err(LoomError::session(format!("unknown leaf entry: {leaf}")));
         }
         let record = LeafRecord::new(leaf.clone());
-        Self::append_raw_lines(&path, &contents, valid_bytes, &[record.to_json_line()])
+        Self::append_raw_lines(
+            &path,
+            &contents,
+            valid_bytes,
+            force_rewrite,
+            &[record.to_json_line()],
+        )
     }
 
     fn fork(&self, id: &str, entry_id: &EntryId) -> Result<Session, LoomError> {
@@ -512,14 +555,20 @@ impl SessionStore for FileSessionStore {
         let path = self.session_path(id);
         let lock = self.session_lock(&path);
         let _guard = lock.lock().unwrap_or_else(|err| err.into_inner());
-        let (mut session, contents, valid_bytes) = self.load_for_mutation(id)?;
+        let (mut session, contents, valid_bytes, force_rewrite) = self.load_for_mutation(id)?;
         if session.get(entry_id).is_none() {
             return Err(LoomError::session(format!(
                 "unknown fork entry: {entry_id}"
             )));
         }
         let record = LeafRecord::new(entry_id.clone());
-        Self::append_raw_lines(&path, &contents, valid_bytes, &[record.to_json_line()])?;
+        Self::append_raw_lines(
+            &path,
+            &contents,
+            valid_bytes,
+            force_rewrite,
+            &[record.to_json_line()],
+        )?;
         session.leaf = Some(entry_id.clone());
         Ok(session)
     }
@@ -534,7 +583,7 @@ impl SessionStore for FileSessionStore {
         let path = self.session_path(id);
         let lock = self.session_lock(&path);
         let _guard = lock.lock().unwrap_or_else(|err| err.into_inner());
-        let (session, contents, valid_bytes) = self.load_for_mutation(id)?;
+        let (session, contents, valid_bytes, force_rewrite) = self.load_for_mutation(id)?;
         if session.get(entry_id).is_none() {
             return Err(LoomError::session(format!(
                 "unknown fork entry: {entry_id}"
@@ -542,7 +591,7 @@ impl SessionStore for FileSessionStore {
         }
         let new_id = Self::generate_entry_id(&session);
         let entry = SessionEntry::new(new_id, Some(entry_id.clone()), kind);
-        self.append_entry_lines(id, &contents, valid_bytes, entry)
+        self.append_entry_lines(id, &contents, valid_bytes, force_rewrite, entry)
     }
 
     fn delete(&self, id: &str) -> Result<(), LoomError> {

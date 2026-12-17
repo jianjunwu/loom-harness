@@ -331,6 +331,38 @@ fn load_recovers_from_truncated_trailing_line() {
 }
 
 #[test]
+fn load_recovers_from_truncated_multibyte_tail() {
+    let tmp = TempDir::new();
+    let root = tmp.path().join("sessions");
+    let store = FileSessionStore::new(&root);
+    let session = store.create().unwrap();
+    let e1 = store.append(&session.id, user("one")).unwrap();
+    let e2 = store.append(&session.id, assistant("two")).unwrap();
+    let path = store.session_path(&session.id);
+    let mut bytes = fs::read(&path).unwrap();
+    // Interrupted write in the middle of a multi-byte UTF-8 sequence.
+    bytes.extend_from_slice(b"{\"id\":\"partial\",\"text\":\"\xc3");
+    fs::write(&path, bytes).unwrap();
+
+    let loaded = store.load(&session.id).unwrap();
+    assert_eq!(loaded.entries, vec![e1.clone(), e2.clone()]);
+    assert_eq!(loaded.leaf, Some(e2.id.clone()));
+
+    let e3 = store.append(&session.id, user("three")).unwrap();
+    let reloaded = store.load(&session.id).unwrap();
+    assert_eq!(reloaded.entries, vec![e1, e2, e3]);
+    let raw = fs::read_to_string(&path).unwrap();
+    assert!(
+        raw.lines()
+            .all(|line| serde_json::from_str::<serde_json::Value>(line).is_ok())
+    );
+
+    let corrupt = store.create().unwrap();
+    fs::write(store.session_path(&corrupt.id), b"{\"x\":\"\xc3\"}\n").unwrap();
+    assert_session_error_contains(store.load(&corrupt.id), "failed to read session file");
+}
+
+#[test]
 fn load_keeps_rejecting_corrupt_non_tail_lines() {
     let tmp = TempDir::new();
     let root = tmp.path().join("sessions");
