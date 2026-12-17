@@ -295,7 +295,14 @@ pub fn build_openai_request(request: &ModelRequest) -> Result<Value, LoomError> 
             }
             Role::User => {
                 let content = openai_user_content(&message.content)?;
-                messages.push(json!({"role": "user", "content": content}));
+                let empty = match &content {
+                    Value::String(text) => text.is_empty(),
+                    Value::Array(parts) => parts.is_empty(),
+                    _ => false,
+                };
+                if !empty {
+                    messages.push(json!({"role": "user", "content": content}));
+                }
                 index += 1;
             }
             Role::Assistant => {
@@ -324,6 +331,10 @@ pub fn build_openai_request(request: &ModelRequest) -> Result<Value, LoomError> 
                         _ => None,
                     })
                     .collect();
+                if content_text.is_empty() && tool_calls.is_empty() {
+                    index += 1;
+                    continue;
+                }
                 let mut object = Map::new();
                 object.insert("role".into(), json!("assistant"));
                 let content_value = if content_text.is_empty() && !tool_calls.is_empty() {
@@ -401,14 +412,7 @@ fn openai_user_content(blocks: &[ContentBlock]) -> Result<Value, LoomError> {
         .iter()
         .all(|block| matches!(block, ContentBlock::Text { .. }));
     if all_text {
-        let content: String = blocks
-            .iter()
-            .filter_map(|block| match block {
-                ContentBlock::Text { text } => Some(text.as_str()),
-                _ => None,
-            })
-            .collect();
-        return Ok(Value::String(content));
+        return Ok(Value::String(join_text_blocks(blocks, "\n")));
     }
     let mut parts = Vec::new();
     for block in blocks {
