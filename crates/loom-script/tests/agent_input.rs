@@ -156,6 +156,7 @@ loom.on("transform_input", function(ev)
       { type = "text", text = "b" },
     }
   end
+  if ev.input == "single" then return { type = "text", text = "solo" } end
   if ev.input == "bad" then return { bogus = "x" } end
 end)
 "#,
@@ -169,6 +170,9 @@ end)
         input.content,
         vec![ContentBlock::text("a"), ContentBlock::text("b")]
     );
+    let mut input = AgentInput::text("single");
+    hook.transform_input(&mut input).await.unwrap();
+    assert_eq!(input.content, vec![ContentBlock::text("solo")]);
     assert!(set.take_runtime_errors().is_empty());
 
     let mut input = AgentInput::text("bad");

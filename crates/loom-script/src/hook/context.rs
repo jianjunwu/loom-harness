@@ -15,9 +15,13 @@ use super::{HookRegistration, LuaHook};
 fn parse_content_blocks_json(json: JsonValue) -> Result<Vec<ContentBlock>, String> {
     match json {
         JsonValue::Object(map) if map.is_empty() => Ok(Vec::new()),
-        value @ (JsonValue::Object(_) | JsonValue::Array(_)) => {
-            serde_json::from_value(value).map_err(|error| error.to_string())
-        }
+        JsonValue::Array(_) => serde_json::from_value(json).map_err(|error| error.to_string()),
+        JsonValue::Object(_) => match serde_json::from_value::<Vec<ContentBlock>>(json.clone()) {
+            Ok(blocks) => Ok(blocks),
+            Err(_) => serde_json::from_value::<ContentBlock>(json)
+                .map(|block| vec![block])
+                .map_err(|error| error.to_string()),
+        },
         other => Err(format!("expected table, got {}", json_type_name(&other))),
     }
 }
