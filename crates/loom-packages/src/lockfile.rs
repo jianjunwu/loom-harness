@@ -198,7 +198,7 @@ impl Lockfile {
                 })?;
             }
             if let Some(installed_path) = &package.installed_path {
-                validate_installed_path(installed_path, &package.name)?;
+                validate_installed_path(installed_path, &package.name, &package.version)?;
             }
         }
         Ok(())
@@ -216,14 +216,17 @@ fn valid_version_segment(version: &str) -> bool {
     !version.is_empty() && version != "." && version != ".." && !version.contains(['/', '\\', '\0'])
 }
 
-fn validate_installed_path(path: &str, name: &str) -> PackageResult<()> {
+fn validate_installed_path(path: &str, name: &str, version: &str) -> PackageResult<()> {
+    // The install layout is fixed at `<name>/<version>`; a lockfile entry
+    // naming another path would silently disagree with `installed_dir`.
+    let expected = format!("{name}/{version}");
     if path.is_empty()
         || path.starts_with('/')
         || path.contains('\\')
         || path
             .split('/')
             .any(|part| part.is_empty() || part == "." || part == "..")
-        || !path.starts_with(&format!("{name}/"))
+        || path != expected
     {
         return Err(config_error(format!(
             "invalid installed_path `{path}` for package `{name}` in lockfile"

@@ -189,6 +189,18 @@ fn lockfile_load_tolerates_missing_and_rejects_malformed_entries() {
     .unwrap_err();
     assert!(error.to_string().contains("invalid installed_path"));
 
+    let mut mismatched = entry("ok", "1.0.0", &[]);
+    mismatched.installed_path = Some("ok/2.0.0".to_string());
+    let error = Lockfile::parse(
+        &serde_json::json!({
+            "version": 1,
+            "packages": [mismatched]
+        })
+        .to_string(),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("invalid installed_path"));
+
     let duplicate = serde_json::json!({
         "version": 1,
         "packages": [
