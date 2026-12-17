@@ -1,0 +1,558 @@
+mod app_support;
+
+use std::path::PathBuf;
+
+use app_support::*;
+use crossterm::event::KeyCode;
+use loom_app_client::{CommandKind, PromptContent, StreamingBehavior};
+use loom_tui::{AttachmentChip, Effect, INIT_PROMPT, Modal, PickerMode, THINKING_LEVELS};
+
+#[test]
+fn model_with_argument_sets_model() {
+    let mut state = new_state();
+    let effects = run_slash(&mut state, "/model claude-opus");
+    assert_eq!(effects, vec![Effect::SetModel("claude-opus".to_string())]);
+    assert!(state.composer.is_empty());
+    assert!(!state.palette.is_active());
+    assert!(state.modals.is_empty());
+}
+
+#[test]
+fn model_without_argument_opens_picker_and_loads_when_empty() {
+    let mut state = new_state();
+    let effects = run_slash(&mut state, "/model");
+    assert_eq!(effects, vec![Effect::LoadModels]);
+    match state.modals.top() {
+        Some(Modal::ModelPicker {
+            models,
+            selected,
+            filter,
+            current,
+        }) => {
+            assert!(models.is_empty());
+            assert_eq!(*selected, 0);
+            assert!(filter.is_empty());
+            assert_eq!(current.as_deref(), Some("claude-sonnet"));
+        }
+        other => panic!("expected model picker, got {other:?}"),
+    }
+
+    let mut state = new_state();
+    state.set_models(models());
+    let effects = run_slash(&mut state, "/model");
+    assert!(effects.is_empty());
+    match state.modals.top() {
+        Some(Modal::ModelPicker {
+            models,
+            selected,
+            current,
+            ..
+        }) => {
+            assert_eq!(models.len(), 3);
+            assert_eq!(*selected, 0);
+            assert_eq!(current.as_deref(), Some("claude-sonnet"));
+        }
+        other => panic!("expected model picker, got {other:?}"),
+    }
+}
+
+#[test]
+fn model_picker_selects_current_model_with_unknown_fallback() {
+    let mut state = new_state();
+    state.set_models(models());
+    state.info.model = Some("gpt-4o".to_string());
+    run_slash(&mut state, "/model");
+    match state.modals.top() {
+        Some(Modal::ModelPicker { selected, .. }) => assert_eq!(*selected, 2),
+        other => panic!("expected model picker, got {other:?}"),
+    }
+
+    let mut state = new_state();
+    state.set_models(models());
+    state.info.model = Some("missing".to_string());
+    run_slash(&mut state, "/model");
+    match state.modals.top() {
+        Some(Modal::ModelPicker { selected, .. }) => assert_eq!(*selected, 0),
+        other => panic!("expected model picker, got {other:?}"),
+    }
+}
+
+#[test]
+fn thinking_with_and_without_argument() {
+    let mut state = new_state();
+    assert_eq!(
+        run_slash(&mut state, "/thinking high"),
+        vec![Effect::SetThinking("high".to_string())]
+    );
+
+    let mut state = new_state();
+    let effects = run_slash(&mut state, "/thinking");
+    assert!(effects.is_empty());
+    match state.modals.top() {
+        Some(Modal::ThinkingPicker { current, selected }) => {
+            assert_eq!(current.as_deref(), Some("off"));
+            assert_eq!(*selected, 0);
+        }
+        other => panic!("expected thinking picker, got {other:?}"),
+    }
+
+    let mut state = new_state();
+    state.info.thinking_level = Some("high".to_string());
+    run_slash(&mut state, "/thinking");
+    match state.modals.top() {
+        Some(Modal::ThinkingPicker { selected, .. }) => {
+            assert_eq!(*selected, 3);
+            assert_eq!(THINKING_LEVELS[*selected], "high");
+        }
+        other => panic!("expected thinking picker, got {other:?}"),
+    }
+}
+
+#[test]
+fn mode_with_and_without_argument() {
+    let mut state = new_state();
+    assert_eq!(
+        run_slash(&mut state, "/mode bypass"),
+        vec![Effect::SetPermissionMode("bypass".to_string())]
+    );
+
+    let mut state = new_state();
+    assert!(run_slash(&mut state, "/mode").is_empty());
+    match state.modals.top() {
+        Some(Modal::PermissionModePicker {
+            modes,
+            current,
+            selected,
+        }) => {
+            assert_eq!(
+                modes,
+                &loom_core::PermissionMode::BUILTIN_MODES
+                    .iter()
+                    .map(|m| m.to_string())
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(current.as_deref(), Some("default"));
+            assert_eq!(*selected, 0);
+        }
+        other => panic!("expected permission mode picker, got {other:?}"),
+    }
+}
+
+#[test]
+fn plan_view_and_toggle() {
+    let mut state = new_state();
+    state.info.plan.contents = Some("1. do the thing".to_string());
+    assert!(run_slash(&mut state, "/plan").is_empty());
+    match state.modals.top() {
+        Some(Modal::PlanView { contents, scroll }) => {
+            assert_eq!(contents.as_deref(), Some("1. do the thing"));
+            assert_eq!(*scroll, 0);
+        }
+        other => panic!("expected plan view, got {other:?}"),
+    }
+
+    let mut state = new_state();
+    assert_eq!(
+        run_slash(&mut state, "/plan on"),
+        vec![Effect::SetPlan(Some(true))]
+    );
+    assert_eq!(
+        run_slash(&mut state, "/plan OFF"),
+        vec![Effect::SetPlan(Some(false))]
+    );
+
+    let mut state = new_state();
+    let effects = run_slash(&mut state, "/plan maybe");
+    assert!(effects.is_empty());
+    assert!(render(&mut state).contains("usage: /plan [on|off]"));
+}
+
+#[test]
+fn sessions_opens_picker_and_loads() {
+    let mut state = new_state();
+    let effects = run_slash(&mut state, "/sessions");
+    assert_eq!(effects, vec![Effect::LoadSessions]);
+    match state.modals.top() {
+        Some(Modal::SessionPicker {
+            entries,
+            filter,
+            selected,
+            mode,
+            current_session,
+        }) => {
+            assert!(entries.is_empty());
+            assert!(filter.is_empty());
+            assert_eq!(*selected, 0);
+            assert!(matches!(mode, PickerMode::Browse));
+            assert_eq!(current_session.as_deref(), Some(SESSION));
+        }
+        other => panic!("expected session picker, got {other:?}"),
+    }
+}
+
+#[test]
+fn new_emits_open_session_new() {
+    let mut state = new_state();
+    assert_eq!(
+        run_slash(&mut state, "/new"),
+        vec![Effect::OpenSession {
+            target: loom_tui::SessionTarget::New { model: None }
+        }]
+    );
+}
+
+#[test]
+fn rename_requires_and_uses_argument() {
+    let mut state = new_state();
+    assert_eq!(
+        run_slash(&mut state, "/rename My Session"),
+        vec![Effect::Rename {
+            session_id: SESSION.to_string(),
+            name: "My Session".to_string(),
+        }]
+    );
+
+    let mut state = new_state();
+    assert!(run_slash(&mut state, "/rename").is_empty());
+    assert!(render(&mut state).contains("usage: /rename <name>"));
+
+    let mut state = new_state();
+    assert!(run_slash(&mut state, "/rename   ").is_empty());
+    assert!(render(&mut state).contains("usage: /rename <name>"));
+}
+
+#[test]
+fn fork_with_argument_and_picker() {
+    let mut state = new_state();
+    assert_eq!(
+        run_slash(&mut state, "/fork entry-3"),
+        vec![Effect::Fork(Some("entry-3".to_string()))]
+    );
+
+    let mut state = state_with(&snapshot_with(vec![
+        entry("u1", user_message("first prompt")),
+        entry("a1", assistant_message("answer")),
+        entry("u2", user_message("second prompt")),
+    ]));
+    assert!(run_slash(&mut state, "/fork").is_empty());
+    match state.modals.top() {
+        Some(Modal::ForkPicker { choices, selected }) => {
+            assert_eq!(*selected, 0);
+            assert_eq!(choices.len(), 3);
+            assert_eq!(choices[0].entry_id.as_deref(), Some("u1"));
+            assert_eq!(choices[0].label, "first prompt");
+            assert_eq!(choices[1].entry_id.as_deref(), Some("u2"));
+            assert_eq!(choices[1].label, "second prompt");
+            assert_eq!(choices[2].entry_id, None);
+            assert_eq!(choices[2].label, "current leaf");
+        }
+        other => panic!("expected fork picker, got {other:?}"),
+    }
+}
+
+#[test]
+fn compact_and_quit() {
+    let mut state = new_state();
+    assert_eq!(run_slash(&mut state, "/compact"), vec![Effect::Compact]);
+
+    let mut state = new_state();
+    assert_eq!(run_slash(&mut state, "/quit"), vec![Effect::Quit]);
+    assert!(state.quit);
+}
+
+#[test]
+fn cost_shows_usage_report() {
+    let mut state = new_state();
+    assert!(run_slash(&mut state, "/cost").is_empty());
+    match state.modals.top() {
+        Some(Modal::Info {
+            title,
+            body,
+            scroll,
+        }) => {
+            assert_eq!(title, "Cost");
+            assert_eq!(*scroll, 0);
+            assert!(body.contains("session: session-1"), "{body}");
+            assert!(body.contains("name: demo"), "{body}");
+            assert!(body.contains("model: claude-sonnet"), "{body}");
+            assert!(body.contains("input tokens: 120"), "{body}");
+            assert!(body.contains("output tokens: 30"), "{body}");
+            assert!(body.contains("cache read tokens: 40"), "{body}");
+            assert!(body.contains("cache write tokens: 5"), "{body}");
+            assert!(body.contains("cost: $0.012300"), "{body}");
+            assert!(body.contains("context: 100 / 1000 tokens"), "{body}");
+        }
+        other => panic!("expected cost modal, got {other:?}"),
+    }
+}
+
+#[test]
+fn cost_without_usage_or_context() {
+    let mut snap = snapshot();
+    snap.usage = None;
+    snap.info.model = None;
+    snap.info.name = None;
+    snap.info.context = None;
+    let mut state = state_with(&snap);
+    run_slash(&mut state, "/cost");
+    match state.modals.top() {
+        Some(Modal::Info { body, .. }) => {
+            assert!(body.contains("model: unknown"), "{body}");
+            assert!(body.contains("usage: no usage recorded"), "{body}");
+            assert!(!body.contains("name:"), "{body}");
+            assert!(!body.contains("context:"), "{body}");
+        }
+        other => panic!("expected cost modal, got {other:?}"),
+    }
+}
+
+#[test]
+fn cost_with_unpriced_usage() {
+    let mut snap = snapshot();
+    snap.usage.as_mut().unwrap().cost_usd = None;
+    let mut state = state_with(&snap);
+    run_slash(&mut state, "/cost");
+    match state.modals.top() {
+        Some(Modal::Info { body, .. }) => assert!(body.contains("cost: unpriced"), "{body}"),
+        other => panic!("expected cost modal, got {other:?}"),
+    }
+}
+
+#[test]
+fn init_emits_init_prompt() {
+    let mut state = new_state();
+    let effects = run_slash(&mut state, "/init");
+    assert_eq!(
+        effects,
+        vec![Effect::Prompt {
+            content: vec![PromptContent::Text {
+                text: INIT_PROMPT.to_string()
+            }],
+            behavior: StreamingBehavior::FollowUp,
+        }]
+    );
+    assert!(INIT_PROMPT.starts_with("Inspect this workspace"));
+    assert!(INIT_PROMPT.contains("AGENTS.md"));
+    assert!(state.composer.history().is_empty());
+}
+
+#[test]
+fn mcp_and_ext_run_server_commands() {
+    let mut state = new_state();
+    assert_eq!(
+        run_slash(&mut state, "/mcp list"),
+        vec![Effect::RunCommand {
+            name: "mcp".to_string(),
+            arguments: "list".to_string(),
+        }]
+    );
+    assert_eq!(run_slash(&mut state, "/ext"), vec![Effect::ListExtensions]);
+    assert_eq!(
+        run_slash(&mut state, "/ext reload"),
+        vec![Effect::ReloadExtensions]
+    );
+    let mut state = new_state();
+    assert!(run_slash(&mut state, "/ext status --all").is_empty());
+    assert!(render(&mut state).contains("usage: /ext"));
+}
+
+#[test]
+fn attach_parses_path_and_rejects_missing_argument() {
+    let mut state = new_state();
+    assert_eq!(
+        run_slash(&mut state, "/attach notes/todo.txt"),
+        vec![Effect::AttachFile {
+            path: PathBuf::from("notes/todo.txt"),
+        }]
+    );
+    let mut state = new_state();
+    assert!(run_slash(&mut state, "/attach").is_empty());
+    assert!(render(&mut state).contains("usage: /attach <path>"));
+}
+
+#[test]
+fn help_lists_commands_including_server_commands() {
+    let mut state = new_state();
+    state.set_commands(vec![command(
+        "deploy",
+        "Deploy the app",
+        CommandKind::Extension,
+    )]);
+    assert!(run_slash(&mut state, "/help").is_empty());
+    match state.modals.top() {
+        Some(Modal::Info { title, body, .. }) => {
+            assert_eq!(title, "Help");
+            assert!(body.contains("/model"), "{body}");
+            assert!(body.contains("/deploy"), "{body}");
+            assert!(body.contains("Deploy the app"), "{body}");
+        }
+        other => panic!("expected help modal, got {other:?}"),
+    }
+}
+
+#[test]
+fn unknown_command_reports_error() {
+    let mut state = new_state();
+    assert!(run_slash(&mut state, "/does-not-exist").is_empty());
+    assert!(
+        render(&mut state).contains("unknown command: /does-not-exist"),
+        "{}",
+        render(&mut state)
+    );
+    assert!(state.composer.is_empty());
+}
+
+#[test]
+fn server_commands_are_dispatched_case_insensitively() {
+    let mut state = new_state();
+    state.set_commands(vec![
+        command("deploy", "Deploy the app", CommandKind::Extension),
+        command("model", "Server model override", CommandKind::Extension),
+    ]);
+    // Built-ins win over same-name server commands during dispatch.
+    assert_eq!(
+        run_slash(&mut state, "/MODEL gpt-4o"),
+        vec![Effect::SetModel("gpt-4o".to_string())]
+    );
+    assert_eq!(
+        run_slash(&mut state, "/DEPLOY prod"),
+        vec![Effect::RunCommand {
+            name: "deploy".to_string(),
+            arguments: "prod".to_string(),
+        }]
+    );
+    // Server overrides merge in place, keeping the builtin count plus deploy.
+    assert_eq!(state.commands.len(), 17);
+    assert_eq!(
+        state
+            .commands
+            .iter()
+            .find(|c| c.name == "model")
+            .map(|c| c.description.as_str()),
+        Some("Server model override")
+    );
+}
+
+#[test]
+fn slash_commands_are_not_added_to_history() {
+    let mut state = new_state();
+    run_slash(&mut state, "/compact");
+    run_slash(&mut state, "/mode bypass");
+    assert!(state.composer.history().is_empty());
+    assert!(state.attachments.is_empty());
+}
+
+#[test]
+fn attachments_are_sent_as_blocks_and_cleared() {
+    let mut state = new_state();
+    state.attachments.push(AttachmentChip {
+        attachment: attachment_ref(),
+        name: "note.txt".to_string(),
+    });
+    type_text(&mut state, "check this");
+    let effects = press(&mut state, key(KeyCode::Enter));
+    assert_eq!(
+        effects,
+        vec![Effect::Prompt {
+            content: vec![
+                PromptContent::Text {
+                    text: "check this".to_string()
+                },
+                PromptContent::Attachment {
+                    attachment: attachment_ref()
+                },
+            ],
+            behavior: StreamingBehavior::FollowUp,
+        }]
+    );
+    assert!(state.attachments.is_empty());
+    assert!(state.composer.is_empty());
+}
+
+#[test]
+fn attachment_only_prompt_omits_text_block_and_history() {
+    let mut state = new_state();
+    state.attachments.push(AttachmentChip {
+        attachment: attachment_ref(),
+        name: "note.txt".to_string(),
+    });
+    let effects = press(&mut state, key(KeyCode::Enter));
+    assert_eq!(
+        effects,
+        vec![Effect::Prompt {
+            content: vec![PromptContent::Attachment {
+                attachment: attachment_ref()
+            }],
+            behavior: StreamingBehavior::FollowUp,
+        }]
+    );
+    assert!(state.composer.history().is_empty());
+    assert!(state.attachments.is_empty());
+}
+
+#[test]
+fn slash_text_with_attachments_is_sent_as_prompt() {
+    let mut state = new_state();
+    state.attachments.push(AttachmentChip {
+        attachment: attachment_ref(),
+        name: "note.txt".to_string(),
+    });
+    let effects = run_slash(&mut state, "/compact");
+    assert_eq!(
+        effects,
+        vec![Effect::Prompt {
+            content: vec![
+                PromptContent::Text {
+                    text: "/compact".to_string()
+                },
+                PromptContent::Attachment {
+                    attachment: attachment_ref()
+                },
+            ],
+            behavior: StreamingBehavior::FollowUp,
+        }]
+    );
+    assert!(state.modals.is_empty());
+}
+
+#[test]
+fn slash_command_name_is_case_insensitive() {
+    let mut state = new_state();
+    assert_eq!(run_slash(&mut state, "/COMPACT"), vec![Effect::Compact]);
+    let mut state = new_state();
+    assert_eq!(
+        run_slash(&mut state, "/Thinking low"),
+        vec![Effect::SetThinking("low".to_string())]
+    );
+}
+
+#[test]
+fn blank_slash_text_is_sent_as_prompt_only_when_composer_has_text() {
+    let mut state = new_state();
+    // A lone slash is not a slash invocation and is submitted as plain text.
+    type_text(&mut state, "/");
+    press(&mut state, key(KeyCode::Esc));
+    let effects = press(&mut state, key(KeyCode::Enter));
+    assert_eq!(
+        effects,
+        vec![Effect::Prompt {
+            content: vec![PromptContent::Text {
+                text: "/".to_string()
+            }],
+            behavior: StreamingBehavior::FollowUp,
+        }]
+    );
+}
+
+#[test]
+fn composer_is_cleared_after_each_command() {
+    let mut state = new_state();
+    assert!(run_slash(&mut state, "/mode").is_empty());
+    assert!(state.composer.is_empty());
+    assert!(!state.palette.is_active());
+    assert_eq!(state.modals.len(), 1);
+    press(&mut state, key(KeyCode::Esc));
+    assert_eq!(run_slash(&mut state, "/compact"), vec![Effect::Compact]);
+    assert!(state.composer.is_empty());
+    assert!(!state.palette.is_active());
+}

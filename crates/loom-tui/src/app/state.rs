@@ -1,0 +1,242 @@
+//! Application state shared by the TUI renderer and the event loop.
+
+use loom_app_client::{
+    ActiveTurn, CommandInfo, ContextUsage, ModelSummary, PendingInteraction, PendingInteractions,
+    SessionCursor, SessionInfo, SessionStatus, SessionUsageSummary, Snapshot,
+};
+use loom_core::{ContentBlock, Message, Role};
+
+use crate::editor::Composer;
+use crate::slash::{SlashCommand, SlashPalette, builtin_commands, merge_commands};
+use crate::transcript::{RenderOptions, Transcript};
+use crate::width::{sanitize_text, truncate_with_ellipsis};
+
+use super::effects::{Activity, AttachmentChip, ForkChoice};
+use super::modals::{ModalStack, modal_for_interaction};
+
+/// Default terminal width before the first resize event.
+pub const DEFAULT_VIEWPORT_WIDTH: usize = 80;
+/// Default terminal height before the first resize event.
+pub const DEFAULT_VIEWPORT_HEIGHT: usize = 24;
+/// Horizontal columns reserved by the composer frame (borders and padding).
+pub const COMPOSER_CHROME_WIDTH: usize = 4;
+/// Maximum display width of a fork-choice label.
+const FORK_LABEL_WIDTH: usize = 60;
+
+/// Complete synchronous state of the terminal application.
+///
+/// Rendering reads the public fields directly; input, session events, and RPC
+/// outcomes are applied through the methods in `update.rs`, which return
+/// [`super::Effect`] values for the async runner to execute.
+#[derive(Debug)]
+pub struct AppState {
+    /// Current session id.
+    pub session_id: String,
+    /// Session metadata reported in snapshots and `state_changed` events.
+    pub info: SessionInfo,
+    /// Aggregate token usage and cost from the latest snapshot.
+    pub usage: Option<SessionUsageSummary>,
+    /// Latest context-window usage.
+    pub context: Option<ContextUsage>,
+    /// Workspace root shown in the header.
+    pub workspace: String,
+    /// Scrollable transcript document.
+    pub transcript: Transcript,
+    /// Prompt input editor with history.
+    pub composer: Composer,
+    /// Slash-command completion palette.
+    pub palette: SlashPalette,
+    /// Open modal dialogs; the last entry is the topmost.
+    pub modals: ModalStack,
+    /// Pending tool approvals and user-input questions.
+    pub pending: PendingInteractions,
+    /// Models available from `model/list`.
+    pub models: Vec<ModelSummary>,
+    /// Slash commands: built-ins merged with server commands.
+    pub commands: Vec<SlashCommand>,
+    /// Committed attachment chips for the next prompt.
+    pub attachments: Vec<AttachmentChip>,
+    /// Spinner and status activity.
+    pub activity: Activity,
+    /// Whether the session status is running.
+    pub running: bool,
+    /// Active turn reported by the snapshot or `turn_start`.
+    pub active_turn: Option<ActiveTurn>,
+    /// Tool-output and thinking visibility options.
+    pub options: RenderOptions,
+    /// Tick counter incremented by the animation timer.
+    pub spinner_tick: u64,
+    /// Quit requested; the runner should exit.
+    pub quit: bool,
+    /// First Ctrl+C observed on an empty composer.
+    pub quit_armed: bool,
+    /// Transient status-line hint (quit prompt or last error toast).
+    pub status_hint: Option<String>,
+    /// Fork points derived from snapshot user messages.
+    pub fork_choices: Vec<ForkChoice>,
+    /// Viewport width in columns.
+    pub viewport_width: usize,
+    /// Viewport height in rows.
+    pub viewport_height: usize,
+    /// Last contiguous event cursor for the current session log epoch.
+    pub(crate) cursor: Option<SessionCursor>,
+}
+
+impl AppState {
+    /// Build initial state from a session snapshot.
+    ///
+    /// Commands start as the built-in list and models start empty; server
+    /// commands and models arrive through [`AppState::set_commands`],
+    /// [`AppState::set_models`], or [`super::RpcOutcome::Opened`]. Pending
+    /// interactions from the snapshot open their modals immediately.
+    pub fn from_snapshot(snapshot: &Snapshot, workspace: String) -> Self {
+        let commands = builtin_commands();
+        let mut palette = SlashPalette::new();
+        palette.set_commands(commands.clone());
+        let running = snapshot.status == SessionStatus::Running;
+        let mut state = Self {
+            session_id: snapshot.session_id.clone(),
+            info: snapshot.info.clone(),
+            usage: snapshot.usage.clone(),
+            context: snapshot.info.context.clone(),
+            workspace,
+            transcript: Transcript::from_snapshot(snapshot),
+            composer: Composer::new(),
+            palette,
+            modals: ModalStack::new(),
+            pending: PendingInteractions::from_snapshot(snapshot),
+            models: Vec::new(),
+            commands,
+            attachments: Vec::new(),
+            activity: if running {
+                Activity::Working
+            } else {
+                Activity::Idle
+            },
+            running,
+            active_turn: snapshot.active_turn.clone(),
+            options: RenderOptions::default(),
+            spinner_tick: 0,
+            quit: false,
+            quit_armed: false,
+            status_hint: None,
+            fork_choices: fork_choices_from_snapshot(snapshot),
+            viewport_width: DEFAULT_VIEWPORT_WIDTH,
+            viewport_height: DEFAULT_VIEWPORT_HEIGHT,
+            cursor: Some(SessionCursor::from_snapshot(snapshot)),
+        };
+        state.ensure_pending_modals();
+        state
+    }
+
+    /// Merge server commands with built-ins and refresh the palette registry.
+    pub fn set_commands(&mut self, commands: Vec<CommandInfo>) {
+        let server = commands.iter().map(SlashCommand::from_info);
+        self.commands = merge_commands(builtin_commands(), server);
+        self.palette.set_commands(self.commands.clone());
+    }
+
+    /// Replace the available models list.
+    pub fn set_models(&mut self, models: Vec<ModelSummary>) {
+        self.models = models;
+    }
+
+    /// Update the viewport size in columns and rows.
+    pub fn set_viewport(&mut self, width: usize, height: usize) {
+        self.viewport_width = width;
+        self.viewport_height = height;
+    }
+
+    /// Render options derived from the current visibility toggles.
+    pub fn render_options(&self) -> RenderOptions {
+        self.options
+    }
+
+    /// Width in cells passed to the editor for wrapping and cursor movement.
+    ///
+    /// The renderer draws the composer inside a frame that reserves
+    /// [`COMPOSER_CHROME_WIDTH`] columns, so the content width is
+    /// `viewport_width.saturating_sub(4).max(1)`. View and input handling share
+    /// this convention.
+    pub fn composer_width(&self) -> usize {
+        self.viewport_width
+            .saturating_sub(COMPOSER_CHROME_WIDTH)
+            .max(1)
+    }
+
+    /// Recompute slash-palette state from the composer display text.
+    pub fn sync_palette(&mut self) {
+        self.palette
+            .update_from_input(&self.composer.display_text());
+    }
+
+    /// Advance the spinner animation tick.
+    pub fn handle_tick(&mut self) {
+        self.spinner_tick = self.spinner_tick.wrapping_add(1);
+    }
+
+    /// Open modals for every pending interaction that lacks one, in pending
+    /// map order (sorted by interaction id for determinism).
+    pub(crate) fn ensure_pending_modals(&mut self) {
+        let missing: Vec<PendingInteraction> = self
+            .pending
+            .iter()
+            .filter(|interaction| !self.modals.has_interaction(&interaction.id))
+            .cloned()
+            .collect();
+        for interaction in missing {
+            self.modals.push(modal_for_interaction(&interaction));
+        }
+    }
+
+    /// Open a modal for one interaction unless a modal for it is already open.
+    pub(crate) fn ensure_interaction_modal(&mut self, interaction: &PendingInteraction) {
+        if !self.modals.has_interaction(&interaction.id) {
+            self.modals.push(modal_for_interaction(interaction));
+        }
+    }
+}
+
+/// Build fork choices from the user messages that carry snapshot entry ids.
+///
+/// Entries without an entry id are skipped because they cannot be targeted by
+/// `session/fork`; the current-leaf choice is appended by the caller.
+pub(crate) fn fork_choices_from_snapshot(snapshot: &Snapshot) -> Vec<ForkChoice> {
+    let mut choices = Vec::new();
+    for entry in &snapshot.messages {
+        if entry.message.role != Role::User {
+            continue;
+        }
+        let Some(entry_id) = entry.entry_id.as_ref() else {
+            continue;
+        };
+        choices.push(ForkChoice {
+            entry_id: Some(entry_id.clone()),
+            label: user_message_preview(&entry.message),
+        });
+    }
+    choices
+}
+
+fn user_message_preview(message: &Message) -> String {
+    let mut text = String::new();
+    for block in &message.content {
+        if let ContentBlock::Text { text: part } = block {
+            if part.is_empty() {
+                continue;
+            }
+            if !text.is_empty() {
+                text.push(' ');
+            }
+            text.push_str(part);
+        }
+    }
+    let cleaned = sanitize_text(&text).replace('\n', " ");
+    let trimmed = cleaned.trim();
+    let label = if trimmed.is_empty() {
+        "(no text)"
+    } else {
+        trimmed
+    };
+    truncate_with_ellipsis(label, FORK_LABEL_WIDTH)
+}

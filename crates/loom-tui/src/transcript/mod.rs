@@ -350,8 +350,31 @@ impl Transcript {
         index
     }
 
-    fn push_notice(&mut self, text: String, level: NoticeLevel) {
-        self.cells.push(Cell::new(CellKind::Notice { text, level }));
+    /// Append a notice line to the transcript.
+    ///
+    /// Marks unseen output when the viewport is scrolled away from the tail,
+    /// matching the rule applied to live session events.
+    pub fn push_notice(&mut self, text: impl Into<String>, level: NoticeLevel) {
+        self.cells.push(Cell::new(CellKind::Notice {
+            text: text.into(),
+            level,
+        }));
+        if !self.follow {
+            self.unseen_output = true;
+        }
+    }
+
+    /// Append an error line to the transcript.
+    ///
+    /// Used for local failures such as RPC errors that do not come from a
+    /// session event.
+    pub fn push_error(&mut self, message: impl Into<String>) {
+        self.cells.push(Cell::new(CellKind::Error {
+            message: message.into(),
+        }));
+        if !self.follow {
+            self.unseen_output = true;
+        }
     }
 
     fn ensure_active_cell(&mut self, message_id: &str) -> usize {

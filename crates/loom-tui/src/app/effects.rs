@@ -1,0 +1,256 @@
+//! Effects emitted by pure state transitions and the RPC outcomes that feed
+//! back into the application state.
+//!
+//! The async runner executes [`Effect`] values with an `AppClient` and turns
+//! each result into a [`RpcOutcome`], which [`super::AppState::apply_rpc`]
+//! consumes synchronously.
+
+use std::path::PathBuf;
+
+use loom_app_client::{
+    AttachmentCommitResult, AttachmentRef, ClientError, CommandInfo, CommandRunResult,
+    ExtensionListResult, ExtensionReloadResult, InteractionResolution, InteractionResolveResult,
+    ModelListResult, ModelSummary, SessionDeleteResult, SessionForkResult, SessionListResult,
+    SessionLoadResult, SessionPromptResult, Snapshot,
+};
+use loom_protocol::{PromptContent, StreamingBehavior};
+
+/// Current activity displayed by the spinner and status line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Activity {
+    /// No turn is running and no background work is active.
+    Idle,
+    /// A model turn is streaming or executing tools.
+    Working,
+    /// The provider call is waiting for a retry backoff.
+    Retrying {
+        /// Retry attempt number reported by `retry_start`.
+        attempt: u32,
+        /// Backoff delay in milliseconds reported by `retry_start`.
+        delay_ms: u64,
+    },
+    /// Context compaction is in progress.
+    Compacting,
+}
+
+impl Activity {
+    /// Whether the activity is anything other than [`Activity::Idle`].
+    pub fn is_busy(&self) -> bool {
+        !matches!(self, Self::Idle)
+    }
+}
+
+/// Session the runner should open for [`Effect::OpenSession`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionTarget {
+    /// Create a new session, optionally with an explicit model id.
+    New {
+        /// Model passed to `session/create`, if any.
+        model: Option<String>,
+    },
+    /// Resume an existing session by id.
+    Resume(String),
+}
+
+/// Committed attachment waiting to be included in the next prompt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachmentChip {
+    /// Protocol attachment reference sent with the prompt.
+    pub attachment: AttachmentRef,
+    /// Display name shown in the composer chip row.
+    pub name: String,
+}
+
+/// One selectable fork point.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForkChoice {
+    /// Snapshot entry id to fork from, or `None` for the current leaf.
+    pub entry_id: Option<String>,
+    /// Short human-readable label shown in the picker.
+    pub label: String,
+}
+
+/// Side effect the async runner must execute against the app-server client.
+///
+/// Every variant is data only; state transitions never perform I/O. See the
+/// runner contract in the `app` module documentation for the expected
+/// [`RpcOutcome`] produced by each effect.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Effect {
+    /// Create or resume a session, subscribe to its events, and fetch its
+    /// snapshot plus `command/list` and `model/list`. Report
+    /// [`RpcOutcome::Opened`].
+    OpenSession {
+        /// Target session selection.
+        target: SessionTarget,
+    },
+    /// Load the current session and replace the transcript, metadata, pending
+    /// interactions, and fork choices (used after a fork). Report
+    /// [`RpcOutcome::Reloaded`].
+    ReloadTranscript,
+    /// Load the current session and refresh metadata, usage, context, and fork
+    /// choices while keeping the transcript. Report [`RpcOutcome::Refreshed`].
+    RefreshSnapshot,
+    /// Send a prompt to the current session. Report [`RpcOutcome::Prompt`].
+    Prompt {
+        /// Ordered text and attachment blocks.
+        content: Vec<PromptContent>,
+        /// Steering or follow-up behavior on the wire.
+        behavior: StreamingBehavior,
+    },
+    /// Cancel the active turn. Report as a [`RpcOutcome::Mutation`] labeled
+    /// `"cancel"`.
+    Cancel,
+    /// Compact the session context. Report as a [`RpcOutcome::Mutation`]
+    /// labeled `"compact"`.
+    Compact,
+    /// Switch the session model. Report as a [`RpcOutcome::Mutation`] labeled
+    /// `"set model"`.
+    SetModel(String),
+    /// Set the thinking level. Report as a [`RpcOutcome::Mutation`] labeled
+    /// `"set thinking"`.
+    SetThinking(String),
+    /// Set the permission mode. Report as a [`RpcOutcome::Mutation`] labeled
+    /// `"set permission mode"`.
+    SetPermissionMode(String),
+    /// Toggle plan mode. Report as a [`RpcOutcome::Mutation`] labeled
+    /// `"set plan"`.
+    SetPlan(Option<bool>),
+    /// Fork the current session at an entry (or the current leaf). Report
+    /// [`RpcOutcome::Fork`].
+    Fork(Option<String>),
+    /// Rename a session via `session/set_name`. Report as a
+    /// [`RpcOutcome::Mutation`] labeled `"rename"`.
+    Rename {
+        /// Session to rename.
+        session_id: String,
+        /// New display name.
+        name: String,
+    },
+    /// Delete a session via `session/delete`. Report [`RpcOutcome::Deleted`].
+    DeleteSession(String),
+    /// List sessions via `session/list`. Report [`RpcOutcome::Sessions`].
+    LoadSessions,
+    /// List available models via `model/list`. Report [`RpcOutcome::Models`].
+    LoadModels,
+    /// Resolve a pending interaction via `interaction/resolve`. Report
+    /// [`RpcOutcome::Resolved`].
+    ResolveInteraction {
+        /// Pending interaction id.
+        interaction_id: String,
+        /// Resolution to submit.
+        resolution: InteractionResolution,
+    },
+    /// Run a server command via `command/run`. Report
+    /// [`RpcOutcome::CommandRun`].
+    RunCommand {
+        /// Command name without the leading slash.
+        name: String,
+        /// Argument tail passed to the command.
+        arguments: String,
+    },
+    /// List loaded extensions via `extension/list`. Report
+    /// [`RpcOutcome::Extensions`].
+    ListExtensions,
+    /// Reload host extensions via `extension/reload`. Report
+    /// [`RpcOutcome::ExtensionsReloaded`].
+    ReloadExtensions,
+    /// Read a local file, infer its media type, upload and commit it as an
+    /// attachment, and report [`RpcOutcome::Attachment`].
+    AttachFile {
+        /// Path to the file to attach.
+        path: PathBuf,
+    },
+    /// Suspend the terminal UI and hand control back to the shell.
+    Suspend,
+    /// Quit the application.
+    Quit,
+}
+
+/// Result of opening a session, combining create/resume, subscribe, command
+/// list, and model list.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OpenedSession {
+    /// Opened session id.
+    pub session_id: String,
+    /// Snapshot returned by `session/load` or `session/subscribe`.
+    pub snapshot: Box<Snapshot>,
+    /// Commands from `command/list` for the session.
+    pub commands: Vec<CommandInfo>,
+    /// Models from `model/list` for the session.
+    pub models: Vec<ModelSummary>,
+}
+
+/// Result of an executed [`Effect`], consumed by [`super::AppState::apply_rpc`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum RpcOutcome {
+    /// Result of [`Effect::OpenSession`].
+    Opened(Result<OpenedSession, ClientError>),
+    /// Result of [`Effect::ReloadTranscript`].
+    Reloaded(Result<SessionLoadResult, ClientError>),
+    /// Result of [`Effect::RefreshSnapshot`].
+    Refreshed(Result<SessionLoadResult, ClientError>),
+    /// Result of [`Effect::Prompt`].
+    Prompt(Result<SessionPromptResult, ClientError>),
+    /// Result of [`Effect::LoadSessions`].
+    Sessions(Result<SessionListResult, ClientError>),
+    /// Result of [`Effect::LoadModels`].
+    Models(Result<ModelListResult, ClientError>),
+    /// Result of a mutation effect after discarding the typed result.
+    Mutation {
+        /// Short label used in error notices, for example `"set model"`.
+        label: &'static str,
+        /// Success or transport/RPC failure.
+        result: Result<(), ClientError>,
+    },
+    /// Result of [`Effect::Fork`].
+    Fork(Result<SessionForkResult, ClientError>),
+    /// Result of [`Effect::DeleteSession`].
+    Deleted {
+        /// Session that was deleted.
+        session_id: String,
+        /// Success or failure.
+        result: Result<SessionDeleteResult, ClientError>,
+    },
+    /// Result of [`Effect::ResolveInteraction`].
+    Resolved {
+        /// Interaction that was resolved.
+        interaction_id: String,
+        /// Success or failure.
+        result: Result<InteractionResolveResult, ClientError>,
+    },
+    /// Result of [`Effect::RunCommand`].
+    CommandRun {
+        /// Command name that was run.
+        name: String,
+        /// Success or failure.
+        result: Result<CommandRunResult, ClientError>,
+    },
+    /// Result of [`Effect::ListExtensions`].
+    Extensions(Result<ExtensionListResult, ClientError>),
+    /// Result of [`Effect::ReloadExtensions`].
+    ExtensionsReloaded(Result<ExtensionReloadResult, ClientError>),
+    /// Result of [`Effect::AttachFile`].
+    Attachment {
+        /// Display name for the completed chip.
+        name: String,
+        /// Success or failure.
+        result: Result<AttachmentCommitResult, ClientError>,
+    },
+    /// Generic transport or protocol failure for any effect.
+    Error {
+        /// Short context used in the error notice, for example `"prompt"`.
+        context: &'static str,
+        /// Failure from the client.
+        error: ClientError,
+    },
+}
+
+impl From<ClientError> for RpcOutcome {
+    fn from(error: ClientError) -> Self {
+        Self::Error {
+            context: "client error",
+            error,
+        }
+    }
+}

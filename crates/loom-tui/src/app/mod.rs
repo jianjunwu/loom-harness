@@ -1,0 +1,45 @@
+//! Application state layer for the terminal UI.
+//!
+//! This module owns all synchronous UI state and pure state transitions:
+//! [`AppState`], modal dialogs, slash-command dispatch, session-event
+//! reduction, and RPC outcome handling. It performs no terminal I/O; the
+//! async runner feeds [`TermInput`](crate::input::TermInput),
+//! [`ClientEvent`](loom_app_client::ClientEvent), and [`RpcOutcome`] values in
+//! and executes the returned [`Effect`] values.
+//!
+//! # Runner contract
+//!
+//! | Effect | Client calls | Outcome |
+//! | --- | --- | --- |
+//! | `OpenSession` | `session/create` or `session/load` + `session/subscribe`, then `command/list`, `model/list` | `RpcOutcome::Opened` |
+//! | `ReloadTranscript` | `session/load` for the current session | `RpcOutcome::Reloaded` |
+//! | `RefreshSnapshot` | `session/load` for the current session | `RpcOutcome::Refreshed` |
+//! | `Prompt` | `session/prompt` | `RpcOutcome::Prompt` |
+//! | `Cancel` / `Compact` | `session/cancel` / `session/compact` | `RpcOutcome::Mutation` |
+//! | `SetModel` / `SetThinking` / `SetPermissionMode` / `SetPlan` / `Rename` | matching `session/*` mutation | `RpcOutcome::Mutation` |
+//! | `Fork` | `session/fork` | `RpcOutcome::Fork` |
+//! | `DeleteSession` | `session/delete` | `RpcOutcome::Deleted` |
+//! | `LoadSessions` | `session/list` | `RpcOutcome::Sessions` |
+//! | `LoadModels` | `model/list` | `RpcOutcome::Models` |
+//! | `ResolveInteraction` | `interaction/resolve` | `RpcOutcome::Resolved` |
+//! | `RunCommand` | `command/run` | `RpcOutcome::CommandRun` |
+//! | `ListExtensions` / `ReloadExtensions` | `extension/list` / `extension/reload` | `RpcOutcome::Extensions` / `RpcOutcome::ExtensionsReloaded` |
+//! | `AttachFile` | read file, infer mime, `upload_attachment` | `RpcOutcome::Attachment` |
+//! | `Suspend` / `Quit` | terminal lifecycle owned by the runner | none |
+
+mod commands;
+mod effects;
+mod modal_keys;
+mod modals;
+mod state;
+mod update;
+
+pub use commands::INIT_PROMPT;
+pub use effects::{
+    Activity, AttachmentChip, Effect, ForkChoice, OpenedSession, RpcOutcome, SessionTarget,
+};
+pub use modals::{
+    ApprovalChoice, MODAL_SCROLL_PAGE, Modal, ModalStack, PickerMode, THINKING_LEVELS,
+    filter_models, filter_sessions, modal_for_interaction,
+};
+pub use state::{AppState, COMPOSER_CHROME_WIDTH, DEFAULT_VIEWPORT_HEIGHT, DEFAULT_VIEWPORT_WIDTH};

@@ -1,0 +1,305 @@
+//! Modal dialog state and the modal stack.
+
+use loom_app_client::{ModelSummary, PendingInteraction, SessionListEntry};
+use loom_core::InteractionKind;
+
+use crate::editor::Composer;
+
+use super::effects::{ForkChoice, SessionTarget};
+
+/// Thinking levels offered by the thinking picker.
+pub const THINKING_LEVELS: [&str; 4] = ["off", "low", "medium", "high"];
+
+/// Rows moved by PageUp and PageDown inside scrollable modals.
+pub const MODAL_SCROLL_PAGE: usize = 10;
+
+/// Choice highlighted in an approval dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalChoice {
+    /// Allow this single tool call.
+    Approve,
+    /// Allow this tool call and remember the decision.
+    ApproveAlways,
+    /// Deny the call.
+    Deny,
+}
+
+impl ApprovalChoice {
+    /// Next choice in display order, wrapping around.
+    pub fn next(self) -> Self {
+        match self {
+            Self::Approve => Self::ApproveAlways,
+            Self::ApproveAlways => Self::Deny,
+            Self::Deny => Self::Approve,
+        }
+    }
+
+    /// Previous choice in display order, wrapping around.
+    pub fn prev(self) -> Self {
+        match self {
+            Self::Approve => Self::Deny,
+            Self::ApproveAlways => Self::Approve,
+            Self::Deny => Self::ApproveAlways,
+        }
+    }
+}
+
+/// Active sub-dialog of the session picker.
+#[derive(Debug, Clone)]
+pub enum PickerMode {
+    /// Browse and filter the session list.
+    Browse,
+    /// Edit the display name of one session.
+    Rename {
+        /// Session being renamed.
+        session_id: String,
+        /// Single-line name editor prefilled with the current name.
+        name: Composer,
+    },
+    /// Ask before deleting one session.
+    ConfirmDelete {
+        /// Session that would be deleted.
+        session_id: String,
+    },
+}
+
+/// One modal dialog on the modal stack.
+///
+/// Fields are public so the renderer can read them directly; key and paste
+/// handling live in `modal_keys.rs`.
+#[derive(Debug, Clone)]
+pub enum Modal {
+    /// Tool-call approval prompt for a pending interaction.
+    Approval {
+        /// Pending interaction being resolved.
+        interaction: PendingInteraction,
+        /// Currently highlighted choice.
+        selected: ApprovalChoice,
+    },
+    /// Free-form question prompt for a pending user-input interaction.
+    AskUser {
+        /// Pending interaction being resolved; its prompt and optional
+        /// selectable choices are in `InteractionKind::UserInput`.
+        interaction: PendingInteraction,
+        /// Multiline answer editor.
+        composer: Composer,
+        /// Highlighted choice when the interaction carries options; `None`
+        /// means free-text editing.
+        selected_option: Option<usize>,
+    },
+    /// Session list with filter, resume, rename, delete, and new-session
+    /// actions.
+    SessionPicker {
+        /// Entries loaded from `session/list`; empty while loading.
+        entries: Vec<SessionListEntry>,
+        /// Filter editor text; matches name and id substrings.
+        filter: Composer,
+        /// Index into the filtered entry list.
+        selected: usize,
+        /// Active sub-dialog.
+        mode: PickerMode,
+        /// Current session id, marked in the list and not resumed on Enter.
+        current_session: Option<String>,
+    },
+    /// Model selector with a filter editor.
+    ModelPicker {
+        /// Available models.
+        models: Vec<ModelSummary>,
+        /// Index into the filtered model list.
+        selected: usize,
+        /// Filter editor text; matches id and provider substrings.
+        filter: Composer,
+        /// Current model id, marked in the list.
+        current: Option<String>,
+    },
+    /// Thinking-level selector.
+    ThinkingPicker {
+        /// Current thinking level, marked in the list.
+        current: Option<String>,
+        /// Index into [`THINKING_LEVELS`].
+        selected: usize,
+    },
+    /// Permission-mode selector.
+    PermissionModePicker {
+        /// Selectable modes; built from `PermissionMode::BUILTIN_MODES`.
+        modes: Vec<String>,
+        /// Current mode, marked in the list.
+        current: Option<String>,
+        /// Index into `modes`.
+        selected: usize,
+    },
+    /// Fork-point selector.
+    ForkPicker {
+        /// Choices including the trailing current-leaf entry.
+        choices: Vec<ForkChoice>,
+        /// Index into `choices`.
+        selected: usize,
+    },
+    /// Read-only plan viewer.
+    PlanView {
+        /// Latest plan contents from `SessionPlanState::contents`.
+        contents: Option<String>,
+        /// Top line offset.
+        scroll: usize,
+    },
+    /// Scrollable information dialog used for help and `/cost`.
+    Info {
+        /// Dialog title.
+        title: String,
+        /// Dialog body text.
+        body: String,
+        /// Top line offset.
+        scroll: usize,
+    },
+}
+
+impl Modal {
+    /// Pending interaction carried by approval and user-input modals.
+    pub fn interaction(&self) -> Option<&PendingInteraction> {
+        match self {
+            Self::Approval { interaction, .. } | Self::AskUser { interaction, .. } => {
+                Some(interaction)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Build the modal shown for one pending interaction.
+pub fn modal_for_interaction(interaction: &PendingInteraction) -> Modal {
+    match &interaction.kind {
+        InteractionKind::ToolApproval { .. } => Modal::Approval {
+            interaction: interaction.clone(),
+            selected: ApprovalChoice::Approve,
+        },
+        InteractionKind::UserInput { options, .. } => Modal::AskUser {
+            interaction: interaction.clone(),
+            composer: Composer::new(),
+            selected_option: (!options.is_empty()).then_some(0),
+        },
+    }
+}
+
+/// Stack of open modals; the last element is the topmost dialog.
+#[derive(Debug, Clone, Default)]
+pub struct ModalStack {
+    modals: Vec<Modal>,
+}
+
+impl ModalStack {
+    /// Create an empty modal stack.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Whether any modal is open.
+    pub fn is_empty(&self) -> bool {
+        self.modals.is_empty()
+    }
+
+    /// Number of open modals.
+    pub fn len(&self) -> usize {
+        self.modals.len()
+    }
+
+    /// Push a modal on top of the stack.
+    pub fn push(&mut self, modal: Modal) {
+        self.modals.push(modal);
+    }
+
+    /// Pop the topmost modal.
+    pub fn pop(&mut self) -> Option<Modal> {
+        self.modals.pop()
+    }
+
+    /// Borrow the topmost modal.
+    pub fn top(&self) -> Option<&Modal> {
+        self.modals.last()
+    }
+
+    /// Mutably borrow the topmost modal.
+    pub fn top_mut(&mut self) -> Option<&mut Modal> {
+        self.modals.last_mut()
+    }
+
+    /// All modals from bottom to top.
+    pub fn as_slice(&self) -> &[Modal] {
+        &self.modals
+    }
+
+    /// Iterate from bottom to top.
+    pub fn iter(&self) -> impl Iterator<Item = &Modal> {
+        self.modals.iter()
+    }
+
+    /// Mutably iterate from bottom to top.
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut Modal> {
+        self.modals.iter_mut()
+    }
+
+    /// Remove all modals.
+    pub fn clear(&mut self) {
+        self.modals.clear();
+    }
+
+    /// Keep only modals for which `keep` returns true.
+    pub fn retain(&mut self, keep: impl FnMut(&Modal) -> bool) {
+        self.modals.retain(keep);
+    }
+
+    /// Whether a modal is open for the given interaction id.
+    pub fn has_interaction(&self, interaction_id: &str) -> bool {
+        self.modals
+            .iter()
+            .any(|modal| modal.interaction().is_some_and(|i| i.id == interaction_id))
+    }
+
+    /// Remove any modal bound to the given interaction id.
+    pub fn remove_interaction(&mut self, interaction_id: &str) {
+        self.modals.retain(|modal| {
+            modal
+                .interaction()
+                .is_none_or(|interaction| interaction.id != interaction_id)
+        });
+    }
+}
+
+/// Filter session entries by case-insensitive name or id substring.
+pub fn filter_sessions(entries: &[SessionListEntry], query: &str) -> Vec<SessionListEntry> {
+    let needle = query.to_lowercase();
+    if needle.is_empty() {
+        return entries.to_vec();
+    }
+    entries
+        .iter()
+        .filter(|entry| {
+            entry.session_id.to_lowercase().contains(&needle)
+                || entry
+                    .name
+                    .as_deref()
+                    .is_some_and(|name| name.to_lowercase().contains(&needle))
+        })
+        .cloned()
+        .collect()
+}
+
+/// Filter models by case-insensitive id or provider substring.
+pub fn filter_models(models: &[ModelSummary], query: &str) -> Vec<ModelSummary> {
+    let needle = query.to_lowercase();
+    if needle.is_empty() {
+        return models.to_vec();
+    }
+    models
+        .iter()
+        .filter(|model| {
+            model.id.to_lowercase().contains(&needle)
+                || model.provider.to_lowercase().contains(&needle)
+        })
+        .cloned()
+        .collect()
+}
+
+/// Session target for the session picker's new-session shortcut.
+pub(crate) fn new_session_target() -> SessionTarget {
+    SessionTarget::New { model: None }
+}

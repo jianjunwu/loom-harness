@@ -1,0 +1,407 @@
+mod app_support;
+
+use app_support::*;
+use crossterm::event::{KeyCode, KeyModifiers};
+use loom_app_client::{PromptContent, StreamingBehavior};
+use loom_tui::{Activity, KeyStroke, Modal, TermInput};
+
+#[test]
+fn from_snapshot_initializes_fields() {
+    let state = new_state();
+    assert_eq!(state.session_id, SESSION);
+    assert_eq!(state.workspace, "/work");
+    assert_eq!(state.info.model.as_deref(), Some("claude-sonnet"));
+    assert_eq!(state.viewport_width, 80);
+    assert_eq!(state.viewport_height, 24);
+    assert_eq!(state.composer_width(), 76);
+    assert_eq!(state.composer_width(), 80usize.saturating_sub(4));
+    assert!(!state.options.tools_expanded);
+    assert!(!state.options.thinking_visible);
+    assert_eq!(state.render_options(), state.options);
+    assert_eq!(state.activity, Activity::Idle);
+    assert!(!state.running);
+    assert!(!state.quit);
+    assert!(!state.quit_armed);
+    assert!(state.status_hint.is_none());
+    assert!(state.active_turn.is_none());
+    assert!(state.modals.is_empty());
+    assert!(state.composer.is_empty());
+    assert!(!state.palette.is_active());
+    assert!(state.commands.iter().any(|command| command.name == "model"));
+    assert!(state.usage.is_some());
+    assert_eq!(state.context.as_ref().map(|c| c.prompt_tokens), Some(100));
+}
+
+#[test]
+fn composer_width_floors_at_one() {
+    let mut state = new_state();
+    state.set_viewport(3, 10);
+    assert_eq!(state.composer_width(), 1);
+    state.set_viewport(0, 0);
+    assert_eq!(state.composer_width(), 1);
+}
+
+#[test]
+fn typing_and_enter_submits_prompt() {
+    let mut state = new_state();
+    type_text(&mut state, "hello world");
+    assert_eq!(state.composer.expanded_text(), "hello world");
+    let effects = press(&mut state, key(KeyCode::Enter));
+    assert_eq!(
+        effects,
+        vec![Effect::Prompt {
+            content: vec![PromptContent::Text {
+                text: "hello world".to_string()
+            }],
+            behavior: StreamingBehavior::FollowUp,
+        }]
+    );
+    assert!(state.composer.is_empty());
+    assert_eq!(state.composer.history(), &["hello world".to_string()]);
+    assert!(!state.palette.is_active());
+}
+
+#[test]
+fn enter_steers_while_running_and_alt_enter_follows_up() {
+    let mut state = new_state();
+    state.running = true;
+    let effects = submit_text(&mut state, "steer me");
+    assert_eq!(
+        effects,
+        vec![Effect::Prompt {
+            content: vec![PromptContent::Text {
+                text: "steer me".to_string()
+            }],
+            behavior: StreamingBehavior::Steer,
+        }]
+    );
+
+    state.running = true;
+    type_text(&mut state, "later");
+    let effects = press(&mut state, alt_enter());
+    assert_eq!(
+        effects,
+        vec![Effect::Prompt {
+            content: vec![PromptContent::Text {
+                text: "later".to_string()
+            }],
+            behavior: StreamingBehavior::FollowUp,
+        }]
+    );
+
+    state.running = false;
+    type_text(&mut state, "plain");
+    let effects = press(&mut state, alt_enter());
+    assert_eq!(
+        effects,
+        vec![Effect::Prompt {
+            content: vec![PromptContent::Text {
+                text: "plain".to_string()
+            }],
+            behavior: StreamingBehavior::FollowUp,
+        }]
+    );
+}
+
+#[test]
+fn blank_submit_is_noop() {
+    let mut state = new_state();
+    assert!(press(&mut state, key(KeyCode::Enter)).is_empty());
+    type_text(&mut state, "   ");
+    assert!(press(&mut state, key(KeyCode::Enter)).is_empty());
+    assert!(state.composer.history().is_empty());
+}
+
+#[test]
+fn ctrl_c_clears_then_arms_then_quits() {
+    let mut state = new_state();
+    type_text(&mut state, "draft");
+    assert!(press(&mut state, ctrl('c')).is_empty());
+    assert!(state.composer.is_empty());
+    assert!(!state.quit_armed);
+    assert!(!state.quit);
+
+    assert!(press(&mut state, ctrl('c')).is_empty());
+    assert!(state.quit_armed);
+    assert!(state.status_hint.is_some());
+    assert!(!state.quit);
+
+    let effects = press(&mut state, ctrl('c'));
+    assert_eq!(effects, vec![Effect::Quit]);
+    assert!(state.quit);
+}
+
+#[test]
+fn other_key_disarms_quit_and_clears_hint() {
+    let mut state = new_state();
+    press(&mut state, ctrl('c'));
+    assert!(state.quit_armed);
+
+    // F1 opens help and clears the transient quit hint.
+    press(&mut state, key(KeyCode::F(1)));
+    assert!(!state.quit_armed);
+    assert!(state.status_hint.is_none());
+}
+
+#[test]
+fn ctrl_d_quits_immediately() {
+    let mut state = new_state();
+    type_text(&mut state, "text");
+    let effects = press(&mut state, ctrl('d'));
+    assert_eq!(effects, vec![Effect::Quit]);
+    assert!(state.quit);
+}
+
+#[test]
+fn esc_cancels_only_while_running() {
+    let mut state = new_state();
+    assert!(press(&mut state, key(KeyCode::Esc)).is_empty());
+    state.running = true;
+    assert_eq!(press(&mut state, key(KeyCode::Esc)), vec![Effect::Cancel]);
+}
+
+#[test]
+fn ctrl_o_and_ctrl_t_toggle_render_options() {
+    let mut state = new_state();
+    assert!(press(&mut state, ctrl('o')).is_empty());
+    assert!(state.options.tools_expanded);
+    assert!(!state.options.thinking_visible);
+    assert!(press(&mut state, ctrl('t')).is_empty());
+    assert!(state.options.thinking_visible);
+    assert!(state.render_options().thinking_visible);
+    press(&mut state, ctrl('o'));
+    assert!(!state.options.tools_expanded);
+}
+
+#[test]
+fn help_key_opens_info_modal() {
+    let mut state = new_state();
+    press(&mut state, key(KeyCode::F(1)));
+    match state.modals.top() {
+        Some(Modal::Info {
+            title,
+            body,
+            scroll,
+        }) => {
+            assert_eq!(title, "Help");
+            assert_eq!(*scroll, 0);
+            assert!(body.contains("/model"));
+            assert!(body.contains("/sessions"));
+            assert!(body.contains("Keybindings"));
+        }
+        other => panic!("expected help modal, got {other:?}"),
+    }
+}
+
+#[test]
+fn ctrl_question_mark_opens_help() {
+    let mut state = new_state();
+    press(
+        &mut state,
+        KeyStroke::new(KeyCode::Char('/'), KeyModifiers::CONTROL),
+    );
+    assert!(matches!(state.modals.top(), Some(Modal::Info { .. })));
+}
+
+fn long_state() -> loom_tui::AppState {
+    let mut messages = Vec::new();
+    for i in 0..40 {
+        messages.push(entry(
+            &format!("u{i}"),
+            assistant_message(&format!("assistant message {i}")),
+        ));
+    }
+    state_with(&snapshot_with(messages))
+}
+
+#[test]
+fn page_keys_scroll_transcript() {
+    let mut state = long_state();
+    assert!(state.transcript.is_following());
+    assert!(press(&mut state, key(KeyCode::PageUp)).is_empty());
+    assert!(!state.transcript.is_following());
+    state
+        .transcript
+        .push_notice("new output", loom_tui::NoticeLevel::Dim);
+    assert!(state.transcript.has_unseen_output());
+    press(&mut state, key(KeyCode::End));
+    assert!(state.transcript.is_following());
+    press(&mut state, key(KeyCode::Home));
+    assert!(!state.transcript.is_following());
+    press(&mut state, key(KeyCode::PageDown));
+    // PageDown may not reach the bottom in one step from the top.
+    assert!(press(&mut state, key(KeyCode::End)).is_empty());
+    assert!(state.transcript.is_following());
+}
+
+#[test]
+fn home_and_end_move_cursor_when_composer_has_text() {
+    let mut state = new_state();
+    type_text(&mut state, "abc");
+    // Move cursor to the start with Home, insert a char, expect it at front.
+    press(&mut state, key(KeyCode::Home));
+    press(&mut state, ch('X'));
+    assert_eq!(state.composer.expanded_text(), "Xabc");
+    // End moves to the line end.
+    press(&mut state, key(KeyCode::End));
+    press(&mut state, ch('Y'));
+    assert_eq!(state.composer.expanded_text(), "XabcY");
+}
+
+#[test]
+fn up_down_browse_history_when_composer_empty() {
+    let mut state = new_state();
+    submit_text(&mut state, "first");
+    submit_text(&mut state, "second");
+    press(&mut state, key(KeyCode::Up));
+    assert_eq!(state.composer.expanded_text(), "second");
+    press(&mut state, key(KeyCode::Up));
+    assert_eq!(state.composer.expanded_text(), "first");
+    press(&mut state, key(KeyCode::Down));
+    assert_eq!(state.composer.expanded_text(), "second");
+    press(&mut state, key(KeyCode::Down));
+    assert!(state.composer.is_empty());
+}
+
+#[test]
+fn up_down_move_cursor_when_composer_has_text() {
+    let mut state = new_state();
+    type_text(&mut state, "line1");
+    press(&mut state, ch(' '));
+    paste(&mut state, "line2\nline3");
+    // With text present Up is delegated to the editor rather than history.
+    let before = state.composer.cursor();
+    press(&mut state, key(KeyCode::Up));
+    assert_ne!(state.composer.cursor(), before);
+    assert_eq!(state.composer.expanded_text(), "line1 line2\nline3");
+}
+
+#[test]
+fn ctrl_z_suspends_when_empty_and_undoes_otherwise() {
+    let mut state = new_state();
+    assert_eq!(press(&mut state, ctrl('z')), vec![Effect::Suspend]);
+    type_text(&mut state, "ab");
+    let before = state.composer.expanded_text();
+    let effects = press(&mut state, ctrl('z'));
+    assert!(effects.is_empty());
+    assert_ne!(state.composer.expanded_text(), before);
+}
+
+#[test]
+fn palette_navigates_completes_and_resets() {
+    let mut state = new_state();
+    type_text(&mut state, "/");
+    assert!(state.palette.is_active());
+    press(&mut state, ch('m'));
+    press(&mut state, ch('o'));
+    assert_eq!(state.palette.matches().len(), 2);
+    assert_eq!(state.palette.selected_index(), 0);
+    press(&mut state, key(KeyCode::Down));
+    assert_eq!(state.palette.selected_index(), 1);
+    press(&mut state, key(KeyCode::Down));
+    assert_eq!(state.palette.selected_index(), 0);
+    press(&mut state, key(KeyCode::Up));
+    assert_eq!(state.palette.selected_index(), 1);
+    press(&mut state, key(KeyCode::Tab));
+    assert_eq!(state.composer.expanded_text(), "/mode ");
+    assert!(!state.palette.is_active());
+}
+
+#[test]
+fn palette_enter_completes_and_esc_resets() {
+    let mut state = new_state();
+    type_text(&mut state, "/hel");
+    assert!(state.palette.is_active());
+    press(&mut state, key(KeyCode::Enter));
+    assert_eq!(state.composer.expanded_text(), "/help ");
+    assert!(!state.palette.is_active());
+    assert!(state.modals.is_empty());
+
+    let mut state = new_state();
+    type_text(&mut state, "/mo");
+    press(&mut state, key(KeyCode::Esc));
+    assert!(!state.palette.is_active());
+    assert_eq!(state.composer.expanded_text(), "/mo");
+    // Esc on an idle app with a closed palette emits no effects.
+}
+
+#[test]
+fn esc_with_active_palette_does_not_cancel_running_turn() {
+    let mut state = new_state();
+    state.running = true;
+    type_text(&mut state, "/mo");
+    assert!(press(&mut state, key(KeyCode::Esc)).is_empty());
+    assert!(!state.palette.is_active());
+    // A second Esc cancels the turn.
+    assert_eq!(press(&mut state, key(KeyCode::Esc)), vec![Effect::Cancel]);
+}
+
+#[test]
+fn tab_without_palette_is_ignored() {
+    let mut state = new_state();
+    assert!(press(&mut state, key(KeyCode::Tab)).is_empty());
+    assert!(state.composer.is_empty());
+}
+
+#[test]
+fn paste_inserts_text_and_syncs_palette() {
+    let mut state = new_state();
+    assert!(paste(&mut state, "/mo").is_empty());
+    assert_eq!(state.composer.display_text(), "/mo");
+    assert_eq!(state.composer.expanded_text(), "/mo");
+    assert!(state.palette.is_active());
+    assert_eq!(state.palette.matches().len(), 2);
+}
+
+#[test]
+fn resize_updates_viewport() {
+    let mut state = new_state();
+    let effects = state.handle_term(TermInput::Resize {
+        width: 120,
+        height: 40,
+    });
+    assert!(effects.is_empty());
+    assert_eq!(state.viewport_width, 120);
+    assert_eq!(state.viewport_height, 40);
+    assert_eq!(state.composer_width(), 116);
+}
+
+#[test]
+fn focus_events_are_ignored() {
+    let mut state = new_state();
+    assert!(state.handle_term(TermInput::FocusGained).is_empty());
+    assert!(state.handle_term(TermInput::FocusLost).is_empty());
+}
+
+#[test]
+fn tick_increments_spinner() {
+    let mut state = new_state();
+    state.handle_tick();
+    state.handle_tick();
+    assert_eq!(state.spinner_tick, 2);
+}
+
+#[test]
+fn ctrl_c_and_ctrl_d_are_routed_to_open_modal() {
+    let mut state = new_state();
+    state
+        .modals
+        .push(loom_tui::app::modal_for_interaction(&approval("int-1")));
+    assert!(press(&mut state, ctrl('c')).is_empty());
+    assert!(!state.quit);
+    assert!(!state.quit_armed);
+    assert!(press(&mut state, ctrl('d')).is_empty());
+    assert!(!state.quit);
+    assert_eq!(state.modals.len(), 1);
+}
+
+#[test]
+fn modal_swallows_composer_input() {
+    let mut state = new_state();
+    state
+        .modals
+        .push(loom_tui::app::modal_for_interaction(&approval("int-1")));
+    type_text(&mut state, "qqq");
+    assert!(state.composer.is_empty());
+    assert_eq!(state.modals.len(), 1);
+}

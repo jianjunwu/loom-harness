@@ -10,6 +10,7 @@
 // TuiError wraps ClientError by value; that enum shape is the public contract.
 #![allow(clippy::result_large_err)]
 
+pub mod app;
 pub mod diff;
 pub mod editor;
 pub mod error;
@@ -24,6 +25,11 @@ pub mod tool;
 pub mod transcript;
 pub mod width;
 
+pub use app::{
+    Activity, AppState, ApprovalChoice, AttachmentChip, Effect, ForkChoice, INIT_PROMPT, Modal,
+    ModalStack, OpenedSession, PickerMode, RpcOutcome, SessionTarget, THINKING_LEVELS,
+    filter_models, filter_sessions,
+};
 pub use diff::{render_file_diff, render_unified_diff};
 pub use editor::{
     Atom, Composer, ComposerRender, Editor, EditorLayout, LayoutCell, LayoutCellKind, LayoutRow,

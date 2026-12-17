@@ -1,0 +1,526 @@
+mod app_support;
+
+use app_support::*;
+use loom_app_client::{
+    ClientEvent, ContextUsage, InteractionResolution, MessageDelta, RpcError, SessionEvent,
+    SessionInfo,
+};
+use loom_core::{AgentEndReason, CompactionOutcome, CompactionTrigger, RetryOutcome, Role};
+use loom_tui::{Activity, Effect, Modal};
+
+fn context(prompt: u64, window: u64) -> ContextUsage {
+    ContextUsage {
+        prompt_tokens: prompt,
+        context_window: window,
+    }
+}
+
+#[test]
+fn events_for_another_session_are_ignored() {
+    let mut state = new_state();
+    let effects = state.handle_session_event(&foreign_event(11, SessionEvent::AgentStart));
+    assert!(effects.is_empty());
+    assert!(!state.running);
+    assert_eq!(state.activity, Activity::Idle);
+
+    // Cursor was not advanced by the foreign event, so the real seq 11 applies.
+    state.handle_session_event(&event(11, SessionEvent::AgentStart));
+    assert!(state.running);
+    assert_eq!(state.activity, Activity::Working);
+}
+
+#[test]
+fn duplicate_and_old_sequences_are_ignored() {
+    let mut state = new_state();
+    let info = SessionInfo {
+        model: Some("first".to_string()),
+        ..Default::default()
+    };
+    state.handle_session_event(&event(11, SessionEvent::StateChanged { info }));
+    assert_eq!(state.info.model.as_deref(), Some("first"));
+
+    let info = SessionInfo {
+        model: Some("second".to_string()),
+        ..Default::default()
+    };
+    state.handle_session_event(&event(11, SessionEvent::StateChanged { info }));
+    assert_eq!(state.info.model.as_deref(), Some("first"));
+
+    let info = SessionInfo {
+        model: Some("older".to_string()),
+        ..Default::default()
+    };
+    state.handle_session_event(&event(5, SessionEvent::StateChanged { info }));
+    assert_eq!(state.info.model.as_deref(), Some("first"));
+}
+
+#[test]
+fn gap_is_accepted_and_advances_cursor() {
+    let mut state = new_state();
+    let info = SessionInfo {
+        model: Some("after-gap".to_string()),
+        ..Default::default()
+    };
+    state.handle_session_event(&event(15, SessionEvent::StateChanged { info }));
+    assert_eq!(state.info.model.as_deref(), Some("after-gap"));
+
+    let info = SessionInfo {
+        model: Some("next".to_string()),
+        ..Default::default()
+    };
+    state.handle_session_event(&event(16, SessionEvent::StateChanged { info }));
+    assert_eq!(state.info.model.as_deref(), Some("next"));
+
+    let info = SessionInfo {
+        model: Some("stale".to_string()),
+        ..Default::default()
+    };
+    state.handle_session_event(&event(14, SessionEvent::StateChanged { info }));
+    assert_eq!(state.info.model.as_deref(), Some("next"));
+}
+
+#[test]
+fn streaming_events_update_transcript() {
+    let mut state = new_state();
+    let mut seq = 11;
+    let mut next = |state: &mut loom_tui::AppState, ev: SessionEvent| {
+        let params = event(seq, ev);
+        seq += 1;
+        state.handle_session_event(&params)
+    };
+    next(&mut state, SessionEvent::AgentStart);
+    next(
+        &mut state,
+        SessionEvent::TurnStart {
+            turn_id: "turn-1".to_string(),
+            index: 0,
+        },
+    );
+    next(
+        &mut state,
+        SessionEvent::MessageStart {
+            message_id: "m1".to_string(),
+            role: Role::Assistant,
+            turn_id: "turn-1".to_string(),
+        },
+    );
+    next(
+        &mut state,
+        SessionEvent::MessageDelta {
+            message_id: "m1".to_string(),
+            delta: MessageDelta::TextDelta {
+                index: 0,
+                delta: "Hel".to_string(),
+            },
+        },
+    );
+    next(
+        &mut state,
+        SessionEvent::MessageDelta {
+            message_id: "m1".to_string(),
+            delta: MessageDelta::TextDelta {
+                index: 0,
+                delta: "lo".to_string(),
+            },
+        },
+    );
+    next(
+        &mut state,
+        SessionEvent::MessageEnd {
+            message_id: "m1".to_string(),
+            message: assistant_message("Hello"),
+            context: Some(context(250, 1000)),
+        },
+    );
+    let text = render(&mut state);
+    assert!(text.contains("Hello"), "{text}");
+    assert_eq!(state.context, Some(context(250, 1000)));
+    assert_eq!(state.info.context, Some(context(250, 1000)));
+}
+
+#[test]
+fn agent_start_and_end_toggle_running_and_request_refresh() {
+    let mut state = new_state();
+    state.handle_session_event(&event(11, SessionEvent::AgentStart));
+    assert!(state.running);
+    assert_eq!(state.activity, Activity::Working);
+
+    state.active_turn = Some(turn(0));
+    let effects = state.handle_session_event(&event(
+        12,
+        SessionEvent::AgentEnd {
+            reason: AgentEndReason::Completed,
+        },
+    ));
+    assert_eq!(effects, vec![Effect::RefreshSnapshot]);
+    assert!(!state.running);
+    assert_eq!(state.activity, Activity::Idle);
+    assert!(state.active_turn.is_none());
+}
+
+#[test]
+fn state_changed_replaces_info_and_context() {
+    let mut state = new_state();
+    let info = SessionInfo {
+        name: Some("renamed".to_string()),
+        model: Some("claude-opus".to_string()),
+        permission_mode: Some("bypass".to_string()),
+        thinking_level: Some("high".to_string()),
+        plan: Default::default(),
+        context: Some(context(500, 2000)),
+    };
+    state.handle_session_event(&event(
+        11,
+        SessionEvent::StateChanged { info: info.clone() },
+    ));
+    assert_eq!(state.info, info);
+    assert_eq!(state.context, Some(context(500, 2000)));
+}
+
+#[test]
+fn turn_start_and_end_track_active_turn_and_context() {
+    let mut state = new_state();
+    state.handle_session_event(&event(11, SessionEvent::AgentStart));
+    state.handle_session_event(&event(
+        12,
+        SessionEvent::TurnStart {
+            turn_id: "turn-9".to_string(),
+            index: 3,
+        },
+    ));
+    let turn = state.active_turn.as_ref().unwrap();
+    assert_eq!(turn.turn_id, "turn-9");
+    assert_eq!(turn.index, 3);
+    assert_eq!(state.activity, Activity::Working);
+
+    state.handle_session_event(&event(
+        13,
+        SessionEvent::TurnEnd {
+            turn_id: "turn-9".to_string(),
+            index: 3,
+            usage: None,
+            stop_reason: None,
+            reason: None,
+            context: Some(context(600, 2000)),
+        },
+    ));
+    assert!(state.active_turn.is_none());
+    assert_eq!(state.context, Some(context(600, 2000)));
+    assert_eq!(state.info.context, Some(context(600, 2000)));
+    assert!(state.running);
+}
+
+#[test]
+fn turn_end_without_context_keeps_previous_context() {
+    let mut state = new_state();
+    state.handle_session_event(&event(
+        11,
+        SessionEvent::TurnEnd {
+            turn_id: "turn-1".to_string(),
+            index: 0,
+            usage: None,
+            stop_reason: None,
+            reason: None,
+            context: None,
+        },
+    ));
+    assert_eq!(state.context, Some(context(100, 1000)));
+}
+
+#[test]
+fn turn_end_clears_retrying_activity_to_working() {
+    let mut state = new_state();
+    state.handle_session_event(&event(11, SessionEvent::AgentStart));
+    state.handle_session_event(&event(
+        12,
+        SessionEvent::RetryStart {
+            attempt: 1,
+            delay_ms: 500,
+            reason: error_message("rate limited"),
+            status_code: None,
+            provider_code: None,
+        },
+    ));
+    assert_eq!(
+        state.activity,
+        Activity::Retrying {
+            attempt: 1,
+            delay_ms: 500
+        }
+    );
+    state.handle_session_event(&event(
+        13,
+        SessionEvent::TurnEnd {
+            turn_id: "turn-1".to_string(),
+            index: 0,
+            usage: None,
+            stop_reason: None,
+            reason: None,
+            context: None,
+        },
+    ));
+    assert_eq!(state.activity, Activity::Working);
+}
+
+#[test]
+fn compaction_activity_lifecycle() {
+    let mut state = new_state();
+    state.handle_session_event(&event(11, SessionEvent::AgentStart));
+    state.handle_session_event(&event(
+        12,
+        SessionEvent::CompactionStart {
+            trigger: CompactionTrigger::Manual,
+        },
+    ));
+    assert_eq!(state.activity, Activity::Compacting);
+
+    state.handle_session_event(&event(
+        13,
+        SessionEvent::CompactionEnd {
+            trigger: CompactionTrigger::Manual,
+            outcome: CompactionOutcome::Compacted,
+            error: None,
+            context: Some(context(50, 1000)),
+        },
+    ));
+    assert_eq!(state.context, Some(context(50, 1000)));
+    assert_eq!(state.info.context, Some(context(50, 1000)));
+    assert_eq!(state.activity, Activity::Working);
+
+    state.handle_session_event(&event(
+        14,
+        SessionEvent::CompactionEnd {
+            trigger: CompactionTrigger::Manual,
+            outcome: CompactionOutcome::Failed,
+            error: None,
+            context: None,
+        },
+    ));
+    assert_eq!(state.context, None);
+    assert_eq!(state.info.context, None);
+}
+
+#[test]
+fn compaction_end_when_idle_returns_to_idle() {
+    let mut state = new_state();
+    state.handle_session_event(&event(
+        11,
+        SessionEvent::CompactionEnd {
+            trigger: CompactionTrigger::Manual,
+            outcome: CompactionOutcome::Skipped,
+            error: None,
+            context: None,
+        },
+    ));
+    assert_eq!(state.activity, Activity::Idle);
+}
+
+#[test]
+fn retry_events_cycle_activity() {
+    let mut state = new_state();
+    state.handle_session_event(&event(11, SessionEvent::AgentStart));
+    state.handle_session_event(&event(
+        12,
+        SessionEvent::RetryStart {
+            attempt: 2,
+            delay_ms: 1000,
+            reason: error_message("overloaded"),
+            status_code: Some(529),
+            provider_code: None,
+        },
+    ));
+    assert_eq!(
+        state.activity,
+        Activity::Retrying {
+            attempt: 2,
+            delay_ms: 1000
+        }
+    );
+    state.handle_session_event(&event(
+        13,
+        SessionEvent::RetryEnd {
+            attempt: 2,
+            outcome: RetryOutcome::Succeeded,
+        },
+    ));
+    assert_eq!(state.activity, Activity::Working);
+}
+
+#[test]
+fn retry_end_without_running_is_idle() {
+    let mut state = new_state();
+    state.handle_session_event(&event(
+        11,
+        SessionEvent::RetryEnd {
+            attempt: 1,
+            outcome: RetryOutcome::Exhausted,
+        },
+    ));
+    assert_eq!(state.activity, Activity::Idle);
+}
+
+#[test]
+fn turn_start_does_not_override_compacting() {
+    let mut state = new_state();
+    state.handle_session_event(&event(11, SessionEvent::AgentStart));
+    state.handle_session_event(&event(
+        12,
+        SessionEvent::CompactionStart {
+            trigger: CompactionTrigger::Manual,
+        },
+    ));
+    state.handle_session_event(&event(
+        13,
+        SessionEvent::TurnStart {
+            turn_id: "turn-1".to_string(),
+            index: 0,
+        },
+    ));
+    assert_eq!(state.activity, Activity::Compacting);
+}
+
+#[test]
+fn interaction_pending_and_resolved_update_pending_and_modals() {
+    let mut state = new_state();
+    let approval = approval("int-b");
+    state.handle_session_event(&event(
+        11,
+        SessionEvent::InteractionPending {
+            interaction: approval.clone(),
+        },
+    ));
+    assert_eq!(state.pending.len(), 1);
+    assert!(state.modals.has_interaction("int-b"));
+    assert_eq!(state.modals.len(), 1);
+
+    // Re-delivering an identical pending interaction does not duplicate modals.
+    state.handle_session_event(&event(
+        12,
+        SessionEvent::InteractionPending {
+            interaction: approval.clone(),
+        },
+    ));
+    assert_eq!(state.modals.len(), 1);
+
+    state.handle_session_event(&event(
+        13,
+        SessionEvent::InteractionResolved {
+            interaction_id: "int-b".to_string(),
+            resolution: InteractionResolution::Approved,
+        },
+    ));
+    assert!(state.pending.is_empty());
+    assert!(state.modals.is_empty());
+}
+
+#[test]
+fn resolving_one_interaction_keeps_other_modals() {
+    let mut state = new_state();
+    state.handle_session_event(&event(
+        11,
+        SessionEvent::InteractionPending {
+            interaction: approval("int-a"),
+        },
+    ));
+    state.handle_session_event(&event(
+        12,
+        SessionEvent::InteractionPending {
+            interaction: user_input("int-b", "which file?"),
+        },
+    ));
+    assert_eq!(state.modals.len(), 2);
+    assert!(state.modals.has_interaction("int-a"));
+    assert!(state.modals.has_interaction("int-b"));
+
+    state.handle_session_event(&event(
+        13,
+        SessionEvent::InteractionResolved {
+            interaction_id: "int-a".to_string(),
+            resolution: InteractionResolution::Approved,
+        },
+    ));
+    assert_eq!(state.pending.len(), 1);
+    assert_eq!(state.modals.len(), 1);
+    assert!(state.modals.has_interaction("int-b"));
+}
+
+#[test]
+fn error_event_sets_status_hint() {
+    let mut state = new_state();
+    state.handle_session_event(&event(
+        11,
+        SessionEvent::Error {
+            error: error_message("model failed"),
+            turn_id: Some("turn-1".to_string()),
+        },
+    ));
+    assert_eq!(state.status_hint.as_deref(), Some("model failed"));
+}
+
+#[test]
+fn client_session_event_delegates() {
+    let mut state = new_state();
+    let params = event(11, SessionEvent::AgentStart);
+    let effects = state.handle_client_event(ClientEvent::Session(params));
+    assert!(effects.is_empty());
+    assert!(state.running);
+}
+
+#[test]
+fn client_notification_is_ignored() {
+    let mut state = new_state();
+    let effects = state.handle_client_event(ClientEvent::Notification {
+        method: "custom/notice".to_string(),
+        params: None,
+    });
+    assert!(effects.is_empty());
+    assert!(state.status_hint.is_none());
+    assert!(!render(&mut state).contains("custom/notice"));
+}
+
+#[test]
+fn client_protocol_error_is_reported() {
+    let mut state = new_state();
+    state.handle_client_event(ClientEvent::ProtocolError(RpcError::new(
+        -32602,
+        "bad frame",
+    )));
+    let text = render(&mut state);
+    assert!(text.contains("protocol error: bad frame"), "{text}");
+    assert!(state.status_hint.is_none());
+}
+
+#[test]
+fn client_disconnect_is_reported_with_and_without_detail() {
+    let mut state = new_state();
+    state.handle_client_event(ClientEvent::Disconnected(Some("eof".to_string())));
+    assert!(render(&mut state).contains("disconnected: eof"));
+    assert_eq!(state.status_hint.as_deref(), Some("disconnected: eof"));
+
+    let mut state = new_state();
+    state.handle_client_event(ClientEvent::Disconnected(None));
+    assert!(render(&mut state).contains("disconnected"));
+    assert_eq!(state.status_hint.as_deref(), Some("disconnected"));
+}
+
+#[test]
+fn snapshot_pending_interactions_open_modals_in_id_order() {
+    let mut snap = snapshot();
+    snap.pending_interactions = vec![approval("int-z"), approval("int-a")];
+    let state = state_with(&snap);
+    assert_eq!(state.modals.len(), 2);
+    let ids: Vec<Option<String>> = state
+        .modals
+        .iter()
+        .map(|modal| {
+            modal
+                .interaction()
+                .map(|interaction| interaction.id.clone())
+        })
+        .collect();
+    assert_eq!(
+        ids,
+        vec![Some("int-a".to_string()), Some("int-z".to_string())]
+    );
+    assert!(matches!(state.modals.top(), Some(Modal::Approval { .. })));
+}

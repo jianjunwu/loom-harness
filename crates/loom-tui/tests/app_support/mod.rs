@@ -1,0 +1,248 @@
+#![allow(dead_code)]
+
+use crossterm::event::{KeyCode, KeyModifiers};
+use loom_app_client::{
+    ActiveTurn, AttachmentRef, ClientError, CommandInfo, CommandKind, ContextUsage,
+    InteractionKind, LoomError, ModelSummary, PendingInteraction, RpcError, SessionEvent,
+    SessionEventParams, SessionInfo, SessionListEntry, SessionPlanState, SessionStatus,
+    SessionUsageSummary, Snapshot, SnapshotMessage,
+};
+use loom_core::{ArtifactRef, Message};
+pub use loom_tui::Effect;
+use loom_tui::{AppState, KeyStroke, TermInput, Theme};
+use ratatui::text::Line;
+
+pub const SESSION: &str = "session-1";
+
+pub fn user_message(text: &str) -> Message {
+    Message::user(text)
+}
+
+pub fn assistant_message(text: &str) -> Message {
+    Message::assistant_text(text)
+}
+
+pub fn snapshot_with(messages: Vec<SnapshotMessage>) -> Snapshot {
+    Snapshot {
+        session_id: SESSION.to_string(),
+        log_epoch: 1,
+        seq: 10,
+        status: SessionStatus::Idle,
+        active_turn: None,
+        info: SessionInfo {
+            name: Some("demo".to_string()),
+            model: Some("claude-sonnet".to_string()),
+            permission_mode: Some("default".to_string()),
+            thinking_level: Some("off".to_string()),
+            plan: SessionPlanState {
+                active: false,
+                contents: None,
+            },
+            context: Some(ContextUsage {
+                prompt_tokens: 100,
+                context_window: 1000,
+            }),
+        },
+        messages,
+        pending_interactions: Vec::new(),
+        usage: Some(SessionUsageSummary {
+            input_tokens: 120,
+            output_tokens: 30,
+            cache_read_input_tokens: 40,
+            cache_creation_input_tokens: 5,
+            cost_usd: Some(0.0123),
+        }),
+    }
+}
+
+pub fn snapshot() -> Snapshot {
+    snapshot_with(Vec::new())
+}
+
+pub fn entry(id: &str, message: Message) -> SnapshotMessage {
+    SnapshotMessage {
+        entry_id: Some(id.to_string()),
+        message,
+    }
+}
+
+pub fn new_state() -> AppState {
+    AppState::from_snapshot(&snapshot(), "/work".to_string())
+}
+
+pub fn state_with(snapshot: &Snapshot) -> AppState {
+    AppState::from_snapshot(snapshot, "/work".to_string())
+}
+
+pub fn key(code: KeyCode) -> KeyStroke {
+    KeyStroke::new(code, KeyModifiers::NONE)
+}
+
+pub fn ch(ch: char) -> KeyStroke {
+    KeyStroke::char(ch)
+}
+
+pub fn ctrl(ch: char) -> KeyStroke {
+    KeyStroke::ctrl(ch)
+}
+
+pub fn alt_enter() -> KeyStroke {
+    KeyStroke::new(KeyCode::Enter, KeyModifiers::ALT)
+}
+
+pub fn press(state: &mut AppState, stroke: KeyStroke) -> Vec<Effect> {
+    state.handle_term(TermInput::Key(stroke))
+}
+
+pub fn type_text(state: &mut AppState, text: &str) {
+    for c in text.chars() {
+        press(state, ch(c));
+    }
+}
+
+pub fn submit_text(state: &mut AppState, text: &str) -> Vec<Effect> {
+    type_text(state, text);
+    press(state, key(KeyCode::Enter))
+}
+
+/// Type a slash command line and submit it without palette completion.
+pub fn run_slash(state: &mut AppState, line: &str) -> Vec<Effect> {
+    type_text(state, line);
+    if state.palette.is_active() && !state.palette.matches().is_empty() {
+        press(state, key(KeyCode::Esc));
+    }
+    press(state, key(KeyCode::Enter))
+}
+
+pub fn paste(state: &mut AppState, text: &str) -> Vec<Effect> {
+    state.handle_term(TermInput::Paste(text.to_string()))
+}
+
+pub fn event(seq: u64, event: SessionEvent) -> SessionEventParams {
+    SessionEventParams {
+        session_id: SESSION.to_string(),
+        seq,
+        event_id: format!("evt-{seq}"),
+        timestamp: 1_700_000_000_000 + seq,
+        event,
+    }
+}
+
+pub fn foreign_event(seq: u64, ev: SessionEvent) -> SessionEventParams {
+    let mut params = event(seq, ev);
+    params.session_id = "other-session".to_string();
+    params
+}
+
+pub fn render(state: &mut AppState) -> String {
+    let width = state.viewport_width;
+    let height = 500;
+    let lines =
+        state
+            .transcript
+            .render_visible(width, height, &Theme::dark(), state.render_options());
+    lines_to_text(&lines)
+}
+
+pub fn lines_to_text(lines: &[Line<'static>]) -> String {
+    lines
+        .iter()
+        .map(|line| {
+            line.spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub fn rpc_error() -> ClientError {
+    ClientError::Rpc(RpcError::new(-32000, "boom"))
+}
+
+pub fn transport_error() -> ClientError {
+    ClientError::Transport("closed".to_string())
+}
+
+pub fn model(id: &str, provider: &str) -> ModelSummary {
+    ModelSummary {
+        id: id.to_string(),
+        provider: provider.to_string(),
+        context_window: 200_000,
+        max_output_tokens: 8_192,
+    }
+}
+
+pub fn models() -> Vec<ModelSummary> {
+    vec![
+        model("claude-sonnet", "anthropic"),
+        model("claude-opus", "anthropic"),
+        model("gpt-4o", "openai"),
+    ]
+}
+
+pub fn command(name: &str, description: &str, kind: CommandKind) -> CommandInfo {
+    CommandInfo {
+        name: name.to_string(),
+        description: description.to_string(),
+        kind,
+        source: None,
+        argument_hint: None,
+    }
+}
+
+pub fn session_entry(session_id: &str, name: Option<&str>) -> SessionListEntry {
+    SessionListEntry {
+        session_id: session_id.to_string(),
+        name: name.map(str::to_string),
+        leaf: None,
+        entry_count: 2,
+        message_count: 1,
+        updated_at: None,
+        model: None,
+    }
+}
+
+pub fn approval(id: &str) -> PendingInteraction {
+    PendingInteraction::new(
+        id,
+        InteractionKind::ToolApproval {
+            call_id: "call-1".to_string(),
+            tool_name: "bash".to_string(),
+            arguments: serde_json::json!({"command": "ls"}),
+            reason: None,
+        },
+    )
+}
+
+pub fn user_input(id: &str, prompt: &str) -> PendingInteraction {
+    PendingInteraction::user_input(id, prompt)
+}
+
+pub fn attachment_ref() -> AttachmentRef {
+    AttachmentRef {
+        artifact_ref: ArtifactRef {
+            id: "blob-1".to_string(),
+            location: "blobs/blob-1".to_string(),
+            bytes: 12,
+            sha256: None,
+        },
+        name: "note.txt".to_string(),
+        media_type: "text/plain".to_string(),
+        bytes: 12,
+        sha256: "abc".to_string(),
+        kind: loom_core::MediaKind::File,
+    }
+}
+
+pub fn turn(index: usize) -> ActiveTurn {
+    ActiveTurn {
+        turn_id: format!("turn-{index}"),
+        index,
+    }
+}
+
+pub fn error_message(message: &str) -> LoomError {
+    LoomError::provider(message)
+}
