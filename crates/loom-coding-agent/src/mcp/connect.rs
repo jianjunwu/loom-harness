@@ -1,5 +1,6 @@
 //! MCP server connection and tool/resource discovery.
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,7 +11,10 @@ use loom_core::error::{ErrorKind, ErrorPhase};
 use loom_core::{
     ExecutionMode, LoomError, Tool, ToolContext, ToolGroup, ToolResult, parse_tool_args,
 };
-use loom_mcp::{HttpConfig, McpClient, McpResource, McpToolAdapter, OAuthTokenStore, StdioConfig};
+use loom_mcp::{
+    HttpConfig, McpClient, McpResource, McpToolAdapter, OAuthTokenStore, StdioConfig,
+    create_mcp_tool_name,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -165,24 +169,44 @@ pub(super) async fn discover_server(
 ) -> Result<DiscoveredServer, LoomError> {
     let discovered = client.list_tools().await?;
     let tool_count = discovered.len();
-    let prefix = format!("mcp__{name}__");
-    let mut tools: Vec<Arc<dyn Tool>> = discovered
-        .into_iter()
-        .map(|tool| {
-            Arc::new(McpToolAdapter::new(client.clone(), tool).with_name_prefix(&prefix))
-                as Arc<dyn Tool>
-        })
+    // All tools whose sanitized names collide receive the hash suffix, so the
+    // plain name does not depend on discovery order.
+    let plain_names: Vec<String> = discovered
+        .iter()
+        .map(|tool| create_mcp_tool_name(name, &tool.name, |_| false))
         .collect();
-    let mut member_names: Vec<String> = tools.iter().map(|tool| tool.name().to_string()).collect();
+    let mut taken: HashSet<String> = HashSet::new();
+    let mut tools: Vec<Arc<dyn Tool>> = Vec::with_capacity(discovered.len() + 1);
+    let mut member_names: Vec<String> = Vec::with_capacity(discovered.len() + 1);
+    for (index, tool) in discovered.into_iter().enumerate() {
+        let plain = &plain_names[index];
+        let duplicated = plain_names
+            .iter()
+            .filter(|candidate| *candidate == plain)
+            .count()
+            > 1;
+        let exposed = create_mcp_tool_name(name, &tool.name, |candidate| {
+            taken.contains(candidate) || (duplicated && candidate == *plain)
+        });
+        taken.insert(exposed.clone());
+        member_names.push(exposed.clone());
+        tools.push(
+            Arc::new(McpToolAdapter::new(client.clone(), tool).with_exposed_name(exposed))
+                as Arc<dyn Tool>,
+        );
+    }
     // A server without resource support rejects `resources/list`; that is not a
     // connection failure and simply omits the resource tool.
     let (resource_count, resource_tool) = match client.list_resources().await {
         Ok(resources) => {
             let count = resources.len();
             let description = resource_tool_description(name, &resources);
+            let exposed =
+                create_mcp_tool_name(name, "read_resource", |candidate| taken.contains(candidate));
+            taken.insert(exposed.clone());
             let tool: Arc<dyn Tool> = Arc::new(McpResourceTool {
                 client: client.clone(),
-                name: format!("mcp__{name}__read_resource"),
+                name: exposed,
                 description,
             });
             (count, Some(tool))

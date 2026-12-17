@@ -9,6 +9,7 @@ use loom_core::{ContentBlock, ExecutionMode, LoomError, Tool, ToolContext, ToolR
 use serde_json::{Value, json};
 
 use crate::client::McpClient;
+use crate::naming::sanitize_and_bound_tool_name;
 use crate::transport::ProgressSink;
 use crate::types::McpTool;
 
@@ -24,7 +25,7 @@ impl McpToolAdapter {
     pub fn new(client: Arc<McpClient>, tool: McpTool) -> Self {
         Self {
             client,
-            exposed_name: tool.name.clone(),
+            exposed_name: sanitize_and_bound_tool_name(&tool.name),
             remote_name: tool.name,
             description: tool.description.unwrap_or_default(),
             parameters: tool.input_schema,
@@ -32,9 +33,19 @@ impl McpToolAdapter {
     }
 
     /// Prepend a literal prefix to the exposed name (e.g. `"server__"` makes
-    /// `"tool"` appear as `"server__tool"`). The remote name is unchanged.
+    /// `"tool"` appear as `"server__tool"`), sanitizing and bounding the result
+    /// for provider tool-name limits. The remote name is unchanged.
     pub fn with_name_prefix(mut self, prefix: &str) -> Self {
-        self.exposed_name = format!("{prefix}{}", self.remote_name);
+        let raw = format!("{prefix}{}", self.remote_name);
+        self.exposed_name = sanitize_and_bound_tool_name(&raw);
+        self
+    }
+
+    /// Override the exposed name with a provider-safe name already computed by
+    /// the caller (for example via [`crate::create_mcp_tool_name`]). The remote
+    /// name is unchanged.
+    pub fn with_exposed_name(mut self, name: impl Into<String>) -> Self {
+        self.exposed_name = name.into();
         self
     }
 }

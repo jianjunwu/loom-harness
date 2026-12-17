@@ -3,6 +3,8 @@ import os
 import sys
 
 DYNAMIC = bool(os.environ.get("MCP_DYNAMIC_TOOLS"))
+WEIRD = bool(os.environ.get("MCP_WEIRD_TOOLS"))
+LONG_TOOL = "x" * 80
 
 TOOLS = [
     {
@@ -23,6 +25,15 @@ if DYNAMIC:
             "description": "Emit a tools list_changed notification",
             "inputSchema": {"type": "object"},
         }
+    )
+if WEIRD:
+    TOOLS.extend(
+        [
+            {"name": "dot.tool", "description": "Dotted", "inputSchema": {"type": "object"}},
+            {"name": "space tool", "description": "Spaced", "inputSchema": {"type": "object"}},
+            {"name": "read_resource", "description": "Collides with resource tool", "inputSchema": {"type": "object"}},
+            {"name": LONG_TOOL, "description": "Long", "inputSchema": {"type": "object"}},
+        ]
     )
 RESOURCES = [
     {
@@ -67,6 +78,13 @@ for raw in sys.stdin:
         if name == "echo":
             result = {
                 "content": [{"type": "text", "text": "echo: " + str(args.get("text", ""))}],
+                "isError": False,
+            }
+        elif WEIRD and (
+            name in ("dot.tool", "space tool", "read_resource") or name == LONG_TOOL
+        ):
+            result = {
+                "content": [{"type": "text", "text": "called: " + name}],
                 "isError": False,
             }
         elif name == "fail":

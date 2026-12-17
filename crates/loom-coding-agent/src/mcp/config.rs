@@ -121,6 +121,21 @@ fn validate_server_url(path: &Path, name: &str, url: &str) -> Result<(), LoomErr
 
 /// Validate one server entry: exactly one of `command` or `url` must be set,
 /// and `url` entries must use HTTPS or loopback HTTP.
+pub fn validate_server_names(settings: &McpSettings) -> Result<(), LoomError> {
+    let mut seen: BTreeMap<String, &str> = BTreeMap::new();
+    for name in settings.servers.keys() {
+        let namespace = loom_mcp::mcp_namespace(name);
+        if let Some(existing) = seen.insert(namespace.clone(), name.as_str())
+            && existing != name.as_str()
+        {
+            return Err(config_error(format!(
+                "MCP servers `{existing}` and `{name}` collide in tool namespace `{namespace}`"
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub fn validate_server_config(
     path: &Path,
     name: &str,
@@ -185,7 +200,9 @@ pub fn load_mcp_file(path: &Path) -> Result<Option<McpSettings>, LoomError> {
         validate_server_config(path, name, &config)?;
         servers.insert(name.clone(), config);
     }
-    Ok(Some(McpSettings { servers }))
+    let settings = McpSettings { servers };
+    validate_server_names(&settings)?;
+    Ok(Some(settings))
 }
 
 /// Load effective MCP settings: the user file always, and the project file
@@ -202,6 +219,7 @@ pub fn load_mcp_config(
             settings.servers.insert(name, config);
         }
     }
+    validate_server_names(&settings)?;
     Ok(settings)
 }
 
@@ -328,6 +346,14 @@ pub fn add_user_server(
     let replaced = {
         let servers = servers_object_mut(&mut document, path)?;
         let replaced = servers.contains_key(name);
+        let namespace = loom_mcp::mcp_namespace(name);
+        for existing in servers.keys() {
+            if existing != name && loom_mcp::mcp_namespace(existing) == namespace {
+                return Err(config_error(format!(
+                    "MCP server `{name}` collides with `{existing}` in tool namespace `{namespace}`"
+                )));
+            }
+        }
         let value = serde_json::to_value(config)
             .map_err(|error| config_error(format!("failed to serialize MCP server: {error}")))?;
         servers.insert(name.to_string(), value);

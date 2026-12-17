@@ -251,3 +251,37 @@ async fn adapt_and_select_tools() {
         Some(Duration::from_millis(DEFAULT_REQUEST_TIMEOUT_MS))
     );
 }
+
+#[test]
+fn mcp_tool_names_are_sanitized_bounded_and_collision_free() {
+    assert_eq!(
+        loom_mcp::create_mcp_tool_name("fake", "echo", |_| false),
+        "mcp__fake__echo"
+    );
+    assert_eq!(
+        loom_mcp::create_mcp_tool_name("my-server.v1", "do:thing/now", |_| false),
+        "mcp__my_server_v1__do_thing_now"
+    );
+
+    let long_tool = "a".repeat(120);
+    let long_a = loom_mcp::create_mcp_tool_name("fake", &long_tool, |_| false);
+    let long_b = loom_mcp::create_mcp_tool_name("fake", &format!("{long_tool}b"), |_| false);
+    assert!(long_a.len() <= 64, "{long_a}");
+    assert!(long_b.len() <= 64, "{long_b}");
+    assert_ne!(long_a, long_b);
+    assert!(
+        long_a
+            .rsplit('_')
+            .next()
+            .is_some_and(|hash| hash.len() == 8),
+        "{long_a}"
+    );
+
+    // Sanitizing can map distinct tools to one name; is_taken forces a hash.
+    let colliding =
+        loom_mcp::create_mcp_tool_name("fake", "a-b", |candidate| candidate == "mcp__fake__a_b");
+    assert_ne!(colliding, "mcp__fake__a_b");
+    assert!(colliding.len() <= 64, "{colliding}");
+    let plain = loom_mcp::create_mcp_tool_name("fake", "a_b", |_| false);
+    assert_eq!(plain, "mcp__fake__a_b");
+}

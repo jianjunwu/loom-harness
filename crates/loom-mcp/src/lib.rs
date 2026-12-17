@@ -10,6 +10,7 @@
 
 pub mod client;
 pub mod http;
+pub mod naming;
 pub mod stdio;
 pub mod tool;
 pub mod transport;
@@ -18,6 +19,10 @@ pub mod types;
 pub use client::McpClient;
 pub use http::{
     HttpConfig, HttpTransport, OAuthConfig, OAuthToken, OAuthTokenStore, ReconnectConfig,
+};
+pub use naming::{
+    MAX_TOOL_NAME_LENGTH, create_mcp_tool_name, mcp_namespace, sanitize_and_bound_tool_name,
+    sanitize_tool_name,
 };
 pub use stdio::{StdioConfig, StdioTransport};
 pub use tool::{McpToolAdapter, adapt_tools, select_tools};

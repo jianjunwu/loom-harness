@@ -691,3 +691,86 @@ async fn hung_server_connect_is_bounded_by_timeout_constant() {
         other => panic!("expected timeout failure, got {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn manager_sanitizes_bounds_and_deduplicates_mcp_tool_names() {
+    let f = fixture();
+    write_json(
+        &user_mcp_config_path(&f.user_dir),
+        &json!({
+            "mcpServers": {
+                "fake": {
+                    "command": "python3",
+                    "args": [f.script],
+                    "env": {"MCP_WEIRD_TOOLS": "1"}
+                }
+            }
+        }),
+    );
+    let mut manager =
+        McpManager::new_with_timeout(&f.workspace, &f.user_dir, false, Duration::from_secs(5))
+            .unwrap();
+    manager.ensure_ready().await;
+
+    let names: Vec<String> = manager
+        .tools()
+        .iter()
+        .map(|tool| tool.name().to_string())
+        .collect();
+    for name in &names {
+        assert!(
+            name.len() <= 64,
+            "tool name exceeds provider limit: {name} ({})",
+            name.len()
+        );
+        assert!(
+            name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'),
+            "tool name has unsanitized characters: {name}"
+        );
+    }
+    let unique: std::collections::HashSet<&String> = names.iter().collect();
+    assert_eq!(unique.len(), names.len(), "duplicate tool names: {names:?}");
+    assert!(names.contains(&"mcp__fake__dot_tool".to_string()));
+    assert!(names.contains(&"mcp__fake__space_tool".to_string()));
+    // The synthetic resource tool and a remote `read_resource` tool must both
+    // exist under distinct names.
+    let read_resource_tools: Vec<&String> = names
+        .iter()
+        .filter(|n| n.contains("read_resource"))
+        .collect();
+    assert_eq!(read_resource_tools.len(), 2, "{names:?}");
+
+    let dotted = manager
+        .tools()
+        .iter()
+        .find(|tool| tool.name() == "mcp__fake__dot_tool")
+        .unwrap()
+        .clone();
+    let result = dotted.execute(json!({}), ctx("mcp__fake__dot_tool")).await;
+    assert!(!result.is_error);
+    assert_eq!(text_content(&result.content), "called: dot.tool");
+}
+
+#[tokio::test]
+async fn manager_rejects_servers_with_colliding_tool_namespaces() {
+    let f = fixture();
+    write_json(
+        &user_mcp_config_path(&f.user_dir),
+        &json!({
+            "mcpServers": {
+                "a-b": fake_server_entry(&f.script),
+                "a_b": fake_server_entry(&f.script)
+            }
+        }),
+    );
+    let err = match McpManager::new_with_timeout(
+        &f.workspace,
+        &f.user_dir,
+        false,
+        Duration::from_secs(5),
+    ) {
+        Ok(_) => panic!("expected namespace collision to be rejected"),
+        Err(err) => err,
+    };
+    assert!(err.message.contains("namespace"), "{}", err.message);
+}

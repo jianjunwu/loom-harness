@@ -8,6 +8,7 @@ async-trait = "0.1"
 base64 = "0.22"
 loom-core = { path = "../loom-core" }
 loom-providers = { path = "../loom-providers" }
+ring = "0.17"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
