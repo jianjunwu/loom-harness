@@ -576,8 +576,7 @@ async fn enter_plan_mode_restricts_tools_and_adds_plan_prompt() {
         assistant_text("continued"),
     ]));
     let mut session =
-        CodingSession::new_with_provider(&workspace, config_with_mode("default"), provider.clone())
-            .unwrap();
+        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
 
     assert_eq!(
         run_turn(&mut session, "plan the feature").await,
@@ -791,6 +790,108 @@ async fn plan_persists_across_compaction_and_resume() {
             .sections
             .iter()
             .any(|section| section.id == "plan")
+    );
+}
+
+#[tokio::test]
+async fn inactive_exit_plan_mode_asks_under_default_policy_without_writing() {
+    let (_dir, workspace) = make_workspace();
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        assistant_call(
+            "call_exit",
+            "exit_plan_mode",
+            json!({"plan": "# Should not write"}),
+        ),
+        assistant_text("done"),
+    ]));
+    let mut session =
+        CodingSession::new_with_provider(&workspace, config_with_mode("default"), provider)
+            .unwrap();
+
+    assert_eq!(
+        run_turn(&mut session, "submit plan").await,
+        AgentEndReason::Completed
+    );
+
+    assert!(!session.is_plan_mode());
+    assert!(!session.plan_path().exists());
+    let results = tool_results(&session);
+    assert_eq!(results.len(), 1);
+    assert!(results[0].1, "{}", results[0].2);
+    assert!(
+        results[0].2.contains(
+            "tool call denied: approval required: tool `exit_plan_mode` requires approval"
+        ),
+        "{}",
+        results[0].2
+    );
+}
+
+#[tokio::test]
+async fn inactive_exit_plan_mode_denied_under_dont_ask_policy_without_writing() {
+    let (_dir, workspace) = make_workspace();
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        assistant_call(
+            "call_exit",
+            "exit_plan_mode",
+            json!({"plan": "# Should not write"}),
+        ),
+        assistant_text("done"),
+    ]));
+    let mut session =
+        CodingSession::new_with_provider(&workspace, config_with_mode("dont-ask"), provider)
+            .unwrap();
+
+    assert_eq!(
+        run_turn(&mut session, "submit plan").await,
+        AgentEndReason::Completed
+    );
+
+    assert!(!session.is_plan_mode());
+    assert!(!session.plan_path().exists());
+    let results = tool_results(&session);
+    assert_eq!(results.len(), 1);
+    assert!(results[0].1, "{}", results[0].2);
+    assert!(
+        results[0]
+            .2
+            .contains("tool call denied: tool `exit_plan_mode` requires approval (dont-ask mode)"),
+        "{}",
+        results[0].2
+    );
+}
+
+#[tokio::test]
+async fn inactive_exit_plan_mode_under_bypass_returns_tool_error_without_writing() {
+    let (_dir, workspace) = make_workspace();
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        assistant_call(
+            "call_exit",
+            "exit_plan_mode",
+            json!({"plan": "# Should not write"}),
+        ),
+        assistant_text("done"),
+    ]));
+    let mut session =
+        CodingSession::new_with_provider(&workspace, test_config(), provider).unwrap();
+    assert_eq!(session.permission_mode(), &PermissionMode::new("bypass"));
+
+    assert_eq!(
+        run_turn(&mut session, "submit plan").await,
+        AgentEndReason::Completed
+    );
+
+    assert!(!session.is_plan_mode());
+    assert!(!session.plan_path().exists());
+    let results = tool_results(&session);
+    assert_eq!(results.len(), 1);
+    assert!(results[0].1, "{}", results[0].2);
+    assert!(
+        results[0]
+            .2
+            .contains("only available while plan mode is active"),
+        "{}",
+        results[0].2
     );
 }
 

@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use loom_core::{ExecutionMode, Tool, ToolContext, ToolResult, parse_tool_args};
+use loom_core::{ErrorKind, ExecutionMode, Tool, ToolContext, ToolResult, parse_tool_args};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -101,6 +101,12 @@ impl Tool for ExitPlanModeTool {
     }
 
     async fn execute(&self, args: Value, _ctx: ToolContext) -> ToolResult {
+        if !self.plan.is_active() {
+            return ToolResult::error_kind(
+                ErrorKind::InvalidRequest,
+                "exit_plan_mode is only available while plan mode is active; call enter_plan_mode first",
+            );
+        }
         let args = match parse_tool_args::<ExitPlanModeArgs>(args) {
             Ok(args) => args,
             Err(err) => return err,
@@ -136,6 +142,28 @@ mod tests {
     use super::*;
     use loom_core::CancellationToken;
     use std::os::unix::fs::symlink;
+
+    #[tokio::test]
+    async fn exit_plan_mode_rejects_inactive_plan_mode_without_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("ws");
+        let plan = PlanModeState::new(&workspace, "sess1");
+        let tool = ExitPlanModeTool::new(plan.clone());
+        let ctx = ToolContext {
+            call_id: "c1".into(),
+            tool_name: "exit_plan_mode".into(),
+            cancel: CancellationToken::new(),
+            updates: None,
+        };
+        let result = tool.execute(json!({"plan": "new plan"}), ctx).await;
+        assert!(result.is_error, "{result:?}");
+        assert_eq!(
+            result.error_kind_of(),
+            Some(loom_core::ErrorKind::InvalidRequest)
+        );
+        assert!(!plan.plan_path().exists());
+        assert!(!plan.is_active());
+    }
 
     #[tokio::test]
     async fn exit_plan_mode_refuses_symlinked_plan_target() {
