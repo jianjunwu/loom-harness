@@ -820,3 +820,67 @@ async fn grep_glob_strips_leading_dot_slash_and_supports_negation() {
     assert!(result.is_error);
     assert!(text_of(&result).contains("invalid glob"), "{result:?}");
 }
+
+#[tokio::test]
+async fn grep_truncates_long_lines_and_bounds_total_output() {
+    let dir = tempdir().unwrap();
+    let huge_line = format!("needle {}", "a".repeat(60 * 1024));
+    fs::write(dir.path().join("huge.txt"), &huge_line).unwrap();
+    let tool = GrepTool::new(dir.path());
+    let result = tool
+        .execute(json!({"pattern": "needle"}), ctx("grep"))
+        .await;
+    assert!(!result.is_error, "{result:?}");
+    let text = text_of(&result);
+    assert!(text.contains("... [truncated]"), "got: {text}");
+    assert!(
+        text.len() < 2048,
+        "long line must be truncated: {}",
+        text.len()
+    );
+
+    let many_dir = tempdir().unwrap();
+    let many: String = (0..500)
+        .map(|index| format!("needle {index} {}\n", "b".repeat(400)))
+        .collect();
+    fs::write(many_dir.path().join("many.txt"), many).unwrap();
+    let tool = GrepTool::new(many_dir.path());
+    let result = tool
+        .execute(json!({"pattern": "needle"}), ctx("grep"))
+        .await;
+    assert!(!result.is_error, "{result:?}");
+    let text = text_of(&result);
+    assert!(
+        text.len() <= 50 * 1024 + 512,
+        "output must be bounded, got {} bytes",
+        text.len()
+    );
+    assert!(
+        text.contains("truncated"),
+        "got tail: {}",
+        &text[text.len().saturating_sub(200)..]
+    );
+}
+
+#[tokio::test]
+async fn glob_bounds_total_output_bytes() {
+    let dir = tempdir().unwrap();
+    for index in 0..700 {
+        let name = format!("file-{index:04}-{}.txt", "n".repeat(60));
+        fs::write(dir.path().join(name), "").unwrap();
+    }
+    let tool = GlobTool::new(dir.path());
+    let result = tool.execute(json!({"pattern": "*.txt"}), ctx("glob")).await;
+    assert!(!result.is_error, "{result:?}");
+    let text = text_of(&result);
+    assert!(
+        text.len() <= 50 * 1024 + 512,
+        "output must be bounded, got {} bytes",
+        text.len()
+    );
+    assert!(
+        text.contains("more matches"),
+        "got tail: {}",
+        &text[text.len().saturating_sub(200)..]
+    );
+}

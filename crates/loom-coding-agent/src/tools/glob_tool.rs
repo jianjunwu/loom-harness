@@ -8,6 +8,22 @@ use serde::Deserialize;
 use super::{display_path, resolve_path};
 
 const MAX_MATCHES: usize = 1000;
+const MAX_OUTPUT_BYTES: usize = 50 * 1024;
+
+fn truncate_to_bytes(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    let mut end = 0;
+    for (index, ch) in text.char_indices() {
+        let next = index + ch.len_utf8();
+        if next > max_bytes {
+            break;
+        }
+        end = next;
+    }
+    text[..end].to_string()
+}
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct GlobArgs {
@@ -83,16 +99,32 @@ impl Tool for GlobTool {
             return ToolResult::text("no matches");
         }
         let total = matches.len();
-        let truncated = total > MAX_MATCHES;
-        let shown = &matches[..total.min(MAX_MATCHES)];
-        let mut output = shown
-            .iter()
-            .map(|path| display_path(&self.root, path))
-            .collect::<Vec<_>>()
-            .join("\n");
-        if truncated {
-            let remaining = total - shown.len();
-            output.push_str(&format!("\n... ({remaining} more matches)"));
+        let max_matches = total.min(MAX_MATCHES);
+        let mut output = String::new();
+        let mut shown = 0usize;
+        let mut byte_truncated = false;
+        for path in &matches[..max_matches] {
+            let display = display_path(&self.root, path);
+            let separator = usize::from(!output.is_empty());
+            if output.len() + separator + display.len() > MAX_OUTPUT_BYTES {
+                byte_truncated = true;
+                if shown == 0 {
+                    output.push_str(&truncate_to_bytes(&display, MAX_OUTPUT_BYTES));
+                    shown = 1;
+                }
+                break;
+            }
+            if separator == 1 {
+                output.push('\n');
+            }
+            output.push_str(&display);
+            shown += 1;
+        }
+        if total > MAX_MATCHES || byte_truncated {
+            let remaining = total - shown;
+            output.push_str(&format!(
+                "\n... ({remaining} more matches; output truncated)"
+            ));
         }
         ToolResult::text(output)
     }

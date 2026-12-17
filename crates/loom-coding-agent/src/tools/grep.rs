@@ -9,7 +9,33 @@ use serde::Deserialize;
 use super::{display_path, resolve_path};
 
 const MAX_MATCHES: usize = 200;
+const MAX_OUTPUT_BYTES: usize = 50 * 1024;
+const MAX_LINE_CHARS: usize = 500;
 const SKIPPED_DIRS: [&str; 3] = [".git", "target", "node_modules"];
+
+fn truncate_line(line: &str) -> (String, bool) {
+    if line.chars().count() <= MAX_LINE_CHARS {
+        return (line.to_string(), false);
+    }
+    let mut truncated: String = line.chars().take(MAX_LINE_CHARS).collect();
+    truncated.push_str("... [truncated]");
+    (truncated, true)
+}
+
+fn truncate_to_bytes(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    let mut end = 0;
+    for (index, ch) in text.char_indices() {
+        let next = index + ch.len_utf8();
+        if next > max_bytes {
+            break;
+        }
+        end = next;
+    }
+    text[..end].to_string()
+}
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct GrepArgs {
@@ -273,7 +299,10 @@ impl Tool for GrepTool {
         files.sort();
 
         let mut matches: Vec<String> = Vec::new();
-        let mut truncated = false;
+        let mut used_bytes = 0usize;
+        let mut match_truncated = false;
+        let mut byte_truncated = false;
+        let mut line_truncated = false;
         'search: for file in &files {
             let bytes = match std::fs::read(file) {
                 Ok(bytes) => bytes,
@@ -292,18 +321,44 @@ impl Tool for GrepTool {
                     continue;
                 }
                 if matches.len() >= MAX_MATCHES {
-                    truncated = true;
+                    match_truncated = true;
                     break 'search;
                 }
-                matches.push(format!("{display}:{}: {line}", index + 1));
+                let (line, was_line_truncated) = truncate_line(line);
+                line_truncated |= was_line_truncated;
+                let formatted = format!("{display}:{}: {line}", index + 1);
+                let separator = usize::from(!matches.is_empty());
+                if used_bytes + separator + formatted.len() > MAX_OUTPUT_BYTES {
+                    byte_truncated = true;
+                    if matches.is_empty() {
+                        matches.push(truncate_to_bytes(&formatted, MAX_OUTPUT_BYTES));
+                    }
+                    break 'search;
+                }
+                used_bytes += separator + formatted.len();
+                matches.push(formatted);
             }
         }
         if matches.is_empty() {
             return ToolResult::text("no matches");
         }
         let mut output = matches.join("\n");
-        if truncated {
-            output.push_str("\n... (more matches truncated)");
+        let mut notices: Vec<String> = Vec::new();
+        if match_truncated {
+            notices.push(format!(
+                "{MAX_MATCHES} matches limit reached; refine the pattern or narrow the path"
+            ));
+        }
+        if byte_truncated {
+            notices.push(format!("output truncated at {MAX_OUTPUT_BYTES} bytes"));
+        }
+        if line_truncated {
+            notices.push(format!(
+                "some lines truncated to {MAX_LINE_CHARS} chars; use read to see full lines"
+            ));
+        }
+        if !notices.is_empty() {
+            output.push_str(&format!("\n\n[{}]", notices.join(". ")));
         }
         ToolResult::text(output)
     }
