@@ -201,15 +201,30 @@ pub(crate) fn dispatch_progress(
     true
 }
 
+/// True when the value is a JSON-RPC error response with a null id, the only
+/// reply JSON-RPC permits when the request id could not be determined (for
+/// example a server parse error).
+pub(crate) fn is_null_id_error(value: &Value) -> bool {
+    value.get("method").is_none()
+        && value.get("id").is_some_and(Value::is_null)
+        && value.get("error").is_some_and(|error| !error.is_null())
+}
+
 /// True when the JSON value is a JSON-RPC response carrying the given id.
 /// Requests from the server also carry an `id`, so a `method` field means the
-/// message is not a response even on an id collision.
+/// message is not a response even on an id collision. A null-id error reply is
+/// accepted because it cannot carry the request id.
 pub(crate) fn response_matches(value: &Value, id: u64) -> bool {
-    value.get("method").is_none()
-        && value
-            .get("id")
-            .and_then(normalize_rpc_id)
-            .is_some_and(|response_id| response_id == id)
+    if value.get("method").is_some() {
+        return false;
+    }
+    if is_null_id_error(value) {
+        return true;
+    }
+    value
+        .get("id")
+        .and_then(normalize_rpc_id)
+        .is_some_and(|response_id| response_id == id)
 }
 
 /// Parse a JSON-RPC response for `expected_id` into its result value.

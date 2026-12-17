@@ -19,8 +19,8 @@ use tokio::task::JoinHandle;
 
 use crate::transport::{
     DEFAULT_REQUEST_TIMEOUT_MS, ProgressSink, ServerNotification, Transport, dispatch_progress,
-    normalize_rpc_id, parse_response, parse_server_notification, progress_token, rpc_notification,
-    rpc_request,
+    is_null_id_error, normalize_rpc_id, parse_response, parse_server_notification, progress_token,
+    rpc_notification, rpc_request,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -153,6 +153,17 @@ async fn dispatch_reader_message(
             return;
         }
     } else if value.get("id").is_some() {
+        if is_null_id_error(&value) {
+            // A null-id error cannot be correlated with one request; fail
+            // every pending request instead of leaving callers waiting for a
+            // response that will never match their id.
+            let pending = std::mem::take(&mut lock_state(state).pending);
+            for (id, pending) in pending {
+                let result = parse_response(id, value.clone());
+                let _ = pending.responder.send(result);
+            }
+            return;
+        }
         if let Some(id) = value.get("id").and_then(normalize_rpc_id) {
             let pending = lock_state(state).pending.remove(&id);
             if let Some(pending) = pending {

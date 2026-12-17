@@ -250,6 +250,43 @@ async fn stdio_propagates_json_rpc_errors() {
 }
 
 #[tokio::test]
+async fn stdio_delivers_null_id_error_response_to_pending_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("null_id_error.py");
+    fs::write(
+        &script,
+        r#"
+import json
+import sys
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    sys.stdout.write(json.dumps({
+        "jsonrpc": "2.0",
+        "id": None,
+        "error": {"code": -32700, "message": "parse error"},
+    }) + "\n")
+    sys.stdout.flush()
+"#,
+    )
+    .unwrap();
+    let config = StdioConfig::new("python3", vec![script.to_string_lossy().into_owned()]);
+    let transport = StdioTransport::connect(config).await.unwrap();
+    let err = tokio::time::timeout(
+        Duration::from_secs(2),
+        transport.request("tools/list", json!({})),
+    )
+    .await
+    .expect("transport must not hang on a null-id error response")
+    .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::ToolError, "{err:?}");
+    assert!(err.message.contains("parse error"), "{err:?}");
+    assert_eq!(err.provider_code.as_deref(), Some("-32700"));
+}
+
+#[tokio::test]
 async fn stdio_skips_non_json_stdout_lines_and_keeps_reading() {
     let dir = tempfile::tempdir().unwrap();
     let script = dir.path().join("garbage_then_valid.py");

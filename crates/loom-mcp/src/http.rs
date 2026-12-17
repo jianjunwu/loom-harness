@@ -973,4 +973,25 @@ mod tests {
             Some(PROTOCOL_VERSION)
         );
     }
+
+    #[tokio::test]
+    async fn sse_null_id_error_response_fails_the_request() {
+        let server = MockServer::start().await;
+        let body = format!(
+            "data: {}\n\n",
+            json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": "parse error"}})
+        );
+        Mock::given(method("POST"))
+            .and(path("/mcp"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(body, "text/event-stream"))
+            .mount(&server)
+            .await;
+        let transport = HttpTransport::new(HttpConfig::new(format!("{}/mcp", server.uri())));
+        let error = transport
+            .request("tools/list", json!({}))
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::ToolError, "{error:?}");
+        assert!(error.message.contains("parse error"), "{error:?}");
+    }
 }
