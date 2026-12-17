@@ -10,7 +10,7 @@ use crate::assistant::PartialAssistant;
 use crate::cancellation::CancellationToken;
 use crate::error::{ErrorKind, ErrorPhase, LoomError};
 use crate::event::{AgentEndReason, AgentEvent, ModelEvent};
-use crate::guard::{guard_hook, guarded, panic_error};
+use crate::guard::{guard_hook, guard_sync, guarded, panic_error};
 use crate::hooks::{ContextTransform, Hook, HookDecision, HookEvent, HookRegistry};
 use crate::message::{AgentInput, ContentBlock, Message, StopReason};
 use crate::middleware::{Middleware, MiddlewareRegistry};
@@ -371,11 +371,31 @@ impl Agent {
                     }
                 };
                 let tool_definitions = match &toolkit {
-                    Some(toolkit) => toolkit.active_definitions(),
-                    None => tools
-                        .iter()
-                        .map(|t| ToolDefinition::from(&t.spec()))
-                        .collect(),
+                    Some(toolkit) => {
+                        match guard_sync(ErrorPhase::Tool, "tool definitions", || {
+                            toolkit.active_definitions()
+                        }) {
+                            Ok(definitions) => definitions,
+                            Err(error) => {
+                                yield AgentEvent::Error { error };
+                                break 'run AgentEndReason::Error;
+                            }
+                        }
+                    }
+                    None => {
+                        match guard_sync(ErrorPhase::Tool, "tool definitions", || {
+                            tools
+                                .iter()
+                                .map(|t| ToolDefinition::from(&t.spec()))
+                                .collect::<Vec<_>>()
+                        }) {
+                            Ok(definitions) => definitions,
+                            Err(error) => {
+                                yield AgentEvent::Error { error };
+                                break 'run AgentEndReason::Error;
+                            }
+                        }
+                    }
                 };
                 // Context transforms see the complete assembled context and may
                 // mutate the working transcript; prompt sections, tools, and

@@ -22,7 +22,7 @@ use crate::event::AgentEvent;
 use crate::guard::guard_hook;
 use crate::hooks::{HookEvent, ToolCallContext};
 use crate::message::{ContentBlock, StopReason, ToolResult};
-use crate::tool::{ExecutionMode, Tool, ToolUpdateSender};
+use crate::tool::{Tool, ToolUpdateSender};
 use crate::tool_exec::{
     PreflightOutcome, ToolExec, ToolOutcome, execute_tool_call, preflight_tool_call,
 };
@@ -40,6 +40,7 @@ enum PreparedState {
     Execute {
         tool: Arc<dyn Tool>,
         call: ToolCallContext,
+        sequential: bool,
     },
     Result(ToolResult),
 }
@@ -170,10 +171,18 @@ pub(crate) fn run_tool_batch(
                     end = BatchEnd::Cancelled;
                     break;
                 }
-                PreflightOutcome::Execute { tool, call: ctx } => {
+                PreflightOutcome::Execute {
+                    tool,
+                    call: ctx,
+                    sequential,
+                } => {
                     prepared.push(PreparedCall {
                         index,
-                        state: PreparedState::Execute { tool, call: ctx },
+                        state: PreparedState::Execute {
+                            tool,
+                            call: ctx,
+                            sequential,
+                        },
                     });
                 }
                 PreflightOutcome::Result { result } => {
@@ -194,9 +203,10 @@ pub(crate) fn run_tool_batch(
             let sequential = prepared.iter().any(|item| {
                 matches!(
                     &item.state,
-                    PreparedState::Execute { tool, .. }
-                        if tool.execution_mode() == ExecutionMode::Sequential
-                            || !tool.is_concurrency_safe()
+                    PreparedState::Execute {
+                        sequential: true,
+                        ..
+                    }
                 )
             });
             if sequential {
@@ -228,7 +238,7 @@ pub(crate) fn run_tool_batch(
                                 break 'sequential;
                             }
                         }
-                        PreparedState::Execute { tool, call: ctx } => {
+                        PreparedState::Execute { tool, call: ctx, .. } => {
                             let (tx, mut rx) =
                                 futures::channel::mpsc::unbounded::<Value>();
                             let mut call_fut = Box::pin(
@@ -346,7 +356,7 @@ pub(crate) fn run_tool_batch(
                                 break;
                             }
                         }
-                        PreparedState::Execute { tool, call: ctx } => {
+                        PreparedState::Execute { tool, call: ctx, .. } => {
                             pending_count += 1;
                             call_tokens[index] = Some(ctx.cancel.clone());
                             let exec = exec.clone();

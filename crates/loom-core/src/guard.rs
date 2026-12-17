@@ -28,6 +28,17 @@ pub(crate) fn panic_error(
     .with_phase(phase)
 }
 
+/// Synchronous variant of [`guarded`] for host/tool callbacks invoked
+/// outside a future (metadata, permission policy, broker construction).
+pub(crate) fn guard_sync<T>(
+    phase: ErrorPhase,
+    what: &str,
+    f: impl FnOnce() -> T,
+) -> Result<T, LoomError> {
+    std::panic::catch_unwind(AssertUnwindSafe(f))
+        .map_err(|payload| panic_error(phase, what, payload))
+}
+
 /// Runs a future catching panics and turns them into an `Internal` error
 /// tagged with the pipeline phase so a misbehaving extension cannot abort the
 /// host process or leave the loop half-updated.

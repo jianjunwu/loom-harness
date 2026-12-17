@@ -6,13 +6,13 @@ use tracing::Instrument;
 
 use crate::agent::AgentConfig;
 use crate::cancellation::CancellationToken;
-use crate::error::{ErrorKind, LoomError};
-use crate::guard::{guard_hook, guarded};
+use crate::error::{ErrorKind, ErrorPhase, LoomError};
+use crate::guard::{guard_hook, guard_sync, guarded};
 use crate::hooks::{HookDecision, HookRegistry, ToolCallContext};
 use crate::message::ToolResult;
 use crate::middleware::MiddlewareRegistry;
 use crate::permission::{PermissionBroker, PermissionDecision, PermissionRequest};
-use crate::tool::{Tool, ToolContext, ToolUpdateSender};
+use crate::tool::{ExecutionMode, Tool, ToolContext, ToolUpdateSender};
 use crate::tool_validate::validate_tool_arguments;
 
 /// Owned snapshot of everything a tool call needs so concurrent calls can each
@@ -36,6 +36,7 @@ pub(crate) enum PreflightOutcome {
     Execute {
         tool: Arc<dyn Tool>,
         call: ToolCallContext,
+        sequential: bool,
     },
     Result {
         result: ToolResult,
@@ -54,6 +55,7 @@ enum BrokerOutcome {
     Deny(String),
     Ask(String),
     Cancelled,
+    Failed(LoomError),
 }
 
 fn permission_request(
@@ -80,16 +82,19 @@ async fn await_broker(
     if cancel.is_cancelled() {
         return BrokerOutcome::Cancelled;
     }
-    let approval = broker.request_approval(request);
+    let approval = guarded(ErrorPhase::Tool, "permission broker", async {
+        broker.request_approval(request).await
+    });
     futures::pin_mut!(approval);
     let cancel_fut = cancel.cancelled();
     futures::pin_mut!(cancel_fut);
     match futures::future::select(approval, cancel_fut).await {
-        Either::Left((decision, _)) => match decision {
+        Either::Left((Ok(decision), _)) => match decision {
             PermissionDecision::Allow => BrokerOutcome::Allow,
             PermissionDecision::Deny { reason } => BrokerOutcome::Deny(reason),
             PermissionDecision::Ask { reason } => BrokerOutcome::Ask(reason),
         },
+        Either::Left((Err(error), _)) => BrokerOutcome::Failed(error),
         Either::Right((_, _)) => BrokerOutcome::Cancelled,
     }
 }
@@ -117,7 +122,15 @@ fn coerce_and_validate(
     tool_name: &str,
     arguments: &mut serde_json::Value,
 ) -> Option<ToolResult> {
-    let schema = tool.parameters();
+    let schema = match guard_sync(ErrorPhase::Tool, "tool parameters", || tool.parameters()) {
+        Ok(schema) => schema,
+        Err(error) => {
+            return Some(ToolResult::with_error(
+                error.clone(),
+                format!("tool parameters error: {error}"),
+            ));
+        }
+    };
     match validate_tool_arguments(tool_name, &schema, arguments.clone()) {
         Ok(coerced) => {
             *arguments = coerced;
@@ -144,6 +157,12 @@ async fn broker_decision(
             cancel.cancel();
             Err(PreflightOutcome::Cancelled)
         }
+        BrokerOutcome::Failed(error) => Err(PreflightOutcome::Result {
+            result: ToolResult::with_error(
+                error.clone(),
+                format!("permission broker error: {error}"),
+            ),
+        }),
     }
 }
 
@@ -247,11 +266,38 @@ pub(crate) async fn preflight_tool_call(
     if tool_cancel.is_cancelled() || cancel.is_cancelled() {
         return PreflightOutcome::Cancelled;
     }
-    let request = permission_request(&ctx, config, effective_tool.is_read_only());
+    let is_read_only = match guard_sync(ErrorPhase::Tool, "tool read-only", || {
+        effective_tool.is_read_only()
+    }) {
+        Ok(value) => value,
+        Err(error) => {
+            return PreflightOutcome::Result {
+                result: ToolResult::with_error(
+                    error.clone(),
+                    format!("tool metadata error: {error}"),
+                ),
+            };
+        }
+    };
+    let request = permission_request(&ctx, config, is_read_only);
     // Evaluate the hook ask and policy ask together so a policy deny wins
     // before any broker prompt and a combined ask consults the broker once.
     let policy_decision = match &config.permission_policy {
-        Some(policy) => policy.evaluate(&request),
+        Some(policy) => {
+            match guard_sync(ErrorPhase::Tool, "permission policy", || {
+                policy.evaluate(&request)
+            }) {
+                Ok(decision) => decision,
+                Err(error) => {
+                    return PreflightOutcome::Result {
+                        result: ToolResult::with_error(
+                            error.clone(),
+                            format!("permission policy error: {error}"),
+                        ),
+                    };
+                }
+            }
+        }
         None => PermissionDecision::Allow,
     };
     let ask_reason = match (hook_ask, policy_decision) {
@@ -283,9 +329,24 @@ pub(crate) async fn preflight_tool_call(
             return PreflightOutcome::Cancelled;
         }
     }
+    let sequential = match guard_sync(ErrorPhase::Tool, "tool execution mode", || {
+        effective_tool.execution_mode() == ExecutionMode::Sequential
+            || !effective_tool.is_concurrency_safe()
+    }) {
+        Ok(sequential) => sequential,
+        Err(error) => {
+            return PreflightOutcome::Result {
+                result: ToolResult::with_error(
+                    error.clone(),
+                    format!("tool metadata error: {error}"),
+                ),
+            };
+        }
+    };
     PreflightOutcome::Execute {
         tool: effective_tool,
         call: ctx,
+        sequential,
     }
 }
 
@@ -337,7 +398,18 @@ async fn execute_tool_call_inner(
     // after a timeout or panic; that is not an external cancellation.
     let mut child_cancelled_by_executor = false;
 
-    let (timeout, deadline) = match tool.timeout() {
+    let timeout = match guard_sync(ErrorPhase::Tool, "tool timeout", || tool.timeout()) {
+        Ok(timeout) => timeout,
+        Err(error) => {
+            return ToolOutcome::Done {
+                result: ToolResult::with_error(
+                    error.clone(),
+                    format!("tool metadata error: {error}"),
+                ),
+            };
+        }
+    };
+    let (timeout, deadline) = match timeout {
         Some(d) => match Instant::now().checked_add(d) {
             Some(deadline) => (Some(d), Some(deadline)),
             None => (None, None),
