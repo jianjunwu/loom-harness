@@ -7,14 +7,15 @@ use loom_protocol::jsonrpc::{Request, RpcError};
 use loom_protocol::params::{
     ModelListParams, SessionDeleteParams, SessionForkParams, SessionListParams, SessionPlanParams,
     SessionSetModelParams, SessionSetNameParams, SessionSetPermissionModeParams,
-    SessionSetThinkingParams,
+    SessionSetThinkingParams, SessionSwitchLeafParams, SessionTreeParams,
 };
 use loom_protocol::results::{
     ModelListResult, ModelSummary, SessionDeleteResult, SessionForkResult, SessionListEntry,
     SessionListResult, SessionPlanResult, SessionSetModelResult, SessionSetNameResult,
-    SessionSetPermissionModeResult, SessionSetThinkingResult,
+    SessionSetPermissionModeResult, SessionSetThinkingResult, SessionSwitchLeafResult,
+    SessionTreeNode, SessionTreeResult,
 };
-use loom_session::{EntryKind, SessionStore};
+use loom_session::{EntryKind, Session, SessionStore, session_tree as build_session_tree};
 use serde_json::{Value, json};
 
 use super::session::{get_registered, load_or_get};
@@ -276,24 +277,13 @@ pub(super) async fn session_set_thinking(
     })
 }
 
-pub(super) async fn session_fork(
-    state: &Arc<ConnectionState>,
-    request: &Request,
-) -> Result<Value, RpcError> {
-    let params: SessionForkParams = parse_params(request)?;
-    let runtime = load_or_get(state, &params.session_id).await?;
-    ensure_idle(&runtime, "cannot fork while a turn is running").await?;
-    let mut backend = runtime.backend.lock().await;
-    ensure_idle(&runtime, "cannot fork while a turn is running").await?;
-    backend
-        .fork(params.from_entry_id)
-        .await
-        .map_err(map_backend_error)?;
-    let mut info = backend.session_info();
-    let context_window = backend.context_window();
-    let context_usage = backend.context_usage();
+async fn refresh_state_after_leaf_change(
+    runtime: &Arc<SessionRuntime>,
+    mut info: loom_protocol::SessionInfo,
+    context_window: Option<u64>,
+    context_usage: Option<loom_protocol::ContextUsage>,
+) -> Result<Session, RpcError> {
     apply_context_info(&mut info, context_window, context_usage);
-    drop(backend);
     let session = runtime
         .shared
         .store
@@ -316,6 +306,91 @@ pub(super) async fn session_fork(
             .update_info_locked(&mut runtime_state, info)
             .await;
     }
+    Ok(session)
+}
+
+pub(super) async fn session_tree(
+    state: &Arc<ConnectionState>,
+    request: &Request,
+) -> Result<Value, RpcError> {
+    let params: SessionTreeParams = parse_params(request)?;
+    let runtime = load_or_get(state, &params.session_id).await?;
+    let session = runtime
+        .shared
+        .store
+        .load(&runtime.shared.session_id)
+        .map_err(map_store_error)?;
+    let tree = build_session_tree(&session).map_err(map_store_error)?;
+    let nodes = tree
+        .nodes
+        .into_iter()
+        .map(|node| SessionTreeNode {
+            id: node.id,
+            parent_id: node.parent_id,
+            kind: node.kind,
+            role: node.role,
+            label: node.label,
+            summary: node.summary,
+            on_path: node.on_path,
+        })
+        .collect();
+    to_value(SessionTreeResult {
+        session_id: runtime.shared.session_id.clone(),
+        leaf: tree.leaf,
+        active_path: tree.active_path,
+        nodes,
+    })
+}
+
+pub(super) async fn session_switch_leaf(
+    state: &Arc<ConnectionState>,
+    request: &Request,
+) -> Result<Value, RpcError> {
+    let params: SessionSwitchLeafParams = parse_params(request)?;
+    if params.entry_id.trim().is_empty() {
+        return Err(RpcError::invalid_params("entry_id must not be empty"));
+    }
+    let runtime = load_or_get(state, &params.session_id).await?;
+    let busy = "cannot switch leaf while a turn or compaction is running";
+    ensure_idle(&runtime, busy).await?;
+    let mut backend = runtime.backend.lock().await;
+    ensure_idle(&runtime, busy).await?;
+    let summary = backend
+        .switch_leaf(&params.entry_id, params.summarize)
+        .await
+        .map_err(map_backend_error)?;
+    let info = backend.session_info();
+    let context_window = backend.context_window();
+    let context_usage = backend.context_usage();
+    drop(backend);
+    let session =
+        refresh_state_after_leaf_change(&runtime, info, context_window, context_usage).await?;
+    to_value(SessionSwitchLeafResult {
+        session_id: runtime.shared.session_id.clone(),
+        leaf: session.leaf,
+        summary,
+    })
+}
+
+pub(super) async fn session_fork(
+    state: &Arc<ConnectionState>,
+    request: &Request,
+) -> Result<Value, RpcError> {
+    let params: SessionForkParams = parse_params(request)?;
+    let runtime = load_or_get(state, &params.session_id).await?;
+    ensure_idle(&runtime, "cannot fork while a turn is running").await?;
+    let mut backend = runtime.backend.lock().await;
+    ensure_idle(&runtime, "cannot fork while a turn is running").await?;
+    backend
+        .fork(params.from_entry_id)
+        .await
+        .map_err(map_backend_error)?;
+    let info = backend.session_info();
+    let context_window = backend.context_window();
+    let context_usage = backend.context_usage();
+    drop(backend);
+    let session =
+        refresh_state_after_leaf_change(&runtime, info, context_window, context_usage).await?;
     to_value(SessionForkResult {
         session_id: runtime.shared.session_id.clone(),
         leaf: session.leaf,

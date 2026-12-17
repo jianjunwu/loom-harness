@@ -133,7 +133,7 @@ reported ahead of a server error, and the terminal is always restored.
 - The TUI is another protocol client, so protocol fixes benefit both the TUI
   and external clients; any UI need must be expressed in protocol methods,
   events, or snapshot metadata rather than reaching into the runtime.
-- The protocol grew to 27 methods and added `SessionInfo`/`state_changed`,
+- The protocol grew to 29 methods and added `SessionInfo`/`state_changed`,
   context usage, structured user-input options, `approved_always`, and richer
   session-list metadata; `PROTOCOL_VERSION` remains 1 because clients feature-
   detect methods from `initialize` capabilities.

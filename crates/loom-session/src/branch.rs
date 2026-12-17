@@ -1,4 +1,4 @@
-use loom_core::{LoomError, Message};
+use loom_core::{ErrorKind, LoomError, Message};
 
 use crate::compaction::{Summarizer, estimate_message_tokens};
 use crate::entry::{EntryId, EntryKind, SessionEntry};
@@ -11,6 +11,16 @@ pub struct ForkOutcome {
     /// The appended branch summary entry, if the abandoned tail had messages.
     pub summary_entry: Option<SessionEntry>,
     /// The session's new leaf: the summary entry when appended, else the fork point.
+    pub leaf: EntryId,
+}
+
+/// Result of moving the session leaf to another entry.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LeafSwitchOutcome {
+    /// The appended branch summary entry, if summary generation was requested
+    /// and the abandoned branch had messages.
+    pub summary_entry: Option<SessionEntry>,
+    /// The session's new leaf: the summary entry when appended, else the target.
     pub leaf: EntryId,
 }
 
@@ -65,7 +75,16 @@ pub fn branch_since(session: &Session, ancestor_id: &str) -> Result<Vec<Message>
             "branch ancestor {ancestor_id} not on path"
         )));
     };
-    let tail = &path[ancestor_pos + 1..];
+    branch_messages_after(&path, ancestor_pos + 1)
+}
+
+/// Project messages on `path` from `tail_start` onward, applying the last
+/// compaction entry inside the tail the same way as `effective_messages`.
+fn branch_messages_after(
+    path: &[&SessionEntry],
+    tail_start: usize,
+) -> Result<Vec<Message>, LoomError> {
+    let tail = &path[tail_start.min(path.len())..];
     if tail.is_empty() {
         return Ok(Vec::new());
     }
@@ -90,7 +109,7 @@ pub fn branch_since(session: &Session, ancestor_id: &str) -> Result<Vec<Message>
         }
     }
 
-    let mut start = ancestor_pos + 1;
+    let mut start = tail_start.min(path.len());
     let mut out = Vec::new();
     if let Some((boundary_id, inclusive, summary)) = compaction {
         let boundary_pos = path
@@ -269,4 +288,116 @@ pub async fn fork_with_summary_with_budget(
         leaf: summary_entry.id.clone(),
         summary_entry: Some(summary_entry),
     })
+}
+
+/// Move the active leaf to `target_entry_id` without generating a summary.
+///
+/// The log is append-only: the leaf pointer changes by appending a leaf record
+/// and no earlier entries are edited or removed. Unknown targets are rejected
+/// with [`ErrorKind::InvalidRequest`].
+pub fn switch_leaf(
+    store: &dyn SessionStore,
+    session_id: &str,
+    target_entry_id: &str,
+) -> Result<LeafSwitchOutcome, LoomError> {
+    let session = store.load(session_id)?;
+    ensure_target(session.get(target_entry_id), target_entry_id)?;
+    let old_leaf = session.leaf.clone();
+    store.fork_checked(
+        session_id,
+        old_leaf.as_ref(),
+        &target_entry_id.to_string(),
+        None,
+    )?;
+    Ok(LeafSwitchOutcome {
+        summary_entry: None,
+        leaf: target_entry_id.to_string(),
+    })
+}
+
+/// Move the active leaf to `target_entry_id`, summarizing the abandoned branch.
+///
+/// Messages on the previous active path after its lowest common ancestor with
+/// the target path are summarized before the leaf moves. When the target is on
+/// the current path this matches [`fork_with_summary`]; when it lies on another
+/// branch the abandoned branch is summarized and attached as a child of the
+/// target. A target that is already the leaf, is a descendant of it, or has no
+/// abandoned messages is switched without a summary and without calling the
+/// summarizer.
+pub async fn switch_leaf_with_summary(
+    store: &dyn SessionStore,
+    session_id: &str,
+    target_entry_id: &str,
+    summarizer: &dyn Summarizer,
+) -> Result<LeafSwitchOutcome, LoomError> {
+    switch_leaf_with_summary_with_budget(store, session_id, target_entry_id, None, summarizer).await
+}
+
+/// Like [`switch_leaf_with_summary`] but limits the summarized branch to the
+/// newest messages fitting within `token_budget`. A non-empty abandoned branch
+/// whose messages all exceed the budget yields a placeholder summary.
+pub async fn switch_leaf_with_summary_with_budget(
+    store: &dyn SessionStore,
+    session_id: &str,
+    target_entry_id: &str,
+    token_budget: Option<usize>,
+    summarizer: &dyn Summarizer,
+) -> Result<LeafSwitchOutcome, LoomError> {
+    let session = store.load(session_id)?;
+    ensure_target(session.get(target_entry_id), target_entry_id)?;
+    let old_leaf = session.leaf.clone();
+    let old_path = session.current_path()?;
+    let target_path = session.path(target_entry_id)?;
+    let shared = old_path
+        .iter()
+        .zip(target_path.iter())
+        .take_while(|(left, right)| left.id == right.id)
+        .count();
+    let raw_messages = branch_messages_after(&old_path, shared)?;
+    let had_messages = !raw_messages.is_empty();
+    let messages = branch_messages_within_budget(&raw_messages, token_budget);
+    let summary = if messages.is_empty() {
+        had_messages.then(|| NO_BRANCH_CONTENT_SUMMARY.to_string())
+    } else {
+        Some(summarize_non_empty(summarizer, &messages).await?)
+    };
+
+    let Some(summary) = summary else {
+        store.fork_checked(
+            session_id,
+            old_leaf.as_ref(),
+            &target_entry_id.to_string(),
+            None,
+        )?;
+        return Ok(LeafSwitchOutcome {
+            summary_entry: None,
+            leaf: target_entry_id.to_string(),
+        });
+    };
+    let summary_entry = store
+        .fork_checked(
+            session_id,
+            old_leaf.as_ref(),
+            &target_entry_id.to_string(),
+            Some(EntryKind::BranchSummary {
+                summary,
+                from_leaf: old_leaf.clone(),
+            }),
+        )?
+        .ok_or_else(|| LoomError::session("session leaf switch produced no summary entry"))?;
+    Ok(LeafSwitchOutcome {
+        leaf: summary_entry.id.clone(),
+        summary_entry: Some(summary_entry),
+    })
+}
+
+fn ensure_target(entry: Option<&SessionEntry>, target_entry_id: &str) -> Result<(), LoomError> {
+    if entry.is_some() {
+        Ok(())
+    } else {
+        Err(LoomError::new(
+            ErrorKind::InvalidRequest,
+            format!("unknown session entry: {target_entry_id}"),
+        ))
+    }
 }

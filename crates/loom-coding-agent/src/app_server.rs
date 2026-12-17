@@ -241,6 +241,14 @@ impl SessionBackend for CodingSessionBackend {
         Ok(())
     }
 
+    async fn switch_leaf(
+        &mut self,
+        entry_id: &str,
+        summarize: bool,
+    ) -> Result<Option<String>, LoomError> {
+        self.session.switch_leaf(entry_id, summarize).await
+    }
+
     async fn list_commands(&mut self, _session_id: &str) -> Result<Vec<CommandInfo>, LoomError> {
         Ok(self.session.command_infos())
     }

@@ -45,7 +45,7 @@ crates/                Cargo workspace members (crates/*, edition 2024, resolver
   loom-ext/            Extension manifest/api version/capabilities, generation registry, host/api/lifecycle/types
   loom-packages/       Package sources (local/git/archive/registry index), PackageManager, lockfile, consent
   loom-script/         Lua extension layer on loom-ext: per-generation actor VM, hooks/middleware/tools/etc., behind `scripting`
-  loom-protocol/       Wire-only JSON-RPC 2.0 app-server protocol (envelope, LF codec, 27 methods, error codes,
+  loom-protocol/       Wire-only JSON-RPC 2.0 app-server protocol (envelope, LF codec, 29 methods, error codes,
                        params/results, SessionEvent, initialize protocol_version/api_version)
   loom-app-server/     App-server host library (dispatch, runtime snapshots, durable journal, event translation,
                        broker bridge, attachments, commands/extensions, handlers/control.rs)
@@ -465,9 +465,10 @@ frontends.
   `loom-protocol` depends only on `loom-core` contracts (+ serde/thiserror and
   optional tokio `io`); `loom-app-server` depends on core/protocol/session, not
   on the coding agent.
-- App-server has 27 request methods, including control (`model/list`,
+- App-server has 29 request methods, including control (`model/list`,
   `session/list`, `session/set_model`, `session/set_permission_mode`,
-  `session/set_thinking`, `session/fork`, `session/plan`, `session/set_name`,
+  `session/set_thinking`, `session/fork`, `session/tree`,
+  `session/switch_leaf`, `session/plan`, `session/set_name`,
   `session/delete`), commands (`command/list`, `command/run`), and extensions
   (`extension/list`, `extension/reload`). Control and command/extension
   mutations go through default `SessionBackend` hooks and require an idle
@@ -477,7 +478,7 @@ frontends.
   and extension metadata/errors; `extension/reload` reports `reloaded`.
   `initialize` advertises `protocol_version` (1), `api_version`
   (`loom_protocol::EXTENSION_API_VERSION`, 1) in its result, `capabilities.methods`
-  (all 27 methods), and `durable_journal`. Snapshots carry `info: SessionInfo`
+  (all 29 methods), and `durable_journal`. Snapshots carry `info: SessionInfo`
   (name, model, permission mode, thinking level, plan state, context usage)
   and `messages: Vec<SnapshotMessage { entry_id?, message }>` (pending
   synthesized messages have no `entry_id`), plus `usage: Option<SessionUsageSummary>`

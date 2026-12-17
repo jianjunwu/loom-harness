@@ -15,7 +15,7 @@ use loom_protocol::params::{
     SessionDeleteParams, SessionForkParams, SessionLoadParams, SessionPlanParams,
     SessionPromptParams, SessionSetModelParams, SessionSetNameParams,
     SessionSetPermissionModeParams, SessionSetThinkingParams, SessionSubscribeParams,
-    StreamingBehavior,
+    SessionSwitchLeafParams, SessionTreeParams, StreamingBehavior,
 };
 use loom_protocol::results::{
     ArtifactReadResult, AttachmentAbortResult, AttachmentBeginResult, AttachmentBeginState,
@@ -24,7 +24,7 @@ use loom_protocol::results::{
     SessionCancelResult, SessionCompactResult, SessionDeleteResult, SessionForkResult,
     SessionIdResult, SessionListResult, SessionLoadResult, SessionPlanResult, SessionPromptResult,
     SessionSetModelResult, SessionSetNameResult, SessionSetPermissionModeResult,
-    SessionSetThinkingResult, SessionSubscribeResult,
+    SessionSetThinkingResult, SessionSubscribeResult, SessionSwitchLeafResult, SessionTreeResult,
 };
 use loom_protocol::{
     DEFAULT_MAX_FRAME_BYTES, FrameError, PROTOCOL_VERSION, SessionEventParams, parse_frame_bytes,
@@ -428,6 +428,29 @@ impl AppClient {
             from_entry_id: from_entry_id.map(str::to_string),
         };
         self.request_typed(methods::SESSION_FORK, Some(&params))
+            .await
+    }
+
+    pub async fn session_tree(&self, session_id: &str) -> Result<SessionTreeResult, ClientError> {
+        let params = SessionTreeParams {
+            session_id: session_id.to_string(),
+        };
+        self.request_typed(methods::SESSION_TREE, Some(&params))
+            .await
+    }
+
+    pub async fn session_switch_leaf(
+        &self,
+        session_id: &str,
+        entry_id: &str,
+        summarize: bool,
+    ) -> Result<SessionSwitchLeafResult, ClientError> {
+        let params = SessionSwitchLeafParams {
+            session_id: session_id.to_string(),
+            entry_id: entry_id.to_string(),
+            summarize,
+        };
+        self.request_typed(methods::SESSION_SWITCH_LEAF, Some(&params))
             .await
     }
 

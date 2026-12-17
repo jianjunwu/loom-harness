@@ -139,8 +139,9 @@ A session must be registered on the connection before prompting, cancelling, or
 compacting it: `session/create`, `session/load`, `session/subscribe`, or
 `session/resume` register it. `session/set_model`,
 `session/set_permission_mode`, `session/set_thinking`, `session/fork`,
-`session/plan`, `command/list`, `command/run`, `extension/list`, and
-`extension/reload` load the session on demand through the backend factory.
+`session/tree`, `session/switch_leaf`, `session/plan`, `command/list`,
+`command/run`, `extension/list`, and `extension/reload` load the session on
+demand through the backend factory.
 `session/prompt`, `session/cancel`, and `session/compact` do
 not and return `-32002` for an unregistered session.
 
@@ -312,6 +313,58 @@ Requires an idle session. Result:
 `{"session_id": "<id>", "leaf": "<optionally new leaf entry id>"}`. The coding
 agent backend forks within the session and writes a branch summary when the
 fork point abandons a tail.
+
+### `session/tree`
+
+Params: `{"session_id": "<id>"}`.
+
+Result:
+
+```json
+{
+  "session_id": "<id>",
+  "leaf": "<current leaf entry id>",
+  "active_path": ["<root entry id>", "<...>", "<leaf entry id>"],
+  "nodes": [
+    {
+      "id": "<entry id>",
+      "parent_id": "<parent entry id>",
+      "kind": "message",
+      "role": "user",
+      "label": "short preview",
+      "summary": "full text for compaction and branch summaries",
+      "on_path": true
+    }
+  ]
+}
+```
+
+Loads the session on demand. `nodes` lists every entry in log order with its
+entry `kind` (the JSONL `type` tag, such as `message`, `model_change`,
+`compaction`, `branch_summary`), message `role` when applicable, a short
+`label` preview (`summary` carries the full text for compaction and branch
+summary entries), and `on_path` marking the root-to-leaf active branch.
+`active_path` lists the active entry ids from root to leaf; `leaf` and optional
+fields are omitted when absent. This is a read-only store query and can run
+while a turn or compaction is active.
+
+### `session/switch_leaf`
+
+Params:
+`{"session_id": "<id>", "entry_id": "<entry id>", "summarize": true|false}`
+(`summarize` optional, default `false`).
+
+Requires an idle session: a running turn or compaction fails with `-32003`.
+Result:
+`{"session_id": "<id>", "leaf": "<new leaf entry id>", "summary": "optional branch summary"}`.
+
+Switches the active leaf append-only to `entry_id` and rebuilds the projected
+context from that branch without filesystem rollback. With `summarize: true`
+the backend appends a `branch_summary` entry under the target summarizing the
+abandoned branch when it has content, and returns its text in `summary`; with
+`summarize: false` no provider request or summary is made. Unknown target
+entries and empty ids fail with `-32602`, and an unknown session fails with
+`-32002`.
 
 ### `session/plan`
 
@@ -787,8 +840,9 @@ not leak into the next turn.
 `state_changed` carries a fresh `SessionInfo` and is emitted only when visible
 metadata changes on control calls and lifecycle refreshes: `session/set_model`,
 `session/set_permission_mode`, `session/set_thinking`, `session/fork`,
-`session/plan`, `session/set_name`, and the runtime refresh after a turn or
-successful manual compaction. Clients apply it as a replacement for their
+`session/switch_leaf`, `session/plan`, `session/set_name`, and the runtime
+refresh after a turn or successful manual compaction. Clients apply it as a
+replacement for their
 stored `info`; context updates folded in from turn events may arrive without a
 separate `state_changed`.
 
@@ -846,7 +900,7 @@ The host binds the coding agent through the `SessionBackend` trait and
 permission and user-input broker slots, a steering handle, `run_turn`,
 `compact`, and optional control hooks (`session_info`, `context_window`,
 `context_usage`, `set_model`, `set_permission_mode`, `set_thinking_level`,
-`fork`, `plan`, `models`, `usage_summary`, `list_commands`, `run_command`,
+`fork`, `switch_leaf`, `plan`, `models`, `usage_summary`, `list_commands`, `run_command`,
 `list_extensions`, `reload_extensions`, `approval_recorder`); the default
 implementations return empty metadata or an unsupported-operation error (the
 default `run_command` returns a `not_found` error for every command,

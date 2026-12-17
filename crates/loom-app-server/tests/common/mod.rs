@@ -24,7 +24,9 @@ use loom_protocol::{
     ContextUsage, SessionEvent, SessionEventParams, SessionInfo, SessionPlanState,
     SessionUsageSummary, read_frame, write_frame,
 };
-use loom_session::{EntryKind, FileSessionStore, SessionStore};
+use loom_session::{
+    EntryKind, FileSessionStore, SessionStore, Summarizer, switch_leaf, switch_leaf_with_summary,
+};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::io::{AsyncWriteExt, BufReader, DuplexStream, ReadHalf, WriteHalf};
@@ -137,6 +139,16 @@ pub struct SharedHooks {
     pub approval_recorder: Mutex<Option<Arc<dyn ApprovalRecorder>>>,
     pub plan_active: Mutex<bool>,
     pub plan_contents: Mutex<Option<String>>,
+    pub switch_leaf_calls: Mutex<Vec<(String, bool)>>,
+}
+
+struct TestSummarizer;
+
+#[async_trait]
+impl Summarizer for TestSummarizer {
+    async fn summarize(&self, _messages: &[Message]) -> Result<String, LoomError> {
+        Ok("test branch summary".to_string())
+    }
 }
 
 struct TestSteerSink(Arc<Mutex<Vec<AgentInput>>>);
@@ -264,6 +276,33 @@ impl SessionBackend for TestBackend {
 
     async fn fork(&mut self, _from_entry_id: Option<String>) -> Result<(), LoomError> {
         Ok(())
+    }
+
+    async fn switch_leaf(
+        &mut self,
+        entry_id: &str,
+        summarize: bool,
+    ) -> Result<Option<String>, LoomError> {
+        self.hooks
+            .switch_leaf_calls
+            .lock()
+            .unwrap()
+            .push((entry_id.to_string(), summarize));
+        let outcome = if summarize {
+            switch_leaf_with_summary(
+                self.store.as_ref(),
+                &self.session_id,
+                entry_id,
+                &TestSummarizer,
+            )
+            .await?
+        } else {
+            switch_leaf(self.store.as_ref(), &self.session_id, entry_id)?
+        };
+        Ok(outcome.summary_entry.and_then(|entry| match entry.kind {
+            EntryKind::BranchSummary { summary, .. } => Some(summary),
+            _ => None,
+        }))
     }
 
     async fn plan(&mut self, active: Option<bool>) -> Result<PlanState, LoomError> {
@@ -596,6 +635,7 @@ impl TestEnv {
             approval_recorder: Mutex::new(None),
             plan_active: Mutex::new(false),
             plan_contents: Mutex::new(None),
+            switch_leaf_calls: Mutex::new(Vec::new()),
         });
         let requests = Arc::new(Mutex::new(Vec::new()));
         let model = Some("test-model".to_string());
@@ -674,6 +714,10 @@ impl TestEnv {
 
     pub fn command_runs(&self) -> Vec<(String, String, String)> {
         self.hooks.command_runs.lock().unwrap().clone()
+    }
+
+    pub fn switch_leaf_calls(&self) -> Vec<(String, bool)> {
+        self.hooks.switch_leaf_calls.lock().unwrap().clone()
     }
 
     pub fn set_extensions(&self, generation: u64, extensions: Vec<ExtensionInfo>) {

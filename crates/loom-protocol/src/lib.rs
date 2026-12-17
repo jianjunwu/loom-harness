@@ -32,7 +32,8 @@ pub use params::{
     SessionDeleteParams, SessionForkParams, SessionListParams, SessionLoadParams,
     SessionPlanParams, SessionPromptParams, SessionResumeParams, SessionSetModelParams,
     SessionSetNameParams, SessionSetPermissionModeParams, SessionSetThinkingParams,
-    SessionSubscribeParams, StreamingBehavior, StreamingCapabilities,
+    SessionSubscribeParams, SessionSwitchLeafParams, SessionTreeParams, StreamingBehavior,
+    StreamingCapabilities,
 };
 pub use results::{
     ActiveTurn, ArtifactReadResult, AttachmentAbortResult, AttachmentBeginResult,
@@ -43,5 +44,6 @@ pub use results::{
     SessionCompactResult, SessionDeleteResult, SessionForkResult, SessionIdResult,
     SessionListEntry, SessionListResult, SessionLoadResult, SessionPlanResult, SessionPromptResult,
     SessionSetModelResult, SessionSetNameResult, SessionSetPermissionModeResult,
-    SessionSetThinkingResult, SessionStatus, SessionSubscribeResult, Snapshot, SnapshotMessage,
+    SessionSetThinkingResult, SessionStatus, SessionSubscribeResult, SessionSwitchLeafResult,
+    SessionTreeNode, SessionTreeResult, Snapshot, SnapshotMessage,
 };

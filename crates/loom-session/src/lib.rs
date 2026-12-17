@@ -7,12 +7,14 @@ pub mod microcompact;
 pub mod prompt;
 pub mod session;
 pub mod store;
+pub mod tree;
 pub mod usage;
 
 pub use branch::{
-    ForkOutcome, append_branch_summary, branch_messages_within_budget, branch_since,
-    fork_with_summary, fork_with_summary_with_budget, summarize_branch,
-    summarize_branch_with_budget,
+    ForkOutcome, LeafSwitchOutcome, append_branch_summary, branch_messages_within_budget,
+    branch_since, fork_with_summary, fork_with_summary_with_budget, summarize_branch,
+    summarize_branch_with_budget, switch_leaf, switch_leaf_with_summary,
+    switch_leaf_with_summary_with_budget,
 };
 pub use compaction::{
     CompactionConfig, CompactionOptions, CompactionPlan, Summarizer, compact_session,
@@ -30,4 +32,5 @@ pub use microcompact::{MicroCompactionConfig, microcompact_messages};
 pub use prompt::{PromptSnapshotRecord, latest_prompt_snapshot, record_prompt_snapshot};
 pub use session::{Session, project_messages};
 pub use store::{FileSessionStore, SessionStore, SessionSummary, validate_session_id};
+pub use tree::{SessionTree, SessionTreeNode, session_tree};
 pub use usage::{ModelUsageTotals, latest_usage, record_usage, usage_totals};

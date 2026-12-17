@@ -129,6 +129,8 @@ pub async fn dispatch(state: Arc<ConnectionState>, request: Request) {
         }
         methods::SESSION_SET_THINKING => control::session_set_thinking(&state, &request).await,
         methods::SESSION_FORK => control::session_fork(&state, &request).await,
+        methods::SESSION_TREE => control::session_tree(&state, &request).await,
+        methods::SESSION_SWITCH_LEAF => control::session_switch_leaf(&state, &request).await,
         methods::SESSION_PLAN => control::session_plan(&state, &request).await,
         methods::SESSION_SET_NAME => control::session_set_name(&state, &request).await,
         methods::SESSION_DELETE => control::session_delete(&state, &request).await,

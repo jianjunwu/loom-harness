@@ -218,19 +218,23 @@ fn method_names_are_listed_for_feature_detection() {
     assert_eq!(methods::EXTENSION_LIST, "extension/list");
     assert_eq!(methods::EXTENSION_RELOAD, "extension/reload");
     assert_eq!(methods::SESSION_SET_THINKING, "session/set_thinking");
+    assert_eq!(methods::SESSION_TREE, "session/tree");
+    assert_eq!(methods::SESSION_SWITCH_LEAF, "session/switch_leaf");
     for method in [
         methods::COMMAND_LIST,
         methods::COMMAND_RUN,
         methods::EXTENSION_LIST,
         methods::EXTENSION_RELOAD,
         methods::SESSION_SET_THINKING,
+        methods::SESSION_TREE,
+        methods::SESSION_SWITCH_LEAF,
     ] {
         assert!(
             methods::ALL.contains(&method),
             "methods::ALL missing {method}"
         );
     }
-    assert_eq!(methods::ALL.len(), 27);
+    assert_eq!(methods::ALL.len(), 29);
 }
 
 #[test]

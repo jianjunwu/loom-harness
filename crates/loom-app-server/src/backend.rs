@@ -101,6 +101,21 @@ pub trait SessionBackend: Send {
         ))
     }
 
+    /// Move the active leaf to `entry_id` append-only, optionally generating a
+    /// branch summary for the abandoned branch. Returns the generated summary
+    /// text when one was appended. Unknown targets must fail with
+    /// [`ErrorKind::InvalidRequest`].
+    async fn switch_leaf(
+        &mut self,
+        _entry_id: &str,
+        _summarize: bool,
+    ) -> Result<Option<String>, LoomError> {
+        Err(LoomError::new(
+            ErrorKind::InvalidRequest,
+            "backend does not support leaf switching",
+        ))
+    }
+
     /// Query or transition plan mode: `Some(true)` enters, `Some(false)` exits,
     /// `None` queries.
     async fn plan(&mut self, _active: Option<bool>) -> Result<PlanState, LoomError> {

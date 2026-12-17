@@ -19,7 +19,7 @@ framework baseline in
 protocol with command/extension discovery and reload methods and an `api_version`
 field in the initialize result. The
 [TUI frontend and app client](2026-12-17-tui-frontend-and-app-client.md) note
-adds `session/set_thinking` (27 methods total), `loom-app-client`, snapshot
+adds `session/set_thinking` (29 methods total), `loom-app-client`, snapshot
 `info`/`state_changed` and context usage, structured user-input options, and
 `approved_always` persistence.
 
@@ -100,7 +100,7 @@ tool_output }, media: [image, audio, video, file], steering: ["steer",
 "follow_up"], compaction_events, retry_events, methods, durable_journal } }`.
 `api_version` is the extension host API version supported by the server
 (absent or zero from older servers that do not host extensions). `methods`
-lists every request method in `loom_protocol::methods::ALL` (27 methods);
+lists every request method in `loom_protocol::methods::ALL` (29 methods);
 `durable_journal` is true only when `ServerConfig::journal_dir` is set.
 `PROTOCOL_VERSION` remains 1; added fields/methods are advertised through
 snapshot info and `capabilities.methods` for feature detection. A

@@ -32,7 +32,8 @@ pub use loom_protocol::params::{
     SessionDeleteParams, SessionForkParams, SessionListParams, SessionLoadParams,
     SessionPlanParams, SessionPromptParams, SessionResumeParams, SessionSetModelParams,
     SessionSetNameParams, SessionSetPermissionModeParams, SessionSetThinkingParams,
-    SessionSubscribeParams, StreamingBehavior, StreamingCapabilities,
+    SessionSubscribeParams, SessionSwitchLeafParams, SessionTreeParams, StreamingBehavior,
+    StreamingCapabilities,
 };
 pub use loom_protocol::results::{
     ActiveTurn, ArtifactReadResult, AttachmentAbortResult, AttachmentBeginResult,
@@ -43,7 +44,8 @@ pub use loom_protocol::results::{
     SessionCompactResult, SessionDeleteResult, SessionForkResult, SessionIdResult,
     SessionListEntry, SessionListResult, SessionLoadResult, SessionPlanResult, SessionPromptResult,
     SessionSetModelResult, SessionSetNameResult, SessionSetPermissionModeResult,
-    SessionSetThinkingResult, SessionStatus, SessionSubscribeResult, Snapshot, SnapshotMessage,
+    SessionSetThinkingResult, SessionStatus, SessionSubscribeResult, SessionSwitchLeafResult,
+    SessionTreeNode, SessionTreeResult, Snapshot, SnapshotMessage,
 };
 pub use loom_protocol::{DEFAULT_MAX_FRAME_BYTES, RpcError, error_codes, methods};
 

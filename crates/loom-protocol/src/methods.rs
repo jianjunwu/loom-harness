@@ -16,6 +16,8 @@ pub const SESSION_SET_MODEL: &str = "session/set_model";
 pub const SESSION_SET_PERMISSION_MODE: &str = "session/set_permission_mode";
 pub const SESSION_SET_THINKING: &str = "session/set_thinking";
 pub const SESSION_FORK: &str = "session/fork";
+pub const SESSION_TREE: &str = "session/tree";
+pub const SESSION_SWITCH_LEAF: &str = "session/switch_leaf";
 pub const SESSION_PLAN: &str = "session/plan";
 pub const SESSION_SET_NAME: &str = "session/set_name";
 pub const SESSION_DELETE: &str = "session/delete";
@@ -54,6 +56,8 @@ pub const ALL: &[&str] = &[
     SESSION_SET_PERMISSION_MODE,
     SESSION_SET_THINKING,
     SESSION_FORK,
+    SESSION_TREE,
+    SESSION_SWITCH_LEAF,
     SESSION_PLAN,
     SESSION_SET_NAME,
     SESSION_DELETE,

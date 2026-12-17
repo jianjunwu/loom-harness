@@ -204,6 +204,19 @@ pub struct SessionForkParams {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionTreeParams {
+    pub session_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSwitchLeafParams {
+    pub session_id: String,
+    pub entry_id: String,
+    #[serde(default)]
+    pub summarize: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionPlanParams {
     pub session_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]

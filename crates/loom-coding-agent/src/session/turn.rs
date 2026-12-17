@@ -348,6 +348,63 @@ impl CodingSession {
         .await
     }
 
+    /// Read the session entry tree with the active path marked.
+    pub fn tree(&self) -> Result<loom_session::SessionTree, LoomError> {
+        let session = self.load_session()?;
+        loom_session::session_tree(&session)
+    }
+
+    /// Switch the active leaf to `entry_id` without generating a branch summary.
+    pub async fn switch_leaf(
+        &mut self,
+        entry_id: &str,
+        summarize: bool,
+    ) -> Result<Option<String>, LoomError> {
+        self.switch_leaf_with_cancel(entry_id, summarize, CancellationToken::new())
+            .await
+    }
+
+    /// Switch the active leaf append-only. When `summarize` is true the
+    /// abandoned branch is summarized; when false no provider request is made.
+    pub async fn switch_leaf_with_cancel(
+        &mut self,
+        entry_id: &str,
+        summarize: bool,
+        cancel: CancellationToken,
+    ) -> Result<Option<String>, LoomError> {
+        if cancel.is_cancelled() {
+            return Err(LoomError::cancel());
+        }
+        if !summarize {
+            let outcome =
+                loom_session::switch_leaf(self.store.as_ref(), &self.session_id, entry_id)?;
+            return Ok(outcome.summary_entry.and_then(|entry| match entry.kind {
+                EntryKind::BranchSummary { summary, .. } => Some(summary),
+                _ => None,
+            }));
+        }
+        let summarizer = ProviderSummarizer::new(
+            self.provider.clone(),
+            self.resolved.model.clone(),
+            self.resolved.params.clone(),
+        )
+        .with_cancel(cancel);
+        let compaction = config::compaction_config(&self.resolved, &self.config);
+        let budget = (compaction.context_window > 0).then(|| compaction.input_budget());
+        let outcome = loom_session::switch_leaf_with_summary_with_budget(
+            self.store.as_ref(),
+            &self.session_id,
+            entry_id,
+            budget,
+            &summarizer,
+        )
+        .await?;
+        Ok(outcome.summary_entry.and_then(|entry| match entry.kind {
+            EntryKind::BranchSummary { summary, .. } => Some(summary),
+            _ => None,
+        }))
+    }
+
     pub async fn fork(&mut self, entry_id: &str) -> Result<Option<String>, LoomError> {
         self.fork_with_cancel(entry_id, CancellationToken::new())
             .await

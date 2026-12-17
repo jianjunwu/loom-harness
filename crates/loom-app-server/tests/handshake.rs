@@ -79,6 +79,8 @@ async fn initialize_handshake_sequence_and_capabilities() {
         "session/set_permission_mode",
         "session/set_thinking",
         "session/fork",
+        "session/tree",
+        "session/switch_leaf",
         "session/plan",
         "session/set_name",
         "session/delete",
