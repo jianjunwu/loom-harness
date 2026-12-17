@@ -315,6 +315,7 @@ impl Agent {
                 None
             };
             let mut pending_user_events: Vec<Message> = Vec::new();
+            let mut undelivered_steers: Vec<AgentInput> = Vec::new();
 
             let mut turn: usize = 0;
             let mut assistant: Option<PartialAssistant> = None;
@@ -333,6 +334,17 @@ impl Agent {
                 }
                 turn += 1;
                 let turn_span = tracing::debug_span!("agent.turn", turn);
+                // Drain steering only once the turn is committed to run; if a
+                // later setup step aborts this turn, the inputs are re-queued
+                // in the cleanup below instead of being lost.
+                if turn > 1 {
+                    for input in steering.drain_all() {
+                        let message = input.to_user_message();
+                        messages.push(message.clone());
+                        pending_user_events.push(message);
+                        undelivered_steers.push(input);
+                    }
+                }
 
                 // System prompt is assembled fresh per turn: config sections,
                 // hook mutation, middleware wrapping, then rendered for the wire.
@@ -467,6 +479,7 @@ impl Agent {
                         yield AgentEvent::MessageEnd { message };
                     }
                 }
+                undelivered_steers.clear();
                 assistant = Some(PartialAssistant::default());
                 yield AgentEvent::MessageStart {
                     message: Message::assistant(Vec::new()),
@@ -717,13 +730,6 @@ impl Agent {
                     }
                 }
 
-                let steered = steering.drain_all();
-                for input in &steered {
-                    let message = input.to_user_message();
-                    messages.push(message.clone());
-                    pending_user_events.push(message);
-                }
-
                 turn_end_hook_attempted = true;
                 if let Err(e) = guard_hook(hooks.emit(&HookEvent::TurnEnd { turn }))
                     .instrument(turn_span.clone())
@@ -735,13 +741,17 @@ impl Agent {
                 turn_open = false;
                 yield AgentEvent::TurnEnd { turn };
 
-                if has_tool_calls || !steered.is_empty() {
+                if has_tool_calls || !steering.is_empty() {
                     continue 'run;
                 }
 
                 break 'run AgentEndReason::Completed;
             };
 
+            // Steering drained for an aborted turn setup is still pending work.
+            for input in undelivered_steers.drain(..).rev() {
+                steering.push(input);
+            }
             if let Some(partial) = assistant.take() {
                 let stop_reason = match &end_reason {
                     AgentEndReason::Cancelled => StopReason::Cancelled,
