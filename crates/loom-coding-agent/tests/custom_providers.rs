@@ -355,6 +355,38 @@ id = "compat-model"
 }
 
 #[test]
+fn custom_anthropic_provider_defaults_max_tokens_to_catalog_output_limit() {
+    let config = parse_toml(
+        r#"
+model = "claude-proxy"
+provider = "anthropic-proxy"
+[providers.anthropic-proxy]
+kind = "anthropic"
+base_url = "https://proxy.invalid"
+[[providers.anthropic-proxy.models]]
+id = "claude-proxy"
+max_output_tokens = 64000
+"#,
+    );
+    let resolved = resolved_for(&config);
+    assert_eq!(resolved.provider, "anthropic-proxy");
+    assert_eq!(resolved.params.max_tokens, Some(64_000));
+    let env = |key: &str| (key == "ANTHROPIC_API_KEY").then(|| "dummy".to_string());
+    let provider = build_provider_with_env(&config, &resolved, &env).expect("provider builds");
+    assert_eq!(provider.name(), "anthropic");
+    let body = loom_providers::build_anthropic_request(&loom_core::ModelRequest {
+        model: resolved.model.clone(),
+        system: None,
+        messages: vec![loom_core::Message::user("hi")],
+        tools: vec![],
+        params: resolved.params.clone(),
+        cancel: loom_core::CancellationToken::new(),
+    })
+    .unwrap();
+    assert_eq!(body["max_tokens"].as_u64(), Some(64_000));
+}
+
+#[test]
 fn resolved_thinking_parses_levels_and_clamps_budget() {
     let config = parse_toml("thinking = \"high\"\n");
     assert_eq!(
