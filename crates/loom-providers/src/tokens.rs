@@ -116,11 +116,20 @@ impl AnthropicProvider {
     pub async fn count_tokens(&self, request: &ModelRequest) -> Result<TokenEstimate, LoomError> {
         let mut body = build_anthropic_request_with_cache(request, self.prompt_cache)?;
         if let Some(object) = body.as_object_mut() {
-            // The counting endpoint accepts the Messages payload without
-            // generation-only fields.
-            object.remove("stream");
-            object.remove("max_tokens");
-            object.remove("temperature");
+            // The counting endpoint accepts only the prompt-defining fields of
+            // a Messages payload; strip generation controls and extra options
+            // that some deployments reject with HTTP 400.
+            const COUNTING_FIELDS: &[&str] = &[
+                "model",
+                "messages",
+                "system",
+                "tools",
+                "tool_choice",
+                "thinking",
+                "cache_control",
+                "context_management",
+            ];
+            object.retain(|key, _| COUNTING_FIELDS.contains(&key.as_str()));
         }
         let cancel = &request.cancel;
         let headers = request_headers(
