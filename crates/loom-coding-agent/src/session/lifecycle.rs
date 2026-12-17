@@ -248,24 +248,137 @@ impl CodingSession {
     pub fn new_session(&mut self) -> Result<String, LoomError> {
         let session = self.store.create()?;
         let new_id = session.id;
+        let old_id = self.session_id.clone();
+        let old_plan = self.plan.clone();
+        let old_groups = std::mem::take(&mut self.activated_groups);
+        let old_pending = self.pending_steering.clone();
+        let plan = PlanModeState::new(&self.workspace, &new_id);
+        // Publish the new identity before rebuilding so built-ins and the
+        // subagent context are constructed for the new session.
+        self.session_id = new_id.clone();
+        self.plan = plan.clone();
         *self
             .session_id_shared
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = new_id.clone();
-        let plan = PlanModeState::new(&self.workspace, &new_id);
-        self.activated_groups.clear();
         let system_prompt = self.rebuild_state(&new_id, &plan);
-        append_initial_entries(
+        if let Err(error) = append_initial_entries(
             self.store.as_ref(),
             &new_id,
             &self.resolved,
             &system_prompt,
             &tool_names_from_definitions(&self.toolkit.active_definitions()),
-        )?;
-        self.session_id = new_id.clone();
-        self.plan = plan;
-        self.refresh_subagent_context();
+        ) {
+            self.session_id = old_id.clone();
+            self.plan = old_plan.clone();
+            self.activated_groups = old_groups;
+            self.pending_steering = old_pending;
+            *self
+                .session_id_shared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = old_id.clone();
+            let _ = self.store.delete(&new_id);
+            self.rebuild_state(&old_id, &old_plan);
+            return Err(error);
+        }
         self.pending_steering = Arc::new(Mutex::new(Vec::new()));
         Ok(new_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session_build::sessions_dir;
+    use loom_session::{
+        EntryId, EntryKind, FileSessionStore, Session, SessionEntry, SessionStore, SessionSummary,
+    };
+    use loom_testing::ScriptedProvider;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct FailSecondAppendStore {
+        inner: FileSessionStore,
+        appends: AtomicUsize,
+    }
+
+    impl FailSecondAppendStore {
+        fn new(root: impl Into<PathBuf>) -> Self {
+            Self {
+                inner: FileSessionStore::new(root),
+                appends: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl SessionStore for FailSecondAppendStore {
+        fn create(&self) -> Result<Session, LoomError> {
+            self.inner.create()
+        }
+
+        fn load(&self, id: &str) -> Result<Session, LoomError> {
+            self.inner.load(id)
+        }
+
+        fn list(&self) -> Result<Vec<SessionSummary>, LoomError> {
+            self.inner.list()
+        }
+
+        fn append(&self, id: &str, kind: EntryKind) -> Result<SessionEntry, LoomError> {
+            if self.appends.fetch_add(1, Ordering::SeqCst) == 1 {
+                return Err(LoomError::session("injected append failure"));
+            }
+            self.inner.append(id, kind)
+        }
+
+        fn append_from(
+            &self,
+            id: &str,
+            parent_id: &EntryId,
+            kind: EntryKind,
+        ) -> Result<SessionEntry, LoomError> {
+            self.inner.append_from(id, parent_id, kind)
+        }
+
+        fn set_leaf(&self, id: &str, leaf: &EntryId) -> Result<(), LoomError> {
+            self.inner.set_leaf(id, leaf)
+        }
+
+        fn fork(&self, id: &str, entry_id: &EntryId) -> Result<Session, LoomError> {
+            self.inner.fork(id, entry_id)
+        }
+
+        fn delete(&self, id: &str) -> Result<(), LoomError> {
+            self.inner.delete(id)
+        }
+    }
+
+    #[tokio::test]
+    async fn new_session_failure_restores_previous_identity_and_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let provider = Arc::new(ScriptedProvider::new(vec![]));
+        let mut session =
+            CodingSession::new_with_provider(&workspace, Config::default(), provider).unwrap();
+        let old_id = session.session_id.clone();
+        let old_plan_path = session.plan.plan_path().to_path_buf();
+        let shared = session.session_id_shared.clone();
+        let store = Arc::new(FailSecondAppendStore::new(sessions_dir(&workspace)));
+        session.store = store.clone();
+
+        let error = session.new_session().unwrap_err();
+        assert!(error.message.contains("injected append failure"), "{error}");
+        assert_eq!(session.session_id, old_id);
+        assert_eq!(session.plan.plan_path(), old_plan_path);
+        assert_eq!(*shared.lock().unwrap(), old_id);
+        assert_eq!(
+            session.subagent.snapshot().unwrap().session_id,
+            old_id,
+            "subagent context must still point at the surviving session"
+        );
+        let remaining = store.inner.list().unwrap();
+        assert_eq!(remaining.len(), 1, "failed new session must be cleaned up");
+        assert_eq!(remaining[0].id, old_id);
     }
 }
