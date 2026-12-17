@@ -470,6 +470,9 @@ impl CodingSession {
                     // Keep the config provider in sync so later model switches
                     // resolve from the persisted provider rather than a stale one.
                     config.provider = Some(resolved.provider.clone());
+                    // Preserve top-level thinking overrides and budget clamping
+                    // when the persisted resolved model replaces the pre-resume one.
+                    resolved.params.thinking = config::resolved_thinking(&config)?;
                 }
             }
         }
