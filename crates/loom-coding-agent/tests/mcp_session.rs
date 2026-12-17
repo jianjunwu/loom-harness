@@ -566,6 +566,55 @@ async fn mcp_disable_updates_trusted_project_config_entry() {
 }
 
 #[tokio::test]
+async fn mcp_add_validates_namespace_across_user_and_project_configs() {
+    use loom_coding_agent::mcp::McpManager;
+
+    let f = fixture();
+    write_json(
+        &loom_coding_agent::mcp::project_mcp_config_path(&f.workspace),
+        &json!({"mcpServers": {"a-b": {"command": "never-runs", "disabled": true}}}),
+    );
+    let mut config = test_config();
+    config.trust_project = true;
+    let provider = Arc::new(ScriptedProvider::new(vec![]));
+    let mut session = CodingSession::new_with_provider(&f.workspace, config, provider).unwrap();
+    session.set_user_config_dir(f.user_dir.clone()).unwrap();
+    let user_path = user_mcp_config_path(&f.user_dir);
+
+    let add_json = format!(r#"{{"command":"python3","args":["{}"]}}"#, f.script);
+    let error = handle_command(&mut session, &format!("/mcp add a_b {add_json}"))
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, loom_core::ErrorKind::Config, "{error}");
+    assert!(error.message.contains("collide"), "{error}");
+    assert!(
+        error.message.contains("a-b") && error.message.contains("a_b"),
+        "{error}"
+    );
+    assert!(
+        !user_path.exists(),
+        "rejected add must not create user mcp.json"
+    );
+    let manager = McpManager::new(&f.workspace, &f.user_dir, true).unwrap();
+    assert!(manager.settings().servers.contains_key("a-b"));
+    assert!(!manager.settings().servers.contains_key("a_b"));
+
+    // A reload failure after the write restores the previous user file instead
+    // of leaving merged config that breaks future sessions.
+    let previous = br#"{"mcpServers":{"broken":{"args":["x"]}}}"#;
+    std::fs::write(&user_path, previous).unwrap();
+    let error = handle_command(&mut session, &format!("/mcp add ok {add_json}"))
+        .await
+        .unwrap_err();
+    assert!(error.message.contains("broken"), "{error}");
+    assert_eq!(
+        std::fs::read(&user_path).unwrap(),
+        previous,
+        "failed reload must roll back the user config write"
+    );
+}
+
+#[tokio::test]
 async fn mcp_resource_tool_is_read_only() {
     use loom_coding_agent::mcp::McpManager;
 

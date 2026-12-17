@@ -7,7 +7,7 @@ use loom_core::LoomError;
 use super::McpCommandOutcome;
 use super::config::{
     McpServerConfig, add_user_server, config_error, load_mcp_file, project_mcp_config_path,
-    remove_user_server, set_user_server_disabled,
+    remove_user_server, set_user_server_disabled, validate_server_names,
 };
 use super::manager::McpManager;
 
@@ -78,8 +78,44 @@ impl McpManager {
             )));
         }
         let path = self.user_config_path();
+        // Validate against the effective merged settings (user plus trusted
+        // project) so a namespace collision with a project server is rejected
+        // before the user file is written.
+        let mut candidate = self.settings().clone();
+        candidate.servers.insert(name.to_string(), config.clone());
+        validate_server_names(&candidate)?;
+        let previous = match std::fs::read(&path) {
+            Ok(bytes) => Some(bytes),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => {
+                return Err(config_error(format!(
+                    "failed to read MCP config `{}`: {error}",
+                    path.display()
+                )));
+            }
+        };
         let replaced = add_user_server(&path, name, &config)?;
-        self.reload()?;
+        if let Err(error) = self.reload() {
+            // A reload failure after the write must not leave a user file that
+            // breaks later sessions; restore the previous contents.
+            let restore = match &previous {
+                Some(bytes) => std::fs::write(&path, bytes),
+                None => match std::fs::remove_file(&path) {
+                    Ok(()) => Ok(()),
+                    Err(remove_error) if remove_error.kind() == std::io::ErrorKind::NotFound => {
+                        Ok(())
+                    }
+                    Err(remove_error) => Err(remove_error),
+                },
+            };
+            if let Err(restore_error) = restore {
+                return Err(config_error(format!(
+                    "{error}; failed to restore MCP config `{}`: {restore_error}",
+                    path.display()
+                )));
+            }
+            return Err(error);
+        }
         let _ = self.ensure_ready().await;
         let action = if replaced { "replaced" } else { "added" };
         Ok(McpCommandOutcome {
