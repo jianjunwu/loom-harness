@@ -461,8 +461,11 @@ fn skills_metadata_body_is_deterministic() {
         errors: Vec::new(),
     };
     assert_eq!(
-        set.skills_metadata_body().as_deref(),
-        Some("- beta: Beta desc\n- alpha: Alpha desc")
+        set.skills_metadata_body(),
+        Some(
+            "Resolve relative paths in a skill against that skill's directory (the parent of SKILL.md); use absolute paths in tool calls.\n\n- beta: Beta desc (directory: beta)\n- alpha: Alpha desc (directory: alpha)"
+                .to_string()
+        )
     );
 
     let temp = TempDir::new("metadata");
@@ -476,8 +479,12 @@ fn skills_metadata_body_is_deterministic() {
     );
     let loaded = load_resources(&temp.path().join("ws"), &temp.path().join("config"), false);
     assert_eq!(
-        loaded.skills_metadata_body().as_deref(),
-        Some("- alpha: Alpha desc\n- beta: Beta desc")
+        loaded.skills_metadata_body(),
+        Some(format!(
+            "Resolve relative paths in a skill against that skill's directory (the parent of SKILL.md); use absolute paths in tool calls.\n\n- alpha: Alpha desc (directory: {})\n- beta: Beta desc (directory: {})",
+            temp.path().join("config/skills/a").display(),
+            temp.path().join("config/skills/b").display()
+        ))
     );
 }
 

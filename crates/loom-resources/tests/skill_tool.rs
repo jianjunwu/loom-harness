@@ -5,7 +5,7 @@ use futures::executor::block_on;
 use loom_core::cancellation::CancellationToken;
 use loom_core::message::{ContentBlock, ToolResult};
 use loom_core::tool::{Tool, ToolContext};
-use loom_resources::{ResourceSet, ResourceSource, Skill, SkillTool};
+use loom_resources::{ResourceSet, ResourceSource, Skill, SkillTool, load_resources};
 use serde_json::{Value, json};
 
 fn sample_set() -> Arc<ResourceSet> {
@@ -60,8 +60,9 @@ fn skill_tool_exposes_name_description_and_schema() {
         description.contains("full body"),
         "unexpected description: {description}"
     );
-    assert!(description.contains("- alpha: Alpha does things"));
-    assert!(description.contains("- beta: Beta does things"));
+    assert!(description.contains("Resolve relative paths"));
+    assert!(description.contains("- alpha: Alpha does things (directory: /nonexistent/alpha)"));
+    assert!(description.contains("- beta: Beta does things (directory: /nonexistent/beta)"));
     assert!(description.find("alpha").unwrap() < description.find("beta").unwrap());
 
     let expected_schema = json!({
@@ -86,11 +87,44 @@ fn execute_returns_skill_body_from_in_memory_set() {
     let tool = SkillTool::new(sample_set());
     let result = block_on(tool.execute(json!({"name": "alpha"}), ctx()));
     assert!(!result.is_error);
-    assert_eq!(text(&result), "Alpha body\nline two");
+    let output = text(&result);
+    assert!(output.contains("Alpha body\nline two"), "{output}");
+    assert!(output.contains("/nonexistent/alpha"), "{output}");
+    assert!(output.contains("Resolve relative paths"), "{output}");
 
     let result = block_on(tool.execute(json!({"name": "beta"}), ctx()));
     assert!(!result.is_error);
-    assert_eq!(text(&result), "Beta body");
+    let output = text(&result);
+    assert!(output.contains("Beta body"), "{output}");
+    assert!(output.contains("/nonexistent/beta"), "{output}");
+}
+
+#[test]
+fn skill_directory_appears_in_metadata_and_tool_result_with_body() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    let config = dir.path().join("config");
+    let skill_dir = config.join("skills/review");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: review\ndescription: Review changes\n---\nInspect the diff.\n",
+    )
+    .unwrap();
+    let set = Arc::new(load_resources(&workspace, &config, false));
+    assert!(set.errors.is_empty(), "{:?}", set.errors);
+    let expected_dir = skill_dir.display().to_string();
+    let metadata = set.skills_metadata_body().expect("skills metadata");
+    assert!(metadata.contains(&expected_dir), "{metadata}");
+    assert!(metadata.contains("Resolve relative paths"), "{metadata}");
+
+    let tool = SkillTool::new(set);
+    assert!(tool.description().contains(&expected_dir));
+    let result = block_on(tool.execute(json!({"name": "review"}), ctx()));
+    assert!(!result.is_error);
+    let body = text(&result);
+    assert!(body.contains(&expected_dir), "{body}");
+    assert!(body.contains("Inspect the diff."), "{body}");
 }
 
 #[test]

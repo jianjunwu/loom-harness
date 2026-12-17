@@ -23,6 +23,19 @@ pub struct Skill {
     pub path: PathBuf,
 }
 
+pub(crate) const SKILL_PATH_GUIDANCE: &str = "Resolve relative paths in a skill against that skill's directory (the parent of SKILL.md); use absolute paths in tool calls.";
+
+impl Skill {
+    /// Directory containing the skill's `SKILL.md`, used to resolve relative
+    /// paths referenced by the skill instructions.
+    pub fn directory(&self) -> &Path {
+        self.path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(&self.path)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PromptTemplate {
     pub name: String,
@@ -167,18 +180,26 @@ impl ResourceSet {
         self.templates.iter().find(|template| template.name == name)
     }
 
-    /// Deterministic `- {name}: {description}` lines for prompt injection.
+    /// Deterministic skill metadata lines for prompt injection, including each
+    /// skill directory and guidance for resolving relative paths.
     pub fn skills_metadata_body(&self) -> Option<String> {
         if self.skills.is_empty() {
             return None;
         }
-        Some(
-            self.skills
-                .iter()
-                .map(|skill| format!("- {}: {}", skill.name, skill.description))
-                .collect::<Vec<_>>()
-                .join("\n"),
-        )
+        let entries = self
+            .skills
+            .iter()
+            .map(|skill| {
+                format!(
+                    "- {}: {} (directory: {})",
+                    skill.name,
+                    skill.description,
+                    skill.directory().display()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        Some(format!("{SKILL_PATH_GUIDANCE}\n\n{entries}"))
     }
 
     /// True when no skills or templates loaded; discovery errors do not count
