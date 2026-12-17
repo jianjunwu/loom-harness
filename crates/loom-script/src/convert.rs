@@ -199,6 +199,9 @@ fn table_to_json(table: Table, depth: usize) -> Result<serde_json::Value, String
                 ));
             }
         };
+        if map.contains_key(&key) {
+            return Err(format!("Lua table keys collide on JSON object key `{key}`"));
+        }
         map.insert(key, lua_to_json_at(value, depth)?);
     }
     Ok(serde_json::Value::Object(map))
@@ -312,5 +315,15 @@ mod tests {
         assert_eq!(min.as_i64(), Some(i64::MIN));
         let exact = number_to_json(9_223_372_036_854_774_784.0).unwrap();
         assert_eq!(exact.as_i64(), Some(9_223_372_036_854_774_784));
+    }
+
+    #[test]
+    fn colliding_table_keys_are_reported_instead_of_overwritten() {
+        let lua = Lua::new();
+        let table = lua.create_table().unwrap();
+        table.set(1, "integer key").unwrap();
+        table.set("1", "string key").unwrap();
+        let error = lua_to_json(Value::Table(table)).unwrap_err();
+        assert!(error.contains("collide"), "{error}");
     }
 }
