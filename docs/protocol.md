@@ -664,11 +664,13 @@ Every session event is one notification:
 
 `tool_end.result` is the full `ToolResult`. Oversized tool text blocks are
 previewed to a 32 KiB head+tail (`TOOL_PREVIEW_BYTES`) so a frame stays under
-the frame limit; the session transcript and artifact store keep the full text,
-and the optional `truncated` field `{total_bytes, ref}` points to the stored
-artifact. `tool_update` events are transient: they stream live and consume a
-`seq`, but are excluded from the in-memory and durable journals and are never
-replayed.
+the frame limit; the same bounds apply to tool-result content in `message_end`.
+Oversized inline base64 media blocks in `tool_end` and `message_end` are
+replaced by a bounded text placeholder describing the media type and size; the
+session transcript and artifact store keep the full text and media, and the
+optional `truncated` field `{total_bytes, ref}` points to the stored artifact.
+`tool_update` events are transient: they stream live and consume a `seq`, but
+are excluded from the in-memory and durable journals and are never replayed.
 
 For a runtime failure the translator emits `error`, then a closing `turn_end`
 with `reason: "error"` if a turn is open, then `agent_end` with reason `error`.
@@ -702,7 +704,10 @@ not leak into the next turn.
 ```
 
 - `messages` is the projected model-visible transcript (compaction applied,
-  never containing `System` messages).
+  never containing `System` messages). It includes accepted synthesized user
+  messages for prompts, steers, and follow-ups whose `message_end` events are
+  covered by `seq` even when the backend has not yet persisted them to the
+  session store.
 - `active_turn` is present only while a turn is running.
 - `pending_interactions` lists persisted unresolved interactions, which must be
   resolved with `interaction/resolve`.

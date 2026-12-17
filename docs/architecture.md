@@ -310,7 +310,11 @@ Still planned: later `loom-tui` and `loom-app` frontends.
   bytes only (never by extension); grep applies ripgrep-style glob filters
   (no slash matches the basename at any depth, slash-anchored patterns are
   relative to the search base, `*` does not cross `/`, `**/` matches zero or
-  more directories, leading `./` is stripped, leading `!` negates); edit and
+  more directories, leading `./` is stripped, leading `!` negates) and bounds
+  output to 50 KiB (lines truncated at 500 chars) while glob bounds output to
+  50 KiB; bash rejects zero or above-maximum timeouts before spawning; `@path`
+  attachments preserve surrounding prompt whitespace and cap each file at
+  20 MiB; edit and
   write are serialized in-process per canonical path (`with_file_mutation_lock`
   keyed by canonical path or nearest existing ancestor); cross-process OS file
   locking is not implemented.
@@ -326,7 +330,8 @@ Still planned: later `loom-tui` and `loom-app` frontends.
   `headless`, `cli`, `ext_cli`, `ext_commands`, `render`, `app_server`) and
   `main.rs` are thin frontends over the runtime API.
 - Skills are metadata-first (`SKILL.md` frontmatter, body loaded by the `Skill`
-  tool); project resources under `.loom/` load only when `trust_project` is
+  tool); injected metadata and tool output include each skill directory with
+  guidance to resolve relative paths against it; project resources under `.loom/` load only when `trust_project` is
   enabled (trust is monotonic across config layers). Prompt templates support
   whitespace-split positional `$1`/`${N}`/`${N:-default}` args and run as
   `/<name> [args]`; `/init` asks the model to create or update workspace
@@ -577,9 +582,12 @@ servers use `mcp.json` (user `<config_dir>/mcp.json` plus trusted project
   read/creation; the OpenAI adapter normalizes its inclusive `prompt_tokens`
   to exclusive input); `latest_usage` resets at compaction and `migrate_entry`
   returns a `Result`.
-- Plan mode writes are restricted by lexical path checks to `.loom/plans`;
-  resuming starts outside plan mode though an existing plan still appears in
-  the system prompt.
+- Plan mode is a restriction overlay on the base policy: explicit user rules
+  (including deny/ask) still apply, base mode fallback decisions do not
+  override plan-mode restrictions, and `exit_plan_mode` asks while active and
+  rejects when plan mode is inactive. Plan mode writes are restricted by
+  lexical path checks to `.loom/plans`; resuming starts outside plan mode
+  though an existing plan still appears in the system prompt.
 - Extension capability requirements fail closed at load (`missing requirement:
   <token>`), and call-time API authorization returns `Permission` for a
   missing capability; manifests must declare the matching tokens for the APIs
