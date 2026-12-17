@@ -143,11 +143,21 @@ enum ResponsesSlot {
     Tool(ResponsesToolState),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum SlotKind {
     Thinking,
     Text,
     Tool,
+}
+
+/// Correlation key for streaming Responses items. `output_index` is the
+/// primary key; non-compliant servers that omit it fall back to the item id
+/// (and only then to a per-kind anonymous slot) instead of colliding on 0.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum OutputKey {
+    Index(usize),
+    Item(String),
+    Anonymous(SlotKind),
 }
 
 #[derive(Debug, Default)]
@@ -156,7 +166,8 @@ pub(crate) struct ResponsesState {
     /// values map to these sequential indices; items without content never
     /// allocate a slot so empty or unknown outputs do not shift later blocks.
     slots: Vec<ResponsesSlot>,
-    output_slots: BTreeMap<usize, usize>,
+    output_slots: BTreeMap<OutputKey, usize>,
+    item_slots: BTreeMap<String, usize>,
     model: String,
 }
 
@@ -168,8 +179,8 @@ impl ResponsesState {
         }
     }
 
-    fn slot_index(&mut self, output_index: usize, kind: SlotKind) -> Option<usize> {
-        if let Some(&index) = self.output_slots.get(&output_index) {
+    fn slot_index(&mut self, key: OutputKey, kind: SlotKind) -> Option<usize> {
+        if let Some(&index) = self.output_slots.get(&key) {
             let matches = matches!(
                 (&self.slots[index], kind),
                 (ResponsesSlot::Thinking(_), SlotKind::Thinking)
@@ -184,13 +195,20 @@ impl ResponsesState {
             SlotKind::Text => ResponsesSlot::Text(ResponsesTextState::default()),
             SlotKind::Tool => ResponsesSlot::Tool(ResponsesToolState::default()),
         });
-        self.output_slots.insert(output_index, index);
+        let item_id = match &key {
+            OutputKey::Item(id) => Some(id.clone()),
+            _ => None,
+        };
+        self.output_slots.insert(key, index);
+        if let Some(id) = item_id {
+            self.item_slots.insert(id, index);
+        }
         Some(index)
     }
 
     fn push_text_delta(
         &mut self,
-        output_index: usize,
+        key: OutputKey,
         part: usize,
         delta: &str,
         events: &mut Vec<ModelEvent>,
@@ -198,7 +216,7 @@ impl ResponsesState {
         if delta.is_empty() {
             return;
         }
-        let Some(index) = self.slot_index(output_index, SlotKind::Text) else {
+        let Some(index) = self.slot_index(key, SlotKind::Text) else {
             return;
         };
         let ResponsesSlot::Text(entry) = &mut self.slots[index] else {
@@ -209,7 +227,7 @@ impl ResponsesState {
 
     fn sync_text_part(
         &mut self,
-        output_index: usize,
+        key: OutputKey,
         part: usize,
         text: &str,
         events: &mut Vec<ModelEvent>,
@@ -217,7 +235,7 @@ impl ResponsesState {
         if text.is_empty() {
             return;
         }
-        let Some(index) = self.slot_index(output_index, SlotKind::Text) else {
+        let Some(index) = self.slot_index(key, SlotKind::Text) else {
             return;
         };
         let ResponsesSlot::Text(entry) = &mut self.slots[index] else {
@@ -226,11 +244,11 @@ impl ResponsesState {
         entry.sync_part(part, text, index, events, "\n", false);
     }
 
-    fn sync_text(&mut self, output_index: usize, text: &str, events: &mut Vec<ModelEvent>) {
+    fn sync_text(&mut self, key: OutputKey, text: &str, events: &mut Vec<ModelEvent>) {
         if text.is_empty() {
             return;
         }
-        let Some(index) = self.slot_index(output_index, SlotKind::Text) else {
+        let Some(index) = self.slot_index(key, SlotKind::Text) else {
             return;
         };
         let ResponsesSlot::Text(entry) = &mut self.slots[index] else {
@@ -241,7 +259,7 @@ impl ResponsesState {
 
     fn push_thinking_delta(
         &mut self,
-        output_index: usize,
+        key: OutputKey,
         part: usize,
         delta: &str,
         events: &mut Vec<ModelEvent>,
@@ -249,7 +267,7 @@ impl ResponsesState {
         if delta.is_empty() {
             return;
         }
-        let Some(index) = self.slot_index(output_index, SlotKind::Thinking) else {
+        let Some(index) = self.slot_index(key, SlotKind::Thinking) else {
             return;
         };
         let ResponsesSlot::Thinking(entry) = &mut self.slots[index] else {
@@ -260,7 +278,7 @@ impl ResponsesState {
 
     fn sync_thinking_part(
         &mut self,
-        output_index: usize,
+        key: OutputKey,
         part: usize,
         text: &str,
         events: &mut Vec<ModelEvent>,
@@ -268,7 +286,7 @@ impl ResponsesState {
         if text.is_empty() {
             return;
         }
-        let Some(index) = self.slot_index(output_index, SlotKind::Thinking) else {
+        let Some(index) = self.slot_index(key, SlotKind::Thinking) else {
             return;
         };
         let ResponsesSlot::Thinking(entry) = &mut self.slots[index] else {
@@ -277,11 +295,11 @@ impl ResponsesState {
         entry.sync_part(part, text, index, events, "\n\n", true);
     }
 
-    fn sync_thinking(&mut self, output_index: usize, text: &str, events: &mut Vec<ModelEvent>) {
+    fn sync_thinking(&mut self, key: OutputKey, text: &str, events: &mut Vec<ModelEvent>) {
         if text.is_empty() {
             return;
         }
-        let Some(index) = self.slot_index(output_index, SlotKind::Thinking) else {
+        let Some(index) = self.slot_index(key, SlotKind::Thinking) else {
             return;
         };
         let ResponsesSlot::Thinking(entry) = &mut self.slots[index] else {
@@ -292,15 +310,15 @@ impl ResponsesState {
 
     fn register_tool(
         &mut self,
-        output_index: usize,
+        key: OutputKey,
         call_id: &str,
         name: &str,
         events: &mut Vec<ModelEvent>,
     ) {
-        if !self.output_slots.contains_key(&output_index) && call_id.is_empty() && name.is_empty() {
+        if !self.output_slots.contains_key(&key) && call_id.is_empty() && name.is_empty() {
             return;
         }
-        let Some(index) = self.slot_index(output_index, SlotKind::Tool) else {
+        let Some(index) = self.slot_index(key, SlotKind::Tool) else {
             return;
         };
         let ResponsesSlot::Tool(entry) = &mut self.slots[index] else {
@@ -331,11 +349,11 @@ impl ResponsesState {
         }
     }
 
-    fn push_tool_args(&mut self, output_index: usize, delta: &str, events: &mut Vec<ModelEvent>) {
+    fn push_tool_args(&mut self, key: OutputKey, delta: &str, events: &mut Vec<ModelEvent>) {
         if delta.is_empty() {
             return;
         }
-        let Some(index) = self.slot_index(output_index, SlotKind::Tool) else {
+        let Some(index) = self.slot_index(key, SlotKind::Tool) else {
             return;
         };
         let ResponsesSlot::Tool(entry) = &mut self.slots[index] else {
@@ -351,16 +369,11 @@ impl ResponsesState {
         }
     }
 
-    fn sync_tool_args(
-        &mut self,
-        output_index: usize,
-        arguments: &str,
-        events: &mut Vec<ModelEvent>,
-    ) {
+    fn sync_tool_args(&mut self, key: OutputKey, arguments: &str, events: &mut Vec<ModelEvent>) {
         if arguments.is_empty() {
             return;
         }
-        let Some(index) = self.slot_index(output_index, SlotKind::Tool) else {
+        let Some(index) = self.slot_index(key, SlotKind::Tool) else {
             return;
         };
         let ResponsesSlot::Tool(entry) = &mut self.slots[index] else {
@@ -396,11 +409,11 @@ impl ResponsesState {
         }
     }
 
-    fn set_text_silent(&mut self, output_index: usize, text: &str) {
+    fn set_text_silent(&mut self, key: OutputKey, text: &str) {
         if text.is_empty() {
             return;
         }
-        let Some(index) = self.slot_index(output_index, SlotKind::Text) else {
+        let Some(index) = self.slot_index(key, SlotKind::Text) else {
             return;
         };
         let ResponsesSlot::Text(entry) = &mut self.slots[index] else {
@@ -409,11 +422,11 @@ impl ResponsesState {
         entry.text = text.to_string();
     }
 
-    fn set_thinking_silent(&mut self, output_index: usize, text: &str) {
+    fn set_thinking_silent(&mut self, key: OutputKey, text: &str) {
         if text.is_empty() {
             return;
         }
-        let Some(index) = self.slot_index(output_index, SlotKind::Thinking) else {
+        let Some(index) = self.slot_index(key, SlotKind::Thinking) else {
             return;
         };
         let ResponsesSlot::Thinking(entry) = &mut self.slots[index] else {
@@ -422,15 +435,15 @@ impl ResponsesState {
         entry.text = text.to_string();
     }
 
-    fn set_tool_silent(&mut self, output_index: usize, call_id: &str, name: &str, arguments: &str) {
-        if !self.output_slots.contains_key(&output_index)
+    fn set_tool_silent(&mut self, key: OutputKey, call_id: &str, name: &str, arguments: &str) {
+        if !self.output_slots.contains_key(&key)
             && call_id.is_empty()
             && name.is_empty()
             && arguments.trim().is_empty()
         {
             return;
         }
-        let Some(index) = self.slot_index(output_index, SlotKind::Tool) else {
+        let Some(index) = self.slot_index(key, SlotKind::Tool) else {
             return;
         };
         let ResponsesSlot::Tool(entry) = &mut self.slots[index] else {
@@ -450,11 +463,25 @@ impl ResponsesState {
     }
 }
 
-fn output_index(value: &Value) -> usize {
-    value
-        .get("output_index")
-        .and_then(Value::as_u64)
-        .unwrap_or(0) as usize
+fn event_output_key(value: &Value, kind: SlotKind) -> OutputKey {
+    if let Some(index) = value.get("output_index").and_then(Value::as_u64) {
+        return OutputKey::Index(index as usize);
+    }
+    let item_id = value
+        .get("item_id")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            value
+                .get("item")
+                .and_then(|item| item.get("id"))
+                .and_then(Value::as_str)
+        })
+        .or_else(|| value.get("call_id").and_then(Value::as_str))
+        .filter(|id| !id.is_empty());
+    match item_id {
+        Some(id) => OutputKey::Item(id.to_string()),
+        None => OutputKey::Anonymous(kind),
+    }
 }
 
 fn content_part_index(value: &Value) -> usize {
@@ -501,25 +528,25 @@ pub(crate) fn handle_responses_payload(
 
     match event_type {
         "response.output_text.delta" | "response.refusal.delta" => {
-            let index = output_index(&value);
+            let key = event_output_key(&value, SlotKind::Text);
             let part = content_part_index(&value);
             let delta = value.get("delta").and_then(Value::as_str).unwrap_or("");
-            state.push_text_delta(index, part, delta, &mut events);
+            state.push_text_delta(key, part, delta, &mut events);
         }
         "response.output_text.done" => {
-            let index = output_index(&value);
+            let key = event_output_key(&value, SlotKind::Text);
             let part = content_part_index(&value);
             let text = value.get("text").and_then(Value::as_str).unwrap_or("");
-            state.sync_text_part(index, part, text, &mut events);
+            state.sync_text_part(key, part, text, &mut events);
         }
         "response.refusal.done" => {
-            let index = output_index(&value);
+            let key = event_output_key(&value, SlotKind::Text);
             let part = content_part_index(&value);
             let text = value.get("refusal").and_then(Value::as_str).unwrap_or("");
-            state.sync_text_part(index, part, text, &mut events);
+            state.sync_text_part(key, part, text, &mut events);
         }
         "response.content_part.done" => {
-            let index = output_index(&value);
+            let key = event_output_key(&value, SlotKind::Text);
             if let Some(part) = value.get("part") {
                 let text = match part.get("type").and_then(Value::as_str) {
                     Some("output_text") | Some("text") => {
@@ -529,17 +556,17 @@ pub(crate) fn handle_responses_payload(
                     _ => "",
                 };
                 let part_index = content_part_index(&value);
-                state.sync_text_part(index, part_index, text, &mut events);
+                state.sync_text_part(key, part_index, text, &mut events);
             }
         }
         "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
-            let index = output_index(&value);
+            let key = event_output_key(&value, SlotKind::Thinking);
             let part = reasoning_part_index(&value);
             let delta = value.get("delta").and_then(Value::as_str).unwrap_or("");
-            state.push_thinking_delta(index, part, delta, &mut events);
+            state.push_thinking_delta(key, part, delta, &mut events);
         }
         "response.reasoning_summary_part.done" => {
-            let index = output_index(&value);
+            let key = event_output_key(&value, SlotKind::Thinking);
             let part_index = reasoning_part_index(&value);
             let text = value
                 .get("part")
@@ -547,38 +574,37 @@ pub(crate) fn handle_responses_payload(
                 .and_then(Value::as_str)
                 .or_else(|| value.get("text").and_then(Value::as_str))
                 .unwrap_or("");
-            state.sync_thinking_part(index, part_index, text, &mut events);
+            state.sync_thinking_part(key, part_index, text, &mut events);
         }
         "response.reasoning_summary_text.done" | "response.reasoning_text.done" => {
-            let index = output_index(&value);
+            let key = event_output_key(&value, SlotKind::Thinking);
             let part_index = reasoning_part_index(&value);
             let text = value.get("text").and_then(Value::as_str).unwrap_or("");
-            state.sync_thinking_part(index, part_index, text, &mut events);
+            state.sync_thinking_part(key, part_index, text, &mut events);
         }
         "response.output_item.added" => {
-            let index = output_index(&value);
+            let key = event_output_key(&value, SlotKind::Tool);
             if let Some(item) = value.get("item")
                 && item.get("type").and_then(Value::as_str) == Some("function_call")
             {
                 let call_id = function_call_id(item);
                 let name = item.get("name").and_then(Value::as_str).unwrap_or("");
-                state.register_tool(index, call_id, name, &mut events);
+                state.register_tool(key, call_id, name, &mut events);
             }
         }
         "response.function_call_arguments.delta" => {
-            let index = output_index(&value);
+            let key = event_output_key(&value, SlotKind::Tool);
             let delta = value.get("delta").and_then(Value::as_str).unwrap_or("");
-            state.push_tool_args(index, delta, &mut events);
+            state.push_tool_args(key, delta, &mut events);
         }
         "response.function_call_arguments.done" => {
-            let index = output_index(&value);
+            let key = event_output_key(&value, SlotKind::Tool);
             let arguments = value.get("arguments").and_then(Value::as_str).unwrap_or("");
-            state.sync_tool_args(index, arguments, &mut events);
+            state.sync_tool_args(key, arguments, &mut events);
         }
         "response.output_item.done" => {
-            let index = output_index(&value);
             if let Some(item) = value.get("item") {
-                handle_output_item_done(item, index, state, &mut events);
+                handle_output_item_done(item, &value, state, &mut events);
             }
         }
         "response.completed" | "response.incomplete" => {
@@ -621,25 +647,28 @@ pub(crate) fn handle_responses_payload(
 
 fn handle_output_item_done(
     item: &Value,
-    index: usize,
+    event: &Value,
     state: &mut ResponsesState,
     events: &mut Vec<ModelEvent>,
 ) {
     match item.get("type").and_then(Value::as_str).unwrap_or("") {
         "function_call" => {
+            let key = event_output_key(event, SlotKind::Tool);
             let call_id = function_call_id(item);
             let name = item.get("name").and_then(Value::as_str).unwrap_or("");
-            state.register_tool(index, call_id, name, events);
+            state.register_tool(key.clone(), call_id, name, events);
             let arguments = item.get("arguments").and_then(Value::as_str).unwrap_or("");
-            state.sync_tool_args(index, arguments, events);
+            state.sync_tool_args(key, arguments, events);
         }
         "message" => {
+            let key = event_output_key(event, SlotKind::Text);
             let text = message_item_text(item);
-            state.sync_text(index, &text, events);
+            state.sync_text(key, &text, events);
         }
         "reasoning" => {
+            let key = event_output_key(event, SlotKind::Thinking);
             let text = reasoning_item_text(item);
-            state.sync_thinking(index, &text, events);
+            state.sync_thinking(key, &text, events);
         }
         _ => {}
     }
@@ -824,22 +853,33 @@ fn finalize_responses(
     // items never streamed allocate slots in output order.
     if let Some(output) = response.get("output").and_then(Value::as_array) {
         for (index, item) in output.iter().enumerate() {
-            match item.get("type").and_then(Value::as_str).unwrap_or("") {
-                "reasoning" => {
+            let kind = match item.get("type").and_then(Value::as_str).unwrap_or("") {
+                "reasoning" => SlotKind::Thinking,
+                "message" => SlotKind::Text,
+                "function_call" => SlotKind::Tool,
+                _ => continue,
+            };
+            let key = item
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|id| state.item_slots.contains_key(*id))
+                .map(|id| OutputKey::Item(id.to_string()))
+                .unwrap_or(OutputKey::Index(index));
+            match kind {
+                SlotKind::Thinking => {
                     let text = reasoning_item_text(item);
-                    state.set_thinking_silent(index, &text);
+                    state.set_thinking_silent(key, &text);
                 }
-                "message" => {
+                SlotKind::Text => {
                     let text = message_item_text(item);
-                    state.set_text_silent(index, &text);
+                    state.set_text_silent(key, &text);
                 }
-                "function_call" => {
+                SlotKind::Tool => {
                     let call_id = function_call_id(item);
                     let name = item.get("name").and_then(Value::as_str).unwrap_or("");
                     let arguments = item.get("arguments").and_then(Value::as_str).unwrap_or("");
-                    state.set_tool_silent(index, call_id, name, arguments);
+                    state.set_tool_silent(key, call_id, name, arguments);
                 }
-                _ => {}
             }
         }
     }
