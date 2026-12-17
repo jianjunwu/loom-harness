@@ -1,0 +1,621 @@
+//! Theme mode resolution and dark/light color palettes.
+
+use std::time::Duration;
+
+use ratatui::style::{Color, Modifier, Style};
+
+/// How the theme should be chosen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ThemeMode {
+    /// Always use the dark palette.
+    Dark,
+    /// Always use the light palette.
+    Light,
+    /// Detect the terminal background, falling back to dark.
+    #[default]
+    Auto,
+}
+
+impl ThemeMode {
+    /// Parse a mode name, case-insensitively, ignoring surrounding whitespace.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "dark" => Some(Self::Dark),
+            "light" => Some(Self::Light),
+            "auto" => Some(Self::Auto),
+            _ => None,
+        }
+    }
+
+    /// Canonical lowercase name for configuration and display.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Dark => "dark",
+            Self::Light => "light",
+            Self::Auto => "auto",
+        }
+    }
+}
+
+/// Detected terminal background brightness.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Background {
+    /// Dark terminal background.
+    Dark,
+    /// Light terminal background.
+    Light,
+}
+
+/// Semantic styles used by the TUI widgets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Theme {
+    /// Default text and surface style.
+    pub base: Style,
+    /// Secondary or de-emphasized text.
+    pub dim: Style,
+    /// Accent color for headings and focused elements.
+    pub accent: Style,
+    /// User message text.
+    pub user: Style,
+    /// Assistant message text.
+    pub assistant: Style,
+    /// Model thinking text.
+    pub thinking: Style,
+    /// Tool name and tool metadata.
+    pub tool: Style,
+    /// Success indicators.
+    pub success: Style,
+    /// Warning indicators.
+    pub warning: Style,
+    /// Error indicators.
+    pub error: Style,
+    /// Panel and input borders.
+    pub border: Style,
+    /// Selected list item.
+    pub selection: Style,
+    /// Footer hints and secondary chrome.
+    pub footer: Style,
+    /// Status line text.
+    pub status: Style,
+    /// Fenced code blocks.
+    pub code_block: Style,
+    /// Inline code spans.
+    pub code_inline: Style,
+    /// Hyperlinks.
+    pub link: Style,
+    /// Added lines in tool diffs.
+    pub tool_diff_add: Style,
+    /// Removed lines in tool diffs.
+    pub tool_diff_del: Style,
+}
+
+impl Theme {
+    /// Dark palette with light text and saturated semantic colors.
+    pub fn dark() -> Self {
+        let fg = Color::Rgb(226, 230, 236);
+        let bg = Color::Rgb(18, 20, 26);
+        Self {
+            base: Style::default().fg(fg).bg(bg),
+            dim: Style::default().fg(Color::Rgb(132, 140, 158)),
+            accent: Style::default()
+                .fg(Color::Rgb(122, 162, 247))
+                .add_modifier(Modifier::BOLD),
+            user: Style::default()
+                .fg(Color::Rgb(158, 206, 106))
+                .add_modifier(Modifier::BOLD),
+            assistant: Style::default().fg(Color::Rgb(214, 222, 240)),
+            thinking: Style::default()
+                .fg(Color::Rgb(120, 126, 146))
+                .add_modifier(Modifier::ITALIC),
+            tool: Style::default().fg(Color::Rgb(187, 154, 247)),
+            success: Style::default().fg(Color::Rgb(115, 218, 138)),
+            warning: Style::default().fg(Color::Rgb(224, 175, 104)),
+            error: Style::default()
+                .fg(Color::Rgb(247, 118, 142))
+                .add_modifier(Modifier::BOLD),
+            border: Style::default().fg(Color::Rgb(68, 76, 96)),
+            selection: Style::default()
+                .fg(Color::Rgb(240, 244, 255))
+                .bg(Color::Rgb(52, 66, 102)),
+            footer: Style::default().fg(Color::Rgb(140, 148, 166)),
+            status: Style::default().fg(Color::Rgb(125, 207, 255)),
+            code_block: Style::default()
+                .fg(Color::Rgb(202, 212, 228))
+                .bg(Color::Rgb(26, 30, 40)),
+            code_inline: Style::default()
+                .fg(Color::Rgb(224, 175, 104))
+                .bg(Color::Rgb(34, 38, 48)),
+            link: Style::default()
+                .fg(Color::Rgb(125, 190, 255))
+                .add_modifier(Modifier::UNDERLINED),
+            tool_diff_add: Style::default()
+                .fg(Color::Rgb(115, 218, 138))
+                .bg(Color::Rgb(22, 48, 32)),
+            tool_diff_del: Style::default()
+                .fg(Color::Rgb(247, 118, 142))
+                .bg(Color::Rgb(56, 24, 32)),
+        }
+    }
+
+    /// Light palette with dark text and higher-contrast semantic colors.
+    pub fn light() -> Self {
+        let fg = Color::Rgb(34, 39, 46);
+        let bg = Color::Rgb(250, 250, 248);
+        Self {
+            base: Style::default().fg(fg).bg(bg),
+            dim: Style::default().fg(Color::Rgb(104, 112, 126)),
+            accent: Style::default()
+                .fg(Color::Rgb(38, 84, 196))
+                .add_modifier(Modifier::BOLD),
+            user: Style::default()
+                .fg(Color::Rgb(33, 116, 58))
+                .add_modifier(Modifier::BOLD),
+            assistant: Style::default().fg(Color::Rgb(30, 35, 45)),
+            thinking: Style::default()
+                .fg(Color::Rgb(120, 122, 132))
+                .add_modifier(Modifier::ITALIC),
+            tool: Style::default().fg(Color::Rgb(112, 58, 178)),
+            success: Style::default().fg(Color::Rgb(28, 132, 56)),
+            warning: Style::default().fg(Color::Rgb(156, 92, 0)),
+            error: Style::default()
+                .fg(Color::Rgb(190, 32, 48))
+                .add_modifier(Modifier::BOLD),
+            border: Style::default().fg(Color::Rgb(176, 182, 192)),
+            selection: Style::default()
+                .fg(Color::Rgb(20, 30, 50))
+                .bg(Color::Rgb(208, 224, 250)),
+            footer: Style::default().fg(Color::Rgb(100, 108, 120)),
+            status: Style::default().fg(Color::Rgb(14, 110, 160)),
+            code_block: Style::default()
+                .fg(Color::Rgb(40, 46, 56))
+                .bg(Color::Rgb(238, 240, 244)),
+            code_inline: Style::default()
+                .fg(Color::Rgb(140, 70, 20))
+                .bg(Color::Rgb(242, 236, 226)),
+            link: Style::default()
+                .fg(Color::Rgb(24, 100, 200))
+                .add_modifier(Modifier::UNDERLINED),
+            tool_diff_add: Style::default()
+                .fg(Color::Rgb(20, 110, 40))
+                .bg(Color::Rgb(222, 242, 226)),
+            tool_diff_del: Style::default()
+                .fg(Color::Rgb(170, 30, 45))
+                .bg(Color::Rgb(250, 226, 228)),
+        }
+    }
+
+    /// Resolve a mode to a concrete palette.
+    ///
+    /// `Auto` uses `background` when provided and otherwise falls back to the
+    /// dark palette.
+    pub fn resolve(mode: ThemeMode, background: Option<Background>) -> Self {
+        match mode {
+            ThemeMode::Dark => Self::dark(),
+            ThemeMode::Light => Self::light(),
+            ThemeMode::Auto => match background.unwrap_or(Background::Dark) {
+                Background::Dark => Self::dark(),
+                Background::Light => Self::light(),
+            },
+        }
+    }
+}
+
+/// Detect the terminal background from environment variables.
+///
+/// `COLORFGBG` is `fg;bg` with ANSI indices; background indices 0-6 are dark
+/// and 7-15 are light. `TERM_BACKGROUND` accepts `dark` or `light`.
+pub fn detect_background_from_env(env: &dyn Fn(&str) -> Option<String>) -> Option<Background> {
+    if let Some(value) = env("COLORFGBG")
+        && let Some(background) = parse_colorfgbg(&value)
+    {
+        return Some(background);
+    }
+    if let Some(value) = env("TERM_BACKGROUND") {
+        return match value.trim().to_ascii_lowercase().as_str() {
+            "dark" => Some(Background::Dark),
+            "light" => Some(Background::Light),
+            _ => None,
+        };
+    }
+    None
+}
+
+fn parse_colorfgbg(value: &str) -> Option<Background> {
+    let background = value.rsplit(';').next()?.trim();
+    let index: u32 = background.parse().ok()?;
+    match index {
+        0..=6 => Some(Background::Dark),
+        7..=15 => Some(Background::Light),
+        _ => None,
+    }
+}
+
+/// Parse an OSC 11 background color reply such as
+/// `ESC ] 11;rgb:ffff/ffff/ffff ST`.
+///
+/// Each channel accepts two or four hex digits. Returns `None` for malformed
+/// or truncated replies. Luminance at or above 0.5 is treated as light.
+pub fn parse_osc11_background(reply: &str) -> Option<Background> {
+    let lower = reply.to_ascii_lowercase();
+    let start = lower.find("rgb:")?;
+    let rest = &lower[start + 4..];
+    let end = rest
+        .find(|ch: char| !(ch.is_ascii_hexdigit() || ch == '/'))
+        .unwrap_or(rest.len());
+    let mut parts = rest[..end].split('/');
+    let red = parts.next()?;
+    let green = parts.next()?;
+    let blue = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let encode = |part: &str| -> Option<u32> {
+        match part.len() {
+            2 => Some(u32::from_str_radix(part, 16).ok()? * 0x101),
+            4 => u32::from_str_radix(part, 16).ok(),
+            _ => None,
+        }
+    };
+    let luminance = |part: &str| -> Option<f64> { Some(f64::from(encode(part)?) / 65535.0) };
+    let (red, green, blue) = (luminance(red)?, luminance(green)?, luminance(blue)?);
+    let brightness = 0.299 * red + 0.587 * green + 0.114 * blue;
+    Some(if brightness >= 0.5 {
+        Background::Light
+    } else {
+        Background::Dark
+    })
+}
+
+/// Timeout for the passive OSC 11 background probe.
+pub const OSC11_PROBE_TIMEOUT: Duration = Duration::from_millis(100);
+
+/// Query the terminal background with OSC 11 on Unix.
+///
+/// Returns `None` immediately when stdin is not a terminal or the timeout is
+/// zero. The function temporarily disables canonical input and echo on stdin
+/// to read the reply without waiting for a newline, always restores termios,
+/// and never blocks longer than `timeout`.
+#[cfg(unix)]
+pub fn query_background_from_terminal(timeout: Duration) -> Option<Background> {
+    use std::fs::OpenOptions;
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::time::Instant;
+
+    if timeout.is_zero() || unsafe { libc::isatty(libc::STDIN_FILENO) } != 1 {
+        return None;
+    }
+    let deadline = Instant::now() + timeout;
+
+    unsafe {
+        let mut original: libc::termios = std::mem::zeroed();
+        if libc::tcgetattr(libc::STDIN_FILENO, &mut original) != 0 {
+            return None;
+        }
+        let mut raw = original;
+        raw.c_lflag &= !(libc::ICANON | libc::ECHO);
+        raw.c_cc[libc::VMIN] = 0;
+        raw.c_cc[libc::VTIME] = 0;
+        if libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &raw) != 0 {
+            return None;
+        }
+
+        struct TermiosGuard {
+            fd: i32,
+            original: libc::termios,
+        }
+        impl Drop for TermiosGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    libc::tcsetattr(self.fd, libc::TCSANOW, &self.original);
+                }
+            }
+        }
+        let _guard = TermiosGuard {
+            fd: libc::STDIN_FILENO,
+            original,
+        };
+
+        let query = b"\x1b]11;?\x07";
+        let wrote = match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_CLOEXEC)
+            .open("/dev/tty")
+        {
+            Ok(mut tty) => tty.write_all(query).and_then(|_| tty.flush()).is_ok(),
+            Err(_) => false,
+        };
+        if !wrote {
+            let mut stdout = std::io::stdout();
+            if stdout
+                .write_all(query)
+                .and_then(|_| stdout.flush())
+                .is_err()
+            {
+                return None;
+            }
+        }
+
+        let mut buffer: Vec<u8> = Vec::new();
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let timeout_ms = remaining.as_millis().min(i32::MAX as u128) as i32;
+            let mut poll_fd = libc::pollfd {
+                fd: libc::STDIN_FILENO,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let ready = libc::poll(&mut poll_fd, 1, timeout_ms);
+            if ready < 0 {
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return None;
+            }
+            if ready == 0 {
+                return None;
+            }
+            if poll_fd.revents & (libc::POLLIN | libc::POLLHUP) == 0 {
+                if poll_fd.revents & libc::POLLERR != 0 {
+                    return None;
+                }
+                continue;
+            }
+            let mut chunk = [0u8; 256];
+            let count = libc::read(
+                libc::STDIN_FILENO,
+                chunk.as_mut_ptr().cast::<libc::c_void>(),
+                chunk.len(),
+            );
+            if count < 0 {
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return None;
+            }
+            if count == 0 {
+                return None;
+            }
+            buffer.extend_from_slice(&chunk[..count as usize]);
+            let text = String::from_utf8_lossy(&buffer);
+            if let Some(background) = parse_osc11_background(&text) {
+                return Some(background);
+            }
+            if buffer.contains(&0x07) || buffer.windows(2).any(|window| window == b"\x1b\\") {
+                return None;
+            }
+            if buffer.len() > 4096 {
+                return None;
+            }
+        }
+    }
+}
+
+/// Non-Unix platforms have no OSC 11 stdin probe.
+#[cfg(not(unix))]
+pub fn query_background_from_terminal(_timeout: Duration) -> Option<Background> {
+    None
+}
+
+/// Resolve a theme mode, probing the terminal and environment in `Auto`.
+///
+/// In `Auto` mode, `probe_enabled` gates the OSC 11 terminal probe (callers
+/// pass `std::io::stdin().is_terminal()`). When the probe yields nothing, the
+/// environment is consulted and dark is the final fallback.
+pub fn resolve_theme(
+    mode: ThemeMode,
+    env: &dyn Fn(&str) -> Option<String>,
+    probe_enabled: bool,
+) -> Theme {
+    match mode {
+        ThemeMode::Dark => Theme::dark(),
+        ThemeMode::Light => Theme::light(),
+        ThemeMode::Auto => {
+            let background = if probe_enabled {
+                match query_background_from_terminal(OSC11_PROBE_TIMEOUT) {
+                    Some(background) => Some(background),
+                    None => detect_background_from_env(env),
+                }
+            } else {
+                detect_background_from_env(env)
+            };
+            Theme::resolve(mode, background)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn env_with(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> + use<> {
+        let pairs: Vec<(String, String)> = pairs
+            .iter()
+            .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+            .collect();
+        move |key: &str| {
+            pairs
+                .iter()
+                .find(|(candidate, _)| candidate == key)
+                .map(|(_, value)| value.clone())
+        }
+    }
+
+    #[test]
+    fn mode_parse_is_case_insensitive_and_trimmed() {
+        assert_eq!(ThemeMode::parse("dark"), Some(ThemeMode::Dark));
+        assert_eq!(ThemeMode::parse("LIGHT"), Some(ThemeMode::Light));
+        assert_eq!(ThemeMode::parse(" Auto "), Some(ThemeMode::Auto));
+        assert_eq!(ThemeMode::parse("midnight"), None);
+        assert_eq!(ThemeMode::parse(""), None);
+        assert_eq!(ThemeMode::default(), ThemeMode::Auto);
+        assert_eq!(ThemeMode::Dark.as_str(), "dark");
+        assert_eq!(ThemeMode::Light.as_str(), "light");
+        assert_eq!(ThemeMode::Auto.as_str(), "auto");
+    }
+
+    #[test]
+    fn palettes_are_distinct() {
+        let dark = Theme::dark();
+        let light = Theme::light();
+        assert_ne!(dark, light);
+        assert_ne!(dark.base, light.base);
+        assert_ne!(dark.accent, light.accent);
+        assert_ne!(dark.selection, light.selection);
+        assert_ne!(dark.code_block, light.code_block);
+    }
+
+    #[test]
+    fn resolve_precedence() {
+        assert_eq!(
+            Theme::resolve(ThemeMode::Dark, Some(Background::Light)),
+            Theme::dark()
+        );
+        assert_eq!(
+            Theme::resolve(ThemeMode::Light, Some(Background::Dark)),
+            Theme::light()
+        );
+        assert_eq!(
+            Theme::resolve(ThemeMode::Auto, Some(Background::Dark)),
+            Theme::dark()
+        );
+        assert_eq!(
+            Theme::resolve(ThemeMode::Auto, Some(Background::Light)),
+            Theme::light()
+        );
+        assert_eq!(Theme::resolve(ThemeMode::Auto, None), Theme::dark());
+    }
+
+    #[test]
+    fn colorfgbg_detection() {
+        assert_eq!(
+            detect_background_from_env(&env_with(&[("COLORFGBG", "15;0")])),
+            Some(Background::Dark)
+        );
+        assert_eq!(
+            detect_background_from_env(&env_with(&[("COLORFGBG", "0;7")])),
+            Some(Background::Light)
+        );
+        assert_eq!(
+            detect_background_from_env(&env_with(&[("COLORFGBG", "0;15")])),
+            Some(Background::Light)
+        );
+        assert_eq!(
+            detect_background_from_env(&env_with(&[("COLORFGBG", "0;99")])),
+            None
+        );
+        assert_eq!(
+            detect_background_from_env(&env_with(&[("COLORFGBG", "garbage")])),
+            None
+        );
+    }
+
+    #[test]
+    fn term_background_detection_and_fallback() {
+        assert_eq!(
+            detect_background_from_env(&env_with(&[("TERM_BACKGROUND", "light")])),
+            Some(Background::Light)
+        );
+        assert_eq!(
+            detect_background_from_env(&env_with(&[("TERM_BACKGROUND", " DARK ")])),
+            Some(Background::Dark)
+        );
+        assert_eq!(
+            detect_background_from_env(&env_with(&[("TERM_BACKGROUND", "unknown")])),
+            None
+        );
+        assert_eq!(detect_background_from_env(&env_with(&[])), None);
+        // COLORFGBG wins over TERM_BACKGROUND when both are present.
+        assert_eq!(
+            detect_background_from_env(&env_with(&[
+                ("COLORFGBG", "0;0"),
+                ("TERM_BACKGROUND", "light")
+            ])),
+            Some(Background::Dark)
+        );
+        // Invalid COLORFGBG falls through to TERM_BACKGROUND.
+        assert_eq!(
+            detect_background_from_env(&env_with(&[
+                ("COLORFGBG", "garbage"),
+                ("TERM_BACKGROUND", "light")
+            ])),
+            Some(Background::Light)
+        );
+    }
+
+    #[test]
+    fn osc11_parser_handles_white_black_and_threshold() {
+        assert_eq!(
+            parse_osc11_background("\x1b]11;rgb:ffff/ffff/ffff\x07"),
+            Some(Background::Light)
+        );
+        assert_eq!(
+            parse_osc11_background("\x1b]11;rgb:0000/0000/0000\x1b\\"),
+            Some(Background::Dark)
+        );
+        assert_eq!(
+            parse_osc11_background("rgb:ffff/ffff/ffff"),
+            Some(Background::Light)
+        );
+        assert_eq!(
+            parse_osc11_background("rgb:00/00/00"),
+            Some(Background::Dark)
+        );
+        assert_eq!(
+            parse_osc11_background("rgb:ff/ff/ff"),
+            Some(Background::Light)
+        );
+        // 0x3333 is well below the luminance threshold; 0xcccc is above.
+        assert_eq!(
+            parse_osc11_background("rgb:3333/3333/3333"),
+            Some(Background::Dark)
+        );
+        assert_eq!(
+            parse_osc11_background("rgb:cccc/cccc/cccc"),
+            Some(Background::Light)
+        );
+        assert_eq!(
+            parse_osc11_background("rgb:8080/8080/8080"),
+            Some(Background::Light)
+        );
+        assert_eq!(
+            parse_osc11_background("rgb:7f7f/7f7f/7f7f"),
+            Some(Background::Dark)
+        );
+    }
+
+    #[test]
+    fn osc11_parser_rejects_malformed_and_truncated_replies() {
+        assert_eq!(parse_osc11_background(""), None);
+        assert_eq!(parse_osc11_background("\x1b]11;rgb:ffff/ffff\x07"), None);
+        assert_eq!(
+            parse_osc11_background("\x1b]11;rgb:fff/ffff/ffff\x07"),
+            None
+        );
+        assert_eq!(parse_osc11_background("rgb:ffff/ffff/ffff/ffff"), None);
+        assert_eq!(parse_osc11_background("rgb:gggg/ffff/ffff"), None);
+        assert_eq!(
+            parse_osc11_background("\x1b]11;rgba:ffff/ffff/ffff\x07"),
+            None
+        );
+        assert_eq!(parse_osc11_background("not a color"), None);
+    }
+
+    #[test]
+    fn resolve_theme_auto_uses_env_without_probe() {
+        let env = env_with(&[("TERM_BACKGROUND", "light")]);
+        assert_eq!(resolve_theme(ThemeMode::Auto, &env, false), Theme::light());
+        let env = env_with(&[("COLORFGBG", "15;0")]);
+        assert_eq!(resolve_theme(ThemeMode::Auto, &env, false), Theme::dark());
+        let env = env_with(&[]);
+        assert_eq!(resolve_theme(ThemeMode::Auto, &env, false), Theme::dark());
+        let env = env_with(&[("TERM_BACKGROUND", "light")]);
+        assert_eq!(resolve_theme(ThemeMode::Dark, &env, false), Theme::dark());
+        assert_eq!(resolve_theme(ThemeMode::Light, &env, false), Theme::light());
+    }
+}
