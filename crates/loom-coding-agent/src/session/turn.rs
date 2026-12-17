@@ -4,8 +4,8 @@ use std::collections::HashSet;
 
 use futures::StreamExt;
 use loom_core::{
-    AgentEndReason, AgentEvent, AgentInput, CancellationToken, ContentBlock, LoomError, Message,
-    Role,
+    AgentEndReason, AgentEvent, AgentInput, CancellationToken, CompactionOutcome,
+    CompactionTrigger, ContentBlock, LoomError, Message, Role,
 };
 use loom_session::compaction::compact_session_with_options_and_cancel;
 use loom_session::{
@@ -48,9 +48,49 @@ impl CodingSession {
             &compaction_config,
             relevant_usage.map(|usage| usage.prompt_tokens()),
         ) {
+            // Surface the pre-turn compaction as protocol events; otherwise the
+            // transcript is rewritten silently and clients only see the
+            // middleware's later skipped threshold check.
+            let estimated_tokens = match relevant_usage {
+                Some(usage) => usize::try_from(usage.prompt_tokens()).unwrap_or(usize::MAX),
+                None => {
+                    let request = loom_core::ModelRequest {
+                        model: self.resolved.model.clone(),
+                        system: None,
+                        messages: projected.clone(),
+                        tools: self.active_tool_definitions(),
+                        params: self.resolved.params.clone(),
+                        cancel: CancellationToken::new(),
+                    };
+                    loom_compaction::estimate_request_tokens(&request)
+                }
+            };
+            let trigger = CompactionTrigger::Threshold { estimated_tokens };
+            on_event(&AgentEvent::CompactionStart {
+                trigger: trigger.clone(),
+            });
             // A usage-based trigger can fire while the local character estimate
             // is still under threshold, so compact forcefully once triggered.
-            self.compact_with_cancel(true, cancel.clone()).await?;
+            match self.compact_with_cancel(true, cancel.clone()).await {
+                Ok(Some(_)) => on_event(&AgentEvent::CompactionEnd {
+                    trigger,
+                    outcome: CompactionOutcome::Compacted,
+                    error: None,
+                }),
+                Ok(None) => on_event(&AgentEvent::CompactionEnd {
+                    trigger,
+                    outcome: CompactionOutcome::Skipped,
+                    error: None,
+                }),
+                Err(error) => {
+                    on_event(&AgentEvent::CompactionEnd {
+                        trigger,
+                        outcome: CompactionOutcome::Failed,
+                        error: Some(error.clone()),
+                    });
+                    return Err(error);
+                }
+            }
         }
         let mut context = self.project()?;
         // Truncate older large tool results in the request projection only; the
