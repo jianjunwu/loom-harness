@@ -1,0 +1,656 @@
+//! Pure terminal capability detection and fullscreen/inline mode policy.
+//!
+//! Detection is conservative: a terminal only claims a capability when its
+//! identity is known and the capability is part of that terminal's documented
+//! feature set. Unknown terminals, `TERM=dumb`, non-terminals, SSH sessions,
+//! and sessions behind an unknown multiplexer outer terminal claim nothing.
+
+/// A terminal multiplexer wrapping the connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Multiplexer {
+    /// tmux (`TMUX` or a `tmux-*` `TERM`).
+    Tmux,
+    /// GNU screen (`STY` or a `screen-*` `TERM`).
+    Screen,
+    /// Zellij (`ZELLIJ` or `ZELLIJ_SESSION_NAME`).
+    Zellij,
+}
+
+impl Multiplexer {
+    /// Short lowercase name for diagnostics and configuration.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Tmux => "tmux",
+            Self::Screen => "screen",
+            Self::Zellij => "zellij",
+        }
+    }
+}
+
+/// Rendering mode preference for the terminal frontend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalMode {
+    /// Alternate-screen fullscreen UI.
+    Fullscreen,
+    /// Inline (scrollback-preserving) UI.
+    Inline,
+}
+
+impl TerminalMode {
+    /// Parse a mode name, case-insensitively, ignoring surrounding whitespace.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "fullscreen" | "full" => Some(Self::Fullscreen),
+            "inline" => Some(Self::Inline),
+            _ => None,
+        }
+    }
+
+    /// Canonical lowercase name for configuration and display.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Fullscreen => "fullscreen",
+            Self::Inline => "inline",
+        }
+    }
+}
+
+/// Notification escape sequence chosen for a profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotificationMethod {
+    /// OSC 777 (`notify` title and body), preferred when supported.
+    Osc777,
+    /// OSC 9 (single message, commonly supported by iTerm2/Windows Terminal).
+    Osc9,
+    /// BEL fallback.
+    Bel,
+}
+
+/// Snapshot of terminal capabilities and environment facts.
+///
+/// The struct is plain data so it is cheap to copy into the output arbiter
+/// and to build directly in tests.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CapabilityProfile {
+    /// Whether the output stream is a terminal. A false value disables every
+    /// advanced capability.
+    pub is_tty: bool,
+    /// DEC mode 2026 synchronized output.
+    pub synchronized_output: bool,
+    /// Alternate screen buffer.
+    pub alternate_screen: bool,
+    /// OSC 52 write-only clipboard access.
+    pub clipboard_osc52: bool,
+    /// OSC 9 desktop notifications.
+    pub notify_osc9: bool,
+    /// OSC 777 desktop notifications.
+    pub notify_osc777: bool,
+    /// BEL notification fallback.
+    pub notify_bel: bool,
+    /// Mouse reporting modes.
+    pub mouse_reporting: bool,
+    /// Focus event reporting mode.
+    pub focus_reporting: bool,
+    /// Running inside an SSH session (`SSH_CONNECTION`, `SSH_CLIENT`, or
+    /// `SSH_TTY`).
+    pub ssh: bool,
+    /// Detected multiplexer, if any.
+    pub multiplexer: Option<Multiplexer>,
+    /// Whether control sequences may be passed through the multiplexer to the
+    /// outer terminal. Only set for tmux/screen when the outer terminal is
+    /// recognized.
+    pub passthrough: bool,
+    /// Raw `TERM_PROGRAM` environment fact.
+    pub term_program: Option<String>,
+    /// Raw `TERM` environment fact.
+    pub term: Option<String>,
+}
+
+impl CapabilityProfile {
+    /// Detect capabilities from an environment lookup and terminal flag.
+    ///
+    /// This function never reads the process environment itself; callers pass
+    /// an accessor so detection is deterministic and testable.
+    pub fn detect_from(env: &dyn Fn(&str) -> Option<String>, is_tty: bool) -> Self {
+        let term = non_empty(env, "TERM");
+        let term_program = non_empty(env, "TERM_PROGRAM");
+        let ssh = ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"]
+            .iter()
+            .any(|key| non_empty(env, key).is_some());
+        let multiplexer = detect_multiplexer(env, term.as_deref());
+        let mut profile = Self {
+            is_tty,
+            ssh,
+            multiplexer,
+            term_program,
+            term,
+            ..Self::default()
+        };
+        if !is_tty {
+            return profile;
+        }
+        let term_lower = profile
+            .term
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        // Unknown or dumb terminals never claim advanced support.
+        if term_lower.is_empty() || term_lower == "dumb" {
+            return profile;
+        }
+        // SSH may forward a terminal name that does not match the real client;
+        // stay conservative and claim nothing.
+        if ssh {
+            return profile;
+        }
+        let family = detect_family(profile.term_program.as_deref(), &term_lower, env);
+        match multiplexer {
+            Some(_) => {
+                // Multiplexers need an explicit passthrough confirmation (for
+                // example tmux `allow-passthrough on`); recognizing the outer
+                // terminal is not proof. Keep capabilities conservative until
+                // a caller confirms passthrough.
+            }
+            None => {
+                if let Some(family) = family {
+                    profile.apply_family(family);
+                }
+            }
+        }
+        profile
+    }
+
+    /// Detect capabilities from the current process environment and stdout.
+    pub fn detect() -> Self {
+        use std::io::IsTerminal;
+        Self::detect_from(
+            &|key| std::env::var(key).ok(),
+            std::io::stdout().is_terminal(),
+        )
+    }
+
+    fn apply_family(&mut self, family: TerminalFamily) {
+        let caps = family.capabilities();
+        self.synchronized_output = caps.synchronized_output;
+        self.alternate_screen = caps.alternate_screen;
+        self.clipboard_osc52 = caps.clipboard_osc52;
+        self.notify_osc9 = caps.notify_osc9;
+        self.notify_osc777 = caps.notify_osc777;
+        self.notify_bel = caps.notify_bel;
+        self.mouse_reporting = caps.mouse_reporting;
+        self.focus_reporting = caps.focus_reporting;
+    }
+
+    /// Whether the terminal is a known-good local fullscreen terminal.
+    ///
+    /// Requires a TTY, no SSH and no multiplexer, and at least synchronized
+    /// output plus alternate screen support.
+    pub fn is_known_good_local(&self) -> bool {
+        self.is_tty
+            && !self.ssh
+            && self.multiplexer.is_none()
+            && self.synchronized_output
+            && self.alternate_screen
+    }
+
+    /// Preferred rendering mode, honoring an explicit override.
+    pub fn preferred_mode(&self, explicit: Option<TerminalMode>) -> TerminalMode {
+        preferred_mode(self, explicit)
+    }
+
+    /// Pick the best notification method this profile supports.
+    ///
+    /// Preference order: OSC 777 (title and body), OSC 9 (message), BEL.
+    pub fn notification_method(&self) -> Option<NotificationMethod> {
+        if self.notify_osc777 {
+            Some(NotificationMethod::Osc777)
+        } else if self.notify_osc9 {
+            Some(NotificationMethod::Osc9)
+        } else if self.notify_bel {
+            Some(NotificationMethod::Bel)
+        } else {
+            None
+        }
+    }
+}
+
+/// Compatibility policy: an explicit override wins; otherwise known-good local
+/// terminals use fullscreen and everything else (SSH, multiplexers, unknown or
+/// limited terminals) uses inline rendering.
+pub fn preferred_mode(profile: &CapabilityProfile, explicit: Option<TerminalMode>) -> TerminalMode {
+    if let Some(mode) = explicit {
+        return mode;
+    }
+    if profile.is_known_good_local() {
+        TerminalMode::Fullscreen
+    } else {
+        TerminalMode::Inline
+    }
+}
+
+fn non_empty(env: &dyn Fn(&str) -> Option<String>, key: &str) -> Option<String> {
+    env(key).filter(|value| !value.trim().is_empty())
+}
+
+fn detect_multiplexer(
+    env: &dyn Fn(&str) -> Option<String>,
+    term: Option<&str>,
+) -> Option<Multiplexer> {
+    if non_empty(env, "TMUX").is_some() {
+        return Some(Multiplexer::Tmux);
+    }
+    if non_empty(env, "ZELLIJ").is_some() || non_empty(env, "ZELLIJ_SESSION_NAME").is_some() {
+        return Some(Multiplexer::Zellij);
+    }
+    if non_empty(env, "STY").is_some() {
+        return Some(Multiplexer::Screen);
+    }
+    let term = term?.trim().to_ascii_lowercase();
+    if term.starts_with("tmux") {
+        Some(Multiplexer::Tmux)
+    } else if term.starts_with("screen") {
+        Some(Multiplexer::Screen)
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TerminalFamily {
+    Iterm2,
+    Ghostty,
+    Kitty,
+    WezTerm,
+    Alacritty,
+    WindowsTerminal,
+    VSCode,
+    Xterm,
+    AppleTerminal,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FamilyCapabilities {
+    synchronized_output: bool,
+    alternate_screen: bool,
+    clipboard_osc52: bool,
+    notify_osc9: bool,
+    notify_osc777: bool,
+    notify_bel: bool,
+    mouse_reporting: bool,
+    focus_reporting: bool,
+}
+
+impl TerminalFamily {
+    fn capabilities(self) -> FamilyCapabilities {
+        match self {
+            Self::Iterm2 => FamilyCapabilities {
+                synchronized_output: true,
+                alternate_screen: true,
+                clipboard_osc52: true,
+                notify_osc9: true,
+                notify_osc777: true,
+                notify_bel: true,
+                mouse_reporting: true,
+                focus_reporting: true,
+            },
+            Self::Ghostty => FamilyCapabilities {
+                synchronized_output: true,
+                alternate_screen: true,
+                clipboard_osc52: true,
+                notify_osc9: true,
+                notify_osc777: true,
+                notify_bel: true,
+                mouse_reporting: true,
+                focus_reporting: true,
+            },
+            Self::Kitty => FamilyCapabilities {
+                synchronized_output: true,
+                alternate_screen: true,
+                clipboard_osc52: true,
+                // kitty uses OSC 99 for notifications; only BEL is modeled.
+                notify_osc9: false,
+                notify_osc777: false,
+                notify_bel: true,
+                mouse_reporting: true,
+                focus_reporting: true,
+            },
+            Self::WezTerm => FamilyCapabilities {
+                synchronized_output: true,
+                alternate_screen: true,
+                clipboard_osc52: true,
+                notify_osc9: false,
+                notify_osc777: true,
+                notify_bel: true,
+                mouse_reporting: true,
+                focus_reporting: true,
+            },
+            Self::Alacritty => FamilyCapabilities {
+                synchronized_output: false,
+                alternate_screen: true,
+                clipboard_osc52: false,
+                notify_osc9: false,
+                notify_osc777: false,
+                notify_bel: true,
+                mouse_reporting: true,
+                focus_reporting: true,
+            },
+            Self::WindowsTerminal => FamilyCapabilities {
+                synchronized_output: true,
+                alternate_screen: true,
+                clipboard_osc52: true,
+                notify_osc9: true,
+                notify_osc777: false,
+                notify_bel: true,
+                mouse_reporting: true,
+                focus_reporting: true,
+            },
+            Self::VSCode => FamilyCapabilities {
+                synchronized_output: false,
+                alternate_screen: true,
+                clipboard_osc52: false,
+                notify_osc9: false,
+                notify_osc777: false,
+                notify_bel: true,
+                mouse_reporting: true,
+                focus_reporting: true,
+            },
+            Self::Xterm => FamilyCapabilities {
+                synchronized_output: false,
+                alternate_screen: true,
+                clipboard_osc52: true,
+                notify_osc9: false,
+                notify_osc777: false,
+                notify_bel: true,
+                mouse_reporting: true,
+                focus_reporting: true,
+            },
+            Self::AppleTerminal => FamilyCapabilities {
+                synchronized_output: false,
+                alternate_screen: true,
+                clipboard_osc52: false,
+                notify_osc9: false,
+                notify_osc777: false,
+                notify_bel: true,
+                mouse_reporting: true,
+                focus_reporting: false,
+            },
+        }
+    }
+}
+
+fn detect_family(
+    term_program: Option<&str>,
+    term: &str,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Option<TerminalFamily> {
+    // Windows Terminal sets WT_SESSION even when TERM_PROGRAM is absent.
+    if non_empty(env, "WT_SESSION").is_some() {
+        return Some(TerminalFamily::WindowsTerminal);
+    }
+    if let Some(program) = term_program {
+        match program.trim().to_ascii_lowercase().as_str() {
+            "iterm.app" | "iterm2" => return Some(TerminalFamily::Iterm2),
+            "ghostty" => return Some(TerminalFamily::Ghostty),
+            "kitty" => return Some(TerminalFamily::Kitty),
+            "wezterm" => return Some(TerminalFamily::WezTerm),
+            "alacritty" => return Some(TerminalFamily::Alacritty),
+            "vscode" => return Some(TerminalFamily::VSCode),
+            "apple_terminal" => return Some(TerminalFamily::AppleTerminal),
+            _ => {}
+        }
+    }
+    if term.starts_with("xterm-kitty") || term == "kitty" {
+        Some(TerminalFamily::Kitty)
+    } else if term.starts_with("ghostty") {
+        Some(TerminalFamily::Ghostty)
+    } else if term.starts_with("wezterm") {
+        Some(TerminalFamily::WezTerm)
+    } else if term.starts_with("alacritty") {
+        Some(TerminalFamily::Alacritty)
+    } else if term.starts_with("xterm") {
+        Some(TerminalFamily::Xterm)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn env_with(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> + use<> {
+        let pairs: Vec<(String, String)> = pairs
+            .iter()
+            .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+            .collect();
+        move |key: &str| {
+            pairs
+                .iter()
+                .find(|(candidate, _)| candidate == key)
+                .map(|(_, value)| value.clone())
+        }
+    }
+
+    fn detect(pairs: &[(&str, &str)]) -> CapabilityProfile {
+        CapabilityProfile::detect_from(&env_with(pairs), true)
+    }
+
+    fn assert_no_advanced(profile: &CapabilityProfile) {
+        assert!(!profile.synchronized_output);
+        assert!(!profile.alternate_screen);
+        assert!(!profile.clipboard_osc52);
+        assert!(!profile.notify_osc9);
+        assert!(!profile.notify_osc777);
+        assert!(!profile.notify_bel);
+        assert!(!profile.mouse_reporting);
+        assert!(!profile.focus_reporting);
+    }
+
+    #[test]
+    fn local_iterm2_claims_full_capabilities() {
+        let profile = detect(&[("TERM_PROGRAM", "iTerm.app"), ("TERM", "xterm-256color")]);
+        assert!(profile.is_tty);
+        assert!(profile.synchronized_output);
+        assert!(profile.alternate_screen);
+        assert!(profile.clipboard_osc52);
+        assert!(profile.notify_osc9);
+        assert!(profile.notify_osc777);
+        assert!(profile.notify_bel);
+        assert!(profile.mouse_reporting);
+        assert!(profile.focus_reporting);
+        assert!(!profile.ssh);
+        assert_eq!(profile.multiplexer, None);
+        assert_eq!(profile.term_program.as_deref(), Some("iTerm.app"));
+        assert_eq!(profile.term.as_deref(), Some("xterm-256color"));
+        assert_eq!(
+            profile.notification_method(),
+            Some(NotificationMethod::Osc777)
+        );
+        assert_eq!(profile.preferred_mode(None), TerminalMode::Fullscreen);
+    }
+
+    #[test]
+    fn local_ghostty_and_kitty_profiles() {
+        let ghostty = detect(&[("TERM_PROGRAM", "ghostty"), ("TERM", "xterm-ghostty")]);
+        assert!(ghostty.synchronized_output);
+        assert!(ghostty.clipboard_osc52);
+        assert!(ghostty.notify_osc777);
+        assert_eq!(ghostty.preferred_mode(None), TerminalMode::Fullscreen);
+
+        let kitty = detect(&[("TERM", "xterm-kitty")]);
+        assert!(kitty.synchronized_output);
+        assert!(kitty.alternate_screen);
+        assert!(kitty.clipboard_osc52);
+        assert!(!kitty.notify_osc9);
+        assert!(!kitty.notify_osc777);
+        assert!(kitty.notify_bel);
+        assert!(kitty.mouse_reporting);
+        assert!(kitty.focus_reporting);
+        assert_eq!(kitty.notification_method(), Some(NotificationMethod::Bel));
+        assert_eq!(kitty.preferred_mode(None), TerminalMode::Fullscreen);
+    }
+
+    #[test]
+    fn windows_terminal_marker_is_recognized() {
+        let profile = detect(&[("WT_SESSION", "session"), ("TERM", "xterm-256color")]);
+        assert!(profile.synchronized_output);
+        assert!(profile.alternate_screen);
+        assert!(profile.clipboard_osc52);
+        assert!(profile.notify_osc9);
+        assert!(!profile.notify_osc777);
+        assert!(profile.notify_bel);
+        assert_eq!(
+            profile.notification_method(),
+            Some(NotificationMethod::Osc9)
+        );
+        assert_eq!(profile.preferred_mode(None), TerminalMode::Fullscreen);
+    }
+
+    #[test]
+    fn tmux_requires_known_outer_terminal_for_passthrough() {
+        let known = detect(&[
+            ("TMUX", "/tmp/tmux-501/default,1,0"),
+            ("TERM", "tmux-256color"),
+            ("TERM_PROGRAM", "ghostty"),
+        ]);
+        assert_eq!(known.multiplexer, Some(Multiplexer::Tmux));
+        assert!(!known.passthrough);
+        assert_no_advanced(&known);
+        assert_eq!(known.preferred_mode(None), TerminalMode::Inline);
+        assert_eq!(
+            known.preferred_mode(Some(TerminalMode::Fullscreen)),
+            TerminalMode::Fullscreen
+        );
+
+        let unknown = detect(&[
+            ("TMUX", "/tmp/tmux-501/default,1,0"),
+            ("TERM", "tmux-256color"),
+        ]);
+        assert_eq!(unknown.multiplexer, Some(Multiplexer::Tmux));
+        assert!(!unknown.passthrough);
+        assert_no_advanced(&unknown);
+        assert_eq!(unknown.preferred_mode(None), TerminalMode::Inline);
+
+        // TERM alone still identifies tmux even when TMUX was stripped.
+        let term_only = detect(&[("TERM", "tmux-256color")]);
+        assert_eq!(term_only.multiplexer, Some(Multiplexer::Tmux));
+        assert!(!term_only.passthrough);
+        assert_no_advanced(&term_only);
+    }
+
+    #[test]
+    fn screen_and_zellij_profiles() {
+        let screen = detect(&[
+            ("STY", "1234.pts-0"),
+            ("TERM", "screen-256color"),
+            ("TERM_PROGRAM", "kitty"),
+        ]);
+        assert_eq!(screen.multiplexer, Some(Multiplexer::Screen));
+        assert!(!screen.passthrough);
+        assert_no_advanced(&screen);
+        assert_eq!(screen.preferred_mode(None), TerminalMode::Inline);
+
+        let screen_unknown = detect(&[("TERM", "screen-256color")]);
+        assert_eq!(screen_unknown.multiplexer, Some(Multiplexer::Screen));
+        assert!(!screen_unknown.passthrough);
+        assert_no_advanced(&screen_unknown);
+
+        let zellij = detect(&[
+            ("ZELLIJ", "0"),
+            ("TERM", "xterm-256color"),
+            ("TERM_PROGRAM", "ghostty"),
+        ]);
+        assert_eq!(zellij.multiplexer, Some(Multiplexer::Zellij));
+        assert!(!zellij.passthrough);
+        assert_no_advanced(&zellij);
+        assert_eq!(zellij.preferred_mode(None), TerminalMode::Inline);
+
+        let zellij_session = detect(&[("ZELLIJ_SESSION_NAME", "work"), ("TERM", "xterm-256color")]);
+        assert_eq!(zellij_session.multiplexer, Some(Multiplexer::Zellij));
+    }
+
+    #[test]
+    fn ssh_is_detected_and_claims_nothing() {
+        let profile = detect(&[
+            ("SSH_CONNECTION", "10.0.0.1 1234 10.0.0.2 22"),
+            ("TERM", "xterm-256color"),
+            ("TERM_PROGRAM", "ghostty"),
+        ]);
+        assert!(profile.ssh);
+        assert_no_advanced(&profile);
+        assert_eq!(profile.preferred_mode(None), TerminalMode::Inline);
+        // Explicit override still wins.
+        assert_eq!(
+            profile.preferred_mode(Some(TerminalMode::Fullscreen)),
+            TerminalMode::Fullscreen
+        );
+
+        for key in ["SSH_CLIENT", "SSH_TTY"] {
+            assert!(detect(&[(key, "value"), ("TERM", "xterm-256color")]).ssh);
+        }
+    }
+
+    #[test]
+    fn dumb_unknown_empty_and_non_tty_terminals_claim_nothing() {
+        let dumb = detect(&[("TERM", "dumb")]);
+        assert_no_advanced(&dumb);
+        assert_eq!(dumb.preferred_mode(None), TerminalMode::Inline);
+
+        let unknown = detect(&[("TERM", "mystery-terminal")]);
+        assert_no_advanced(&unknown);
+        assert_eq!(unknown.preferred_mode(None), TerminalMode::Inline);
+
+        let empty = detect(&[]);
+        assert_no_advanced(&empty);
+        assert_eq!(empty.preferred_mode(None), TerminalMode::Inline);
+        assert_eq!(empty.term, None);
+
+        let blank = detect(&[("TERM", "  ")]);
+        assert_no_advanced(&blank);
+
+        let not_tty = CapabilityProfile::detect_from(
+            &env_with(&[("TERM_PROGRAM", "ghostty"), ("TERM", "xterm-ghostty")]),
+            false,
+        );
+        assert!(!not_tty.is_tty);
+        assert_no_advanced(&not_tty);
+        assert_eq!(not_tty.preferred_mode(None), TerminalMode::Inline);
+    }
+
+    #[test]
+    fn limited_xterm_profile_is_recognized_but_inline() {
+        let profile = detect(&[("TERM", "xterm-256color")]);
+        assert!(!profile.synchronized_output);
+        assert!(profile.alternate_screen);
+        assert!(profile.clipboard_osc52);
+        assert!(profile.notify_bel);
+        assert_eq!(profile.notification_method(), Some(NotificationMethod::Bel));
+        assert_eq!(profile.preferred_mode(None), TerminalMode::Inline);
+    }
+
+    #[test]
+    fn preferred_mode_override_and_parse() {
+        let good = detect(&[("TERM_PROGRAM", "ghostty"), ("TERM", "xterm-ghostty")]);
+        assert_eq!(preferred_mode(&good, None), TerminalMode::Fullscreen);
+        assert_eq!(
+            preferred_mode(&good, Some(TerminalMode::Inline)),
+            TerminalMode::Inline
+        );
+        assert_eq!(
+            preferred_mode(
+                &CapabilityProfile::default(),
+                Some(TerminalMode::Fullscreen)
+            ),
+            TerminalMode::Fullscreen
+        );
+        assert_eq!(TerminalMode::parse("full"), Some(TerminalMode::Fullscreen));
+        assert_eq!(TerminalMode::parse(" INLINE "), Some(TerminalMode::Inline));
+        assert_eq!(TerminalMode::parse("split"), None);
+        assert_eq!(TerminalMode::Fullscreen.as_str(), "fullscreen");
+        assert_eq!(TerminalMode::Inline.as_str(), "inline");
+        assert_eq!(Multiplexer::Tmux.as_str(), "tmux");
+        assert_eq!(Multiplexer::Screen.as_str(), "screen");
+        assert_eq!(Multiplexer::Zellij.as_str(), "zellij");
+    }
+}

@@ -53,7 +53,13 @@ pub use run::{RunOptions, mime_for_path, run_tui};
 pub use slash::{
     SlashCommand, SlashInvocation, SlashPalette, builtin_commands, merge_commands, parse_slash,
 };
-pub use term::{SYNC_BEGIN, SYNC_END, TerminalSession, synchronized_frame};
+pub use term::{
+    Capability, CapabilityProfile, ControlOutcome, CursorVisibility, EmittedControl,
+    MAX_CLIPBOARD_BYTES, MAX_NOTIFICATION_BODY_CHARS, MAX_NOTIFICATION_TITLE_CHARS,
+    MAX_RAW_CONTROL_BYTES, Multiplexer, NotificationMethod, RejectReason, SYNC_BEGIN, SYNC_END,
+    TerminalMode, TerminalOutput, TerminalSession, encode_base64, encode_osc52, preferred_mode,
+    sanitize_notification_text, synchronized_frame,
+};
 pub use theme::{
     Background, OSC11_PROBE_TIMEOUT, Theme, ThemeMode, detect_background_from_env,
     parse_osc11_background, query_background_from_terminal, resolve_theme,

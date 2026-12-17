@@ -1,8 +1,20 @@
 //! Terminal lifecycle management built on ratatui and crossterm.
 
+mod capability;
+mod output;
+
+pub use capability::{
+    CapabilityProfile, Multiplexer, NotificationMethod, TerminalMode, preferred_mode,
+};
+pub use output::{
+    Capability, ControlOutcome, CursorVisibility, EmittedControl, MAX_CLIPBOARD_BYTES,
+    MAX_NOTIFICATION_BODY_CHARS, MAX_NOTIFICATION_TITLE_CHARS, MAX_RAW_CONTROL_BYTES, RejectReason,
+    TerminalOutput, encode_base64, encode_osc52, sanitize_notification_text,
+};
+
 use std::io::Write;
-use std::sync::Once;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Once};
 
 use crossterm::cursor;
 use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
@@ -108,13 +120,49 @@ fn install_panic_hook() {
     });
 }
 
+/// Buffer a ratatui frame's backend writes so they can be emitted through the
+/// serialized output arbiter.
+#[derive(Clone, Default)]
+struct CaptureWriter {
+    buffer: Arc<Mutex<Vec<u8>>>,
+}
+
+impl CaptureWriter {
+    fn take(&self) -> std::io::Result<Vec<u8>> {
+        let mut buffer = self
+            .buffer
+            .lock()
+            .map_err(|_| std::io::Error::other("terminal capture buffer poisoned"))?;
+        Ok(std::mem::take(&mut *buffer))
+    }
+}
+
+impl Write for CaptureWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.buffer
+            .lock()
+            .map_err(|_| std::io::Error::other("terminal capture buffer poisoned"))?
+            .extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// An entered full-screen terminal session.
 ///
 /// Enables raw mode, the alternate screen, and bracketed paste without mouse
 /// capture. Dropping the session restores the terminal best-effort. Panics
 /// restore the terminal through a chained panic hook installed once.
+///
+/// Frames and control writes share [`TerminalOutput`], so they cannot
+/// interleave; every session method that emits takes `&mut self`.
 pub struct TerminalSession {
-    terminal: ratatui::Terminal<CrosstermBackend<std::io::Stdout>>,
+    terminal: ratatui::Terminal<CrosstermBackend<CaptureWriter>>,
+    capture: CaptureWriter,
+    output: TerminalOutput<std::io::Stdout>,
     state: ActiveFlag,
 }
 
@@ -129,7 +177,8 @@ impl TerminalSession {
             let _ = disable_raw_mode();
             return Err(error.into());
         }
-        let backend = CrosstermBackend::new(std::io::stdout());
+        let capture = CaptureWriter::default();
+        let backend = CrosstermBackend::new(capture.clone());
         let terminal = match ratatui::Terminal::new(backend) {
             Ok(terminal) => terminal,
             Err(error) => {
@@ -140,21 +189,65 @@ impl TerminalSession {
         TERMINAL_ACTIVE.store(true, Ordering::SeqCst);
         Ok(Self {
             terminal,
+            capture,
+            output: TerminalOutput::new(std::io::stdout(), CapabilityProfile::detect()),
             state: ActiveFlag { active: true },
         })
     }
 
-    /// Draw one frame inside synchronized output markers.
+    /// Draw one frame through the serialized output arbiter.
     pub fn draw<F>(&mut self, draw: F) -> Result<(), TuiError>
     where
         F: FnOnce(&mut ratatui::Frame<'_>),
     {
         let _span = tracing::debug_span!("tui.draw").entered();
-        let mut stdout = std::io::stdout();
-        let terminal = &mut self.terminal;
-        synchronized_frame(&mut stdout, || {
-            terminal.draw(draw).map(|_| ()).map_err(TuiError::from)
-        })
+        let draw_result = self.terminal.draw(draw);
+        let bytes = self.capture.take()?;
+        if let Err(error) = draw_result {
+            return Err(error.into());
+        }
+        let output = &mut self.output;
+        output.frame(|writer| writer.write_all(&bytes).map_err(TuiError::from))
+    }
+
+    /// Capability profile used for frame synchronization and control gating.
+    pub fn capability_profile(&self) -> &CapabilityProfile {
+        self.output.profile()
+    }
+
+    /// Copy `text` to the terminal clipboard through the serialized path.
+    pub fn copy_to_clipboard(&mut self, text: &str) -> Result<ControlOutcome, TuiError> {
+        if !self.state.is_active() {
+            return Ok(ControlOutcome::Rejected(RejectReason::Inactive));
+        }
+        Ok(self.output.copy_to_clipboard(text)?)
+    }
+
+    /// Emit a desktop notification through the serialized path.
+    pub fn notify(&mut self, title: &str, body: &str) -> Result<ControlOutcome, TuiError> {
+        if !self.state.is_active() {
+            return Ok(ControlOutcome::Rejected(RejectReason::Inactive));
+        }
+        Ok(self.output.notify(title, body)?)
+    }
+
+    /// Emit a validated raw control sequence between frames.
+    pub fn write_control(&mut self, sequence: &[u8]) -> Result<ControlOutcome, TuiError> {
+        if !self.state.is_active() {
+            return Ok(ControlOutcome::Rejected(RejectReason::Inactive));
+        }
+        Ok(self.output.write_control(sequence)?)
+    }
+
+    /// Show or hide the cursor between frames.
+    pub fn set_cursor_visibility(
+        &mut self,
+        visibility: CursorVisibility,
+    ) -> Result<ControlOutcome, TuiError> {
+        if !self.state.is_active() {
+            return Ok(ControlOutcome::Rejected(RejectReason::Inactive));
+        }
+        Ok(self.output.set_cursor_visibility(visibility)?)
     }
 
     /// Current terminal size in columns and rows.
@@ -193,8 +286,23 @@ impl TerminalSession {
             return Err(error.into());
         }
         if let Err(error) = self.terminal.clear() {
+            let _ = self.capture.take();
             let _ = restore_terminal_io();
             return Err(error.into());
+        }
+        let clear_bytes = match self.capture.take() {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                let _ = restore_terminal_io();
+                return Err(error.into());
+            }
+        };
+        if let Err(error) = self
+            .output
+            .frame(|writer| writer.write_all(&clear_bytes).map_err(TuiError::from))
+        {
+            let _ = restore_terminal_io();
+            return Err(error);
         }
         self.state.activate();
         TERMINAL_ACTIVE.store(true, Ordering::SeqCst);
