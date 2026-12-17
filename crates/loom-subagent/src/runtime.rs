@@ -1,6 +1,8 @@
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use futures::FutureExt;
 use serde_json::Value;
 
 use loom_core::cancellation::CancellationToken;
@@ -109,46 +111,72 @@ impl SubagentRuntime {
             ));
         }
         let permit = acquire_cancellable(&self.semaphore, &cancel).await?;
-        let handle = launcher.spawn_child(spec).await?;
+        if cancel.is_cancelled() {
+            drop(permit);
+            return Err(LoomError::cancel());
+        }
+        let handle = match AssertUnwindSafe(launcher.spawn_child(spec))
+            .catch_unwind()
+            .await
+        {
+            Ok(result) => result?,
+            Err(_) => {
+                drop(permit);
+                return Err(LoomError::new(
+                    ErrorKind::Internal,
+                    "subagent launcher panicked",
+                ));
+            }
+        };
         if let Some(emit) = events {
             emit(SubAgentEvent::started(
                 handle.child_session_id.clone(),
                 handle.mode,
             ));
         }
-        match runner
-            .run_child(
-                &handle.child_session_id,
-                prompt,
-                self.limits.max_turns,
-                cancel.clone(),
-                progress,
-            )
-            .await
-        {
-            Ok(result) => {
+        let run_result = AssertUnwindSafe(runner.run_child(
+            &handle.child_session_id,
+            prompt,
+            self.limits.max_turns,
+            cancel.clone(),
+            progress,
+        ))
+        .catch_unwind()
+        .await;
+        let outcome = match run_result {
+            Ok(Ok(result)) => {
                 if let Some(emit) = events {
                     emit(SubAgentEvent::completed(
                         handle.child_session_id.clone(),
                         Some(result.final_text.clone()),
                     ));
                 }
-                drop(permit);
                 Ok(SubagentOutcome {
                     child_session_id: handle.child_session_id,
                     result,
                 })
             }
-            Err(error) => {
+            Ok(Err(error)) => {
                 if let Some(emit) = events {
                     emit(SubAgentEvent::failed(
                         handle.child_session_id.clone(),
                         error.to_string(),
                     ));
                 }
-                drop(permit);
                 Err(error)
             }
-        }
+            Err(_) => {
+                let error = LoomError::new(ErrorKind::Internal, "subagent runner panicked");
+                if let Some(emit) = events {
+                    emit(SubAgentEvent::failed(
+                        handle.child_session_id.clone(),
+                        error.to_string(),
+                    ));
+                }
+                Err(error)
+            }
+        };
+        drop(permit);
+        outcome
     }
 }

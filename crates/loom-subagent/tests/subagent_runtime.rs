@@ -604,3 +604,114 @@ fn limits_defaults_and_new_clamps_to_at_least_one() {
     .unwrap();
     assert_eq!(runner.calls()[0].max_turns, 1);
 }
+
+struct PanicLauncher;
+
+#[async_trait]
+impl ChildSessionLauncher for PanicLauncher {
+    async fn spawn_child(&self, _spec: ChildSessionSpec) -> Result<ChildSessionHandle, LoomError> {
+        panic!("launcher exploded");
+    }
+}
+
+struct PanicRunner;
+
+#[async_trait]
+impl ChildAgentRunner for PanicRunner {
+    async fn run_child(
+        &self,
+        _child_session_id: &str,
+        _prompt: &str,
+        _max_turns: usize,
+        _cancel: CancellationToken,
+        _progress: Option<SubagentProgress>,
+    ) -> Result<ChildRunResult, LoomError> {
+        panic!("runner exploded");
+    }
+}
+
+#[test]
+fn cancelled_delegation_does_not_spawn_a_child() {
+    let runtime = SubagentRuntime::new(SubagentLimits::default());
+    let launcher = MockLauncher::new("child-1");
+    let runner = MockRunner::ok(ok_result("unused", None));
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let error =
+        block_on(runtime.delegate(&launcher, &runner, fresh_spec(), "work", cancel, None, None))
+            .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Cancelled);
+    assert_eq!(launcher.spawns(), 0);
+    assert!(runner.calls().is_empty());
+}
+
+#[test]
+fn launcher_panic_becomes_internal_error_without_events_or_leaked_permit() {
+    let runtime = SubagentRuntime::new(SubagentLimits::new(1, 5));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let sink = event_sink(&events);
+    let runner = MockRunner::ok(ok_result("ok", None));
+    let error = block_on(runtime.delegate(
+        &PanicLauncher,
+        &runner,
+        fresh_spec(),
+        "work",
+        CancellationToken::new(),
+        None,
+        Some(&sink),
+    ))
+    .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Internal);
+    assert!(error.message.contains("panicked"), "{}", error.message);
+    assert!(events.lock().unwrap().is_empty());
+
+    let launcher = MockLauncher::new("child-1");
+    let outcome = block_on(runtime.delegate(
+        &launcher,
+        &runner,
+        fresh_spec(),
+        "recover",
+        CancellationToken::new(),
+        None,
+        None,
+    ))
+    .unwrap();
+    assert_eq!(outcome.result.final_text, "ok");
+}
+
+#[test]
+fn runner_panic_emits_failed_and_releases_permit() {
+    let runtime = SubagentRuntime::new(SubagentLimits::new(1, 5));
+    let launcher = MockLauncher::new("child-1");
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let sink = event_sink(&events);
+    let error = block_on(runtime.delegate(
+        &launcher,
+        &PanicRunner,
+        fresh_spec(),
+        "work",
+        CancellationToken::new(),
+        None,
+        Some(&sink),
+    ))
+    .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Internal);
+    assert!(error.message.contains("panicked"), "{}", error.message);
+    let events = events.lock().unwrap().clone();
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert!(matches!(events[0], SubAgentEvent::Started { .. }));
+    assert!(matches!(events[1], SubAgentEvent::Failed { .. }));
+
+    let runner = MockRunner::ok(ok_result("ok", None));
+    let outcome = block_on(runtime.delegate(
+        &launcher,
+        &runner,
+        fresh_spec(),
+        "recover",
+        CancellationToken::new(),
+        None,
+        None,
+    ))
+    .unwrap();
+    assert_eq!(outcome.result.final_text, "ok");
+}
