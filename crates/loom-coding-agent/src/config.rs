@@ -942,9 +942,8 @@ pub fn build_provider_with_env(
             .prompt_cache
             .or(config.prompt_cache)
             .unwrap_or(resolved.info.effective_capabilities().prompt_caching);
-        let base_url = settings
-            .base_url
-            .clone()
+        let base_url = non_empty(env, "LOOM_BASE_URL")
+            .or_else(|| settings.base_url.clone())
             .or_else(|| resolved.base_url.clone());
         let kind = settings.kind.trim();
         match kind {
