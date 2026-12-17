@@ -278,12 +278,14 @@ pub fn build_anthropic_request_with_cache(
         .thinking
         .as_ref()
         .is_some_and(|thinking| thinking.enabled);
-    // Temperature is incompatible with extended thinking; omit it whenever the
-    // caller requested thinking, matching the Anthropic API constraint.
-    if !thinking_enabled && let Some(temperature) = request.params.temperature {
-        body.insert("temperature".into(), json_f32(temperature));
+    // Temperature and top_p are incompatible with extended thinking; omit both
+    // whenever the caller requested thinking, matching the Anthropic API constraint.
+    if !thinking_enabled {
+        if let Some(temperature) = request.params.temperature {
+            body.insert("temperature".into(), json_f32(temperature));
+        }
+        insert_top_p(&mut body, request.params.top_p);
     }
-    insert_top_p(&mut body, request.params.top_p);
     insert_stop(&mut body, request.params.stop.as_deref());
     insert_anthropic_tool_choice(&mut body, request.params.tool_choice.as_ref());
     if thinking_enabled && let Some(thinking) = &request.params.thinking {

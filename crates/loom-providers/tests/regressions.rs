@@ -191,6 +191,37 @@ fn anthropic_omits_temperature_when_thinking_enabled() {
     );
 }
 
+#[test]
+fn anthropic_omits_top_p_when_thinking_enabled() {
+    let req = request(
+        vec![Message::user("hi")],
+        ModelParams {
+            max_tokens: Some(4096),
+            top_p: Some(0.9),
+            thinking: Some(ThinkingConfig {
+                enabled: true,
+                budget_tokens: Some(1024),
+            }),
+            ..Default::default()
+        },
+    );
+    let body = build_anthropic_request(&req).unwrap();
+    assert!(
+        body.get("top_p").is_none(),
+        "top_p is incompatible with extended thinking: {body}"
+    );
+
+    let req = request(
+        vec![Message::user("hi")],
+        ModelParams {
+            top_p: Some(0.9),
+            ..Default::default()
+        },
+    );
+    let body = build_anthropic_request(&req).unwrap();
+    assert_eq!(body["top_p"], 0.9);
+}
+
 // Finding 3: Responses reasoning output and block-index alignment.
 
 #[tokio::test]
