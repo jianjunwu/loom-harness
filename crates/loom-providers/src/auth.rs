@@ -19,6 +19,11 @@ use serde::{Deserialize, Serialize};
 /// Refresh an OAuth token when it expires within this skew window.
 const EXPIRY_SKEW_MS: u64 = 60_000;
 
+/// Bounded lifetime used when a token endpoint omits `expires_in`. Treating
+/// such tokens as non-expiring would skip refresh indefinitely; one hour
+/// matches common provider access-token defaults.
+const DEFAULT_TOKEN_LIFETIME_SECONDS: u64 = 3600;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OAuthToken {
     pub access_token: String,
@@ -422,12 +427,22 @@ async fn refresh_token(
             "oauth token refresh response is missing access_token",
         ));
     }
-    let expires_at_ms = payload
-        .expires_in
-        .map(|seconds| now_ms().saturating_add(seconds.saturating_mul(1000)));
+    let expires_at_ms = Some(
+        now_ms().saturating_add(
+            payload
+                .expires_in
+                .unwrap_or(DEFAULT_TOKEN_LIFETIME_SECONDS)
+                .saturating_mul(1000),
+        ),
+    );
+    let rotated_refresh_token = payload
+        .refresh_token
+        .map(|token| token.trim().to_string())
+        .filter(|token| !token.is_empty())
+        .unwrap_or(refresh_token);
     Ok(OAuthToken {
         access_token: payload.access_token,
-        refresh_token: payload.refresh_token.or(Some(refresh_token)),
+        refresh_token: Some(rotated_refresh_token),
         expires_at_ms,
         token_type: payload.token_type.or_else(|| token.token_type.clone()),
     })

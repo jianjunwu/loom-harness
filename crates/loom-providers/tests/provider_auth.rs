@@ -322,6 +322,140 @@ async fn expired_oauth_token_refreshes_persists_and_uses_new_bearer() {
 }
 
 #[tokio::test]
+async fn refresh_without_expires_in_uses_bounded_default_lifetime() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token": "new-access-token",
+            "refresh_token": "new-refresh-token",
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .and(header("authorization", "Bearer new-access-token"))
+        .respond_with(sse_template(ANTHROPIC_SSE))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let store = Arc::new(MemoryCredentialStore::new());
+    store.insert(
+        "client-id",
+        OAuthToken {
+            access_token: "old-access-token".into(),
+            refresh_token: Some("old-refresh-token".into()),
+            expires_at_ms: Some(now_ms().saturating_sub(1_000)),
+            token_type: None,
+        },
+    );
+    let auth = ProviderAuth::oauth(
+        OAuthConfig::new(format!("{}/oauth/token", server.uri()), "client-id"),
+        store.clone(),
+    );
+    let provider = AnthropicProvider::from_api_key("ignored")
+        .with_auth(auth)
+        .with_base_url(server.uri());
+
+    let before = now_ms();
+    let events = collect(&provider, "claude-sonnet-4-5").await;
+    assert_message(&events);
+    server.verify().await;
+
+    let persisted = store.snapshot("client-id").expect("token persisted");
+    let expires_at_ms = persisted
+        .expires_at_ms
+        .expect("missing expires_in must still yield a bounded expiry");
+    assert!(
+        expires_at_ms > before.saturating_add(3_400_000),
+        "expiry should be about an hour in the future, got {expires_at_ms}"
+    );
+    assert!(
+        expires_at_ms <= now_ms().saturating_add(3_700_000),
+        "expiry should stay bounded, got {expires_at_ms}"
+    );
+}
+
+#[tokio::test]
+async fn refresh_with_empty_rotated_refresh_token_preserves_old_token() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token": "new-access-token",
+            "refresh_token": "",
+            "expires_in": 3600,
+        })))
+        .expect(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .and(header("authorization", "Bearer new-access-token"))
+        .respond_with(sse_template(ANTHROPIC_SSE))
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    let store = Arc::new(MemoryCredentialStore::new());
+    store.insert(
+        "client-id",
+        OAuthToken {
+            access_token: "old-access-token".into(),
+            refresh_token: Some("old-refresh-token".into()),
+            expires_at_ms: Some(now_ms().saturating_sub(1_000)),
+            token_type: None,
+        },
+    );
+    let auth = ProviderAuth::oauth(
+        OAuthConfig::new(format!("{}/oauth/token", server.uri()), "client-id"),
+        store.clone(),
+    );
+    let provider = AnthropicProvider::from_api_key("ignored")
+        .with_auth(auth)
+        .with_base_url(server.uri());
+
+    let events = collect(&provider, "claude-sonnet-4-5").await;
+    assert_message(&events);
+    let persisted = store.snapshot("client-id").expect("token persisted");
+    assert_eq!(
+        persisted.refresh_token.as_deref(),
+        Some("old-refresh-token")
+    );
+
+    // Expire the refreshed token and confirm the next refresh still sends the
+    // preserved refresh token instead of an empty one.
+    store.insert(
+        "client-id",
+        OAuthToken {
+            expires_at_ms: Some(now_ms().saturating_sub(1_000)),
+            ..persisted
+        },
+    );
+    let events = collect(&provider, "claude-sonnet-4-5").await;
+    assert_message(&events);
+    server.verify().await;
+
+    let token_requests: Vec<_> = server
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|req| req.url.path() == "/oauth/token")
+        .collect();
+    assert_eq!(token_requests.len(), 2);
+    for token_request in token_requests {
+        let form = String::from_utf8(token_request.body.clone()).unwrap();
+        assert!(
+            form.contains("refresh_token=old-refresh-token"),
+            "refresh form should keep the old token: {form}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn unexpired_oauth_token_does_not_call_token_endpoint() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
