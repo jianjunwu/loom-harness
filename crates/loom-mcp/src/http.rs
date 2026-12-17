@@ -192,7 +192,12 @@ fn request_timeout_error(message: &str) -> LoomError {
 
 /// Classify a non-2xx HTTP status the same way providers do so retry and
 /// protocol layers can branch on `kind` without parsing messages.
-fn status_error(status: u16, retry_after: Option<&str>, body: &str) -> LoomError {
+fn status_error(
+    status: u16,
+    retry_after: Option<&str>,
+    www_authenticate: Option<&str>,
+    body: &str,
+) -> LoomError {
     let body = truncate(body.trim(), MAX_ERROR_BODY_CHARS);
     let message = format!("mcp http error (HTTP {status}): {body}");
     let kind = match status {
@@ -208,6 +213,15 @@ fn status_error(status: u16, retry_after: Option<&str>, body: &str) -> LoomError
         LoomError::new(kind, message).with_phase(ErrorPhase::Transport),
         status,
     );
+    if let Some(header) = www_authenticate {
+        // 401 challenges carry OAuth discovery metadata; keep the raw header
+        // in structured details instead of dropping it with the response.
+        let mut details = error.details.take().unwrap_or_else(|| json!({}));
+        if let Some(object) = details.as_object_mut() {
+            object.insert("www_authenticate".to_string(), json!(header));
+        }
+        error = error.with_details(details);
+    }
     if matches!(status, 408 | 429)
         && let Some(ms) = retry_after
             .and_then(parse_retry_after)
@@ -458,13 +472,23 @@ impl HttpTransport {
                 .get(RETRY_AFTER)
                 .and_then(|value| value.to_str().ok())
                 .map(str::to_string);
+            let www_authenticate = response
+                .headers()
+                .get("www-authenticate")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string);
             let body = tokio::time::timeout(timeout, response.text())
                 .await
                 .map_err(|_| {
                     request_timeout_error("mcp http error body read failed: request timed out")
                 })?
                 .map_err(|e| transport_error("mcp http error body read failed", &e))?;
-            return Err(status_error(status.as_u16(), retry_after.as_deref(), &body));
+            return Err(status_error(
+                status.as_u16(),
+                retry_after.as_deref(),
+                www_authenticate.as_deref(),
+                &body,
+            ));
         }
         Ok((response, session_id))
     }

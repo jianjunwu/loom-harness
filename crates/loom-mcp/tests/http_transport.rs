@@ -433,6 +433,37 @@ async fn http_non_2xx_errors_include_status_and_body() {
 }
 
 #[tokio::test]
+async fn http_401_preserves_www_authenticate_header_in_error_details() {
+    let server = MockServer::start().await;
+    let challenge =
+        "Bearer resource_metadata=\"https://auth.example/.well-known/oauth-protected-resource\"";
+    Mock::given(method("POST"))
+        .and(path("/mcp"))
+        .respond_with(
+            ResponseTemplate::new(401)
+                .insert_header("WWW-Authenticate", challenge)
+                .set_body_string("unauthorized"),
+        )
+        .mount(&server)
+        .await;
+    let transport = HttpTransport::new(HttpConfig::new(format!("{}/mcp", server.uri())));
+    let err = transport
+        .request("tools/list", json!({}))
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Auth, "{err:?}");
+    assert_eq!(loom_providers::http_status_of(&err), Some(401));
+    assert_eq!(
+        err.details
+            .as_ref()
+            .and_then(|details| details.get("www_authenticate"))
+            .and_then(Value::as_str),
+        Some(challenge),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
 async fn http_status_classification_maps_kinds_and_retry_after() {
     let server = MockServer::start().await;
     let cases: &[(&str, u16, Option<&str>)] = &[
