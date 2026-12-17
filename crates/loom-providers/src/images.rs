@@ -160,7 +160,7 @@ fn validate_base64(data: &str, max_bytes: Option<usize>, label: &str) -> Result<
     if trimmed.is_empty() {
         return Err(unsupported(format!("invalid {label} data: empty")));
     }
-    if trimmed.len() % 4 != 0 {
+    if !trimmed.len().is_multiple_of(4) {
         return Err(unsupported(format!(
             "invalid {label} data: length is not a multiple of 4"
         )));
