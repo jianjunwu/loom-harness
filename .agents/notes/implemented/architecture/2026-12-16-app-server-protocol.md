@@ -24,7 +24,8 @@ adds `session/set_thinking` and workspace file search (`files/search`,
 `info`/`state_changed` and context usage, structured user-input options, and
 `approved_always` persistence. Extension custom UI adds bounded declarative
 `UiDocument` notifications (`extension/ui/show`, `update`, `close`) and
-`extension/ui/resolve` (33 methods total).
+`extension/ui/resolve`; connection-scoped `session/unsubscribe` detaches a
+session runtime from a connection (34 methods total).
 
 ## Decision
 
@@ -104,7 +105,7 @@ tool_output }, media: [image, audio, video, file], steering: ["steer",
 "follow_up"], compaction_events, retry_events, methods, durable_journal } }`.
 `api_version` is the extension host API version supported by the server
 (absent or zero from older servers that do not host extensions). `methods`
-lists every request method in `loom_protocol::methods::ALL` (33 methods);
+lists every request method in `loom_protocol::methods::ALL` (34 methods);
 `durable_journal` is true only when `ServerConfig::journal_dir` is set.
 Client `capabilities.extension_ui` is a top-level boolean: `true` enables
 extension custom UI notifications for the connection; absent or false means
@@ -180,6 +181,14 @@ trigger includes `manual`.
   event rewrites the file atomically with the retained tail. Journal write
   errors are ignored. Opening a journal restores the persisted epoch, the max
   of journal and watermark `seq`, and the bounded tail.
+- `session/unsubscribe { session_id }` removes the connection's runtime
+  registration (`unsubscribed: true`) and suppresses later emits from that
+  runtime; it is idempotent and connection-scoped, returning `unsubscribed:
+  false` for unregistered or nonexistent ids without touching storage or other
+  connections. It rejects `-32003` while a turn or compaction is active, closes
+  pending extension UI with reason `"unsubscribed"` on success, leaves
+  persisted pending interactions unresolved, and closes the runtime journal
+  handle without deleting files; a later load/subscribe creates a fresh runtime.
 - `session/subscribe` / `session/resume` with `{ after_seq, log_epoch }` replay
   missing events after the response when the epoch matches and the journal still
   covers `after_seq + 1` contiguously through the current `seq`; transient
@@ -207,7 +216,8 @@ trigger includes `manual`.
 ### Methods
 
 `initialize`, `model/list`, `session/create { model? }`, `session/load`,
-`session/subscribe`, `session/resume`, `session/prompt { session_id, content:
+`session/subscribe`, `session/unsubscribe`, `session/resume`,
+`session/prompt { session_id, content:
 [{ type: "text", text } | { type: "attachment", ... }], streaming_behavior:
 "steer" | "follow_up" }`, `session/cancel`, `session/compact`, `session/list`,
 `session/set_model`, `session/set_permission_mode`, `session/set_thinking`,
@@ -341,8 +351,9 @@ session, unknown, and already-resolved ids return `resolved: false` without
 touching pending state. `show`/`update` emit `extension/ui/show`/`update`;
 `close`, timeout (default 300 seconds, `ServerConfig::with_extension_ui_timeout`,
 `-32005` with `details.reason: "timeout"`), `session/cancel`
-(`cancelled`), `session/delete` (`session_deleted`), `extension/reload`
-(`extensions_reloaded`), and connection shutdown (`connection_closed`) emit
+(`cancelled`), `session/delete` (`session_deleted`), `session/unsubscribe`
+(`unsubscribed`), `extension/reload` (`extensions_reloaded`), and connection
+shutdown (`connection_closed`) emit
 `extension/ui/close` and fail waiters with cancelled errors (timeout for
 timeouts). The resolve handler and broker paths do not acquire backend or
 runtime state locks; session delete and reload close pending UI after
@@ -445,7 +456,9 @@ broker call while reload still closes pending session UI.
   `session/resume`, or on-demand control methods), stale pending interactions
   inherited from a previous process are resolved as `Denied { reason: "session
   resumed after interruption" }` before the snapshot is returned; no historical
-  events are emitted for those resolutions.
+  events are emitted for those resolutions. `session/unsubscribe` does not
+  resolve persisted pending interactions; they remain stored until resolved or
+  cleared by load/subscribe/resume.
 
 ### Attachments and artifacts
 

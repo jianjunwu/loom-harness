@@ -61,7 +61,7 @@ Responses are `{"jsonrpc":"2.0","id":1,"result":{...}}` or
 | `-32603` | internal error | Unexpected server or backend failure |
 | `-32001` | not initialized | Any non-`initialize` request before the handshake |
 | `-32002` | session not found | Unknown session id, unregistered session, or missing resource such as an unknown command |
-| `-32003` | invalid state | Duplicate `initialize`, mutation during a running turn, prompt during compaction, duplicate active file search id, missing or invalid workspace |
+| `-32003` | invalid state | Duplicate `initialize`, mutation during a running turn, prompt during compaction, unsubscribe during an active turn or compaction, duplicate active file search id, missing or invalid workspace |
 | `-32004` | cancelled | Operation was cancelled |
 | `-32005` | timed out | Operation timed out |
 | `-32006` | unsupported media | Media type not supported |
@@ -134,7 +134,8 @@ Result:
 - `media` lists `MediaKind` values accepted by the host; `steering` lists the
   accepted `streaming_behavior` values.
 - `methods` enumerates every request method in `loom_protocol::methods::ALL`
-  (33 methods) for feature detection, including `session/set_thinking`,
+  (34 methods) for feature detection, including `session/set_thinking`,
+  `session/unsubscribe`,
   `command/list`,
   `command/run`, `extension/list`, `extension/reload`, `files/search`,
   `files/search/cancel`, and `extension/ui/resolve`.
@@ -147,7 +148,8 @@ Result:
 
 A session must be registered on the connection before prompting, cancelling, or
 compacting it: `session/create`, `session/load`, `session/subscribe`, or
-`session/resume` register it. `session/set_model`,
+`session/resume` register it, and `session/unsubscribe` removes that
+connection-scoped registration. `session/set_model`,
 `session/set_permission_mode`, `session/set_thinking`, `session/fork`,
 `session/tree`, `session/history`, `session/switch_leaf`, `session/plan`,
 `command/list`, `command/run`, `extension/list`, and `extension/reload` load the
@@ -202,6 +204,26 @@ fields are required). Same result and replay behavior as `session/subscribe`.
 `session/resume` is the explicit reconnect call: pass the `log_epoch` and `seq`
 from a previous snapshot, or use a cursor from a journal file. If replay is not
 possible the server falls back to a fresh snapshot (`replayed: false`).
+
+### `session/unsubscribe`
+
+Params: `{"session_id": "<id>"}`.
+
+Result: `{"session_id": "<id>", "unsubscribed": true|false}`.
+
+Removes the session runtime registration from the connection and stops
+`session/event` delivery for it. The call is idempotent and connection-scoped:
+an id that is not registered on this connection, including a nonexistent id,
+returns `unsubscribed: false` without touching storage or other connections,
+and a repeated call after success also returns `false`. It is refused with
+`-32003` invalid state while the session has an active turn or manual
+compaction in progress; cancel the turn or wait for it to finish first. On
+success, pending extension UI requests for the session are closed with reason
+`"unsubscribed"` and their waiters fail, late events from the detached runtime
+are suppressed, and the runtime's durable journal handle is closed without
+deleting journal files. Persisted pending interactions are left as stored;
+unsubscribe does not resolve them. A later `session/load`, `session/subscribe`,
+or `session/resume` registers a fresh runtime normally.
 
 ### `session/prompt`
 
@@ -744,9 +766,10 @@ configured timeout elapses (default 300 seconds,
 `extension/ui/close` and fails the waiter with a cancelled error carrying the
 close reason. Pending requests are also closed with notifications and failed
 waiters on `session/cancel` (`"cancelled"`), `session/delete`
-(`"session_deleted"`), `extension/reload` (`"extensions_reloaded"`), and
-connection shutdown (`"connection_closed"`). Late resolves for closed requests
-return `resolved: false`.
+(`"session_deleted"`), `session/unsubscribe` (`"unsubscribed"`),
+`extension/reload` (`"extensions_reloaded"`), and connection shutdown
+(`"connection_closed"`). Late resolves for closed requests return
+`resolved: false`.
 
 ## Attachments and artifacts
 
@@ -1079,7 +1102,8 @@ limit; once the persisted count reaches `max_journal_events`, each new event
 rewrites the file atomically with the retained tail. Journal write errors are
 ignored (the in-memory journal remains authoritative for the connection).
 `session/delete` closes the journal and removes the `.jsonl`, `.epoch`, `.seq`,
-and `.tmp` files.
+and `.tmp` files; `session/unsubscribe` closes the detached runtime's journal
+handle without removing the files.
 
 Replay via `session/subscribe`/`session/resume` uses `log_epoch` and `after_seq`
 as described above. When the epoch does not match (a new server process

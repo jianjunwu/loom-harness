@@ -199,6 +199,12 @@ pub struct SessionDeleteResult {
     pub deleted: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionUnsubscribeResult {
+    pub session_id: String,
+    pub unsubscribed: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionStatus {

@@ -63,7 +63,7 @@ crates/                Cargo workspace members (crates/*, edition 2024, resolver
   loom-ext/            Extension manifest/api version/capabilities, generation registry, host/api/lifecycle
   loom-packages/       Package sources (local/git/archive/registry index), PackageManager, lockfile, consent
   loom-script/         Lua extension layer on loom-ext: per-generation actor VM, behind `scripting`
-  loom-protocol/       Wire-only JSON-RPC 2.0 app-server protocol (envelope, LF codec, 33 methods, errors)
+  loom-protocol/       Wire-only JSON-RPC 2.0 app-server protocol (envelope, LF codec, 34 methods, errors)
   loom-app-server/     App-server host library (dispatch, snapshots, durable journal, translations, handlers)
   loom-app-client/     App-server protocol client (typed methods, event stream, cursor, interactions, attachments)
   loom-tui/            Coding-agent terminal frontend: terminal engine, renderers, editor, transcript, app state/modals, runner

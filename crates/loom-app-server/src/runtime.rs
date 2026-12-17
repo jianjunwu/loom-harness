@@ -62,6 +62,10 @@ pub struct RuntimeShared {
     /// Set while `session/delete` is shutting down the runtime and deleting
     /// storage; new prompts/turns and reloads must not attach to it.
     deleting: AtomicBool,
+    /// Set when `session/unsubscribe` detaches the runtime from its
+    /// connection; suppresses later emits from any in-flight work so the
+    /// connection stops receiving events for the old runtime.
+    unsubscribed: AtomicBool,
 }
 
 /// A synthesized user message awaiting persistence in the session store.
@@ -380,6 +384,7 @@ impl RuntimeShared {
             journal: journal_file,
             deleted: AtomicBool::new(false),
             deleting: AtomicBool::new(false),
+            unsubscribed: AtomicBool::new(false),
         }
     }
 
@@ -393,11 +398,11 @@ impl RuntimeShared {
     /// live but are never stored in the journal or durable file, so replay
     /// never emits them.
     pub async fn emit(&self, event: SessionEvent) {
-        if self.is_deleted() {
+        if self.is_deleted() || self.is_unsubscribed() {
             return;
         }
         let mut state = self.state.lock().await;
-        if self.is_deleted() {
+        if self.is_deleted() || self.is_unsubscribed() {
             return;
         }
         self.emit_locked(&mut state, event).await;
@@ -407,7 +412,7 @@ impl RuntimeShared {
     /// Used when an event pair must be ordered atomically with turn setup or
     /// steering against snapshot/delete decisions.
     pub async fn emit_locked(&self, state: &mut RuntimeState, event: SessionEvent) {
-        if self.is_deleted() || self.outbound_close.is_cancelled() {
+        if self.is_deleted() || self.is_unsubscribed() || self.outbound_close.is_cancelled() {
             return;
         }
         if let Some(context) = event_context(&event) {
@@ -488,8 +493,18 @@ impl RuntimeShared {
         self.deleted.load(Ordering::SeqCst)
     }
 
-    /// Stops durable journal writes for a deleted session so late turn events
-    /// cannot recreate files after deletion.
+    /// Marks the runtime as detached by `session/unsubscribe` so late events
+    /// from in-flight work are not forwarded to the connection.
+    pub fn mark_unsubscribed(&self) {
+        self.unsubscribed.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_unsubscribed(&self) -> bool {
+        self.unsubscribed.load(Ordering::SeqCst)
+    }
+
+    /// Stops durable journal writes for a deleted or unsubscribed session so
+    /// late turn events cannot recreate files after deletion.
     pub fn close_journal(&self) {
         if let Some(journal) = &self.journal {
             journal.close();
@@ -663,5 +678,26 @@ mod tests {
             "bounded journal must retain one event"
         );
         assert_eq!(state.seq, 1);
+    }
+
+    #[tokio::test]
+    async fn unsubscribed_runtime_drops_events_and_journal_writes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(dir.path()));
+        let (outbound, mut rx) = mpsc::channel(4);
+        let shared = RuntimeShared::new("session-1".to_string(), store, outbound, 8);
+        shared.mark_unsubscribed();
+        assert!(shared.is_unsubscribed());
+        shared
+            .emit(SessionEvent::AgentEnd {
+                reason: loom_core::AgentEndReason::Completed,
+            })
+            .await;
+        {
+            let state = shared.state.lock().await;
+            assert_eq!(state.seq, 0);
+            assert!(state.journal.is_empty());
+        }
+        assert!(rx.try_recv().is_err(), "unsubscribed runtime must not emit");
     }
 }

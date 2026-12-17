@@ -9,12 +9,12 @@ use loom_protocol::methods;
 use loom_protocol::params::{
     InteractionResolveParams, PromptContent, SessionCancelParams, SessionCompactParams,
     SessionCreateParams, SessionLoadParams, SessionPromptParams, SessionResumeParams,
-    SessionSubscribeParams, StreamingBehavior,
+    SessionSubscribeParams, SessionUnsubscribeParams, StreamingBehavior,
 };
 use loom_protocol::results::{
     CancelStatus, CompactStatus, InteractionResolveResult, InteractionResolveStatus,
     SessionCancelResult, SessionCompactResult, SessionIdResult, SessionLoadResult,
-    SessionPromptResult, SessionSubscribeResult,
+    SessionPromptResult, SessionSubscribeResult, SessionUnsubscribeResult,
 };
 use loom_protocol::ui::{ExtensionUiResolveParams, ExtensionUiResolveResult, ExtensionUiResponse};
 use loom_protocol::{SessionEvent, SessionEventParams};
@@ -176,6 +176,9 @@ async fn try_load(
     let pause = runtime.pause_active_turn().await;
     let snapshot = {
         let mut runtime_state = runtime.shared.state.lock().await;
+        if runtime.shared.is_unsubscribed() {
+            return Err(RpcError::session_not_found(&params.session_id));
+        }
         runtime
             .snapshot_locked(&mut runtime_state)
             .map_err(map_session_error)?
@@ -282,6 +285,9 @@ async fn try_subscribe(
     // later message_end can duplicate messages already in the snapshot.
     let pause = runtime.pause_active_turn().await;
     let mut runtime_state = shared.state.lock().await;
+    if shared.is_unsubscribed() {
+        return Err(RpcError::session_not_found(&session_id));
+    }
     let snapshot = runtime
         .snapshot_locked(&mut runtime_state)
         .map_err(map_session_error)?;
@@ -307,6 +313,52 @@ async fn try_subscribe(
     drop(runtime_state);
     drop(pause);
     Ok(())
+}
+
+pub(super) async fn unsubscribe(
+    state: &Arc<ConnectionState>,
+    request: &Request,
+) -> Result<Value, RpcError> {
+    let params: SessionUnsubscribeParams = parse_params(request)?;
+    let runtime = {
+        let mut sessions = state.sessions.lock().await;
+        let Some(runtime) = sessions.get(&params.session_id).cloned() else {
+            // Unsubscribe is connection-scoped and idempotent: unknown or
+            // already-detached ids (including nonexistent ones) are not errors.
+            return to_value(SessionUnsubscribeResult {
+                session_id: params.session_id,
+                unsubscribed: false,
+            });
+        };
+        {
+            let runtime_state = runtime.shared.state.lock().await;
+            if runtime_state.active.is_some() {
+                return Err(RpcError::invalid_state(
+                    "cannot unsubscribe while a turn is running; cancel it or keep the session registered first",
+                ));
+            }
+            if runtime_state.compacting {
+                return Err(RpcError::invalid_state(
+                    "cannot unsubscribe while compaction is in progress",
+                ));
+            }
+            // Mark and detach under both locks so an emit that already holds
+            // the state lock is linearized before the unsubscribe and any
+            // later emit from this runtime is dropped.
+            runtime.shared.mark_unsubscribed();
+            sessions.remove(&params.session_id);
+        }
+        runtime
+    };
+    state
+        .extension_ui
+        .close_session(&params.session_id, "unsubscribed")
+        .await;
+    runtime.shared.close_journal();
+    to_value(SessionUnsubscribeResult {
+        session_id: params.session_id,
+        unsubscribed: true,
+    })
 }
 
 pub(super) async fn prompt(state: &Arc<ConnectionState>, request: &Request, request_id: RequestId) {
@@ -364,7 +416,7 @@ async fn try_prompt(
     // and turn activation so a concurrent delete cannot remove the session
     // between decision and start, and steer user events precede agent events.
     let mut runtime_state = shared.state.lock().await;
-    if shared.is_deleted() || shared.is_deleting() {
+    if shared.is_deleted() || shared.is_deleting() || shared.is_unsubscribed() {
         return Err(RpcError::session_not_found(&params.session_id));
     }
     if runtime_state.compacting {
@@ -436,6 +488,9 @@ pub(super) async fn cancel(
         .ok_or_else(|| RpcError::session_not_found(&params.session_id))?;
     let status = {
         let mut runtime_state = runtime.shared.state.lock().await;
+        if runtime.shared.is_unsubscribed() {
+            return Err(RpcError::session_not_found(&params.session_id));
+        }
         match runtime_state.active.as_mut() {
             Some(active) => {
                 active.cancel.cancel();
@@ -465,6 +520,9 @@ pub(super) async fn compact(
     let shared = runtime.shared.clone();
     {
         let mut runtime_state = shared.state.lock().await;
+        if shared.is_deleted() || shared.is_deleting() || shared.is_unsubscribed() {
+            return Err(RpcError::session_not_found(&params.session_id));
+        }
         if runtime_state.active.is_some() {
             return Err(RpcError::invalid_state(
                 "cannot compact while a turn is running",

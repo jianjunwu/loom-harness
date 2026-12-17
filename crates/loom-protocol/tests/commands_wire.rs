@@ -282,6 +282,7 @@ fn method_names_are_listed_for_feature_detection() {
         methods::EXTENSION_LIST,
         methods::EXTENSION_RELOAD,
         methods::EXTENSION_UI_RESOLVE,
+        methods::SESSION_UNSUBSCRIBE,
         methods::SESSION_SET_THINKING,
         methods::SESSION_TREE,
         methods::SESSION_HISTORY,
@@ -294,7 +295,7 @@ fn method_names_are_listed_for_feature_detection() {
             "methods::ALL missing {method}"
         );
     }
-    assert_eq!(methods::ALL.len(), 33);
+    assert_eq!(methods::ALL.len(), 34);
 }
 
 #[test]

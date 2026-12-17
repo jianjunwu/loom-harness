@@ -36,8 +36,8 @@ pub use params::{
     SessionListParams, SessionLoadParams, SessionPlanParams, SessionPromptParams,
     SessionResumeParams, SessionSetModelParams, SessionSetNameParams,
     SessionSetPermissionModeParams, SessionSetThinkingParams, SessionSubscribeParams,
-    SessionSwitchLeafParams, SessionTreeParams, StreamingBehavior, StreamingCapabilities,
-    WorkspaceInfo,
+    SessionSwitchLeafParams, SessionTreeParams, SessionUnsubscribeParams, StreamingBehavior,
+    StreamingCapabilities, WorkspaceInfo,
 };
 pub use results::{
     ActiveTurn, ArtifactReadResult, AttachmentAbortResult, AttachmentBeginResult,
@@ -50,8 +50,8 @@ pub use results::{
     SessionIdResult, SessionListEntry, SessionListResult, SessionLoadResult, SessionPlanResult,
     SessionPromptResult, SessionSetModelResult, SessionSetNameResult,
     SessionSetPermissionModeResult, SessionSetThinkingResult, SessionStatus,
-    SessionSubscribeResult, SessionSwitchLeafResult, SessionTreeNode, SessionTreeResult, Snapshot,
-    SnapshotMessage,
+    SessionSubscribeResult, SessionSwitchLeafResult, SessionTreeNode, SessionTreeResult,
+    SessionUnsubscribeResult, Snapshot, SnapshotMessage,
 };
 pub use ui::{
     ExtensionUiAction, ExtensionUiCloseParams, ExtensionUiResolveParams, ExtensionUiResolveResult,

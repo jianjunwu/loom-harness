@@ -7,6 +7,7 @@ pub const MODEL_LIST: &str = "model/list";
 pub const SESSION_CREATE: &str = "session/create";
 pub const SESSION_LOAD: &str = "session/load";
 pub const SESSION_SUBSCRIBE: &str = "session/subscribe";
+pub const SESSION_UNSUBSCRIBE: &str = "session/unsubscribe";
 pub const SESSION_RESUME: &str = "session/resume";
 pub const SESSION_PROMPT: &str = "session/prompt";
 pub const SESSION_CANCEL: &str = "session/cancel";
@@ -59,6 +60,7 @@ pub const ALL: &[&str] = &[
     SESSION_CREATE,
     SESSION_LOAD,
     SESSION_SUBSCRIBE,
+    SESSION_UNSUBSCRIBE,
     SESSION_RESUME,
     SESSION_PROMPT,
     SESSION_CANCEL,

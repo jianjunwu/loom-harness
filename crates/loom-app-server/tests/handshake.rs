@@ -72,6 +72,7 @@ async fn initialize_handshake_sequence_and_capabilities() {
         "session/create",
         "session/load",
         "session/subscribe",
+        "session/unsubscribe",
         "session/resume",
         "session/prompt",
         "session/cancel",

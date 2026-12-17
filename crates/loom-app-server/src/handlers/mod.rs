@@ -119,6 +119,7 @@ pub async fn dispatch(state: Arc<ConnectionState>, request: Request) {
             session::subscribe(&state, &request, id, false).await;
             return;
         }
+        methods::SESSION_UNSUBSCRIBE => session::unsubscribe(&state, &request).await,
         methods::SESSION_RESUME => {
             session::subscribe(&state, &request, id, true).await;
             return;

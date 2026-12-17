@@ -16,7 +16,7 @@ use loom_protocol::params::{
     SessionForkParams, SessionHistoryParams, SessionLoadParams, SessionPlanParams,
     SessionPromptParams, SessionSetModelParams, SessionSetNameParams,
     SessionSetPermissionModeParams, SessionSetThinkingParams, SessionSubscribeParams,
-    SessionSwitchLeafParams, SessionTreeParams, StreamingBehavior,
+    SessionSwitchLeafParams, SessionTreeParams, SessionUnsubscribeParams, StreamingBehavior,
 };
 use loom_protocol::results::{
     ArtifactReadResult, AttachmentAbortResult, AttachmentBeginResult, AttachmentBeginState,
@@ -27,6 +27,7 @@ use loom_protocol::results::{
     SessionListResult, SessionLoadResult, SessionPlanResult, SessionPromptResult,
     SessionSetModelResult, SessionSetNameResult, SessionSetPermissionModeResult,
     SessionSetThinkingResult, SessionSubscribeResult, SessionSwitchLeafResult, SessionTreeResult,
+    SessionUnsubscribeResult,
 };
 use loom_protocol::ui::{ExtensionUiAction, ExtensionUiResolveParams, ExtensionUiResolveResult};
 use loom_protocol::{
@@ -335,6 +336,19 @@ impl AppClient {
         };
         self.request_typed(methods::SESSION_SUBSCRIBE, Some(&params))
             .await
+    }
+
+    pub async fn session_unsubscribe(
+        &self,
+        session_id: &str,
+    ) -> Result<SessionUnsubscribeResult, ClientError> {
+        self.request_typed(
+            methods::SESSION_UNSUBSCRIBE,
+            Some(&SessionUnsubscribeParams {
+                session_id: session_id.to_string(),
+            }),
+        )
+        .await
     }
 
     pub async fn session_resume(

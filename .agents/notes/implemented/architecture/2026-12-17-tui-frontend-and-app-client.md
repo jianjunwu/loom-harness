@@ -133,8 +133,9 @@ reported ahead of a server error, and the terminal is always restored.
 - The TUI is another protocol client, so protocol fixes benefit both the TUI
   and external clients; any UI need must be expressed in protocol methods,
   events, or snapshot metadata rather than reaching into the runtime.
-- The protocol grew to 33 methods (extension custom UI adds
-  `extension/ui/resolve` with bounded show/update/close notifications); this
+- The protocol grew to 34 methods (extension custom UI adds
+  `extension/ui/resolve` with bounded show/update/close notifications, and
+  connection-scoped `session/unsubscribe` detaches a session runtime); this
   work added `SessionInfo`/`state_changed`, context usage, structured
   user-input options, `approved_always`, workspace file search
   (`files/search`, `files/search/cancel`), and richer session-list metadata;

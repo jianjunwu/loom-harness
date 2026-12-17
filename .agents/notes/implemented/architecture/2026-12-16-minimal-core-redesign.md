@@ -209,10 +209,10 @@ run through the session command path without a model call.
 
 ### Protocol extensions
 
-`loom-protocol` now defines 33 request methods, adding `command/list`,
+`loom-protocol` now defines 34 request methods, adding `command/list`,
 `command/run`, `extension/list`, `extension/reload`, `files/search`,
-`files/search/cancel`, `extension/ui/resolve`, and (with the TUI note)
-`session/set_thinking`.
+`files/search/cancel`, `extension/ui/resolve`, `session/unsubscribe`, and (with
+the TUI note) `session/set_thinking`.
 `initialize` results
 include `api_version` alongside `protocol_version`. `command/list` exposes
 `extension`, `skill`, `template`, and `builtin` kinds; `command/run` returns

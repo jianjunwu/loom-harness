@@ -42,8 +42,9 @@ adds `loom-app-client`/`loom-tui`, `session/set_thinking` and workspace file
 search (`files/search`, `files/search/cancel`), snapshot `info`/`state_changed`
 and context usage, structured user-input options, and `approved_always`
 persistence. Extension custom UI adds bounded declarative UI documents,
-`extension/ui/show`/`update`/`close` notifications, and `extension/ui/resolve`
-(33 methods total).
+`extension/ui/show`/`update`/`close` notifications, and `extension/ui/resolve`;
+connection-scoped `session/unsubscribe` detaches a session runtime (34 methods
+total).
 
 ## Decision
 
@@ -191,8 +192,9 @@ parsed as raw JSON, a fenced ```json block, or the span from first `{` to last
 `session/set_name`, and `session/delete`; the redesign adds `command/list`,
 `command/run`, `extension/list`, and `extension/reload`; the TUI note adds
 `session/set_thinking`, workspace file search adds `files/search` and
-`files/search/cancel`, and extension custom UI adds `extension/ui/resolve`
-(33 request methods total). `loom-app-server`
+`files/search/cancel`, extension custom UI adds `extension/ui/resolve`, and
+connection-scoped `session/unsubscribe` detaches a runtime (34 request methods
+total). `loom-app-server`
 implements them via default `SessionBackend` hooks, requiring idle sessions for
 mutations; session names are persisted as a custom entry in the `session`
 namespace. `initialize` capabilities advertise `methods` (all request methods),

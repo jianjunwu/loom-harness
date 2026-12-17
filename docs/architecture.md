@@ -47,7 +47,7 @@ crates/                Cargo workspace members (crates/*, edition 2024, resolver
   loom-packages/       Package sources (local/git/archive/registry index), PackageManager, lockfile, consent
   loom-script/         Lua extension layer on loom-ext: per-generation actor VM, hooks/middleware/tools/etc.,
                        context UI bridge (ui.rs), behind `scripting`
-  loom-protocol/       Wire-only JSON-RPC 2.0 app-server protocol (envelope, LF codec, 33 methods, error codes,
+  loom-protocol/       Wire-only JSON-RPC 2.0 app-server protocol (envelope, LF codec, 34 methods, error codes,
                        params/results, SessionEvent, extension UI documents, initialize protocol_version/api_version)
   loom-app-server/     App-server host library (dispatch, runtime snapshots, durable journal, event translation,
                        broker bridge, extension UI broker, attachments, commands/extensions, bounded workspace file search,
@@ -468,11 +468,12 @@ frontends.
   `loom-protocol` depends only on `loom-core` contracts (+ serde/thiserror and
   optional tokio `io`); `loom-app-server` depends on core/protocol/session, not
   on the coding agent.
-- App-server has 33 request methods, including control (`model/list`,
+- App-server has 34 request methods, including control (`model/list`,
   `session/list`, `session/set_model`, `session/set_permission_mode`,
   `session/set_thinking`, `session/fork`, `session/tree`,
   `session/history`, `session/switch_leaf`, `session/plan`, `session/set_name`,
-  `session/delete`), commands (`command/list`, `command/run`), extensions
+  `session/delete`, `session/unsubscribe`), commands (`command/list`,
+  `command/run`), extensions
   (`extension/list`, `extension/reload`), workspace file search
   (`files/search`, `files/search/cancel`), and extension UI resolution
   (`extension/ui/resolve`). Control and command/extension
@@ -483,7 +484,7 @@ frontends.
   and extension metadata/errors; `extension/reload` reports `reloaded`.
   `initialize` advertises `protocol_version` (1), `api_version`
   (`loom_protocol::EXTENSION_API_VERSION`, 1) in its result, `capabilities.methods`
-  (all 33 methods), `durable_journal`, and optional `workspace`
+  (all 34 methods), `durable_journal`, and optional `workspace`
   (`WorkspaceInfo { root, name? }`, set via `ServerConfig::with_workspace`;
   coding-agent `app_server_components` reports the workspace path and
   directory basename, and unset servers omit the field). Snapshots carry `info: SessionInfo`
@@ -585,8 +586,15 @@ frontends.
   concurrent reloads and prompts, cancels/awaits the turn task, and removes
   storage and journal files only on success; shutdown clears queued work,
   cancels active turns, and awaits/aborts turn tasks with a bounded wait before
-  serving returns. The translator synthesizes `agent_end` when a backend run
-  returns `Ok` without one and resets per-turn usage/stop_reason at
+  serving returns. `session/unsubscribe` removes the connection-scoped runtime
+  registration, rejects `-32003` while a turn or compaction is active, marks
+  the runtime unsubscribed so later emits are dropped, closes pending
+  extension UI with reason `"unsubscribed"`, leaves persisted pending
+  interactions unresolved, closes the runtime's journal handle without
+  deleting files, and returns `unsubscribed: false` for ids not registered on
+  that connection; a later load/subscribe creates a fresh runtime. The
+  translator synthesizes `agent_end` when a backend run returns `Ok` without
+  one and resets per-turn usage/stop_reason at
   `turn_start`. The reference CLI `--app-server` enables the journal under
   `.loom/sessions/journal` together with the file session store and model
   catalog.
@@ -614,8 +622,9 @@ frontends.
   runner only receives `AppClient` + `EventStream` and drives effects through
   typed client methods. `loom-app-client::connect_stream` splits a duplex
   stream, spawns reader/writer tasks, surfaces protocol errors as
-  `ClientError`, exposes `initialize`, session create/subscribe/load/resume,
-  control/command/extension/history methods, workspace file search
+  `ClientError`, exposes `initialize`, session
+  create/subscribe/unsubscribe/load/resume, control/command/extension/history
+  methods, workspace file search
   (`files_search`/`files_search_cancel`), interaction resolution, extension UI
   typed events and `extension_ui_resolve`, and attachment upload; callers must
   subscribe with the snapshot cursor before consuming
@@ -833,10 +842,12 @@ servers use `mcp.json` (user `<config_dir>/mcp.json` plus trusted project
   fresh snapshot.
 - `session/prompt`, `session/cancel`, and `session/compact` require the session
   to be registered on the connection first (create/load/subscribe/resume);
-  set_model/set_permission_mode/fork/plan load on demand; mutations
-  (including `command/run` and `extension/reload`) require an idle session,
-  while `command/list`/`extension/list` load on demand. Snapshot `usage` is
-  lifetime branch totals, not the context-window usage used for compaction.
+  `session/unsubscribe` detaches that registration idempotently and rejects
+  active turns/compaction with `-32003`; set_model/set_permission_mode/fork/plan
+  load on demand; mutations (including `command/run` and `extension/reload`)
+  require an idle session, while `command/list`/`extension/list` load on
+  demand. Snapshot `usage` is lifetime branch totals, not the context-window
+  usage used for compaction.
 - Headless `--print` approvals fail closed (no interactive broker);
   `--output-format` and `--session` require `--print`; `--print` cannot be
   combined with `--app-server` or `--resume`; `--model` and
