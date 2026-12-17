@@ -617,3 +617,34 @@ fn mcp_tool_serde_defaults_and_field_names() {
     assert_eq!(info.name, "srv");
     assert_eq!(info.version.as_deref(), Some("0.1"));
 }
+
+#[tokio::test]
+async fn call_tool_decodes_embedded_text_resource_blobs_as_text() {
+    let transport = Arc::new(MockTransport::new(|method, _params| {
+        if method == "initialize" {
+            return Ok(initialize_result("mock", "0.1.0"));
+        }
+        assert_eq!(method, "tools/call");
+        Ok(json!({
+            "content": [
+                {
+                    "type": "resource",
+                    "resource": {"uri": "docs://note", "mimeType": "text/markdown", "blob": "IyBUaXRsZQ=="}
+                },
+                {
+                    "type": "resource",
+                    "resource": {"uri": "docs://data", "mimeType": "application/json", "blob": "eyJhIjoxfQ=="}
+                }
+            ]
+        }))
+    }));
+    let client = McpClient::from_transport(transport).await.unwrap();
+    let result = client.call_tool("read", json!({})).await.unwrap();
+    assert_eq!(
+        result.content,
+        vec![
+            ContentBlock::text("# Title"),
+            ContentBlock::text("{\"a\":1}"),
+        ]
+    );
+}

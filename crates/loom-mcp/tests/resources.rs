@@ -294,3 +294,65 @@ fn resource_serde_and_parsing_helper() {
     assert_eq!(err.phase, Some(ErrorPhase::Protocol));
     assert!(err.message.contains("expected an object"));
 }
+
+#[tokio::test]
+async fn read_resource_decodes_text_mime_blobs_as_text() {
+    let transport = Arc::new(MockTransport::new(|method, params| {
+        if method == "initialize" {
+            return Ok(initialize_result("mock", "0.1.0"));
+        }
+        assert_eq!(method, "resources/read");
+        match params["uri"].as_str() {
+            Some("file:///note.txt") => Ok(json!({
+                "contents": [
+                    {"uri": "file:///note.txt", "mimeType": "text/plain; charset=utf-8", "blob": "aGVsbG8="}
+                ]
+            })),
+            Some("file:///data.json") => Ok(json!({
+                "contents": [
+                    {"uri": "file:///data.json", "mimeType": "application/json", "blob": "eyJhIjoxfQ=="}
+                ]
+            })),
+            other => panic!("unexpected uri {other:?}"),
+        }
+    }));
+    let client = McpClient::from_transport(transport).await.unwrap();
+
+    let note = client.read_resource("file:///note.txt").await.unwrap();
+    assert_eq!(note, vec![ContentBlock::text("hello")]);
+
+    let data = client.read_resource("file:///data.json").await.unwrap();
+    assert_eq!(data, vec![ContentBlock::text("{\"a\":1}")]);
+}
+
+#[tokio::test]
+async fn read_resource_decodes_json_suffix_and_xml_text_blobs() {
+    let transport = Arc::new(MockTransport::new(|method, params| {
+        if method == "initialize" {
+            return Ok(initialize_result("mock", "0.1.0"));
+        }
+        assert_eq!(method, "resources/read");
+        match params["uri"].as_str() {
+            Some("file:///api") => Ok(json!({
+                "contents": [
+                    {"uri": "file:///api", "mimeType": "application/vnd.api+json", "blob": "e30="}
+                ]
+            })),
+            Some("file:///feed") => Ok(json!({
+                "contents": [
+                    {"uri": "file:///feed", "mimeType": "application/atom+xml", "blob": "PGZlZWQvPg=="}
+                ]
+            })),
+            other => panic!("unexpected uri {other:?}"),
+        }
+    }));
+    let client = McpClient::from_transport(transport).await.unwrap();
+    assert_eq!(
+        client.read_resource("file:///api").await.unwrap(),
+        vec![ContentBlock::text("{}")]
+    );
+    assert_eq!(
+        client.read_resource("file:///feed").await.unwrap(),
+        vec![ContentBlock::text("<feed/>")]
+    );
+}

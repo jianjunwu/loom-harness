@@ -1,5 +1,6 @@
 //! MCP wire types shared by the client and the core tool adapter.
 
+use base64::Engine as _;
 use loom_core::error::{ErrorKind, ErrorPhase};
 use loom_core::{ContentBlock, LoomError, MediaKind, MediaSource};
 use serde::{Deserialize, Serialize};
@@ -183,6 +184,14 @@ fn map_embedded_resource(item: &Value) -> Result<ContentBlock, LoomError> {
     let uri = resource.get("uri").and_then(Value::as_str).unwrap_or("");
     let mime_type = resource.get("mimeType").and_then(Value::as_str);
     if let Some(data) = resource.get("blob").and_then(Value::as_str) {
+        if let Some(mime_type) = mime_type
+            && is_text_mime_type(mime_type)
+        {
+            return Ok(ContentBlock::text(decode_text_blob(
+                data,
+                "tools/call result",
+            )?));
+        }
         let media_type = mime_type.unwrap_or("application/octet-stream");
         return Ok(ContentBlock::media(
             mime_kind(media_type),
@@ -201,7 +210,8 @@ fn map_embedded_resource(item: &Value) -> Result<ContentBlock, LoomError> {
 /// Map an MCP `resources/read` result onto loom content blocks.
 ///
 /// Each `contents` entry carries either `text` or a base64 `blob` with an
-/// optional `mimeType`; blobs become [`ContentBlock::Media`] with the kind
+/// optional `mimeType`; text-like blobs (`text/*`, JSON, `+json`, `+xml`) are
+/// decoded into text, other blobs become [`ContentBlock::Media`] with the kind
 /// selected from the MIME type prefix (`image/`, `audio/`, `video/`, otherwise
 /// file), defaulting to `application/octet-stream` when `mimeType` is absent.
 /// An entry with both `text` and `blob` is rejected rather than silently
@@ -229,6 +239,33 @@ pub fn parse_resource_read_result(result: Value) -> Result<Vec<ContentBlock>, Lo
         .iter()
         .map(map_resource_content)
         .collect::<Result<Vec<_>, _>>()
+}
+
+/// MIME types whose base64 blob payload is actually text and must reach the
+/// model as a text block; wrapping them in `MediaKind::File` makes providers
+/// reject them as unsupported media.
+fn is_text_mime_type(mime_type: &str) -> bool {
+    let base = mime_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    base.starts_with("text/")
+        || base == "application/json"
+        || base.ends_with("+json")
+        || base.ends_with("+xml")
+}
+
+fn decode_text_blob(data: &str, label: &str) -> Result<String, LoomError> {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .map_err(|err| {
+            protocol_error(format!(
+                "invalid {label}: text blob is not valid base64: {err}"
+            ))
+        })?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 fn mime_kind(mime_type: &str) -> MediaKind {
@@ -279,6 +316,12 @@ fn map_resource_content(entry: &Value) -> Result<ContentBlock, LoomError> {
                     )));
                 }
             };
+            if is_text_mime_type(mime_type) {
+                return Ok(ContentBlock::text(decode_text_blob(
+                    data,
+                    "resources/read result",
+                )?));
+            }
             Ok(ContentBlock::media(
                 mime_kind(mime_type),
                 mime_type,
