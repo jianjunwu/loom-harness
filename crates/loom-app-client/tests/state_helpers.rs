@@ -1,0 +1,151 @@
+use loom_app_client::{
+    CursorAdvance, InteractionResolution, PendingInteraction, PendingInteractions, SessionCursor,
+    SessionEvent, SessionEventParams, SessionInfo, SessionStatus, Snapshot, SnapshotMessage,
+};
+
+fn snapshot(
+    session_id: &str,
+    log_epoch: u64,
+    seq: u64,
+    pending_interactions: Vec<PendingInteraction>,
+) -> Snapshot {
+    Snapshot {
+        session_id: session_id.to_string(),
+        log_epoch,
+        seq,
+        status: SessionStatus::Idle,
+        active_turn: None,
+        info: SessionInfo::default(),
+        messages: Vec::<SnapshotMessage>::new(),
+        pending_interactions,
+        usage: None,
+    }
+}
+
+fn event(session_id: &str, seq: u64) -> SessionEventParams {
+    SessionEventParams {
+        session_id: session_id.to_string(),
+        seq,
+        event_id: format!("e{seq}"),
+        timestamp: seq,
+        event: SessionEvent::AgentStart,
+    }
+}
+
+#[test]
+fn cursor_from_snapshot_and_request_params() {
+    let cursor = SessionCursor::from_snapshot(&snapshot("sess-1", 7, 42, Vec::new()));
+    assert_eq!(cursor.session_id, "sess-1");
+    assert_eq!(cursor.log_epoch, 7);
+    assert_eq!(cursor.seq, 42);
+
+    let resume = cursor.resume();
+    assert_eq!(resume.session_id, "sess-1");
+    assert_eq!(resume.log_epoch, 7);
+    assert_eq!(resume.after_seq, 42);
+
+    let subscribe = cursor.subscribe();
+    assert_eq!(subscribe.session_id, "sess-1");
+    assert_eq!(subscribe.log_epoch, Some(7));
+    assert_eq!(subscribe.after_seq, Some(42));
+}
+
+#[test]
+fn cursor_advances_only_contiguously() {
+    let mut cursor = SessionCursor::from_snapshot(&snapshot("sess-1", 1, 0, Vec::new()));
+
+    let first = event("sess-1", 1);
+    assert_eq!(cursor.advance(&first), CursorAdvance::Advanced);
+    assert_eq!(cursor.seq, 1);
+
+    assert_eq!(cursor.advance(&first), CursorAdvance::Duplicate);
+    let older = event("sess-1", 0);
+    assert_eq!(cursor.advance(&older), CursorAdvance::Duplicate);
+    assert_eq!(cursor.seq, 1);
+
+    let gap = event("sess-1", 3);
+    assert_eq!(
+        cursor.advance(&gap),
+        CursorAdvance::Gap {
+            expected: 2,
+            got: 3
+        }
+    );
+    assert_eq!(cursor.seq, 1);
+
+    let other_session = event("sess-2", 2);
+    assert_eq!(cursor.advance(&other_session), CursorAdvance::Ignored);
+    assert_eq!(cursor.seq, 1);
+
+    let second = event("sess-1", 2);
+    assert_eq!(cursor.advance(&second), CursorAdvance::Advanced);
+    assert_eq!(cursor.seq, 2);
+    assert_eq!(cursor.advance(&gap), CursorAdvance::Advanced);
+    assert_eq!(cursor.seq, 3);
+}
+
+#[test]
+fn pending_interactions_seed_from_snapshot() {
+    let first = PendingInteraction::tool_approval(
+        "interaction-a",
+        "call-1",
+        "write",
+        serde_json::json!({"path": "a.txt"}),
+        None,
+    );
+    let second = PendingInteraction::user_input("interaction-b", "proceed?");
+    let pending = PendingInteractions::from_snapshot(&snapshot(
+        "sess-1",
+        1,
+        3,
+        vec![first.clone(), second.clone()],
+    ));
+    assert_eq!(pending.len(), 2);
+    assert!(!pending.is_empty());
+    assert_eq!(pending.get("interaction-a"), Some(&first));
+    assert_eq!(pending.get("interaction-b"), Some(&second));
+    let ids: Vec<&str> = pending.iter().map(|item| item.id.as_str()).collect();
+    assert_eq!(ids, vec!["interaction-a", "interaction-b"]);
+    assert!(pending.get("missing").is_none());
+}
+
+#[test]
+fn pending_interactions_apply_events_and_report_changes() {
+    let mut pending = PendingInteractions::default();
+    assert!(pending.is_empty());
+
+    let interaction = PendingInteraction::tool_approval(
+        "interaction-1",
+        "call-1",
+        "write",
+        serde_json::json!({}),
+        Some("needs approval".to_string()),
+    );
+    let pending_event = SessionEvent::InteractionPending {
+        interaction: interaction.clone(),
+    };
+    assert!(pending.apply(&pending_event));
+    assert!(!pending.apply(&pending_event));
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending.get("interaction-1"), Some(&interaction));
+
+    let unrelated = SessionEvent::StateChanged {
+        info: SessionInfo::default(),
+    };
+    assert!(!pending.apply(&unrelated));
+
+    let resolved_event = SessionEvent::InteractionResolved {
+        interaction_id: "interaction-1".to_string(),
+        resolution: InteractionResolution::Approved,
+    };
+    assert!(pending.apply(&resolved_event));
+    assert!(!pending.apply(&resolved_event));
+    assert!(pending.is_empty());
+    assert!(pending.get("interaction-1").is_none());
+
+    assert!(pending.apply(&pending_event));
+    let removed = pending.remove("interaction-1");
+    assert_eq!(removed.as_ref(), Some(&interaction));
+    assert!(pending.is_empty());
+    assert!(pending.remove("interaction-1").is_none());
+}

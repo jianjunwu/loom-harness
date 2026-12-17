@@ -1,0 +1,23 @@
+[package]
+name = "loom-app-client"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+loom-core = { path = "../loom-core" }
+loom-protocol = { path = "../loom-protocol", features = ["io"] }
+base64 = "0.22"
+ring = "0.17"
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { version = "1", features = ["io-util", "rt", "sync", "time", "macros"] }
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+async-trait = "0.1"
+loom-app-server = { path = "../loom-app-server" }
+loom-artifacts = { path = "../loom-artifacts" }
+loom-session = { path = "../loom-session" }
+tempfile = "3"
+tokio = { version = "1", features = ["io-util", "rt-multi-thread", "sync", "time", "macros"] }

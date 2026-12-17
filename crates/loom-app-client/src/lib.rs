@@ -1,0 +1,52 @@
+//! JSON-RPC client library for the loom app-server protocol.
+//!
+//! The client runs one reader task and one writer task over any async
+//! read/write transport, multiplexes requests by id, and delivers protocol
+//! notifications through an [`EventStream`].
+
+mod client;
+mod cursor;
+mod error;
+mod events;
+mod interactions;
+
+pub use client::{
+    AppClient, ClientConfig, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENT_CHUNK_BYTES,
+    MAX_ATTACHMENT_CHUNKS, connect, connect_stream,
+};
+pub use cursor::{CursorAdvance, SessionCursor};
+pub use error::ClientError;
+pub use events::{ClientEvent, EventStream, TryRecvError};
+pub use interactions::PendingInteractions;
+
+pub use loom_protocol::events::{
+    ContextUsage, MessageDelta, SessionEvent, SessionEventParams, SessionInfo, SessionPlanState,
+    SessionUsageSummary, ToolUpdate, TruncatedOutput,
+};
+pub use loom_protocol::params::{
+    ArtifactReadParams, AttachmentAbortParams, AttachmentBeginParams, AttachmentChunkParams,
+    AttachmentCommitParams, ClientInfo, CommandListParams, CommandRunParams, EXTENSION_API_VERSION,
+    ExtensionListParams, ExtensionReloadParams, InitializeParams, InitializeResult,
+    InteractionResolveParams, ModelListParams, PROTOCOL_VERSION, PromptContent, ServerCapabilities,
+    ServerInfo, SessionCancelParams, SessionCompactParams, SessionCreateParams,
+    SessionDeleteParams, SessionForkParams, SessionListParams, SessionLoadParams,
+    SessionPlanParams, SessionPromptParams, SessionResumeParams, SessionSetModelParams,
+    SessionSetNameParams, SessionSetPermissionModeParams, SessionSetThinkingParams,
+    SessionSubscribeParams, StreamingBehavior, StreamingCapabilities,
+};
+pub use loom_protocol::results::{
+    ActiveTurn, ArtifactReadResult, AttachmentAbortResult, AttachmentBeginResult,
+    AttachmentBeginState, AttachmentChunkResult, AttachmentCommitResult, AttachmentRef,
+    CancelStatus, CommandInfo, CommandKind, CommandListResult, CommandRunResult, CompactStatus,
+    ExtensionInfo, ExtensionListResult, ExtensionReloadResult, InteractionResolveResult,
+    InteractionResolveStatus, ModelListResult, ModelSummary, SessionCancelResult,
+    SessionCompactResult, SessionDeleteResult, SessionForkResult, SessionIdResult,
+    SessionListEntry, SessionListResult, SessionLoadResult, SessionPlanResult, SessionPromptResult,
+    SessionSetModelResult, SessionSetNameResult, SessionSetPermissionModeResult,
+    SessionSetThinkingResult, SessionStatus, SessionSubscribeResult, Snapshot, SnapshotMessage,
+};
+pub use loom_protocol::{DEFAULT_MAX_FRAME_BYTES, RpcError, error_codes, methods};
+
+pub use loom_core::{
+    ArtifactRef, InteractionKind, InteractionResolution, LoomError, MediaKind, PendingInteraction,
+};
