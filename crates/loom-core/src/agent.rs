@@ -802,7 +802,7 @@ impl Agent {
             };
 
             // Steering drained for an aborted turn setup is still pending work.
-            for input in undelivered_steers.drain(..).rev() {
+            for input in undelivered_steers.drain(..) {
                 steering.push(input);
             }
             if let Some(partial) = assistant.take() {
