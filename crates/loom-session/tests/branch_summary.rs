@@ -7,7 +7,8 @@ use futures::executor::block_on;
 use loom_core::{ErrorKind, LoomError, Message};
 use loom_session::{
     EntryKind, FileSessionStore, Session, SessionEntry, SessionStore, Summarizer,
-    append_branch_summary, branch_since, fork_with_summary, summarize_branch,
+    append_branch_summary, branch_messages_within_budget, branch_since, fork_with_summary,
+    fork_with_summary_with_budget, summarize_branch, summarize_branch_with_budget,
 };
 
 struct TempDir {
@@ -582,4 +583,100 @@ fn fork_with_summary_rejects_concurrent_branch_change() {
         &entry.kind,
         EntryKind::Message { message } if message == &Message::user("concurrent")
     )));
+}
+
+#[test]
+fn branch_messages_within_budget_keeps_newest_messages_in_order() {
+    let text = "x".repeat(400);
+    let messages = vec![
+        Message::user(format!("u1{text}")),
+        Message::assistant_text(format!("a1{text}")),
+        Message::user(format!("u2{text}")),
+        Message::assistant_text(format!("a2{text}")),
+    ];
+    // Each message is ~100 tokens; only the newest two fit in 250.
+    assert_eq!(
+        branch_messages_within_budget(&messages, Some(250)),
+        vec![messages[2].clone(), messages[3].clone()]
+    );
+    assert_eq!(branch_messages_within_budget(&messages, Some(0)), messages);
+    assert_eq!(branch_messages_within_budget(&messages, None), messages);
+    assert!(branch_messages_within_budget(&messages, Some(50)).is_empty());
+}
+
+#[test]
+fn branch_messages_within_budget_keeps_leading_summary_within_grace() {
+    let text = "x".repeat(400);
+    let messages = vec![
+        Message::user("[compaction summary]\nold"),
+        Message::user(format!("u1{text}")),
+        Message::assistant_text(format!("a1{text}")),
+    ];
+    // Newest two messages take ~201 tokens of a 220 budget; the tiny summary
+    // still fits inside the 90% grace threshold.
+    let selected = branch_messages_within_budget(&messages, Some(220));
+    assert_eq!(
+        selected,
+        vec![
+            Message::user("[compaction summary]\nold"),
+            messages[1].clone(),
+            messages[2].clone(),
+        ]
+    );
+}
+
+#[test]
+fn summarize_branch_with_budget_trims_messages_and_fork_uses_budget() {
+    let tmp = TempDir::new();
+    let store = FileSessionStore::new(tmp.path().join("sessions"));
+    let id = store.create().unwrap().id;
+    let text = "x".repeat(400);
+    let entries = append_messages(
+        &store,
+        &id,
+        &[
+            Message::user(format!("u1{text}")),
+            Message::assistant_text(format!("a1{text}")),
+            Message::user(format!("u2{text}")),
+            Message::assistant_text(format!("a2{text}")),
+        ],
+    );
+    let u1 = &entries[0];
+
+    let summarizer = MockSummarizer::new("TRIMMED");
+    let summary = block_on(summarize_branch_with_budget(
+        &store,
+        &id,
+        &u1.id,
+        Some(250),
+        &summarizer,
+    ))
+    .unwrap();
+    assert_eq!(summary, "TRIMMED");
+    assert_eq!(
+        *summarizer.seen.lock().unwrap(),
+        vec![
+            Message::user(format!("u2{text}")),
+            Message::assistant_text(format!("a2{text}")),
+        ]
+    );
+
+    let a1 = &entries[1];
+    let summarizer = MockSummarizer::new("FORK TRIMMED");
+    let outcome = block_on(fork_with_summary_with_budget(
+        &store,
+        &id,
+        &a1.id,
+        Some(250),
+        &summarizer,
+    ))
+    .unwrap();
+    assert!(outcome.summary_entry.is_some());
+    assert_eq!(
+        *summarizer.seen.lock().unwrap(),
+        vec![
+            Message::user(format!("u2{text}")),
+            Message::assistant_text(format!("a2{text}")),
+        ]
+    );
 }

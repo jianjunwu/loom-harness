@@ -10,7 +10,9 @@ pub mod store;
 pub mod usage;
 
 pub use branch::{
-    ForkOutcome, append_branch_summary, branch_since, fork_with_summary, summarize_branch,
+    ForkOutcome, append_branch_summary, branch_messages_within_budget, branch_since,
+    fork_with_summary, fork_with_summary_with_budget, summarize_branch,
+    summarize_branch_with_budget,
 };
 pub use compaction::{
     CompactionConfig, CompactionOptions, CompactionPlan, Summarizer, compact_session,

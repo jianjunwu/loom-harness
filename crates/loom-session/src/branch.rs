@@ -1,8 +1,8 @@
 use loom_core::{LoomError, Message};
 
-use crate::compaction::Summarizer;
+use crate::compaction::{Summarizer, estimate_message_tokens};
 use crate::entry::{EntryId, EntryKind, SessionEntry};
-use crate::session::{Session, project_entry};
+use crate::session::{Session, is_synthetic_summary_message, project_entry};
 use crate::store::SessionStore;
 
 /// Result of forking a session at an earlier entry.
@@ -103,6 +103,36 @@ pub fn branch_since(session: &Session, ancestor_id: &str) -> Result<Vec<Message>
     Ok(out)
 }
 
+/// Selects the newest branch messages that fit within `token_budget`, kept in
+/// chronological order. A summary message is retained past the cutoff while
+/// the accumulated total is below 90% of the budget because earlier summaries
+/// carry context that is expensive to lose. `None` or zero means no limit.
+pub fn branch_messages_within_budget(
+    messages: &[Message],
+    token_budget: Option<usize>,
+) -> Vec<Message> {
+    let Some(budget) = token_budget.filter(|budget| *budget > 0) else {
+        return messages.to_vec();
+    };
+    let mut selected = Vec::new();
+    let mut total = 0usize;
+    for message in messages.iter().rev() {
+        let tokens = estimate_message_tokens(message);
+        if total.saturating_add(tokens) > budget {
+            if is_synthetic_summary_message(message)
+                && total.saturating_mul(10) < budget.saturating_mul(9)
+            {
+                selected.push(message.clone());
+            }
+            break;
+        }
+        total = total.saturating_add(tokens);
+        selected.push(message.clone());
+    }
+    selected.reverse();
+    selected
+}
+
 /// Summarize the messages on the current path strictly after `ancestor_id`.
 pub async fn summarize_branch(
     store: &dyn SessionStore,
@@ -110,8 +140,21 @@ pub async fn summarize_branch(
     ancestor_id: &str,
     summarizer: &dyn Summarizer,
 ) -> Result<String, LoomError> {
+    summarize_branch_with_budget(store, session_id, ancestor_id, None, summarizer).await
+}
+
+/// Like [`summarize_branch`] but limits the summarized transcript to the newest
+/// messages fitting within `token_budget`.
+pub async fn summarize_branch_with_budget(
+    store: &dyn SessionStore,
+    session_id: &str,
+    ancestor_id: &str,
+    token_budget: Option<usize>,
+    summarizer: &dyn Summarizer,
+) -> Result<String, LoomError> {
     let session = store.load(session_id)?;
     let messages = branch_since(&session, ancestor_id)?;
+    let messages = branch_messages_within_budget(&messages, token_budget);
     if messages.is_empty() {
         return Err(LoomError::session("no branch messages to summarize"));
     }
@@ -143,6 +186,18 @@ pub async fn fork_with_summary(
     from_entry_id: &str,
     summarizer: &dyn Summarizer,
 ) -> Result<ForkOutcome, LoomError> {
+    fork_with_summary_with_budget(store, session_id, from_entry_id, None, summarizer).await
+}
+
+/// Like [`fork_with_summary`] but limits the summarized abandoned branch to
+/// the newest messages fitting within `token_budget`.
+pub async fn fork_with_summary_with_budget(
+    store: &dyn SessionStore,
+    session_id: &str,
+    from_entry_id: &str,
+    token_budget: Option<usize>,
+    summarizer: &dyn Summarizer,
+) -> Result<ForkOutcome, LoomError> {
     let session = store.load(session_id)?;
     let fork_entry_id = from_entry_id.to_string();
     if session.get(&fork_entry_id).is_none() {
@@ -159,6 +214,7 @@ pub async fn fork_with_summary(
         });
     }
     let messages = branch_since(&session, from_entry_id)?;
+    let messages = branch_messages_within_budget(&messages, token_budget);
     let summary = if messages.is_empty() {
         None
     } else {

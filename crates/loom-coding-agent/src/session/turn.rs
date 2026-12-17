@@ -364,10 +364,13 @@ impl CodingSession {
             self.resolved.params.clone(),
         )
         .with_cancel(cancel);
-        let outcome = loom_session::fork_with_summary(
+        let compaction = config::compaction_config(&self.resolved, &self.config);
+        let budget = (compaction.context_window > 0).then(|| compaction.input_budget());
+        let outcome = loom_session::fork_with_summary_with_budget(
             self.store.as_ref(),
             &self.session_id,
             entry_id,
+            budget,
             &summarizer,
         )
         .await?;
