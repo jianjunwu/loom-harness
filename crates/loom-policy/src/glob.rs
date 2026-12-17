@@ -12,11 +12,193 @@ pub(crate) enum GlobMode {
     Path,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum Token {
+    Literal(char),
+    AnyChar { allow_slash: bool },
+    Star { crosses_slash: bool },
+    DoubleStar,
+    DoubleStarSlash,
+}
+
+fn parse_pattern(pattern: &str, mode: GlobMode) -> Vec<Token> {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut tokens = Vec::new();
+    let mut index = 0;
+    while index < chars.len() {
+        match chars[index] {
+            '\\' => {
+                if index + 1 < chars.len() {
+                    tokens.push(Token::Literal(chars[index + 1]));
+                    index += 2;
+                } else {
+                    // A trailing lone backslash matches a literal backslash.
+                    tokens.push(Token::Literal('\\'));
+                    index += 1;
+                }
+            }
+            '?' => {
+                tokens.push(Token::AnyChar {
+                    allow_slash: mode == GlobMode::Command,
+                });
+                index += 1;
+            }
+            '*' => {
+                let is_double =
+                    mode == GlobMode::Path && index + 1 < chars.len() && chars[index + 1] == '*';
+                if is_double {
+                    // Collapse any run of stars into one `**` token.
+                    let mut end = index + 2;
+                    while end < chars.len() && chars[end] == '*' {
+                        end += 1;
+                    }
+                    if end < chars.len() && chars[end] == '/' {
+                        tokens.push(Token::DoubleStarSlash);
+                        index = end + 1;
+                    } else {
+                        tokens.push(Token::DoubleStar);
+                        index = end;
+                    }
+                } else {
+                    tokens.push(Token::Star {
+                        crosses_slash: mode == GlobMode::Command,
+                    });
+                    index += 1;
+                }
+            }
+            ch => {
+                tokens.push(Token::Literal(ch));
+                index += 1;
+            }
+        }
+    }
+    tokens
+}
+
 pub(crate) fn glob_match(pattern: &str, text: &str, mode: GlobMode) -> bool {
-    let pattern: Vec<char> = pattern.chars().collect();
-    let text: Vec<char> = text.chars().collect();
-    let mut memo = vec![vec![None; text.len() + 1]; pattern.len() + 1];
-    match_at(&pattern, &text, 0, 0, mode, &mut memo)
+    let tokens = parse_pattern(pattern, mode);
+    let token_count = tokens.len();
+    // `**/` needs a second state to distinguish "at a segment boundary" (ready
+    // to skip or consume a whole segment) from "mid-segment" (must reach the
+    // next `/` before leaving the token).
+    let mut loop_nodes = vec![usize::MAX; token_count];
+    let mut node_count = token_count + 1;
+    for (index, token) in tokens.iter().enumerate() {
+        if matches!(token, Token::DoubleStarSlash) {
+            loop_nodes[index] = node_count;
+            node_count += 1;
+        }
+    }
+    let mut loop_owners = vec![usize::MAX; node_count];
+    for (index, token) in tokens.iter().enumerate() {
+        if matches!(token, Token::DoubleStarSlash) {
+            loop_owners[loop_nodes[index]] = index;
+        }
+    }
+
+    let mut active_seen = vec![false; node_count];
+    let mut active = Vec::new();
+    let mut stack = Vec::new();
+    push_closure(0, &tokens, &mut active, &mut active_seen, &mut stack);
+    let mut next_active = Vec::new();
+    let mut next_seen = vec![false; node_count];
+    for ch in text.chars() {
+        next_active.clear();
+        for &node in &active {
+            if node < token_count {
+                match tokens[node] {
+                    Token::Literal(expected) if expected == ch => push_closure(
+                        node + 1,
+                        &tokens,
+                        &mut next_active,
+                        &mut next_seen,
+                        &mut stack,
+                    ),
+                    Token::AnyChar { allow_slash } if allow_slash || ch != '/' => {
+                        push_closure(
+                            node + 1,
+                            &tokens,
+                            &mut next_active,
+                            &mut next_seen,
+                            &mut stack,
+                        );
+                    }
+                    Token::Star { crosses_slash } if crosses_slash || ch != '/' => {
+                        push_closure(node, &tokens, &mut next_active, &mut next_seen, &mut stack);
+                    }
+                    Token::DoubleStar => {
+                        push_closure(node, &tokens, &mut next_active, &mut next_seen, &mut stack)
+                    }
+                    Token::DoubleStarSlash => {
+                        if ch == '/' {
+                            push_closure(
+                                node,
+                                &tokens,
+                                &mut next_active,
+                                &mut next_seen,
+                                &mut stack,
+                            );
+                        } else {
+                            push_raw(loop_nodes[node], &mut next_active, &mut next_seen);
+                        }
+                    }
+                    _ => {}
+                }
+            } else {
+                let owner = loop_owners[node];
+                if owner == usize::MAX {
+                    continue;
+                }
+                if ch == '/' {
+                    push_closure(owner, &tokens, &mut next_active, &mut next_seen, &mut stack);
+                } else {
+                    push_raw(node, &mut next_active, &mut next_seen);
+                }
+            }
+        }
+        for &node in &active {
+            active_seen[node] = false;
+        }
+        std::mem::swap(&mut active, &mut next_active);
+        std::mem::swap(&mut active_seen, &mut next_seen);
+        if active.is_empty() {
+            return false;
+        }
+    }
+    active_seen[token_count]
+}
+
+fn push_raw(node: usize, active: &mut Vec<usize>, seen: &mut [bool]) {
+    if !seen[node] {
+        seen[node] = true;
+        active.push(node);
+    }
+}
+
+fn push_closure(
+    start: usize,
+    tokens: &[Token],
+    active: &mut Vec<usize>,
+    seen: &mut [bool],
+    stack: &mut Vec<usize>,
+) {
+    stack.clear();
+    stack.push(start);
+    while let Some(node) = stack.pop() {
+        if seen[node] {
+            continue;
+        }
+        seen[node] = true;
+        active.push(node);
+        if node < tokens.len()
+            && matches!(
+                tokens[node],
+                Token::Star { .. } | Token::DoubleStar | Token::DoubleStarSlash
+            )
+        {
+            stack.push(node + 1);
+        }
+    }
 }
 
 /// Escape glob metacharacters (`\`, `*`, `?`) so the result matches only the
@@ -30,92 +212,6 @@ pub fn escape_glob(text: &str) -> String {
         escaped.push(ch);
     }
     escaped
-}
-
-/// Memoized recursive matcher. `(pi, ti)` is the next pattern/text position;
-/// memoization keeps backtracking over multiple wildcards polynomial instead of
-/// exponential on adversarial patterns.
-fn match_at(
-    pattern: &[char],
-    text: &[char],
-    pi: usize,
-    ti: usize,
-    mode: GlobMode,
-    memo: &mut [Vec<Option<bool>>],
-) -> bool {
-    if let Some(result) = memo[pi][ti] {
-        return result;
-    }
-    let result = if pi == pattern.len() {
-        ti == text.len()
-    } else if pattern[pi] == '\\' {
-        if pi + 1 < pattern.len() {
-            ti < text.len()
-                && pattern[pi + 1] == text[ti]
-                && match_at(pattern, text, pi + 2, ti + 1, mode, memo)
-        } else {
-            // A trailing lone backslash matches a literal backslash.
-            ti < text.len()
-                && text[ti] == '\\'
-                && match_at(pattern, text, pi + 1, ti + 1, mode, memo)
-        }
-    } else if pattern[pi] == '*' {
-        match_star(pattern, text, pi, ti, mode, memo)
-    } else if pattern[pi] == '?' {
-        ti < text.len()
-            && (mode == GlobMode::Command || text[ti] != '/')
-            && match_at(pattern, text, pi + 1, ti + 1, mode, memo)
-    } else {
-        ti < text.len()
-            && pattern[pi] == text[ti]
-            && match_at(pattern, text, pi + 1, ti + 1, mode, memo)
-    };
-    memo[pi][ti] = Some(result);
-    result
-}
-
-fn match_star(
-    pattern: &[char],
-    text: &[char],
-    pi: usize,
-    ti: usize,
-    mode: GlobMode,
-    memo: &mut [Vec<Option<bool>>],
-) -> bool {
-    let is_double = mode == GlobMode::Path && pi + 1 < pattern.len() && pattern[pi + 1] == '*';
-    if is_double {
-        // Collapse any run of stars into one `**` token.
-        let mut end = pi + 2;
-        while end < pattern.len() && pattern[end] == '*' {
-            end += 1;
-        }
-        if end < pattern.len() && pattern[end] == '/' {
-            // `**/` matches zero or more whole segments. Either skip the token
-            // entirely (including its slash) or consume one whole segment up
-            // to and including the next `/`, so the following pattern element
-            // always starts at a segment boundary rather than mid-segment.
-            if match_at(pattern, text, end + 1, ti, mode, memo) {
-                return true;
-            }
-            let mut pos = ti;
-            while pos < text.len() {
-                if text[pos] == '/' {
-                    return match_at(pattern, text, pi, pos + 1, mode, memo);
-                }
-                pos += 1;
-            }
-            return false;
-        }
-        // Trailing or embedded `**` matches any sequence including `/`.
-        return match_at(pattern, text, end, ti, mode, memo)
-            || (ti < text.len() && match_at(pattern, text, pi, ti + 1, mode, memo));
-    }
-    // Single `*`: skips the token or consumes one character. In path mode it
-    // cannot consume `/`, so it stays within one path segment.
-    match_at(pattern, text, pi + 1, ti, mode, memo)
-        || (ti < text.len()
-            && (mode == GlobMode::Command || text[ti] != '/')
-            && match_at(pattern, text, pi, ti + 1, mode, memo))
 }
 
 #[cfg(test)]
@@ -151,5 +247,16 @@ mod tests {
             "src/a/tests/b/file.rs",
             GlobMode::Path
         ));
+    }
+
+    #[test]
+    fn long_text_and_patterns_do_not_overflow_the_stack() {
+        let text = "a".repeat(200_000);
+        assert!(glob_match("*", &text, GlobMode::Command));
+        assert!(glob_match("**", &text, GlobMode::Path));
+        let pattern = "?".repeat(100_000);
+        let text = "a".repeat(100_000);
+        assert!(glob_match(&pattern, &text, GlobMode::Path));
+        assert!(!glob_match(&pattern, &"a".repeat(99_999), GlobMode::Path));
     }
 }
