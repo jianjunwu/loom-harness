@@ -809,7 +809,7 @@ async fn delegate_child_prompt_respects_parent_session_workspace_trust() {
 
 #[tokio::test]
 async fn delegate_tool_declares_sequential_mutating_metadata() {
-    use loom_core::{ExecutionMode, Tool};
+    use loom_core::ExecutionMode;
 
     let dir = tempdir().unwrap();
     let workspace = dir.path().join("ws");
