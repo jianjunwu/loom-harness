@@ -4,7 +4,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use loom_core::{
-    AgentEndReason, AgentEvent, ArtifactRef, ContentBlock, LoomError, StopReason, ToolResult, Usage,
+    AgentEndReason, AgentEvent, ArtifactRef, ContentBlock, LoomError, Role, StopReason, ToolResult,
+    Usage,
 };
 use loom_protocol::{MessageDelta, SessionEvent, ToolUpdate, TruncatedOutput};
 use uuid::Uuid;
@@ -80,13 +81,19 @@ impl Translator {
                 }]
             }
             AgentEvent::MessageStart { message } => {
-                let message_id = Uuid::new_v4().simple().to_string();
-                self.current_message_id = Some(message_id.clone());
-                vec![SessionEvent::MessageStart {
-                    message_id,
-                    role: message.role,
-                    turn_id: self.turn_id.clone(),
-                }]
+                // User messages are synthesized by the app-server for prompts
+                // and follow-ups; backend echoes would duplicate them.
+                if message.role == Role::User {
+                    Vec::new()
+                } else {
+                    let message_id = Uuid::new_v4().simple().to_string();
+                    self.current_message_id = Some(message_id.clone());
+                    vec![SessionEvent::MessageStart {
+                        message_id,
+                        role: message.role,
+                        turn_id: self.turn_id.clone(),
+                    }]
+                }
             }
             AgentEvent::MessageUpdate { delta } => {
                 let message_id = self.ensure_message_id();
@@ -96,12 +103,19 @@ impl Translator {
                 }]
             }
             AgentEvent::MessageEnd { message } => {
+                if message.role == Role::User {
+                    return events;
+                }
                 let message_id = self
                     .current_message_id
                     .take()
                     .unwrap_or_else(|| Uuid::new_v4().simple().to_string());
-                self.last_usage = message.usage;
-                self.last_stop_reason = message.stop_reason.clone();
+                // Tool-result messages carry no usage/stop reason; only the
+                // assistant message should feed the turn's summary fields.
+                if message.role == Role::Assistant {
+                    self.last_usage = message.usage;
+                    self.last_stop_reason = message.stop_reason.clone();
+                }
                 vec![SessionEvent::MessageEnd {
                     message_id,
                     message: message.clone(),
@@ -670,5 +684,80 @@ mod tests {
                 reason: AgentEndReason::Error
             }
         );
+    }
+}
+
+#[cfg(test)]
+mod user_message_tests {
+    use super::*;
+    use loom_core::{Message, Role, StopReason, Usage};
+
+    fn sample_usage() -> Usage {
+        Usage {
+            input_tokens: 12,
+            output_tokens: 3,
+            cache_read_input_tokens: None,
+            cache_creation_input_tokens: None,
+        }
+    }
+
+    #[test]
+    fn user_messages_are_filtered_and_tool_messages_keep_turn_usage() {
+        let mut translator = Translator::new("t1".into(), Arc::new(AtomicUsize::new(0)));
+        let started = translator.translate(&AgentEvent::TurnStart { turn: 1 });
+        assert!(matches!(started.as_slice(), [SessionEvent::TurnStart { .. }]));
+
+        let user = Message::user("hello");
+        translator.translate(&AgentEvent::MessageStart {
+            message: user.clone(),
+        });
+        let user_end = translator.translate(&AgentEvent::MessageEnd { message: user });
+        assert!(
+            user_end.is_empty(),
+            "backend user echoes must not duplicate synthesized messages: {user_end:?}"
+        );
+
+        let mut assistant = Message::assistant_text("hi");
+        assistant.usage = Some(sample_usage());
+        assistant.stop_reason = Some(StopReason::ToolUse);
+        translator.translate(&AgentEvent::MessageStart {
+            message: Message::assistant(vec![]),
+        });
+        let assistant_end = translator.translate(&AgentEvent::MessageEnd {
+            message: assistant.clone(),
+        });
+        assert!(assistant_end.iter().any(|event| matches!(
+            event,
+            SessionEvent::MessageEnd { message, .. } if message.role == Role::Assistant
+        )));
+
+        let tool_end = translator.translate(&AgentEvent::MessageEnd {
+            message: Message::tool_results(vec![ContentBlock::tool_result(
+                "c1",
+                Some("read".to_string()),
+                vec![ContentBlock::text("ok")],
+                false,
+            )]),
+        });
+        assert!(matches!(
+            tool_end.as_slice(),
+            [SessionEvent::MessageEnd { .. }]
+        ));
+
+        translator.translate(&AgentEvent::TurnEnd { turn: 1 });
+        let terminal = translator.translate(&AgentEvent::AgentEnd {
+            reason: AgentEndReason::Completed,
+        });
+        let (usage, stop_reason) = terminal
+            .iter()
+            .find_map(|event| match event {
+                SessionEvent::TurnEnd {
+                    usage, stop_reason, ..
+                } => Some((usage.clone(), stop_reason.clone())),
+                _ => None,
+            })
+            .expect("turn_end event");
+        assert_eq!(usage, Some(sample_usage()));
+        assert_eq!(stop_reason, Some(StopReason::ToolUse));
     }
 }
