@@ -121,6 +121,34 @@ async fn initialize_returns_typed_result() {
     assert_eq!(result.server_info.version, "0.1.0");
     assert!(result.capabilities.attachments);
     assert!(result.capabilities.compaction_events);
+    assert!(result.workspace.is_none());
+}
+
+#[tokio::test]
+async fn initialize_parses_workspace_metadata() {
+    let (client, _events, mut peer) = connect_pair().await;
+    let task = tokio::spawn({
+        let client = client.clone();
+        async move { client.initialize().await }
+    });
+    let request = peer.read_line().await.expect("initialize request");
+    peer.send(&json!({
+        "jsonrpc": "2.0",
+        "id": request["id"],
+        "result": {
+            "server_info": {"name": "test-server", "version": "0.1.0"},
+            "protocol_version": 1,
+            "api_version": 1,
+            "capabilities": {"attachments": true},
+            "workspace": {"root": "/tmp/project", "name": "project"}
+        }
+    }))
+    .await;
+
+    let result = task.await.expect("join").expect("initialize result");
+    let workspace = result.workspace.expect("workspace metadata");
+    assert_eq!(workspace.root, "/tmp/project");
+    assert_eq!(workspace.name.as_deref(), Some("project"));
 }
 
 #[tokio::test]

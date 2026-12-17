@@ -41,6 +41,8 @@ pub struct ServerConfig {
     pub store: Option<Arc<dyn SessionStore>>,
     /// Fallback model catalog for `model/list` without a session runtime.
     pub models: Option<ModelListSource>,
+    /// Workspace metadata reported in the `initialize` result.
+    pub workspace: Option<loom_protocol::WorkspaceInfo>,
 }
 
 impl ServerConfig {
@@ -56,6 +58,7 @@ impl ServerConfig {
             journal_dir: None,
             store: None,
             models: None,
+            workspace: None,
         }
     }
 
@@ -71,6 +74,11 @@ impl ServerConfig {
 
     pub fn with_models(mut self, models: ModelListSource) -> Self {
         self.models = Some(models);
+        self
+    }
+
+    pub fn with_workspace(mut self, workspace: loom_protocol::WorkspaceInfo) -> Self {
+        self.workspace = Some(workspace);
         self
     }
 }

@@ -93,6 +93,7 @@ pub async fn initialize(state: &ConnectionState, request: &Request) -> Result<Va
                 .collect(),
             durable_journal: state.config.journal_dir.is_some(),
         },
+        workspace: state.config.workspace.clone(),
     };
     to_value(result)
 }

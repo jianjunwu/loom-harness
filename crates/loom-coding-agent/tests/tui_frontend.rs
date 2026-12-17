@@ -83,7 +83,7 @@ async fn in_process_connection_initializes_and_loads_sessions() {
     env.remove("LOOM_PROVIDER");
     env.remove("LOOM_BASE_URL");
 
-    let (client, events, mut server) = connect_in_process(workspace, test_config())
+    let (client, events, mut server) = connect_in_process(workspace.clone(), test_config())
         .await
         .expect("in-process connect");
     let initialized = client.initialize().await.expect("initialize");
@@ -91,6 +91,9 @@ async fn in_process_connection_initializes_and_loads_sessions() {
         initialized.protocol_version,
         loom_protocol::PROTOCOL_VERSION
     );
+    let workspace_info = initialized.workspace.expect("workspace metadata");
+    assert_eq!(workspace_info.root, workspace.display().to_string());
+    assert_eq!(workspace_info.name.as_deref(), Some("ws"));
 
     let created = client.session_create(None).await.expect("session/create");
     let subscribed = client

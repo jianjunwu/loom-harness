@@ -77,12 +77,14 @@ fn initialize_roundtrip_and_capabilities_defaults() {
             methods: vec!["initialize".into(), "model/list".into()],
             durable_journal: true,
         },
+        workspace: None,
     };
     let value = serde_json::to_value(&result).unwrap();
     assert_eq!(value["capabilities"]["media"][0], "image");
     assert_eq!(value["capabilities"]["streaming"]["tool_output"], true);
     assert_eq!(value["capabilities"]["methods"][0], "initialize");
     assert_eq!(value["capabilities"]["durable_journal"], true);
+    assert!(value.get("workspace").is_none());
     let roundtrip: InitializeResult = serde_json::from_value(value).unwrap();
     assert_eq!(roundtrip, result);
 

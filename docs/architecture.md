@@ -478,7 +478,10 @@ frontends.
   and extension metadata/errors; `extension/reload` reports `reloaded`.
   `initialize` advertises `protocol_version` (1), `api_version`
   (`loom_protocol::EXTENSION_API_VERSION`, 1) in its result, `capabilities.methods`
-  (all 30 methods), and `durable_journal`. Snapshots carry `info: SessionInfo`
+  (all 30 methods), `durable_journal`, and optional `workspace`
+  (`WorkspaceInfo { root, name? }`, set via `ServerConfig::with_workspace`;
+  coding-agent `app_server_components` reports the workspace path and
+  directory basename, and unset servers omit the field). Snapshots carry `info: SessionInfo`
   (name, model, permission mode, thinking level, plan state, context usage)
   and `messages: Vec<SnapshotMessage { entry_id?, message }>` capped to the
   newest `SNAPSHOT_MESSAGE_LIMIT` (200) persisted projected messages plus
@@ -803,7 +806,8 @@ servers use `mcp.json` (user `<config_dir>/mcp.json` plus trusted project
   `loom-app-client`, never on `loom-coding-agent`; all runtime effects go
   through app-server methods and the event stream. The coding-agent TUI entry
   uses `app_server_components` and an in-process duplex so `--app-server` and
-  the TUI share one host setup. Shutdown drops the client/event stream, awaits
+  the TUI share one host setup, including the `initialize` workspace metadata.
+  Shutdown drops the client/event stream, awaits
   the server task for a bounded 1 s timeout, then aborts it; a TUI error is
   preferred over a server error. `loom` enters the TUI only when stdin and
   stdout are both TTYs and `--repl`/`--app-server`/`--print`/help/version are

@@ -1,6 +1,7 @@
 mod common;
 
 use common::{TestEnv, spawn_server, spawn_server_with};
+use loom_protocol::WorkspaceInfo;
 use loom_protocol::jsonrpc::Request;
 use serde_json::{Value, json};
 
@@ -60,6 +61,7 @@ async fn initialize_handshake_sequence_and_capabilities() {
     assert_eq!(result["capabilities"]["compaction_events"], true);
     assert_eq!(result["capabilities"]["retry_events"], true);
     assert_eq!(result["capabilities"]["durable_journal"], false);
+    assert!(result.get("workspace").is_none());
     let methods = result["capabilities"]["methods"]
         .as_array()
         .expect("methods array");
@@ -113,6 +115,31 @@ async fn initialize_handshake_sequence_and_capabilities() {
         )
         .await;
     assert_eq!(duplicate["code"], -32003);
+}
+
+#[tokio::test]
+async fn initialize_reports_configured_workspace() {
+    let env = TestEnv::new(vec![]);
+    let config = env.server_config().with_workspace(WorkspaceInfo {
+        root: "/tmp/project".into(),
+        name: Some("project".into()),
+    });
+    let (mut client, _handle) = spawn_server_with(&env, config, 64 * 1024);
+    let result = client.initialize().await;
+    assert_eq!(
+        result["workspace"],
+        json!({"root": "/tmp/project", "name": "project"})
+    );
+
+    // Without a display name only `root` is serialized.
+    let env = TestEnv::new(vec![]);
+    let config = env.server_config().with_workspace(WorkspaceInfo {
+        root: "/tmp/project".into(),
+        name: None,
+    });
+    let (mut client, _handle) = spawn_server_with(&env, config, 64 * 1024);
+    let result = client.initialize().await;
+    assert_eq!(result["workspace"], json!({"root": "/tmp/project"}));
 }
 
 #[tokio::test]

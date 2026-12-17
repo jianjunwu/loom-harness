@@ -34,7 +34,7 @@ pub use params::{
     SessionLoadParams, SessionPlanParams, SessionPromptParams, SessionResumeParams,
     SessionSetModelParams, SessionSetNameParams, SessionSetPermissionModeParams,
     SessionSetThinkingParams, SessionSubscribeParams, SessionSwitchLeafParams, SessionTreeParams,
-    StreamingBehavior, StreamingCapabilities,
+    StreamingBehavior, StreamingCapabilities, WorkspaceInfo,
 };
 pub use results::{
     ActiveTurn, ArtifactReadResult, AttachmentAbortResult, AttachmentBeginResult,

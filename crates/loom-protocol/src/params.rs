@@ -33,6 +33,17 @@ pub struct ServerInfo {
     pub version: String,
 }
 
+/// Workspace the server operates on, advertised in the `initialize` result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceInfo {
+    /// Workspace root path string.
+    pub root: String,
+    /// Optional human-readable display name (for example the directory
+    /// basename).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
 /// Streaming capabilities advertised by the server; absent flags mean false.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -83,6 +94,10 @@ pub struct InitializeResult {
     #[serde(default)]
     pub api_version: u32,
     pub capabilities: ServerCapabilities,
+    /// Workspace metadata configured on the server; omitted when the server
+    /// has no workspace (older servers omit it too).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<WorkspaceInfo>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]

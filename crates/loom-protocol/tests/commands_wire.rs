@@ -191,16 +191,19 @@ fn initialize_version_fields_and_defaults() {
         protocol_version: PROTOCOL_VERSION,
         api_version: EXTENSION_API_VERSION,
         capabilities: ServerCapabilities::default(),
+        workspace: None,
     };
     let value = serde_json::to_value(&result).unwrap();
     assert_eq!(value["protocol_version"], 1);
     assert_eq!(value["api_version"], 1);
+    assert!(value.get("workspace").is_none());
     assert_eq!(
         serde_json::from_value::<InitializeResult>(value).unwrap(),
         result
     );
 
-    // Older servers omitting `api_version` deserialize as zero.
+    // Older servers omitting `api_version` and `workspace` deserialize as zero
+    // and none.
     let legacy: InitializeResult = serde_json::from_value(json!({
         "server_info": {"name": "loom", "version": "0.1.0"},
         "protocol_version": 1,
@@ -209,6 +212,56 @@ fn initialize_version_fields_and_defaults() {
     .unwrap();
     assert_eq!(legacy.api_version, 0);
     assert_eq!(legacy.protocol_version, 1);
+    assert!(legacy.workspace.is_none());
+}
+
+#[test]
+fn initialize_workspace_metadata_roundtrip_and_omissions() {
+    let workspace = WorkspaceInfo {
+        root: "/tmp/project".into(),
+        name: Some("project".into()),
+    };
+    let value = serde_json::to_value(&workspace).unwrap();
+    assert_eq!(value, json!({"root": "/tmp/project", "name": "project"}));
+    assert_eq!(
+        serde_json::from_value::<WorkspaceInfo>(value).unwrap(),
+        workspace
+    );
+
+    // The display name is optional and omitted when absent.
+    let unnamed = WorkspaceInfo {
+        root: "/tmp/project".into(),
+        name: None,
+    };
+    let value = serde_json::to_value(&unnamed).unwrap();
+    assert_eq!(value, json!({"root": "/tmp/project"}));
+    assert_eq!(
+        serde_json::from_value::<WorkspaceInfo>(value).unwrap(),
+        unnamed
+    );
+
+    // `root` is required.
+    assert!(serde_json::from_value::<WorkspaceInfo>(json!({"name": "project"})).is_err());
+
+    let result = InitializeResult {
+        server_info: ServerInfo {
+            name: "loom".into(),
+            version: "0.1.0".into(),
+        },
+        protocol_version: PROTOCOL_VERSION,
+        api_version: EXTENSION_API_VERSION,
+        capabilities: ServerCapabilities::default(),
+        workspace: Some(workspace.clone()),
+    };
+    let value = serde_json::to_value(&result).unwrap();
+    assert_eq!(
+        value["workspace"],
+        json!({"root": "/tmp/project", "name": "project"})
+    );
+    assert_eq!(
+        serde_json::from_value::<InitializeResult>(value).unwrap(),
+        result
+    );
 }
 
 #[test]

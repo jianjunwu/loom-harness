@@ -113,7 +113,8 @@ Result:
     "retry_events": true,
     "methods": ["initialize", "model/list", "session/create", "..."],
     "durable_journal": true
-  }
+  },
+  "workspace": {"root": "/path/to/workspace", "name": "workspace"}
 }
 ```
 
@@ -123,6 +124,11 @@ Result:
   currently `1`); older servers that omit it deserialize as `0`.
 - `server_info.name` defaults to `loom-app-server` and is configurable on
   `ServerConfig`; `server_info.version` is the crate version.
+- `workspace` is optional (`WorkspaceInfo`): `root` is the workspace path
+  string and `name` (optional) is a display name such as the directory
+  basename. The server omits it when no workspace is configured, and clients
+  deserialize an absent field as `None`. The reference CLI `--app-server` and
+  the in-process TUI server report the workspace root and its basename.
 - `media` lists `MediaKind` values accepted by the host; `steering` lists the
   accepted `streaming_behavior` values.
 - `methods` enumerates every request method in `loom_protocol::methods::ALL`
@@ -940,6 +946,8 @@ These are host-library knobs on `ServerConfig`, not wire fields:
   `session/set_name`, `session/delete`) when no runtime owns the session.
 - `models` — fallback model source for `model/list` without a session.
 - `server_name` / `server_version` — reported in `initialize`.
+- `workspace` — optional `WorkspaceInfo { root, name? }` reported in
+  `initialize`; set with `ServerConfig::with_workspace` and omitted when unset.
 
 The host binds the coding agent through the `SessionBackend` trait and
 `BackendFactory`: `SessionBackend` exposes `session_id`, `model`, `store`,

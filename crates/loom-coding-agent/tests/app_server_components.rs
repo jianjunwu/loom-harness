@@ -105,7 +105,14 @@ async fn shared_components_drive_in_process_server_with_stdio_configuration() {
 
     let mut client = {
         let (mut client, _handle) = spawn_components(&ws, test_config());
-        client.initialize().await;
+        let initialized = client.initialize().await;
+        assert_eq!(
+            initialized["workspace"],
+            json!({
+                "root": ws.display().to_string(),
+                "name": ws.file_name().unwrap().to_string_lossy(),
+            })
+        );
         let listed = client.call("model/list", json!({})).await;
         let listed_models = listed["models"].as_array().expect("models array");
         assert_eq!(listed_models.len(), first_models.len());

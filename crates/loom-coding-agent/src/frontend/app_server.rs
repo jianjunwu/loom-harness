@@ -1,11 +1,12 @@
 //! App-server frontend entry: wires stdio, the durable journal, the file
 //! session store, model listing, and the coding-agent backend factory.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use loom_app_server::{BackendFactory, ServerConfig};
 use loom_core::LoomError;
+use loom_protocol::WorkspaceInfo;
 use loom_session::{FileSessionStore, SessionStore};
 
 use crate::app_server::app_server_factory;
@@ -36,9 +37,21 @@ pub fn app_server_components(workspace: PathBuf, config: Config) -> (ServerConfi
     let server_config = ServerConfig::new(Arc::new(FileBlobStore::for_workspace(&workspace)))
         .with_journal_dir(journal_dir)
         .with_store(store)
-        .with_models(models);
+        .with_models(models)
+        .with_workspace(workspace_info(&workspace));
     let factory = app_server_factory(workspace, config, None);
     (server_config, factory)
+}
+
+fn workspace_info(workspace: &Path) -> WorkspaceInfo {
+    let name = workspace
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty());
+    WorkspaceInfo {
+        root: workspace.display().to_string(),
+        name,
+    }
 }
 
 /// Serve the JSON-RPC app-server protocol over stdin/stdout until EOF.
