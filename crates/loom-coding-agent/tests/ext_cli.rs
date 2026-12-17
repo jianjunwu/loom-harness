@@ -419,3 +419,21 @@ fn ext_cli_search_update_and_project_trust_gating() {
     let nothing = assert_success(&env.run(&["update", "--project"]));
     assert!(nothing.contains("nothing to update"), "{nothing}");
 }
+
+#[test]
+fn ext_cli_approve_added_capabilities_equals_form_rejects_flag_like_value() {
+    let env = TestEnv::new();
+    env.write_user_config("trust_project = true\n");
+    let source = env.workspace.join("source/flagequalspkg");
+    write_package_source(&source, "flagequalspkg", "1.0.0", &["tool:register"], "");
+    let spec = format!("local:{}", source.display());
+
+    let output = env.run(&["install", &spec, "--approve-added-capabilities=--project"]);
+    let text = assert_exit(&output, 2);
+    assert!(
+        text.contains("--approve-added-capabilities requires a comma-separated token list"),
+        "{text}"
+    );
+    assert!(!env.config_dir.join("packages").exists());
+    assert!(!env.workspace.join(".loom/packages").exists());
+}

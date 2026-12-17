@@ -130,6 +130,12 @@ fn parse_ext_args(args: &[String]) -> Result<Option<Parsed>, ExtCliError> {
                     )));
                 }
                 let value = &other["--approve-added-capabilities=".len()..];
+                if value.starts_with('-') {
+                    return Err(ExtCliError::Usage(
+                        "--approve-added-capabilities requires a comma-separated token list"
+                            .to_string(),
+                    ));
+                }
                 approvals = Some(parse_approvals(value)?);
             }
             other if other.starts_with('-') && other != "-" => {
