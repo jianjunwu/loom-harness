@@ -796,6 +796,32 @@ async fn plan_persists_across_compaction_and_resume() {
     );
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn plan_prompt_ignores_symlinked_plan_file() {
+    use std::os::unix::fs::symlink;
+
+    let (dir, workspace) = make_workspace();
+    let provider = Arc::new(ScriptedProvider::new(vec![assistant_text("ok")]));
+    let mut session =
+        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+    let plan_path = session.plan_path().to_path_buf();
+    std::fs::create_dir_all(plan_path.parent().unwrap()).unwrap();
+    let secret = dir.path().join("secret.txt");
+    std::fs::write(&secret, "TOP SECRET").unwrap();
+    symlink(&secret, &plan_path).unwrap();
+
+    assert_eq!(session.plan_contents(), None);
+    assert_eq!(
+        run_turn(&mut session, "hi").await,
+        AgentEndReason::Completed
+    );
+    let requests = provider.requests();
+    let system = requests[0].system.as_deref().unwrap();
+    assert!(!system.contains("TOP SECRET"), "{system}");
+    assert!(!system.contains("# Plan\n"), "{system}");
+}
+
 #[tokio::test]
 async fn inactive_exit_plan_mode_asks_under_default_policy_without_writing() {
     let (_dir, workspace) = make_workspace();

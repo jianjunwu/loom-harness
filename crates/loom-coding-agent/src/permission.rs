@@ -1,3 +1,4 @@
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -7,6 +8,8 @@ use loom_policy::PolicyEngine;
 
 const PLAN_WRITE_DENIED: &str =
     "plan mode is read-only; only files under .loom/plans may be modified";
+/// Upper bound on plan bytes embedded in the system prompt.
+pub const PLAN_MAX_BYTES: usize = 64 * 1024;
 
 fn absolutize(path: &Path) -> PathBuf {
     if path.is_absolute() {
@@ -81,8 +84,25 @@ impl PlanModeState {
     }
 
     /// Non-empty plan file contents, or `None` when no plan has been written.
+    /// Applies the same path confinement and symlink checks as plan writes,
+    /// requires a regular file, and refuses files larger than `PLAN_MAX_BYTES`.
     pub fn plan_contents(&self) -> Option<String> {
-        let contents = std::fs::read_to_string(&self.plan_path).ok()?;
+        if !self.plan_path_is_confined() {
+            return None;
+        }
+        let metadata = std::fs::symlink_metadata(&self.plan_path).ok()?;
+        if !metadata.is_file() || metadata.len() > PLAN_MAX_BYTES as u64 {
+            return None;
+        }
+        let file = std::fs::File::open(&self.plan_path).ok()?;
+        let mut bytes = Vec::new();
+        file.take(PLAN_MAX_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        if bytes.len() > PLAN_MAX_BYTES {
+            return None;
+        }
+        let contents = String::from_utf8(bytes).ok()?;
         if contents.trim().is_empty() {
             None
         } else {
@@ -370,6 +390,38 @@ mod tests {
                 "plan mode is read-only; tool `bash` is unavailable until the plan is approved"
             )
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn plan_contents_ignores_symlink_target() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("ws");
+        let plan = PlanModeState::new(&workspace, "sess1");
+        std::fs::create_dir_all(plan.plan_dir()).unwrap();
+        let secret = dir.path().join("secret.txt");
+        std::fs::write(&secret, "TOP SECRET").unwrap();
+        symlink(&secret, plan.plan_path()).unwrap();
+        assert_eq!(plan.plan_contents(), None);
+    }
+
+    #[test]
+    fn plan_contents_caps_size_and_rejects_non_regular_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("ws");
+        let plan = PlanModeState::new(&workspace, "sess1");
+        std::fs::create_dir_all(plan.plan_dir()).unwrap();
+        std::fs::write(plan.plan_path(), "# Plan\n- step").unwrap();
+        assert_eq!(plan.plan_contents().as_deref(), Some("# Plan\n- step"));
+
+        std::fs::write(plan.plan_path(), "x".repeat(128 * 1024)).unwrap();
+        assert_eq!(plan.plan_contents(), None);
+
+        std::fs::remove_file(plan.plan_path()).unwrap();
+        std::fs::create_dir(plan.plan_path()).unwrap();
+        assert_eq!(plan.plan_contents(), None);
     }
 
     #[test]
