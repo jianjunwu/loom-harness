@@ -105,6 +105,12 @@ fn parse_ext_args(args: &[String]) -> Result<Option<Parsed>, ExtCliError> {
                             .to_string(),
                     ));
                 };
+                if value.trim().is_empty() || value.starts_with('-') {
+                    return Err(ExtCliError::Usage(
+                        "--approve-added-capabilities requires a comma-separated token list"
+                            .to_string(),
+                    ));
+                }
                 approvals = Some(parse_approvals(value)?);
                 index += 1;
             }

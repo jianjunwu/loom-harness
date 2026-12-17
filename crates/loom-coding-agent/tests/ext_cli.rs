@@ -173,6 +173,31 @@ fn ext_cli_install_list_remove_and_usage_errors() {
 }
 
 #[test]
+fn ext_cli_approve_added_capabilities_rejects_following_flag_as_value() {
+    let env = TestEnv::new();
+    env.write_user_config("trust_project = true\n");
+    let source = env.workspace.join("source/flagpkg");
+    write_package_source(&source, "flagpkg", "1.0.0", &["tool:register"], "");
+    let spec = format!("local:{}", source.display());
+
+    let output = env.run(&[
+        "install",
+        &spec,
+        "--approve-added-capabilities",
+        "--project",
+    ]);
+    let text = assert_exit(&output, 2);
+    assert!(
+        text.contains("--approve-added-capabilities requires a comma-separated token list"),
+        "{text}"
+    );
+    assert!(stdout(&output).is_empty());
+    assert!(!env.config_dir.join("packages").exists());
+    assert!(!env.config_dir.join("packages.lock").exists());
+    assert!(!env.workspace.join(".loom/packages").exists());
+}
+
+#[test]
 fn ext_cli_consent_is_fail_closed_and_requires_exact_approval() {
     let env = TestEnv::new();
     let v1 = env.workspace.join("source/consent-v1");
