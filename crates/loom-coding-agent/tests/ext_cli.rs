@@ -172,6 +172,28 @@ fn ext_cli_install_list_remove_and_usage_errors() {
     assert!(help.contains("loom ext install"), "{help}");
 }
 
+#[cfg(not(feature = "scripting"))]
+#[test]
+fn ext_cli_install_rejects_scripting_package_without_scripting_feature() {
+    let env = TestEnv::new();
+    let source = env.workspace.join("source/needs-scripting");
+    write_package_source(
+        &source,
+        "needs-scripting",
+        "1.0.0",
+        &["feature:scripting"],
+        "",
+    );
+    let output = env.run(&["install", &format!("local:{}", source.display())]);
+    let text = assert_exit(&output, 1);
+    assert!(
+        text.contains("missing requirement: feature:scripting"),
+        "{text}"
+    );
+    assert!(!env.config_dir.join("packages/needs-scripting").exists());
+    assert!(!env.config_dir.join("packages.lock").exists());
+}
+
 #[test]
 fn ext_cli_approve_added_capabilities_rejects_following_flag_as_value() {
     let env = TestEnv::new();

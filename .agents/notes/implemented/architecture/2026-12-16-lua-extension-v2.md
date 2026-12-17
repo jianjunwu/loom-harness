@@ -76,8 +76,9 @@ behavior.
   host capabilities, and package directories. The coding agent supplies a
   `SessionEntrySink` appending `EntryKind::Custom { namespace:
   Some("extension:{namespace}"), data }` and host capabilities listing builtin
-  modes plus `"plan"`, resource skill names, feature `"scripting"`, and
-  available tool names (`skill` only when skills exist).
+  modes plus `"plan"`, resource skill names, feature `"scripting"` only when
+  the `scripting` feature is compiled in, and available tool names (`skill`
+  only when skills exist).
 
 ### Manifests and packages
 

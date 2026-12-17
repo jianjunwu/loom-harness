@@ -39,11 +39,13 @@ pub(crate) fn host_capabilities(resources: &ResourceSet) -> HostCapabilities {
         .iter()
         .map(|mode| mode.to_string())
         .chain(std::iter::once("plan".to_string()));
-    HostCapabilities::standard()
+    let capabilities = HostCapabilities::standard()
         .with_modes(modes)
         .with_skills(resources.skills.iter().map(|skill| skill.name.clone()))
-        .with_features(["scripting"])
-        .with_tools(tools)
+        .with_tools(tools);
+    #[cfg(feature = "scripting")]
+    let capabilities = capabilities.with_features(["scripting"]);
+    capabilities
 }
 
 fn sorted_dir_children(dir: &Path) -> Vec<PathBuf> {
