@@ -164,6 +164,39 @@ fn cancellation_wins_when_timeout_and_cancel_are_ready_together() {
     );
 }
 
+struct BlockThenCancelAfterHook;
+
+#[async_trait]
+impl Hook for BlockThenCancelAfterHook {
+    async fn after_tool_call(
+        &self,
+        call: &ToolCallContext,
+        _result: &mut ToolResult,
+    ) -> Result<(), LoomError> {
+        std::thread::sleep(Duration::from_millis(40));
+        call.cancel.cancel();
+        futures::future::pending::<()>().await;
+        Ok(())
+    }
+}
+
+#[test]
+fn after_tool_call_timeout_prefers_cancellation() {
+    let agent = Agent::builder(echo_provider(), "m")
+        .tool(Arc::new(EchoTool {
+            timeout: Some(Duration::from_millis(10)),
+        }))
+        .hook(Arc::new(BlockThenCancelAfterHook))
+        .build();
+
+    let events = run_bounded(&agent, CancellationToken::new());
+
+    assert_eq!(
+        tool_end(&events).error_kind_of(),
+        Some(ErrorKind::Cancelled)
+    );
+}
+
 #[test]
 fn after_tool_call_is_bounded_by_cancellation() {
     let agent = Agent::builder(echo_provider(), "m")

@@ -94,6 +94,37 @@ async fn set_model_rebuilds_provider_for_new_model_provider() {
 }
 
 #[tokio::test]
+async fn resume_then_switch_to_another_provider_adapter() {
+    let server_a = mount_server("a").await;
+    let server_b = mount_server("b").await;
+    let dir = tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let config = two_provider_config(&server_a, &server_b);
+    let factory = app_server_factory(workspace.clone(), config.clone(), None);
+    let mut backend = factory(BackendRequest::default()).unwrap();
+    let session_id = backend.session_id();
+    backend.set_model("model-b").await.unwrap();
+    drop(backend);
+
+    let factory = app_server_factory(workspace, config, None);
+    let mut resumed = factory(BackendRequest {
+        session_id: Some(session_id),
+        model: None,
+    })
+    .unwrap();
+    resumed.set_model("model-a").await.unwrap();
+    run_turn(&mut resumed, "back to a").await;
+
+    assert!(
+        server_b.received_requests().await.unwrap().is_empty(),
+        "switching to model-a must not stay on provider b"
+    );
+    let requests = server_a.received_requests().await.unwrap();
+    assert_eq!(received_models(&requests), vec!["model-a".to_string()]);
+}
+
+#[tokio::test]
 async fn resume_uses_persisted_model_provider_adapter() {
     let server_a = mount_server("a").await;
     let server_b = mount_server("b").await;

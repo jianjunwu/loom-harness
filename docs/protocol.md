@@ -625,7 +625,7 @@ Every session event is one notification:
 | `agent_end` | `reason` | Run ended (`completed`, `cancelled`, `max_turns`, `error`) |
 | `turn_start` | `turn_id`, `index` | A turn started |
 | `turn_end` | `turn_id`, `index`, optional `usage`, `stop_reason`, `reason` | Turn terminal; `reason` appears only on the terminal `turn_end` of a cancelled or errored run |
-| `message_start` | `message_id`, `role`, `turn_id` | A message began (assistant messages, and synthesized user messages for prompts/follow-ups) |
+| `message_start` | `message_id`, `role`, `turn_id` | A message began (assistant messages, and synthesized user messages for prompts, accepted steers, and follow-ups) |
 | `message_delta` | `message_id`, `delta` | Streaming delta for an assistant message |
 | `message_end` | `message_id`, `message` | Completed transcript message |
 | `tool_start` | `tool_call_id`, `tool_name`, `arguments` | Tool call began |

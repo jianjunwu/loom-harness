@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
 use loom_ext::HostCapabilities;
+use semver::Version;
 
 use crate::error::{
     PackageError, PackageResult, config_error, invalid_request, io_error, not_found,
@@ -155,6 +156,52 @@ struct PreparedInstall {
     capabilities: Vec<String>,
     previous: Option<LockedPackage>,
     staging: StagingDir,
+}
+
+/// Detects an existing installed version when the lockfile has no entry for
+/// `name`, so overwriting or upgrading it still requires consent for added
+/// capabilities. Unreadable installs fail closed to an empty grant.
+fn installed_previous_package(
+    root: &Path,
+    name: &str,
+    host: &HostCapabilities,
+) -> Option<LockedPackage> {
+    let name_dir = root.join(name);
+    let meta = fs::symlink_metadata(&name_dir).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return None;
+    }
+    let mut best: Option<(Version, String)> = None;
+    let mut fallback: Option<String> = None;
+    for entry in fs::read_dir(&name_dir).ok()?.flatten() {
+        if !entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+            continue;
+        }
+        let Some(version) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        fallback.get_or_insert_with(|| version.clone());
+        if let Ok(parsed) = Version::parse(&version)
+            && best
+                .as_ref()
+                .is_none_or(|(best_version, _)| parsed > *best_version)
+        {
+            best = Some((parsed, version));
+        }
+    }
+    let version = best.map(|(_, version)| version).or(fallback)?;
+    let installed_dir = name_dir.join(&version);
+    let capabilities = validate_package(&installed_dir, host)
+        .map(|existing| granted_capabilities(&existing.grant))
+        .unwrap_or_default();
+    Some(LockedPackage {
+        name: name.to_string(),
+        version,
+        source: String::new(),
+        resolved: crate::source::ResolvedSource::default(),
+        capabilities,
+        installed_path: None,
+    })
 }
 
 struct RegistryReference {
@@ -551,26 +598,7 @@ impl PackageManager {
         let previous = match lockfile.get(&manifest.name).cloned() {
             Some(entry) => Some(entry),
             None => {
-                // A directory already present without a lock entry still
-                // counts as installing over an existing package; fail closed
-                // to no previous capabilities if its manifest is unreadable.
-                let existing_dir = root.join(&manifest.name).join(&manifest.version);
-                if fs::symlink_metadata(&existing_dir).is_ok() {
-                    let previous_capabilities =
-                        validate_package(&existing_dir, &self.config.host_capabilities)
-                            .map(|existing| granted_capabilities(&existing.grant))
-                            .unwrap_or_default();
-                    Some(LockedPackage {
-                        name: manifest.name.clone(),
-                        version: manifest.version.clone(),
-                        source: String::new(),
-                        resolved: crate::source::ResolvedSource::default(),
-                        capabilities: previous_capabilities,
-                        installed_path: None,
-                    })
-                } else {
-                    None
-                }
+                installed_previous_package(&root, &manifest.name, &self.config.host_capabilities)
             }
         };
         Ok(PreparedInstall {

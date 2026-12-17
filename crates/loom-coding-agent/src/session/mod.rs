@@ -239,7 +239,15 @@ impl CodingSession {
         let package_dirs = loaded.package_dirs;
         let provider = match explicit_provider {
             Some(provider) => provider,
-            None => select_provider_lua(&extensions, &config, &resolved)?,
+            None => match select_provider_lua(&extensions, &config, &resolved) {
+                Ok(provider) => provider,
+                Err(error) => {
+                    // Do not leave an empty orphan session when provider
+                    // construction fails (for example a missing API key).
+                    let _ = store.delete(&session_id);
+                    return Err(error);
+                }
+            },
         };
         let subagent = SubagentHost::new(SubagentContext {
             workspace: workspace.clone(),

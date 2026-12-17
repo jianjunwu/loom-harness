@@ -186,10 +186,14 @@ async fn steer_targets_active_turn_and_follow_ups_queue_in_order() {
         })
         .map(|turn| (turn, String::new()))
         .collect();
-    assert_eq!(user_starts.len(), 3);
+    assert_eq!(user_starts.len(), 4);
     assert_eq!(user_starts[0].0, first_turn);
-    assert_eq!(user_starts[1].0, second_turn);
-    assert_eq!(user_starts[2].0, third_turn);
+    assert_eq!(
+        user_starts[1].0, first_turn,
+        "accepted steer inputs synthesize a user message pair for the active turn"
+    );
+    assert_eq!(user_starts[2].0, second_turn);
+    assert_eq!(user_starts[3].0, third_turn);
 
     let user_texts: Vec<String> = events
         .iter()
@@ -203,7 +207,10 @@ async fn steer_targets_active_turn_and_follow_ups_queue_in_order() {
             _ => None,
         })
         .collect();
-    assert_eq!(user_texts, vec!["first", "follow one", "follow two"]);
+    assert_eq!(
+        user_texts,
+        vec!["first", "steer me", "follow one", "follow two"]
+    );
 
     let assistant_texts: Vec<String> = events
         .iter()

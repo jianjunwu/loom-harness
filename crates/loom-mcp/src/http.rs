@@ -253,6 +253,7 @@ struct HttpCancelContext {
     endpoint: String,
     headers: Vec<(HeaderName, HeaderValue)>,
     method: String,
+    timeout: Duration,
 }
 
 struct InFlightGuard<'a> {
@@ -289,7 +290,7 @@ impl Drop for InFlightGuard<'_> {
                 for (name, value) in context.headers {
                     request = request.header(name, value);
                 }
-                let _ = request.json(&payload).send().await;
+                let _ = tokio::time::timeout(context.timeout, request.json(&payload).send()).await;
             });
         }
     }
@@ -369,6 +370,7 @@ impl HttpTransport {
             endpoint: self.endpoint.clone(),
             headers,
             method: method.to_string(),
+            timeout: self.request_timeout(),
         }
     }
 

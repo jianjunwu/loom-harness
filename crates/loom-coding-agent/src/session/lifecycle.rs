@@ -206,6 +206,11 @@ impl CodingSession {
         let mut new_config = self.config.clone();
         new_config.model = Some(model.to_string());
         let new_catalog = config::build_catalog(&new_config);
+        // Catalog-known models carry their own provider; a configured or
+        // persisted provider is only a fallback for ids the catalog lacks.
+        if new_catalog.get(model).is_some() {
+            new_config.provider = None;
+        }
         // An explicit `/model <id>` switch must not be shadowed by LOOM_MODEL.
         let mut new_resolved = config::resolve_model_with_env(&new_config, &new_catalog, &|key| {
             if key == "LOOM_MODEL" {
@@ -216,6 +221,7 @@ impl CodingSession {
         })?;
         let new_config = Config {
             model: Some(new_resolved.model.clone()),
+            provider: Some(new_resolved.provider.clone()),
             ..new_config
         };
         new_resolved.params.thinking = config::resolved_thinking(&new_config)?;

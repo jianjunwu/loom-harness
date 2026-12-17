@@ -433,33 +433,39 @@ pub async fn compact_session_with_options_and_cancel(
     if summary.trim().is_empty() {
         return Err(LoomError::session("summarizer returned an empty summary"));
     }
-    // The branch may have moved while the summarizer ran; appending a plan
-    // computed for the old path would record a boundary from another branch.
-    let latest = store.load(session_id)?;
-    if latest.leaf != session.leaf {
-        return Err(LoomError::session(
-            "session changed during compaction; retry compaction",
-        ));
-    }
+    // Revalidate the branch under the store's mutation lock so a concurrent
+    // leaf switch cannot slip between the check and the append.
+    let expected_leaf = session.leaf.clone();
     let boundary = plan
         .first_kept_entry_id
         .as_deref()
-        .unwrap_or(plan.replaces_up_to.as_str());
-    let boundary_on_path = latest
-        .current_path()?
-        .iter()
-        .any(|entry| entry.id == boundary);
-    if !boundary_on_path {
-        return Err(LoomError::session(
-            "compaction boundary is no longer on the session path",
-        ));
-    }
-    let kind = EntryKind::Compaction {
-        summary,
-        replaces_up_to: plan.replaces_up_to,
-        tokens_before: Some(tokens_before),
-        first_kept_entry_id: plan.first_kept_entry_id,
-    };
-    let entry = store.append(session_id, kind)?;
-    Ok(Some(entry))
+        .unwrap_or(plan.replaces_up_to.as_str())
+        .to_string();
+    let replaces_up_to = plan.replaces_up_to;
+    let first_kept_entry_id = plan.first_kept_entry_id;
+    let entry = store.append_transaction(session_id, &mut |latest| {
+        if latest.leaf != expected_leaf {
+            return Err(LoomError::session(
+                "session changed during compaction; retry compaction",
+            ));
+        }
+        let boundary_on_path = latest
+            .current_path()?
+            .iter()
+            .any(|entry| entry.id == boundary);
+        if !boundary_on_path {
+            return Err(LoomError::session(
+                "compaction boundary is no longer on the session path",
+            ));
+        }
+        Ok(Some(EntryKind::Compaction {
+            summary: summary.clone(),
+            replaces_up_to: replaces_up_to.clone(),
+            tokens_before: Some(tokens_before),
+            first_kept_entry_id: first_kept_entry_id.clone(),
+        }))
+    })?;
+    entry
+        .map(Some)
+        .ok_or_else(|| LoomError::session("compaction transaction produced no entry"))
 }

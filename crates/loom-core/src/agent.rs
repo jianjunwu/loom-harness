@@ -320,6 +320,7 @@ impl Agent {
             let mut assistant: Option<PartialAssistant> = None;
             let mut turn_open = false;
             let mut open_turn = 0usize;
+            let mut turn_end_hook_attempted = false;
 
             let end_reason = 'run: loop {
                 if cancel.is_cancelled() {
@@ -443,6 +444,7 @@ impl Agent {
                 yield AgentEvent::TurnStart { turn };
                 turn_open = true;
                 open_turn = turn;
+                turn_end_hook_attempted = false;
                 if let Err(e) = guard_hook(hooks.emit(&HookEvent::TurnStart { turn }))
                     .instrument(turn_span.clone())
                     .await
@@ -722,6 +724,7 @@ impl Agent {
                     pending_user_events.push(message);
                 }
 
+                turn_end_hook_attempted = true;
                 if let Err(e) = guard_hook(hooks.emit(&HookEvent::TurnEnd { turn }))
                     .instrument(turn_span.clone())
                     .await
@@ -749,8 +752,9 @@ impl Agent {
                 yield AgentEvent::MessageEnd { message };
             }
             if turn_open {
-                if let Err(e) = guard_hook(hooks.emit(&HookEvent::TurnEnd { turn: open_turn }))
-                    .await
+                if !turn_end_hook_attempted
+                    && let Err(e) =
+                        guard_hook(hooks.emit(&HookEvent::TurnEnd { turn: open_turn })).await
                 {
                     yield AgentEvent::Error { error: e };
                 }

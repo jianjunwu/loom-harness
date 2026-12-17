@@ -242,20 +242,29 @@ fn command_name<'a>(segment: &'a [&'a str]) -> Option<&'a str> {
 /// Arguments after a shell's `-c` flag when the segment invokes a shell with
 /// an inline command string (quotes are already stripped by the caller).
 fn shell_c_payload<'a>(rest: &'a [&'a str]) -> Option<&'a [&'a str]> {
-    for (index, token) in rest.iter().enumerate() {
-        if *token == "--" {
+    const VALUE_OPTIONS: [&str; 6] = ["-o", "+o", "-O", "+O", "--rcfile", "--init-file"];
+    let mut index = 0;
+    while index < rest.len() {
+        let token = rest[index];
+        if token == "--" {
             return None;
         }
-        if token.starts_with("--") {
+        if VALUE_OPTIONS.contains(&token) {
+            index += 2;
             continue;
         }
-        if token.starts_with('-') && token.len() > 1 {
-            if token[1..].contains('c') {
+        if token.starts_with("--") {
+            index += 1;
+            continue;
+        }
+        if token.starts_with('-') || token.starts_with('+') {
+            if token.len() > 1 && token[1..].contains('c') {
                 return Some(&rest[index + 1..]);
             }
-        } else {
-            return None;
+            index += 1;
+            continue;
         }
+        return None;
     }
     None
 }
@@ -506,6 +515,12 @@ fn skip_prefix<'s, 'a>(command: &'s [&'a str], skip_sudo: bool) -> &'s [&'a str]
                     index + 1,
                     &["-u", "-c", "-s", "--unset", "--chdir", "--split-string"],
                 );
+            }
+            "command" => {
+                index = skip_wrapper_options(command, index + 1, &[]);
+            }
+            "busybox" => {
+                index += 1;
             }
             "sudo" if skip_sudo => {
                 index = skip_wrapper_options(

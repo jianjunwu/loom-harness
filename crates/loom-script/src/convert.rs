@@ -72,14 +72,19 @@ pub(crate) fn reply_from_value(value: Value) -> Result<LuaReply, String> {
             _ => Err(format!("number {n} cannot be represented as a reply")),
         },
         Value::String(s) => Ok(LuaReply::String(s.to_string_lossy())),
-        Value::Table(table) => match lua_table_to_json(table)? {
-            value @ (serde_json::Value::Array(_) | serde_json::Value::Object(_)) => {
-                Ok(LuaReply::Table(value))
+        Value::Table(table) => {
+            if is_json_null_sentinel(&table) {
+                return Ok(LuaReply::Nil);
             }
-            other => Err(format!(
-                "cannot convert Lua table to a JSON object or array (got {other})"
-            )),
-        },
+            match lua_table_to_json(table)? {
+                value @ (serde_json::Value::Array(_) | serde_json::Value::Object(_)) => {
+                    Ok(LuaReply::Table(value))
+                }
+                other => Err(format!(
+                    "cannot convert Lua table to a JSON object or array (got {other})"
+                )),
+            }
+        }
         other => Err(format!("cannot convert Lua {} to JSON", other.type_name())),
     }
 }
@@ -197,7 +202,8 @@ fn table_to_json(table: Table, depth: usize) -> Result<serde_json::Value, String
     Ok(serde_json::Value::Object(map))
 }
 
-/// Converts JSON into a plain Lua value (no metatables).
+/// Converts JSON into Lua values; JSON `null` becomes a marked sentinel table
+/// (Lua tables cannot store `nil`) that host field readers treat as absent.
 pub(crate) fn json_to_lua(lua: &Lua, value: &serde_json::Value) -> mlua::Result<Value> {
     match value {
         serde_json::Value::Null => Ok(Value::Table(json_null_sentinel(lua)?)),
@@ -243,9 +249,13 @@ pub(crate) fn lua_value_to_text(value: &Value) -> String {
     }
 }
 
-/// Reads a table field, treating a missing field as `nil`.
+/// Reads a table field, treating a missing field or a JSON-null sentinel as
+/// `nil`.
 pub(crate) fn field(table: &Table, key: &str) -> Value {
-    table.get::<Value>(key).unwrap_or(Value::Nil)
+    match table.get::<Value>(key).unwrap_or(Value::Nil) {
+        Value::Table(inner) if is_json_null_sentinel(&inner) => Value::Nil,
+        value => value,
+    }
 }
 
 /// Lua-style type name for a JSON value, used in error messages returned to
@@ -263,6 +273,19 @@ pub(crate) fn json_type_name(value: &serde_json::Value) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn json_null_fields_read_as_nil_in_host_helpers() {
+        let lua = Lua::new();
+        let table = lua.create_table().unwrap();
+        table
+            .set(
+                "field",
+                json_to_lua(&lua, &serde_json::json!(null)).unwrap(),
+            )
+            .unwrap();
+        assert!(matches!(field(&table, "field"), Value::Nil));
+    }
 
     #[test]
     fn json_null_round_trips_in_arrays_and_objects() {

@@ -247,6 +247,7 @@ enum PromptAction {
     Respond {
         turn_id: String,
         queued: bool,
+        user_message: Option<AgentInput>,
     },
 }
 
@@ -328,6 +329,7 @@ async fn try_prompt(
         {
             let active = runtime_state.active.as_mut().expect("active turn checked");
             let turn_id = active.turn_id.clone();
+            let user_message = input.clone();
             match active.steer.as_ref() {
                 Some(steer) => steer.steer(input),
                 None => active.pending_steers.push(input),
@@ -335,6 +337,7 @@ async fn try_prompt(
             PromptAction::Respond {
                 turn_id,
                 queued: true,
+                user_message: Some(user_message),
             }
         } else {
             let turn_id = Uuid::new_v4().simple().to_string();
@@ -345,6 +348,7 @@ async fn try_prompt(
             PromptAction::Respond {
                 turn_id,
                 queued: true,
+                user_message: None,
             }
         }
     };
@@ -364,13 +368,20 @@ async fn try_prompt(
             emit_user_message(&shared, &turn_id, &input).await;
             spawn_turn(runtime, turn_id, input, cancel, index).await;
         }
-        PromptAction::Respond { turn_id, queued } => {
+        PromptAction::Respond {
+            turn_id,
+            queued,
+            user_message,
+        } => {
             let value = serde_json::to_value(SessionPromptResult {
-                turn_id: Some(turn_id),
+                turn_id: Some(turn_id.clone()),
                 queued,
             })
             .expect("session prompt result serializes");
             state.send_result(request_id.clone(), value).await;
+            if let Some(input) = user_message {
+                emit_user_message(&shared, &turn_id, &input).await;
+            }
         }
     }
     Ok(())

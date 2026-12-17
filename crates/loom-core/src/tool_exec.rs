@@ -510,6 +510,10 @@ async fn execute_tool_call_inner(
                 return ToolOutcome::Cancelled;
             }
             AfterHookOutcome::TimedOut => {
+                if cancel.is_cancelled() || tool_cancel.is_cancelled() {
+                    tool_cancel.cancel();
+                    return ToolOutcome::Cancelled;
+                }
                 tool_cancel.cancel();
                 let d = timeout.unwrap_or_default();
                 return ToolOutcome::Done {
