@@ -69,6 +69,15 @@ pub struct Config {
     pub media: MediaSettings,
     #[serde(default)]
     pub subagent: SubagentSettings,
+    #[serde(default)]
+    pub ui: UiSettings,
+}
+
+/// `[ui]`: terminal UI preferences from the user config layer only.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct UiSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme: Option<String>,
 }
 
 /// `[packages]`: package registry locator from the user config layer only.
@@ -433,6 +442,9 @@ impl Config {
             tools: self.tools.merged_with(&overlay.tools),
             media: self.media.merged_with(&overlay.media),
             subagent: self.subagent.merged_with(&overlay.subagent),
+            // UI preferences are user-controlled presentation settings; project
+            // config must not override the user's terminal appearance.
+            ui: self.ui.clone(),
         }
     }
 
@@ -471,6 +483,20 @@ pub fn resolved_permission_mode(config: &Config) -> Result<PermissionMode, LoomE
                 )))
             }
         }
+    }
+}
+
+/// Effective terminal UI theme. Absent stays unset so the frontend picks its
+/// own default; configured values are normalized and restricted to canonical
+/// names so typos fail at startup instead of silently falling back.
+pub fn resolved_ui_theme(config: &Config) -> Result<Option<String>, LoomError> {
+    let Some(value) = &config.ui.theme else {
+        return Ok(None);
+    };
+    let normalized = value.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "dark" | "light" | "auto" => Ok(Some(normalized)),
+        _ => Err(LoomError::config(format!("unknown ui theme: {normalized}"))),
     }
 }
 

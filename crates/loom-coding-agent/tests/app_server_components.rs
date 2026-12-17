@@ -1,0 +1,161 @@
+mod app_server_support;
+
+use std::ffi::OsString;
+use std::path::Path;
+use std::sync::{Mutex, MutexGuard};
+
+use app_server_support::{Client, test_config};
+use loom_app_server::serve;
+use loom_coding_agent::config::Config;
+use loom_coding_agent::frontend::app_server::app_server_components;
+use loom_coding_agent::session::sessions_dir;
+use loom_core::LoomError;
+use serde_json::json;
+use tempfile::tempdir;
+
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+struct EnvGuard {
+    _lock: MutexGuard<'static, ()>,
+    saved: Vec<(&'static str, Option<OsString>)>,
+}
+
+impl EnvGuard {
+    fn new() -> Self {
+        let lock = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        Self {
+            _lock: lock,
+            saved: Vec::new(),
+        }
+    }
+
+    fn set(&mut self, key: &'static str, value: impl AsRef<std::ffi::OsStr>) {
+        let previous = std::env::var_os(key);
+        self.saved.push((key, previous));
+        // SAFETY: every test in this binary serializes environment access
+        // through `ENV_LOCK`.
+        unsafe { std::env::set_var(key, value) };
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        for (key, previous) in self.saved.drain(..).rev() {
+            // SAFETY: every test in this binary serializes environment access
+            // through `ENV_LOCK`.
+            unsafe {
+                match previous {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+}
+
+fn isolated_env(home: &Path) -> EnvGuard {
+    let config_dir = home.join(".config/loom");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    let mut env = EnvGuard::new();
+    env.set("HOME", home);
+    env.set("LOOM_CONFIG_DIR", &config_dir);
+    // `app_server_components` builds a real provider factory (the stdio path)
+    // so session creation needs a non-empty key even though no request is made.
+    env.set("OPENAI_API_KEY", "test-key");
+    env
+}
+
+fn workspace() -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    (dir, ws)
+}
+
+fn spawn_components(
+    workspace: &Path,
+    config: Config,
+) -> (Client, tokio::task::JoinHandle<Result<(), LoomError>>) {
+    let (server_config, factory) = app_server_components(workspace.to_path_buf(), config);
+    let (server_io, client_io) = tokio::io::duplex(256 * 1024);
+    let (read, write) = tokio::io::split(server_io);
+    let handle = tokio::spawn(async move { serve(read, write, server_config, factory).await });
+    (Client::new(client_io), handle)
+}
+
+#[tokio::test]
+async fn shared_components_drive_in_process_server_with_stdio_configuration() {
+    let (home_dir, ws) = workspace();
+    let _env = isolated_env(home_dir.path());
+    let (server_config, _factory) = app_server_components(ws.clone(), test_config());
+
+    // Both frontends share the same durable journal, session store, and model
+    // catalog source built from the coding-agent config.
+    let journal_dir = server_config.journal_dir.clone().expect("journal dir");
+    assert_eq!(journal_dir, sessions_dir(&ws).join("journal"));
+    assert!(server_config.store.is_some());
+    let models = server_config.models.clone().expect("model source");
+    let first_models = models();
+    assert!(
+        first_models
+            .iter()
+            .any(|model| model.id == "claude-sonnet-4-5"),
+        "{first_models:?}"
+    );
+
+    let mut client = {
+        let (mut client, _handle) = spawn_components(&ws, test_config());
+        client.initialize().await;
+        let listed = client.call("model/list", json!({})).await;
+        let listed_models = listed["models"].as_array().expect("models array");
+        assert_eq!(listed_models.len(), first_models.len());
+        for expected in &first_models {
+            let found = listed_models
+                .iter()
+                .find(|model| model["id"] == expected.id.as_str())
+                .unwrap_or_else(|| panic!("missing model {}", expected.id));
+            assert_eq!(found["provider"], expected.provider.as_str());
+            assert_eq!(found["context_window"], expected.context_window);
+            assert_eq!(found["max_output_tokens"], expected.max_output_tokens);
+        }
+        client
+    };
+
+    let created = client.call("session/create", json!({})).await;
+    let session_id = created["session_id"]
+        .as_str()
+        .expect("session id")
+        .to_string();
+    let marked = client
+        .call(
+            "session/set_name",
+            json!({"session_id": session_id, "name": "shared"}),
+        )
+        .await;
+    assert_eq!(marked["name"], "shared");
+    drop(client);
+
+    // A second server built from the same helper sees the persisted session
+    // through the shared store and serves the same model catalog.
+    let (mut second, _handle) = spawn_components(&ws, test_config());
+    second.initialize().await;
+    let listed = second.call("model/list", json!({})).await;
+    assert_eq!(
+        listed["models"].as_array().unwrap().len(),
+        first_models.len()
+    );
+    let sessions = second.call("session/list", json!({})).await;
+    let listed_sessions = sessions["sessions"].as_array().unwrap();
+    let listed_session = listed_sessions
+        .iter()
+        .find(|session| session["session_id"] == session_id)
+        .unwrap_or_else(|| panic!("missing session {session_id}: {sessions}"));
+    assert_eq!(listed_session["name"], "shared");
+    let loaded = second
+        .call("session/load", json!({"session_id": session_id}))
+        .await;
+    assert_eq!(loaded["snapshot"]["info"]["name"], "shared");
+    // The journal directory is rooted under the workspace session store so
+    // in-process and stdio servers share durable replay state.
+    assert_eq!(journal_dir, sessions_dir(&ws).join("journal"));
+}

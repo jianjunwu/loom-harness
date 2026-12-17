@@ -67,6 +67,7 @@ fn cli_args_empty() {
         CliArgs {
             resume: None,
             app_server: false,
+            repl: false,
             workspace: None,
             help: false,
             version: false,
@@ -77,6 +78,39 @@ fn cli_args_empty() {
             session: None,
         }
     );
+}
+
+#[test]
+fn cli_args_repl_flag_and_conflicts() {
+    let repl_only = parse(&["--repl"]).unwrap();
+    assert!(repl_only.repl);
+    assert!(!repl_only.app_server);
+    assert!(repl_only.print.is_none());
+
+    // --repl composes with REPL-only options such as --resume and --workspace.
+    let combined = parse(&["--repl", "--resume", "abc", "--workspace", "/tmp/ws"]).unwrap();
+    assert!(combined.repl);
+    assert_eq!(combined.resume.as_deref(), Some("abc"));
+    assert_eq!(
+        combined.workspace.as_deref(),
+        Some(std::path::Path::new("/tmp/ws"))
+    );
+
+    let with_app_server = parse(&["--repl", "--app-server"]).unwrap_err();
+    assert!(
+        with_app_server.contains("--repl")
+            && with_app_server.contains("--app-server")
+            && with_app_server.contains("usage"),
+        "unexpected error: {with_app_server}"
+    );
+    let with_print = parse(&["--repl", "--print", "hello"]).unwrap_err();
+    assert!(
+        with_print.contains("--repl")
+            && with_print.contains("--print")
+            && with_print.contains("usage"),
+        "unexpected error: {with_print}"
+    );
+    assert!(usage().contains("--repl"));
 }
 
 #[test]

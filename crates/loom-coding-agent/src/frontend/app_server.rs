@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use loom_app_server::ServerConfig;
+use loom_app_server::{BackendFactory, ServerConfig};
 use loom_core::LoomError;
 use loom_session::{FileSessionStore, SessionStore};
 
@@ -13,9 +13,11 @@ use crate::artifacts::FileBlobStore;
 use crate::config::{self, Config};
 use crate::session::sessions_dir;
 
-/// Serve the JSON-RPC app-server protocol over stdin/stdout until EOF.
-pub async fn run_app_server(workspace: PathBuf, config: Config) -> Result<(), LoomError> {
-    // stdout carries only protocol frames in app-server mode.
+/// Build the server configuration and backend factory shared by the stdio
+/// app-server and in-process frontends (such as the TUI). Both paths see the
+/// same model catalog, session store, durable journal, blob store, and backend
+/// factory so embedded servers behave identically to `--app-server`.
+pub fn app_server_components(workspace: PathBuf, config: Config) -> (ServerConfig, BackendFactory) {
     let catalog = config::build_catalog(&config);
     let models: loom_app_server::server::ModelListSource = Arc::new(move || {
         catalog
@@ -36,6 +38,13 @@ pub async fn run_app_server(workspace: PathBuf, config: Config) -> Result<(), Lo
         .with_store(store)
         .with_models(models);
     let factory = app_server_factory(workspace, config, None);
+    (server_config, factory)
+}
+
+/// Serve the JSON-RPC app-server protocol over stdin/stdout until EOF.
+pub async fn run_app_server(workspace: PathBuf, config: Config) -> Result<(), LoomError> {
+    // stdout carries only protocol frames in app-server mode.
+    let (server_config, factory) = app_server_components(workspace, config);
     loom_app_server::serve(
         tokio::io::stdin(),
         tokio::io::stdout(),

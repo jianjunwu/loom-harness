@@ -3,7 +3,7 @@ use std::time::Duration;
 use loom_coding_agent::config::{
     Config, DEFAULT_MAX_CONTEXT_IMAGES, DEFAULT_READ_MAX_IMAGE_BYTES, MediaSettings,
     PermissionRuleConfig, PermissionsSettings, RetrySettings, ToolsSettings, permission_rules,
-    validate_tool_groups,
+    resolved_ui_theme, validate_tool_groups,
 };
 use loom_core::{ErrorKind, PermissionDecision};
 use loom_policy::PermissionRule;
@@ -326,6 +326,55 @@ tool = "*"
     assert_eq!(
         config.permissions.rules[0].command.as_deref(),
         Some("git *")
+    );
+}
+
+#[test]
+fn ui_theme_comes_from_user_layer_and_validates_names() {
+    let default = Config::default();
+    assert_eq!(default.ui.theme, None);
+    assert_eq!(resolved_ui_theme(&default).unwrap(), None);
+
+    let dir = tempfile::tempdir().unwrap();
+    let user_path = dir.path().join("user.toml");
+    let project_path = dir.path().join("project.toml");
+    std::fs::write(&user_path, "[ui]\ntheme = \"light\"\n").unwrap();
+    std::fs::write(&project_path, "[ui]\ntheme = \"dark\"\n").unwrap();
+
+    let config = Config::load_paths(Some(&project_path), Some(&user_path)).unwrap();
+    assert_eq!(config.ui.theme.as_deref(), Some("light"));
+    assert_eq!(
+        resolved_ui_theme(&config).unwrap().as_deref(),
+        Some("light")
+    );
+
+    // A project file with [ui] still parses, but the project layer can never
+    // set or override the user's UI preferences.
+    let project_only = Config::load_paths(Some(&project_path), None).unwrap();
+    assert_eq!(project_only.ui.theme, None);
+    assert_eq!(resolved_ui_theme(&project_only).unwrap(), None);
+
+    for raw in ["  LIGHT ", "\tAuto\n"] {
+        let parsed: Config =
+            toml::from_str(&format!("[ui]\ntheme = \"{}\"\n", raw.escape_debug())).unwrap();
+        let expected = raw.trim().to_ascii_lowercase();
+        assert_eq!(
+            resolved_ui_theme(&parsed).unwrap(),
+            Some(expected),
+            "raw={raw:?}"
+        );
+    }
+    for theme in ["dark", "light", "auto"] {
+        let parsed: Config = toml::from_str(&format!("[ui]\ntheme = \"{theme}\"\n")).unwrap();
+        assert_eq!(resolved_ui_theme(&parsed).unwrap().as_deref(), Some(theme));
+    }
+
+    let invalid: Config = toml::from_str("[ui]\ntheme = \"solarized\"\n").unwrap();
+    let error = resolved_ui_theme(&invalid).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Config);
+    assert!(
+        error.message.contains("unknown ui theme: solarized"),
+        "{error}"
     );
 }
 

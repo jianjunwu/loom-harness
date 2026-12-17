@@ -21,6 +21,7 @@ use crate::session::CodingSession;
 pub struct CliArgs {
     pub resume: Option<String>,
     pub app_server: bool,
+    pub repl: bool,
     pub workspace: Option<PathBuf>,
     pub help: bool,
     pub version: bool,
@@ -31,7 +32,7 @@ pub struct CliArgs {
     pub session: Option<String>,
 }
 
-const USAGE_LINE: &str = "usage: loom [--resume <id>] [--workspace <dir>] [--model <id>] [--permission-mode <mode>]\n       loom --print <prompt> [--output-format text|json] [--session <id>] [--workspace <dir>] [--model <id>] [--permission-mode <mode>]\n       loom --app-server [--workspace <dir>]";
+const USAGE_LINE: &str = "usage: loom [--resume <id>] [--repl] [--workspace <dir>] [--model <id>] [--permission-mode <mode>]\n       loom --print <prompt> [--output-format text|json] [--session <id>] [--workspace <dir>] [--model <id>] [--permission-mode <mode>]\n       loom --app-server [--workspace <dir>]";
 const MISSING_RESUME_VALUE: &str = "--resume requires a session id";
 const MISSING_WORKSPACE_VALUE: &str = "--workspace requires a directory";
 const MISSING_PRINT_VALUE: &str = "-p/--print requires a prompt";
@@ -42,6 +43,8 @@ const MISSING_SESSION_VALUE: &str = "--session requires a session id";
 const RESUME_WITH_APP_SERVER: &str = "--resume cannot be combined with --app-server";
 const PRINT_WITH_APP_SERVER: &str = "--print cannot be combined with --app-server";
 const PRINT_WITH_RESUME: &str = "--print cannot be combined with --resume";
+const REPL_WITH_APP_SERVER: &str = "--repl cannot be combined with --app-server";
+const REPL_WITH_PRINT: &str = "--repl cannot be combined with --print";
 const OUTPUT_FORMAT_NEEDS_PRINT: &str = "--output-format requires --print";
 const SESSION_NEEDS_PRINT: &str = "--session requires --print";
 const MODEL_WITH_APP_SERVER: &str = "--model cannot be combined with --app-server";
@@ -76,15 +79,17 @@ fn parse_permission_mode(value: &str) -> Result<String, String> {
 }
 
 /// Parse CLI args (without argv[0]): supports `--resume <id>`, `--resume=<id>`,
-/// `--app-server`, `--workspace <dir>`, `--workspace=<dir>`, `-h`/`--help`,
-/// `-V`/`--version`, `-p`/`--print <prompt>`, `--print=<prompt>`,
-/// `--output-format <text|json>`, `--output-format=<format>`, `--model <id>`,
-/// `--model=<id>`, `--permission-mode <mode>`, `--permission-mode=<mode>`,
-/// `--session <id>`, and `--session=<id>`.
+/// `--app-server`, `--repl`, `--workspace <dir>`, `--workspace=<dir>`,
+/// `-h`/`--help`, `-V`/`--version`, `-p`/`--print <prompt>`,
+/// `--print=<prompt>`, `--output-format <text|json>`,
+/// `--output-format=<format>`, `--model <id>`, `--model=<id>`,
+/// `--permission-mode <mode>`, `--permission-mode=<mode>`, `--session <id>`,
+/// and `--session=<id>`.
 pub fn parse_cli_args(args: &[String]) -> Result<CliArgs, String> {
     let mut parsed = CliArgs {
         resume: None,
         app_server: false,
+        repl: false,
         workspace: None,
         help: false,
         version: false,
@@ -190,6 +195,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliArgs, String> {
                 parsed.session = Some(option_value(value, MISSING_SESSION_VALUE)?);
             }
             "--app-server" => parsed.app_server = true,
+            "--repl" => parsed.repl = true,
             "--workspace" => {
                 let Some(value) = args.get(index + 1) else {
                     return Err(format!("{MISSING_WORKSPACE_VALUE}\n{USAGE_LINE}"));
@@ -221,6 +227,12 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliArgs, String> {
     }
     if parsed.print.is_some() && parsed.resume.is_some() {
         return Err(usage_error(PRINT_WITH_RESUME));
+    }
+    if parsed.repl && parsed.app_server {
+        return Err(usage_error(REPL_WITH_APP_SERVER));
+    }
+    if parsed.repl && parsed.print.is_some() {
+        return Err(usage_error(REPL_WITH_PRINT));
     }
     if output_format_set && parsed.print.is_none() {
         return Err(usage_error(OUTPUT_FORMAT_NEEDS_PRINT));
@@ -282,7 +294,7 @@ pub fn usage() -> String {
     text.push_str("loom — line-based coding agent REPL\n\n");
     text.push_str("USAGE:\n");
     text.push_str(
-        "    loom [--resume <id>] [--workspace <dir>] [--model <id>] [--permission-mode <mode>]\n",
+        "    loom [--resume <id>] [--repl] [--workspace <dir>] [--model <id>] [--permission-mode <mode>]\n",
     );
     text.push_str(
         "    loom -p|--print <prompt> [--output-format text|json] [--session <id>] [--workspace <dir>] [--model <id>] [--permission-mode <mode>]\n",
@@ -300,6 +312,7 @@ pub fn usage() -> String {
     text.push_str("    --model <id>              Override the configured model for this process\n");
     text.push_str("    --permission-mode <mode>  Override the configured permission mode\n");
     text.push_str("    --resume <id>             Resume an existing session by id (REPL only)\n");
+    text.push_str("    --repl                    Force the line-based interactive REPL\n");
     text.push_str(
         "    --app-server              Serve the JSON-RPC app-server protocol over stdio\n",
     );
