@@ -527,3 +527,59 @@ fn fork_with_summary_skips_summary_when_tail_has_no_messages() {
     assert_eq!(after.entries, before.entries);
     assert_eq!(after.leaf.as_deref(), Some(u1.id.as_str()));
 }
+
+struct MutatingSummarizer {
+    store: std::sync::Arc<FileSessionStore>,
+    id: String,
+}
+
+#[async_trait]
+impl Summarizer for MutatingSummarizer {
+    async fn summarize(&self, _messages: &[Message]) -> Result<String, LoomError> {
+        self.store.append(
+            &self.id,
+            EntryKind::Message {
+                message: Message::user("concurrent"),
+            },
+        )?;
+        Ok("summary".to_string())
+    }
+}
+
+#[test]
+fn fork_with_summary_rejects_concurrent_branch_change() {
+    let tmp = TempDir::new();
+    let store = std::sync::Arc::new(FileSessionStore::new(tmp.path().join("sessions")));
+    let id = store.create().unwrap().id;
+    let entries = append_messages(
+        &store,
+        &id,
+        &[
+            Message::user("q1"),
+            Message::assistant_text("r1"),
+            Message::user("q2"),
+        ],
+    );
+    let u1 = &entries[0];
+    let summarizer = MutatingSummarizer {
+        store: store.clone(),
+        id: id.clone(),
+    };
+    let error = block_on(fork_with_summary(store.as_ref(), &id, &u1.id, &summarizer))
+        .expect_err("concurrent branch change must abort the fork");
+    assert_eq!(error.kind, ErrorKind::Session, "{error:?}");
+    let after = store.load(&id).unwrap();
+    assert!(
+        after
+            .entries
+            .iter()
+            .all(|entry| !matches!(entry.kind, EntryKind::BranchSummary { .. })),
+        "stale summary must not be appended: {:?}",
+        after.entries
+    );
+    let path = after.current_path().unwrap();
+    assert!(path.iter().any(|entry| matches!(
+        &entry.kind,
+        EntryKind::Message { message } if message == &Message::user("concurrent")
+    )));
+}

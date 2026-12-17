@@ -152,7 +152,7 @@ pub async fn fork_with_summary(
     }
     let old_leaf = session.leaf.clone();
     if old_leaf.as_deref() == Some(from_entry_id) || old_leaf.is_none() {
-        store.fork(session_id, &fork_entry_id)?;
+        store.fork_checked(session_id, old_leaf.as_ref(), &fork_entry_id, None)?;
         return Ok(ForkOutcome {
             summary_entry: None,
             leaf: fork_entry_id,
@@ -166,20 +166,23 @@ pub async fn fork_with_summary(
     };
 
     let Some(summary) = summary else {
-        store.fork(session_id, &fork_entry_id)?;
+        store.fork_checked(session_id, old_leaf.as_ref(), &fork_entry_id, None)?;
         return Ok(ForkOutcome {
             summary_entry: None,
             leaf: fork_entry_id,
         });
     };
-    let summary_entry = store.fork_and_append(
-        session_id,
-        &fork_entry_id,
-        EntryKind::BranchSummary {
-            summary,
-            from_leaf: old_leaf,
-        },
-    )?;
+    let summary_entry = store
+        .fork_checked(
+            session_id,
+            old_leaf.as_ref(),
+            &fork_entry_id,
+            Some(EntryKind::BranchSummary {
+                summary,
+                from_leaf: old_leaf.clone(),
+            }),
+        )?
+        .ok_or_else(|| LoomError::session("session fork produced no summary entry"))?;
     Ok(ForkOutcome {
         leaf: summary_entry.id.clone(),
         summary_entry: Some(summary_entry),

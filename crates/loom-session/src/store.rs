@@ -67,6 +67,29 @@ pub trait SessionStore: Send + Sync {
             }
         }
     }
+    /// Verify the session leaf still equals `expected_leaf`, then fork at
+    /// `entry_id` and optionally append `kind` as its child. Stores that can
+    /// hold a lock across the check and writes should override this so a
+    /// concurrent branch change cannot be silently abandoned.
+    fn fork_checked(
+        &self,
+        id: &str,
+        expected_leaf: Option<&EntryId>,
+        entry_id: &EntryId,
+        kind: Option<EntryKind>,
+    ) -> Result<Option<SessionEntry>, LoomError> {
+        let session = self.load(id)?;
+        if session.leaf.as_ref() != expected_leaf {
+            return Err(LoomError::session("session branch changed concurrently"));
+        }
+        match kind {
+            Some(kind) => Ok(Some(self.fork_and_append(id, entry_id, kind)?)),
+            None => {
+                self.fork(id, entry_id)?;
+                Ok(None)
+            }
+        }
+    }
     /// Load the session under the store's mutation lock, let `decide` inspect
     /// it, and append the returned entry (if any) before releasing the lock.
     /// Default impls are not atomic; stores that can hold a lock across the
@@ -592,6 +615,43 @@ impl SessionStore for FileSessionStore {
         let new_id = Self::generate_entry_id(&session);
         let entry = SessionEntry::new(new_id, Some(entry_id.clone()), kind);
         self.append_entry_lines(id, &contents, valid_bytes, force_rewrite, entry)
+    }
+
+    fn fork_checked(
+        &self,
+        id: &str,
+        expected_leaf: Option<&EntryId>,
+        entry_id: &EntryId,
+        kind: Option<EntryKind>,
+    ) -> Result<Option<SessionEntry>, LoomError> {
+        validate_session_id(id)?;
+        let path = self.session_path(id);
+        let lock = self.session_lock(&path);
+        let _guard = lock.lock().unwrap_or_else(|err| err.into_inner());
+        let (session, contents, valid_bytes, force_rewrite) = self.load_for_mutation(id)?;
+        if session.leaf.as_ref() != expected_leaf {
+            return Err(LoomError::session("session branch changed concurrently"));
+        }
+        if session.get(entry_id).is_none() {
+            return Err(LoomError::session(format!(
+                "unknown fork entry: {entry_id}"
+            )));
+        }
+        let Some(kind) = kind else {
+            let record = LeafRecord::new(entry_id.clone());
+            Self::append_raw_lines(
+                &path,
+                &contents,
+                valid_bytes,
+                force_rewrite,
+                &[record.to_json_line()],
+            )?;
+            return Ok(None);
+        };
+        let new_id = Self::generate_entry_id(&session);
+        let entry = SessionEntry::new(new_id, Some(entry_id.clone()), kind);
+        let entry = self.append_entry_lines(id, &contents, valid_bytes, force_rewrite, entry)?;
+        Ok(Some(entry))
     }
 
     fn delete(&self, id: &str) -> Result<(), LoomError> {
