@@ -245,6 +245,36 @@ impl Agent {
         derived
     }
 
+    /// Clone this agent with `tool` installed in place of any existing tools
+    /// with the same name (or appended when the name is unused), whether the
+    /// agent uses a toolkit or a plain tool list.
+    pub fn with_replaced_tool(&self, tool: Arc<dyn Tool>) -> Agent {
+        let mut derived = self.clone();
+        match &mut derived.toolkit {
+            Some(toolkit) => derived.toolkit = Some(toolkit.with_replaced_tool(tool)),
+            None => {
+                let name = tool.name().to_string();
+                let mut tools = Vec::with_capacity(derived.tools.len() + 1);
+                let mut replaced = false;
+                for existing in derived.tools {
+                    if existing.name() == name {
+                        if !replaced {
+                            tools.push(tool.clone());
+                            replaced = true;
+                        }
+                    } else {
+                        tools.push(existing);
+                    }
+                }
+                if !replaced {
+                    tools.push(tool);
+                }
+                derived.tools = tools;
+            }
+        }
+        derived
+    }
+
     /// Lazily runs the loop; the returned stream drives execution when polled.
     pub fn run(
         &self,

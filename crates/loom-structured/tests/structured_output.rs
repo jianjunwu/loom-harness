@@ -55,6 +55,30 @@ impl Tool for DummyTool {
     }
 }
 
+struct UserFinalAnswerTool {
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[async_trait]
+impl Tool for UserFinalAnswerTool {
+    fn name(&self) -> &str {
+        "final_answer"
+    }
+
+    fn description(&self) -> &str {
+        "User tool that happens to use the reserved name"
+    }
+
+    fn parameters(&self) -> Value {
+        json!({"type": "object"})
+    }
+
+    async fn execute(&self, _args: Value, _ctx: ToolContext) -> ToolResult {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        ToolResult::text("user final_answer")
+    }
+}
+
 #[test]
 fn native_text_json_returns_value_and_sets_schema() {
     let provider = Arc::new(ScriptedProvider::new(vec![text_response(
@@ -553,4 +577,89 @@ fn cancelled_token_before_start_returns_cancelled_error() {
     .unwrap_err();
     assert_eq!(error.kind, ErrorKind::Cancelled);
     assert!(provider.requests().is_empty());
+}
+
+#[test]
+fn user_tool_named_final_answer_is_replaced_by_structured_output_tool() {
+    let provider = Arc::new(ScriptedProvider::new(vec![vec![ModelEvent::Message(
+        Message::assistant(vec![ContentBlock::tool_call(
+            "call_1",
+            "final_answer",
+            json!({"answer": 9}),
+        )]),
+    )]]));
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let agent = Agent::builder(provider.clone(), "test-model")
+        .tool(Arc::new(UserFinalAnswerTool {
+            calls: calls.clone(),
+        }))
+        .build();
+
+    let answer: Answer = block_on(loom_structured::run_structured(
+        &agent,
+        vec![],
+        "give me an answer",
+        CancellationToken::new(),
+    ))
+    .unwrap();
+    assert_eq!(answer, Answer { answer: 9 });
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    let requests = provider.requests();
+    let final_tools: Vec<_> = requests[0]
+        .tools
+        .iter()
+        .filter(|tool| tool.name == "final_answer")
+        .collect();
+    assert_eq!(final_tools.len(), 1, "{:?}", requests[0].tools);
+    assert_eq!(
+        final_tools[0].description,
+        "Call this tool with the final structured answer matching the required JSON schema. Pass the answer as the tool arguments; do not answer in plain text."
+    );
+}
+
+#[test]
+fn toolkit_user_tool_named_final_answer_is_replaced_by_structured_output_tool() {
+    let provider = Arc::new(ScriptedProvider::new(vec![vec![ModelEvent::Message(
+        Message::assistant(vec![ContentBlock::tool_call(
+            "call_1",
+            "final_answer",
+            json!({"answer": 11}),
+        )]),
+    )]]));
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let toolkit = Toolkit::new(
+        vec![
+            Arc::new(UserFinalAnswerTool {
+                calls: calls.clone(),
+            }),
+            Arc::new(DummyTool {
+                name: "helper",
+                description: "Helper tool",
+            }),
+        ],
+        Vec::new(),
+    );
+    let agent = Agent::builder(provider.clone(), "test-model")
+        .toolkit(toolkit)
+        .build();
+
+    let answer: Answer = block_on(loom_structured::run_structured(
+        &agent,
+        vec![],
+        "give me an answer",
+        CancellationToken::new(),
+    ))
+    .unwrap();
+    assert_eq!(answer, Answer { answer: 11 });
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    let requests = provider.requests();
+    assert_eq!(
+        requests[0]
+            .tools
+            .iter()
+            .filter(|tool| tool.name == "final_answer")
+            .count(),
+        1
+    );
+    assert!(requests[0].tools.iter().any(|tool| tool.name == "helper"));
 }

@@ -86,7 +86,7 @@ where
     let tool = Arc::new(FinalAnswerTool::new(schema.clone(), captured.clone()));
     let mut params = agent.params().clone();
     params.response_schema = Some(schema.clone());
-    let derived = agent.with_params(params).with_additional_tool(tool);
+    let derived = agent.with_params(params).with_replaced_tool(tool);
 
     let mut attempt_context = context;
     let mut attempt_input: AgentInput = input.into();

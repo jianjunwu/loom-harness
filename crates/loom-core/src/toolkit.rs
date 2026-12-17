@@ -186,6 +186,39 @@ impl Toolkit {
         }
     }
 
+    /// Returns a derived toolkit with `tool` replacing any existing tools of
+    /// the same name, or appended when the name is unused. Activation state is
+    /// shared with this toolkit just like [`Toolkit::with_tool`].
+    pub fn with_replaced_tool(&self, tool: Arc<dyn Tool>) -> Toolkit {
+        let name = tool.name().to_string();
+        let mut tools = Vec::with_capacity(self.tools.len() + 1);
+        let mut replaced = false;
+        for existing in &self.tools {
+            if existing.name() == name {
+                if !replaced {
+                    tools.push(tool.clone());
+                    replaced = true;
+                }
+            } else {
+                tools.push(existing.clone());
+            }
+        }
+        if !replaced {
+            tools.push(tool);
+        }
+        let (entries, grouped_tools) = runtime_parts(&tools, &self.groups);
+        let runtime = Arc::new(GroupRuntime {
+            entries,
+            grouped_tools,
+            active: self.runtime.active.clone(),
+        });
+        Self {
+            tools,
+            groups: self.groups.clone(),
+            runtime,
+        }
+    }
+
     pub fn all_tools(&self) -> Vec<Arc<dyn Tool>> {
         self.tools.clone()
     }
