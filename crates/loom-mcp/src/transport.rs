@@ -125,6 +125,10 @@ pub trait Transport: Send + Sync {
     /// timeouts only in the client wrapper ignore this.
     fn set_request_timeout(&self, _timeout: Duration) {}
 
+    /// Best-effort graceful shutdown (reap child processes, terminate HTTP
+    /// sessions). Transports without resources to release ignore this.
+    async fn close(&self) {}
+
     /// Take the stream of server-initiated JSON-RPC notifications when the
     /// transport can deliver them; returns `None` (or `None` again once taken)
     /// otherwise.

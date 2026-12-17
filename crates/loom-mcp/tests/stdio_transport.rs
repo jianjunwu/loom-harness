@@ -651,6 +651,100 @@ while True:
     drop(dir);
 }
 
+#[cfg(unix)]
+fn process_alive(pid: u32) -> bool {
+    let result = unsafe { libc::kill(pid as i32, 0) };
+    result == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+#[cfg(unix)]
+async fn read_pid(path: &std::path::Path) -> u32 {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Ok(text) = fs::read_to_string(path)
+            && let Ok(pid) = text.trim().parse::<u32>()
+        {
+            return pid;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "grandchild pid file was never written"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[cfg(unix)]
+async fn assert_process_dead(pid: u32) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if !process_alive(pid) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("grandchild process {pid} survived client shutdown");
+}
+
+#[cfg(unix)]
+fn write_grandchild_server(dir: &tempfile::TempDir) -> (StdioConfig, std::path::PathBuf) {
+    let script = dir.path().join("grandchild_server.py");
+    let pid_path = dir.path().join("grandchild.pid");
+    fs::write(
+        &script,
+        r#"
+import json
+import subprocess
+import sys
+
+pid_path = sys.argv[1]
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+with open(pid_path, "w") as handle:
+    handle.write(str(child.pid))
+    handle.flush()
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    if mid is None:
+        continue
+    result = {"protocolVersion": "2025-06-18", "serverInfo": {"name": "gc", "version": "1"}}
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": result}) + "\n")
+    sys.stdout.flush()
+"#,
+    )
+    .unwrap();
+    let config = StdioConfig::new(
+        "python3",
+        vec![
+            script.to_string_lossy().into_owned(),
+            pid_path.to_string_lossy().into_owned(),
+        ],
+    );
+    (config, pid_path)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stdio_shutdown_kills_grandchild_in_process_group() {
+    let drop_dir = tempfile::tempdir().unwrap();
+    let (config, pid_path) = write_grandchild_server(&drop_dir);
+    let client = McpClient::connect_stdio(config).await.unwrap();
+    let drop_pid = read_pid(&pid_path).await;
+    drop(client);
+    assert_process_dead(drop_pid).await;
+
+    let close_dir = tempfile::tempdir().unwrap();
+    let (config, pid_path) = write_grandchild_server(&close_dir);
+    let client = McpClient::connect_stdio(config).await.unwrap();
+    let close_pid = read_pid(&pid_path).await;
+    client.close().await;
+    assert_process_dead(close_pid).await;
+}
+
 #[tokio::test]
 async fn stdio_dispatches_concurrent_requests_by_id() {
     let dir = tempfile::tempdir().unwrap();

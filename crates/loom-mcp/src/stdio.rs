@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -14,7 +14,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::transport::{
@@ -92,7 +92,7 @@ impl ReaderState {
 /// cancellation notification was sent instead.
 struct PendingGuard {
     state: Arc<StdMutex<ReaderState>>,
-    stdin: Arc<Mutex<ChildStdin>>,
+    stdin: Arc<Mutex<Option<ChildStdin>>>,
     id: u64,
 }
 
@@ -143,7 +143,7 @@ fn server_request_response(value: &Value, id: Value) -> Value {
 async fn dispatch_reader_message(
     state: &StdMutex<ReaderState>,
     notifications: &UnboundedSender<ServerNotification>,
-    stdin: &Mutex<ChildStdin>,
+    stdin: &Mutex<Option<ChildStdin>>,
     value: Value,
 ) {
     if value.get("method").and_then(Value::as_str).is_some() {
@@ -198,7 +198,7 @@ async fn dispatch_reader_message(
     }
 }
 
-async fn write_message(stdin: &Mutex<ChildStdin>, value: &Value) -> Result<(), LoomError> {
+async fn write_message(stdin: &Mutex<Option<ChildStdin>>, value: &Value) -> Result<(), LoomError> {
     let mut line = serde_json::to_string(value).map_err(|e| {
         LoomError::new(
             ErrorKind::Internal,
@@ -208,6 +208,9 @@ async fn write_message(stdin: &Mutex<ChildStdin>, value: &Value) -> Result<(), L
     })?;
     line.push('\n');
     let mut stdin = stdin.lock().await;
+    let Some(stdin) = stdin.as_mut() else {
+        return Err(transport_error("mcp stdio server stdin is closed"));
+    };
     stdin
         .write_all(line.as_bytes())
         .await
@@ -218,15 +221,161 @@ async fn write_message(stdin: &Mutex<ChildStdin>, value: &Value) -> Result<(), L
         .map_err(|e| transport_error(format!("mcp stdio flush failed: {e}")))
 }
 
-pub struct StdioTransport {
-    /// Held so the child is killed on drop (`kill_on_drop`).
-    _child: StdMutex<Child>,
-    stdin: Arc<Mutex<ChildStdin>>,
+/// How long a server gets to exit on its own after stdin closes before the
+/// whole process group receives SIGTERM.
+const STDIN_CLOSE_GRACE: Duration = Duration::from_millis(500);
+/// How long the group gets after SIGTERM before SIGKILL escalation.
+const SIGTERM_GRACE: Duration = Duration::from_millis(1000);
+/// How long to wait for the leader to be reaped after SIGKILL.
+const SIGKILL_GRACE: Duration = Duration::from_millis(500);
+
+#[cfg(unix)]
+fn signal_process_group(pid: u32, signal: i32) -> bool {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return false;
+    }
+    // Negative pid targets the whole process group created at spawn, so
+    // wrapper servers (npx/sh/python shims) cannot leave their real server
+    // behind as an orphan.
+    unsafe { libc::kill(-(pid as i32), signal) == 0 }
+}
+
+#[cfg_attr(unix, allow(dead_code))]
+enum ChildSignal {
+    Term,
+    Kill,
+}
+
+async fn wait_for_child(
+    mut child: Child,
+    pid: u32,
+    kill_rx: UnboundedReceiver<ChildSignal>,
+    exited: watch::Sender<bool>,
+) {
+    #[cfg(unix)]
+    {
+        let _ = kill_rx;
+        let _ = child.wait().await;
+        // A leader that exited on its own (or on stdin close) may still have
+        // descendants holding its pipes; signal any remaining group members.
+        signal_process_group(pid, libc::SIGTERM);
+        let _ = exited.send(true);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        let mut kill_rx = kill_rx;
+        let mut rx_open = true;
+        loop {
+            tokio::select! {
+                _ = child.wait() => break,
+                signal = kill_rx.recv(), if rx_open => match signal {
+                    Some(ChildSignal::Term | ChildSignal::Kill) => {
+                        let _ = child.start_kill();
+                    }
+                    None => rx_open = false,
+                },
+            }
+        }
+        let _ = exited.send(true);
+    }
+}
+
+struct StdioInner {
+    pid: u32,
+    stdin: Arc<Mutex<Option<ChildStdin>>>,
     state: Arc<StdMutex<ReaderState>>,
     reader: StdMutex<Option<JoinHandle<()>>>,
-    next_id: AtomicU64,
+    exited: watch::Receiver<bool>,
+    close_started: AtomicBool,
     _notifications: UnboundedSender<ServerNotification>,
     notification_rx: StdMutex<Option<UnboundedReceiver<ServerNotification>>>,
+    #[cfg(not(unix))]
+    kill_tx: UnboundedSender<ChildSignal>,
+}
+
+impl StdioInner {
+    async fn wait_for_exit(&self, timeout: Duration) -> bool {
+        if *self.exited.borrow() {
+            return true;
+        }
+        let mut exited = self.exited.clone();
+        tokio::time::timeout(timeout, async {
+            loop {
+                if *exited.borrow() {
+                    return true;
+                }
+                if exited.changed().await.is_err() {
+                    return *exited.borrow();
+                }
+            }
+        })
+        .await
+        .unwrap_or(false)
+    }
+
+    fn signal_term(&self) {
+        #[cfg(unix)]
+        {
+            signal_process_group(self.pid, libc::SIGTERM);
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = self.kill_tx.send(ChildSignal::Term);
+        }
+    }
+
+    fn signal_kill(&self) {
+        #[cfg(unix)]
+        {
+            signal_process_group(self.pid, libc::SIGKILL);
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = self.kill_tx.send(ChildSignal::Kill);
+        }
+    }
+
+    fn abort_reader(&self) {
+        if let Some(reader) = self
+            .reader
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            reader.abort();
+        }
+    }
+
+    /// Graceful shutdown: close stdin, wait briefly, SIGTERM the process
+    /// group, then escalate to SIGKILL. The waiter task reaps the leader.
+    async fn close(&self) {
+        if self.close_started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        fail_reader(&self.state, transport_error("mcp stdio transport closed"));
+        {
+            let mut stdin = self.stdin.lock().await;
+            let _ = stdin.take();
+        }
+        if self.wait_for_exit(STDIN_CLOSE_GRACE).await {
+            self.abort_reader();
+            return;
+        }
+        self.signal_term();
+        if self.wait_for_exit(SIGTERM_GRACE).await {
+            self.abort_reader();
+            return;
+        }
+        self.signal_kill();
+        let _ = self.wait_for_exit(SIGKILL_GRACE).await;
+        self.abort_reader();
+    }
+}
+
+pub struct StdioTransport {
+    inner: Arc<StdioInner>,
+    next_id: AtomicU64,
 }
 
 impl StdioTransport {
@@ -240,12 +389,15 @@ impl StdioTransport {
             // stderr is discarded: server logs must not block on an unread pipe.
             .stderr(Stdio::null())
             .kill_on_drop(true);
+        #[cfg(unix)]
+        command.process_group(0);
         let mut child = command.spawn().map_err(|e| {
             transport_error(format!(
                 "failed to spawn mcp stdio server `{}`: {e}",
                 config.command
             ))
         })?;
+        let pid = child.id().unwrap_or(0);
         let stdin = child
             .stdin
             .take()
@@ -255,8 +407,11 @@ impl StdioTransport {
             .take()
             .ok_or_else(|| transport_error("mcp stdio server has no stdout pipe"))?;
         let (notifications, notification_rx) = unbounded_channel();
+        let (kill_tx, kill_rx) = unbounded_channel();
         let state = Arc::new(StdMutex::new(ReaderState::default()));
-        let stdin = Arc::new(Mutex::new(stdin));
+        let stdin = Arc::new(Mutex::new(Some(stdin)));
+        let (exited_tx, exited_rx) = watch::channel(false);
+        tokio::spawn(wait_for_child(child, pid, kill_rx, exited_tx));
         let reader_state = state.clone();
         let reader_notifications = notifications.clone();
         let reader_stdin = stdin.clone();
@@ -266,19 +421,27 @@ impl StdioTransport {
             reader_notifications,
             reader_stdin,
         ));
+        #[cfg(unix)]
+        let _ = kill_tx;
         Ok(Self {
-            _child: StdMutex::new(child),
-            stdin,
-            state,
-            reader: StdMutex::new(Some(reader)),
+            inner: Arc::new(StdioInner {
+                pid,
+                stdin,
+                state,
+                reader: StdMutex::new(Some(reader)),
+                exited: exited_rx,
+                close_started: AtomicBool::new(false),
+                _notifications: notifications,
+                notification_rx: StdMutex::new(Some(notification_rx)),
+                #[cfg(not(unix))]
+                kill_tx,
+            }),
             next_id: AtomicU64::new(1),
-            _notifications: notifications,
-            notification_rx: StdMutex::new(Some(notification_rx)),
         })
     }
 
     fn closed_error(&self) -> Option<LoomError> {
-        lock_state(&self.state).closed.clone()
+        lock_state(&self.inner.state).closed.clone()
     }
 }
 
@@ -286,7 +449,7 @@ async fn read_stdout(
     stdout: ChildStdout,
     state: Arc<StdMutex<ReaderState>>,
     notifications: UnboundedSender<ServerNotification>,
-    stdin: Arc<Mutex<ChildStdin>>,
+    stdin: Arc<Mutex<Option<ChildStdin>>>,
 ) {
     let mut stdout = BufReader::new(stdout);
     let mut line = String::new();
@@ -321,13 +484,18 @@ async fn read_stdout(
 
 impl Drop for StdioTransport {
     fn drop(&mut self) {
-        if let Some(reader) = self
-            .reader
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take()
-        {
-            reader.abort();
+        // Callers that drop without `close()` still need their server
+        // descendants cleaned up. Closing stdin is synchronous; the rest of the
+        // escalation runs in a bounded background task when a runtime exists.
+        if let Ok(mut stdin) = self.inner.stdin.try_lock() {
+            let _ = stdin.take();
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let inner = self.inner.clone();
+            handle.spawn(async move { inner.close().await });
+        } else {
+            self.inner.signal_term();
+            self.inner.abort_reader();
         }
     }
 }
@@ -349,7 +517,7 @@ impl Transport for StdioTransport {
         let message = rpc_request(id, method, params);
         let (responder, receiver) = oneshot::channel();
         {
-            let mut state = lock_state(&self.state);
+            let mut state = lock_state(&self.inner.state);
             if let Some(error) = &state.closed {
                 return Err(error.clone());
             }
@@ -365,12 +533,12 @@ impl Transport for StdioTransport {
             );
         }
         let _guard = PendingGuard {
-            state: self.state.clone(),
-            stdin: self.stdin.clone(),
+            state: self.inner.state.clone(),
+            stdin: self.inner.stdin.clone(),
             id,
         };
-        write_message(&self.stdin, &message).await?;
-        if let Some(pending) = lock_state(&self.state).pending.get_mut(&id) {
+        write_message(&self.inner.stdin, &message).await?;
+        if let Some(pending) = lock_state(&self.inner.state).pending.get_mut(&id) {
             pending.sent = true;
         }
         match receiver.await {
@@ -383,11 +551,16 @@ impl Transport for StdioTransport {
 
     async fn notify(&self, method: &str, params: Option<Value>) -> Result<(), LoomError> {
         let message = rpc_notification(method, params);
-        write_message(&self.stdin, &message).await
+        write_message(&self.inner.stdin, &message).await
+    }
+
+    async fn close(&self) {
+        self.inner.close().await;
     }
 
     fn take_notifications(&self) -> Option<UnboundedReceiver<ServerNotification>> {
-        self.notification_rx
+        self.inner
+            .notification_rx
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take()

@@ -32,6 +32,17 @@ pub struct McpClient {
     notifications: Mutex<Option<UnboundedReceiver<ServerNotification>>>,
 }
 
+impl Drop for McpClient {
+    fn drop(&mut self) {
+        // Dropping a client without an explicit close still gets the transport
+        // a bounded shutdown attempt while a runtime is available.
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let transport = self.transport.clone();
+            handle.spawn(async move { transport.close().await });
+        }
+    }
+}
+
 const MAX_LIST_PAGES: usize = 1000;
 
 #[derive(Deserialize)]
@@ -165,6 +176,11 @@ impl McpClient {
     /// loop as the adapter tool's timeout.
     pub fn request_timeout(&self) -> Duration {
         self.request_timeout
+    }
+
+    /// Best-effort graceful shutdown of the underlying transport.
+    pub async fn close(&self) {
+        self.transport.close().await;
     }
 
     pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
