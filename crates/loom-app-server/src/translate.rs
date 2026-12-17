@@ -789,9 +789,7 @@ mod turn_reset_tests {
             cache_creation_input_tokens: None,
         });
         assistant.stop_reason = Some(StopReason::ToolUse);
-        translator.translate(&AgentEvent::MessageEnd {
-            message: assistant,
-        });
+        translator.translate(&AgentEvent::MessageEnd { message: assistant });
         assert!(
             translator
                 .translate(&AgentEvent::TurnEnd { turn: 0 })

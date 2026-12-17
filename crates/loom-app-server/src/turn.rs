@@ -109,6 +109,7 @@ async fn run_turn_task(
     }
     let mut translator = Translator::new(turn_id.clone(), index);
     let (tx, mut rx) = mpsc::unbounded_channel::<AgentEvent>();
+    let mut saw_agent_end = false;
     let result = {
         let mut on_event = |event: &AgentEvent| {
             let _ = tx.send(event.clone());
@@ -121,6 +122,9 @@ async fn run_turn_task(
                 maybe_event = rx.recv() => {
                     match maybe_event {
                         Some(event) => {
+                            if matches!(event, AgentEvent::AgentEnd { .. }) {
+                                saw_agent_end = true;
+                            }
                             emit_translated(&shared, &mut translator, &turn_id, &event).await
                         }
                         None => break (&mut run_fut).await,
@@ -128,6 +132,9 @@ async fn run_turn_task(
                 }
                 result = &mut run_fut => {
                     while let Ok(event) = rx.try_recv() {
+                        if matches!(event, AgentEvent::AgentEnd { .. }) {
+                            saw_agent_end = true;
+                        }
                         emit_translated(&shared, &mut translator, &turn_id, &event).await;
                     }
                     break result;
@@ -149,10 +156,23 @@ async fn run_turn_task(
             active.accepting_steer = false;
         }
     }
-    if let Err(error) = &result {
-        for event in translator.fail(error.clone()) {
-            shared.emit(event).await;
+    match &result {
+        Err(error) => {
+            for event in translator.fail(error.clone()) {
+                shared.emit(event).await;
+            }
         }
+        // A backend contract may return the end reason without emitting the
+        // terminal AgentEnd event; synthesize it so clients always observe a
+        // closing turn_end/agent_end pair.
+        Ok(reason) if !saw_agent_end => {
+            for event in translator.translate(&AgentEvent::AgentEnd {
+                reason: reason.clone(),
+            }) {
+                shared.emit(event).await;
+            }
+        }
+        Ok(_) => {}
     }
     let usage = backend.usage_summary();
     // Promote a queued follow-up atomically with clearing the active turn so a

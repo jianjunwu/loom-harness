@@ -10,6 +10,7 @@ use loom_core::{
 use loom_protocol::results::{CancelStatus, CompactStatus, SessionStatus};
 use loom_protocol::{SessionEvent, ToolUpdate, TruncatedOutput};
 use serde_json::json;
+use std::time::Duration;
 
 fn sample_usage() -> Usage {
     Usage {
@@ -780,4 +781,54 @@ async fn session_load_and_create_model_selection() {
 #[allow(dead_code)]
 fn _statuses(status: SessionStatus, cancel: CancelStatus, compact: CompactStatus) {
     let _ = (status, cancel, compact);
+}
+
+#[tokio::test]
+async fn backend_returning_without_agent_end_emits_terminal_turn_and_agent_end() {
+    let events = vec![
+        AgentEvent::AgentStart,
+        AgentEvent::TurnStart { turn: 0 },
+        AgentEvent::MessageStart {
+            message: loom_core::Message::assistant(vec![]),
+        },
+        AgentEvent::MessageEnd {
+            message: assistant_with_usage("hi", Some(sample_usage())),
+        },
+        AgentEvent::TurnEnd { turn: 0 },
+    ];
+    let env = TestEnv::new(vec![RunBehavior::Script(events)]);
+    let (mut client, _handle) = spawn_server(&env);
+    client.initialize().await;
+    let session_id = create_session(&mut client).await;
+    client
+        .call(
+            "session/prompt",
+            prompt_params(&session_id, "hello", "follow_up"),
+        )
+        .await;
+    let events = tokio::time::timeout(Duration::from_secs(2), client.until_agent_end())
+        .await
+        .expect("backend without AgentEnd must still terminate the turn");
+    let tail = &events[events.len() - 2..];
+    assert!(
+        matches!(
+            &tail[0].event,
+            SessionEvent::TurnEnd {
+                index: 0,
+                usage: Some(Usage {
+                    input_tokens: 10,
+                    output_tokens: 5,
+                    ..
+                }),
+                ..
+            }
+        ),
+        "expected closing turn_end before agent_end: {events:?}"
+    );
+    assert_eq!(
+        tail[1].event,
+        SessionEvent::AgentEnd {
+            reason: AgentEndReason::Completed
+        }
+    );
 }
