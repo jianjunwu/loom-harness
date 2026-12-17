@@ -93,3 +93,39 @@ fn interrupted_assistant_message_preserves_all_blocks_and_structured_arguments()
     assert_eq!(end.provider, original.provider);
     assert_eq!(end.model, original.model);
 }
+
+#[test]
+fn huge_block_index_delta_does_not_panic_or_allocate() {
+    let provider = Arc::new(ScriptedProvider::new(vec![vec![
+        ModelEvent::TextDelta {
+            index: usize::MAX,
+            delta: "bogus".into(),
+        },
+        ModelEvent::Message(Message::assistant_text("ok")),
+    ]]));
+    let agent = Agent::builder(provider, "m").build();
+
+    let events = block_on(
+        agent
+            .run(vec![], "go", CancellationToken::new())
+            .collect::<Vec<_>>(),
+    );
+
+    assert_eq!(
+        events.last(),
+        Some(&AgentEvent::AgentEnd {
+            reason: AgentEndReason::Completed
+        })
+    );
+    let end = events
+        .iter()
+        .rev()
+        .find_map(|event| match event {
+            AgentEvent::MessageEnd { message } if message.role == Role::Assistant => {
+                Some(message.clone())
+            }
+            _ => None,
+        })
+        .expect("assistant message end event");
+    assert_eq!(end.content, vec![ContentBlock::text("ok")]);
+}

@@ -6,6 +6,8 @@
 //! best-effort content produced so far and finalizes it with an abort or error
 //! stop reason.
 
+use std::collections::BTreeMap;
+
 use serde_json::Value;
 
 use crate::event::MessageDelta;
@@ -14,7 +16,9 @@ use crate::streaming_json::parse_partial_json;
 
 #[derive(Default)]
 pub(crate) struct PartialAssistant {
-    blocks: Vec<Option<PartialBlock>>,
+    /// Sparse by provider block index: a malformed or hostile index must not
+    /// allocate proportional to its value, and final content stays ordered.
+    blocks: BTreeMap<usize, PartialBlock>,
     provider: Option<String>,
     model: Option<String>,
 }
@@ -45,7 +49,7 @@ impl PartialAssistant {
             model: message.model.clone(),
             ..Self::default()
         };
-        for block in &message.content {
+        for (index, block) in message.content.iter().enumerate() {
             let partial_block = match block {
                 ContentBlock::Text { text } => PartialBlock::Text(text.clone()),
                 ContentBlock::Thinking {
@@ -67,61 +71,96 @@ impl PartialAssistant {
                 },
                 other => PartialBlock::Raw(other.clone()),
             };
-            partial.blocks.push(Some(partial_block));
+            partial.blocks.insert(index, partial_block);
         }
         partial
     }
 
     pub(crate) fn apply(&mut self, delta: &MessageDelta) {
         match delta {
-            MessageDelta::TextDelta { index, delta } => match self.slot(*index) {
-                Some(PartialBlock::Text(text)) => text.push_str(delta),
-                slot => *slot = Some(PartialBlock::Text(delta.clone())),
-            },
-            MessageDelta::ThinkingDelta { index, delta } => match self.slot(*index) {
-                Some(PartialBlock::Thinking { thinking, .. }) => thinking.push_str(delta),
-                slot => {
-                    *slot = Some(PartialBlock::Thinking {
-                        thinking: delta.clone(),
-                        signature: None,
-                    })
+            MessageDelta::TextDelta { index, delta } => {
+                match self
+                    .blocks
+                    .entry(*index)
+                    .or_insert_with(|| PartialBlock::Text(String::new()))
+                {
+                    PartialBlock::Text(text) => text.push_str(delta),
+                    block => *block = PartialBlock::Text(delta.clone()),
                 }
-            },
-            MessageDelta::SignatureDelta { index, delta } => match self.slot(*index) {
-                Some(PartialBlock::Thinking { signature, .. }) => {
-                    signature.get_or_insert_with(String::new).push_str(delta);
-                }
-                slot => {
-                    *slot = Some(PartialBlock::Thinking {
-                        thinking: String::new(),
-                        signature: Some(delta.clone()),
-                    })
-                }
-            },
-            MessageDelta::ToolCallStart { index, id, name } => {
-                *self.slot(*index) = Some(PartialBlock::ToolCall {
-                    id: id.clone(),
-                    name: name.clone(),
-                    args: String::new(),
-                    fixed: None,
-                });
             }
-            MessageDelta::ToolCallArgsDelta { index, delta } => match self.slot(*index) {
-                Some(PartialBlock::ToolCall { args, fixed, .. }) => {
-                    if let Some(value) = fixed.take() {
-                        args.push_str(&value.to_string());
+            MessageDelta::ThinkingDelta { index, delta } => {
+                match self
+                    .blocks
+                    .entry(*index)
+                    .or_insert_with(|| PartialBlock::Thinking {
+                        thinking: String::new(),
+                        signature: None,
+                    }) {
+                    PartialBlock::Thinking { thinking, .. } => thinking.push_str(delta),
+                    block => {
+                        *block = PartialBlock::Thinking {
+                            thinking: delta.clone(),
+                            signature: None,
+                        }
                     }
-                    args.push_str(delta);
                 }
-                slot => {
-                    *slot = Some(PartialBlock::ToolCall {
+            }
+            MessageDelta::SignatureDelta { index, delta } => {
+                match self
+                    .blocks
+                    .entry(*index)
+                    .or_insert_with(|| PartialBlock::Thinking {
+                        thinking: String::new(),
+                        signature: Some(String::new()),
+                    }) {
+                    PartialBlock::Thinking { signature, .. } => {
+                        signature.get_or_insert_with(String::new).push_str(delta);
+                    }
+                    block => {
+                        *block = PartialBlock::Thinking {
+                            thinking: String::new(),
+                            signature: Some(delta.clone()),
+                        }
+                    }
+                }
+            }
+            MessageDelta::ToolCallStart { index, id, name } => {
+                self.blocks.insert(
+                    *index,
+                    PartialBlock::ToolCall {
+                        id: id.clone(),
+                        name: name.clone(),
+                        args: String::new(),
+                        fixed: None,
+                    },
+                );
+            }
+            MessageDelta::ToolCallArgsDelta { index, delta } => {
+                match self
+                    .blocks
+                    .entry(*index)
+                    .or_insert_with(|| PartialBlock::ToolCall {
                         id: String::new(),
                         name: String::new(),
-                        args: delta.clone(),
+                        args: String::new(),
                         fixed: None,
-                    })
+                    }) {
+                    PartialBlock::ToolCall { args, fixed, .. } => {
+                        if let Some(value) = fixed.take() {
+                            args.push_str(&value.to_string());
+                        }
+                        args.push_str(delta);
+                    }
+                    block => {
+                        *block = PartialBlock::ToolCall {
+                            id: String::new(),
+                            name: String::new(),
+                            args: delta.clone(),
+                            fixed: None,
+                        }
+                    }
                 }
-            },
+            }
             MessageDelta::BlockEnd { .. } => {}
         }
     }
@@ -133,27 +172,27 @@ impl PartialAssistant {
             model,
         } = self;
         let content = blocks
-            .into_iter()
-            .filter_map(|block| match block? {
-                PartialBlock::Text(text) => Some(ContentBlock::Text { text }),
+            .into_values()
+            .map(|block| match block {
+                PartialBlock::Text(text) => ContentBlock::Text { text },
                 PartialBlock::Thinking {
                     thinking,
                     signature,
-                } => Some(ContentBlock::Thinking {
+                } => ContentBlock::Thinking {
                     thinking,
                     signature,
-                }),
+                },
                 PartialBlock::ToolCall {
                     id,
                     name,
                     args,
                     fixed,
-                } => Some(ContentBlock::ToolCall {
+                } => ContentBlock::ToolCall {
                     id,
                     name,
                     arguments: fixed.unwrap_or_else(|| partial_arguments(&args)),
-                }),
-                PartialBlock::Raw(block) => Some(block),
+                },
+                PartialBlock::Raw(block) => block,
             })
             .collect();
         let mut message = Message::assistant(content);
@@ -161,13 +200,6 @@ impl PartialAssistant {
         message.provider = provider;
         message.model = model;
         message
-    }
-
-    fn slot(&mut self, index: usize) -> &mut Option<PartialBlock> {
-        if index >= self.blocks.len() {
-            self.blocks.resize_with(index + 1, || None);
-        }
-        &mut self.blocks[index]
     }
 }
 
