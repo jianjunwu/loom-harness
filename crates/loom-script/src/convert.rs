@@ -180,7 +180,7 @@ fn table_to_json(table: Table, depth: usize) -> Result<serde_json::Value, String
             let Some(value) = value else {
                 return Err("table array conversion failed".to_string());
             };
-            arr.push(lua_to_json_at(value, depth + 1)?);
+            arr.push(lua_to_json_at(value, depth)?);
         }
         return Ok(serde_json::Value::Array(arr));
     }
@@ -315,6 +315,39 @@ mod tests {
         assert_eq!(min.as_i64(), Some(i64::MIN));
         let exact = number_to_json(9_223_372_036_854_774_784.0).unwrap();
         assert_eq!(exact.as_i64(), Some(9_223_372_036_854_774_784));
+    }
+
+    fn nested_arrays(lua: &Lua, depth: usize) -> Value {
+        let mut value = Value::Integer(7);
+        for _ in 0..depth {
+            let table = lua.create_table().unwrap();
+            table.set(1, value).unwrap();
+            value = Value::Table(table);
+        }
+        value
+    }
+
+    #[test]
+    fn nested_arrays_count_one_level_per_table() {
+        let lua = Lua::new();
+        let converted = lua_to_json(nested_arrays(&lua, 40)).unwrap();
+        let mut value = &converted;
+        for _ in 0..40 {
+            let serde_json::Value::Array(items) = value else {
+                panic!("expected nested array, got {value}");
+            };
+            assert_eq!(items.len(), 1);
+            value = &items[0];
+        }
+        assert_eq!(value, &serde_json::json!(7));
+    }
+
+    #[test]
+    fn nested_arrays_beyond_max_depth_are_rejected() {
+        let lua = Lua::new();
+        let error = lua_to_json(nested_arrays(&lua, 80)).unwrap_err();
+        assert!(error.contains("too deep"), "{error}");
+        assert!(error.contains("cyclic"), "{error}");
     }
 
     #[test]
