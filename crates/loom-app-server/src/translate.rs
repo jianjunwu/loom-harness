@@ -30,6 +30,7 @@ pub struct Translator {
     last_stop_reason: Option<StopReason>,
     pending_turn_end: Option<PendingTurnEnd>,
     tool_starts: HashMap<String, Instant>,
+    agent_end_emitted: bool,
 }
 
 struct PendingTurnEnd {
@@ -49,6 +50,7 @@ impl Translator {
             last_stop_reason: None,
             pending_turn_end: None,
             tool_starts: HashMap::new(),
+            agent_end_emitted: false,
         }
     }
 
@@ -216,6 +218,7 @@ impl Translator {
                 Vec::new()
             }
             AgentEvent::AgentEnd { reason } => {
+                self.agent_end_emitted = true;
                 let mut events = Vec::new();
                 if self.turn_open {
                     self.turn_open = false;
@@ -284,9 +287,15 @@ impl Translator {
                 reason: Some(AgentEndReason::Error),
             });
         }
-        events.push(SessionEvent::AgentEnd {
-            reason: AgentEndReason::Error,
-        });
+        // A backend may emit a terminal agent_end and then fail afterwards
+        // (for example when persisting a later entry fails). Clients treat
+        // agent_end as the end of the run, so do not synthesize a second one.
+        if !self.agent_end_emitted {
+            self.agent_end_emitted = true;
+            events.push(SessionEvent::AgentEnd {
+                reason: AgentEndReason::Error,
+            });
+        }
         events
     }
 
@@ -687,6 +696,39 @@ mod tests {
             SessionEvent::AgentEnd {
                 reason: AgentEndReason::Error
             }
+        );
+    }
+
+    #[test]
+    fn fail_after_agent_end_suppresses_duplicate_agent_end() {
+        let mut translator = translator();
+        translator.translate(&AgentEvent::TurnStart { turn: 0 });
+        let terminal = translator.translate(&AgentEvent::AgentEnd {
+            reason: AgentEndReason::Completed,
+        });
+        assert!(
+            terminal
+                .iter()
+                .any(|event| matches!(event, SessionEvent::AgentEnd { .. }))
+        );
+        let events = translator.fail(LoomError::session("late store append failure"));
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, SessionEvent::Error { .. })),
+            "fail must still report the error: {events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, SessionEvent::AgentEnd { .. })),
+            "fail must not emit a second agent_end after a terminal one: {events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, SessionEvent::TurnEnd { .. })),
+            "the turn was already closed by agent_end: {events:?}"
         );
     }
 }

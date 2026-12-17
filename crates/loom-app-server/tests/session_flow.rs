@@ -520,6 +520,43 @@ async fn run_turn_failure_emits_error_and_agent_end_error() {
 }
 
 #[tokio::test]
+async fn backend_error_after_agent_end_emits_single_agent_end() {
+    let failure = LoomError::new(loom_core::ErrorKind::Internal, "append failed after end");
+    let env = TestEnv::new(vec![RunBehavior::EndThenFail(failure.clone())]);
+    let (mut client, _handle) = spawn_server(&env);
+    client.initialize().await;
+    let session_id = create_session(&mut client).await;
+    client
+        .call(
+            "session/prompt",
+            prompt_params(&session_id, "go", "follow_up"),
+        )
+        .await;
+    let mut events = client
+        .events_until(|params| matches!(params.event, SessionEvent::Error { .. }))
+        .await;
+    if let Ok(extra) = tokio::time::timeout(Duration::from_millis(200), client.next_event()).await {
+        events.push(extra);
+    }
+    let agent_ends: Vec<_> = events
+        .iter()
+        .filter_map(|params| match &params.event {
+            SessionEvent::AgentEnd { reason } => Some(reason.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        agent_ends,
+        vec![AgentEndReason::Completed],
+        "backend error after agent_end must not synthesize a second agent_end"
+    );
+    assert!(events.iter().any(|params| matches!(
+        &params.event,
+        SessionEvent::Error { error, .. } if error == &failure
+    )));
+}
+
+#[tokio::test]
 async fn cancel_ends_waiting_turn_with_synthesized_turn_end_reason() {
     let env = TestEnv::new(vec![RunBehavior::WaitCancel]);
     let (mut client, _handle) = spawn_server(&env);

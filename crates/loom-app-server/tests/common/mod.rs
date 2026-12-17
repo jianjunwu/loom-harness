@@ -103,6 +103,7 @@ pub enum RunBehavior {
         release: Arc<Notify>,
     },
     Fail(LoomError),
+    EndThenFail(LoomError),
 }
 
 pub struct SharedHooks {
@@ -355,6 +356,15 @@ impl SessionBackend for TestBackend {
                 Ok(AgentEndReason::Completed)
             }
             RunBehavior::Fail(error) => Err(error),
+            RunBehavior::EndThenFail(error) => {
+                let mut emit = |event: AgentEvent| on_event(&event);
+                emit(AgentEvent::AgentStart);
+                emit(AgentEvent::TurnStart { turn: 0 });
+                emit(AgentEvent::AgentEnd {
+                    reason: AgentEndReason::Completed,
+                });
+                Err(error)
+            }
         }
     }
 
