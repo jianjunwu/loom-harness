@@ -9,6 +9,8 @@ use loom_protocol::results::{CommandInfo, ExtensionInfo, ModelSummary};
 use loom_protocol::{ContextUsage, SessionInfo, SessionUsageSummary};
 use loom_session::SessionStore;
 
+use crate::extension_ui::ExtensionUiBroker;
+
 /// Matcher for a previously approved tool request that should be allowed
 /// without prompting again.
 pub trait RememberedApproval: Send + Sync {
@@ -61,6 +63,10 @@ pub trait SessionBackend: Send {
     /// Installs the broker used for user-input interactions (for example an
     /// `ask_user` tool). Backends without interactive input can ignore it.
     fn set_user_input_broker(&mut self, _broker: Option<Arc<dyn UserInputBroker>>) {}
+
+    /// Installs the broker for extension custom UI documents. Backends without
+    /// extension UI can ignore it.
+    fn set_extension_ui_broker(&mut self, _broker: Option<Arc<dyn ExtensionUiBroker>>) {}
     fn steering_handle(&self) -> Box<dyn SteerSink>;
 
     // The explicit `for<'a>` binder is required: `async_trait` hoists elided

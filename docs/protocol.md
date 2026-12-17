@@ -92,10 +92,12 @@ Params:
 }
 ```
 
-`capabilities` is optional and opaque to the server. `protocol_version` is
-optional for the client and defaults to the current `PROTOCOL_VERSION` (`1`).
-Any other value fails with `-32600` invalid request and
-`details.supported_protocol_versions: [1]`.
+`capabilities` is optional. The server reads the top-level boolean
+`"extension_ui"`: `true` enables extension custom UI notifications for the
+connection; absent or `false` means the client does not support them. Other
+capability fields are ignored. `protocol_version` is optional for the client
+and defaults to the current `PROTOCOL_VERSION` (`1`). Any other value fails
+with `-32600` invalid request and `details.supported_protocol_versions: [1]`.
 
 Result:
 
@@ -132,9 +134,10 @@ Result:
 - `media` lists `MediaKind` values accepted by the host; `steering` lists the
   accepted `streaming_behavior` values.
 - `methods` enumerates every request method in `loom_protocol::methods::ALL`
-  for feature detection, including `session/set_thinking`, `command/list`,
-  `command/run`, `extension/list`, `extension/reload`, `files/search`, and
-  `files/search/cancel`.
+  (33 methods) for feature detection, including `session/set_thinking`,
+  `command/list`,
+  `command/run`, `extension/list`, `extension/reload`, `files/search`,
+  `files/search/cancel`, and `extension/ui/resolve`.
 - `durable_journal` is true only when the host configured a journal directory
   (`ServerConfig::with_journal_dir`). The reference CLI `--app-server` enables
   it under `<workspace>/.loom/sessions/journal` together with the file session
@@ -670,6 +673,81 @@ connection. Resolution semantics are fail-closed:
   `"cancelled"`; load/subscribe/resume deny stale pending interactions from a
   prior process with reason `"session resumed after interruption"`.
 
+## Extension custom UI
+
+Extensions can ask the host to show a bounded declarative UI document and
+wait for the client to submit or cancel it. The document is data only: no
+markup, scripts, or server-initiated JSON-RPC requests.
+
+Notification params (server to client):
+
+- `extension/ui/show`: `{ session_id, request_id, extension, generation, document }`
+- `extension/ui/update`: `{ request_id, document }`
+- `extension/ui/close`: `{ request_id, reason? }`
+
+`request_id` is bound to one `session_id`, `extension`, and extension
+`generation`. A document is `{ title?, body }` where `body` is a tree of
+`type`-tagged nodes (`deny_unknown_fields`):
+
+- `text { text, link? }`
+- `row { children }`
+- `select { id, label, options, default? }` — `options` is a non-empty string
+  list and `default` must be one of them
+- `confirm { id, label, default? }`
+- `input { id, label, placeholder?, default?, secret?, multiline? }`
+- `form { fields, submit_label? }`
+- `list { items: [{ label, detail?, link? }] }`
+- `progress { label?, current, total? }` — `total` must be positive and
+  `current` must not exceed it when `total` is present
+
+Interactive `select`/`confirm`/`input` `id` values must match
+`[A-Za-z][A-Za-z0-9_-]*` and be unique within a document. `link` values must
+use `http://` or `https://`, include a host, and contain no whitespace or
+control characters. Documents are validated against the limits below before
+anything is emitted; invalid documents fail closed with `-32602` and
+`details.reason: "invalid_ui_document"` plus `details.path`.
+
+### `extension/ui/resolve`
+
+Params:
+
+```json
+{
+  "session_id": "<session id>",
+  "request_id": "<request id>",
+  "action": "submitted" | "cancelled",
+  "values": {"<interactive id>": "scalar value"}
+}
+```
+
+`values` is optional and omitted on the wire when empty. Keys must be id-shaped
+and values must be scalar JSON (string, boolean, number, or null) within the
+limits below. Invalid values fail closed with `-32602` and
+`details.reason: "invalid_ui_values"` plus `details.path`; the request remains
+pending. Result: `{ request_id, resolved: bool }`. Resolution is idempotent: it
+returns `resolved: true` once for a pending request whose `session_id` matches,
+and `resolved: false` for unknown, already-resolved, or wrong-session
+`request_id` values without changing pending state.
+
+### Capability, lifecycle, and cleanup
+
+The client enables extension UI with `initialize` `capabilities.extension_ui:
+true`. When the capability is absent or false, broker `show` fails immediately
+with `-32602` and `details.reason: "extension_ui_unsupported"` without creating
+pending state or emitting a notification.
+
+`wait` blocks until the client resolves, the request is closed, or the
+configured timeout elapses (default 300 seconds,
+`ServerConfig::with_extension_ui_timeout`). On timeout the server emits
+`extension/ui/close` with reason `"timeout"` and returns a `Timeout` error
+(`-32005`, `details.reason: "timeout"`). Closing a pending request emits
+`extension/ui/close` and fails the waiter with a cancelled error carrying the
+close reason. Pending requests are also closed with notifications and failed
+waiters on `session/cancel` (`"cancelled"`), `session/delete`
+(`"session_deleted"`), `extension/reload` (`"extensions_reloaded"`), and
+connection shutdown (`"connection_closed"`). Late resolves for closed requests
+return `resolved: false`.
+
 ## Attachments and artifacts
 
 Attachments upload an arbitrary file in bounded base64 chunks, then commit it
@@ -1020,6 +1098,8 @@ These are host-library knobs on `ServerConfig`, not wire fields:
 - `max_artifact_read_bytes` — per-read cap, default 1 MiB.
 - `max_journal_events` — in-memory and on-disk journal bound, default 4096.
 - `journal_dir` — enables the durable journal; also sets `durable_journal`.
+- `extension_ui_timeout` — extension custom UI response timeout, default 300
+  seconds; set with `ServerConfig::with_extension_ui_timeout`.
 - `store` — `SessionStore` used for catalog operations (`session/list`,
   `session/set_name`, `session/delete`) when no runtime owns the session.
 - `models` — fallback model source for `model/list` without a session.
@@ -1030,18 +1110,23 @@ These are host-library knobs on `ServerConfig`, not wire fields:
 
 The host binds the coding agent through the `SessionBackend` trait and
 `BackendFactory`: `SessionBackend` exposes `session_id`, `model`, `store`,
-permission and user-input broker slots, a steering handle, `run_turn`,
-`compact`, and optional control hooks (`session_info`, `context_window`,
-`context_usage`, `set_model`, `set_permission_mode`, `set_thinking_level`,
-`fork`, `switch_leaf`, `plan`, `models`, `usage_summary`, `list_commands`, `run_command`,
-`list_extensions`, `reload_extensions`, `approval_recorder`); the default
-implementations return empty metadata or an unsupported-operation error (the
-default `run_command` returns a `not_found` error for every command,
-`reload_extensions` returns `false`, and `approval_recorder` returns `None`,
-which rejects `approved_always`). `ApprovalRecorder::remember_tool_approval`
-persists a remembered approval and returns a `RememberedApproval` matcher. Wire
-types live in `loom-protocol`; the host runtime, journal, translator, broker
-bridge, and attachment staging live in `loom-app-server`.
+permission, user-input, and extension UI broker slots, a steering handle,
+`run_turn`, `compact`, and optional control hooks (`session_info`,
+`context_window`, `context_usage`, `set_model`, `set_permission_mode`,
+`set_thinking_level`, `fork`, `switch_leaf`, `plan`, `models`, `usage_summary`,
+`list_commands`, `run_command`, `list_extensions`, `reload_extensions`,
+`approval_recorder`); the default implementations return empty metadata or an
+unsupported-operation error (the default `run_command` returns a `not_found`
+error for every command, `reload_extensions` returns `false`,
+`approval_recorder` returns `None`, which rejects `approved_always`, and
+`set_extension_ui_broker` is a no-op). `ApprovalRecorder::remember_tool_approval`
+persists a remembered approval and returns a `RememberedApproval` matcher.
+`ExtensionUiBroker::show`/`update`/`close`/`wait` are installed by the host
+runtime in `create_runtime` and keep their pending registry independent of
+backend and runtime locks so backends can wait for client resolution from
+command or turn execution without deadlock. Wire types live in `loom-protocol`;
+the host runtime, journal, translator, broker bridge, extension UI broker, and
+attachment staging live in `loom-app-server`.
 
 ## Limits at a glance
 
@@ -1057,4 +1142,13 @@ bridge, and attachment staging live in `loom-app-server`.
 | Tool preview on the wire | 32 KiB head+tail |
 | File search query bytes | 512 |
 | File search matches | 50 default, 200 max |
+| Extension UI document or values serialized bytes | 64 KiB |
+| Extension UI nodes | 256 |
+| Extension UI nesting depth | 8 |
+| Extension UI text field bytes | 4096 |
+| Extension UI id or value key bytes | 64 |
+| Extension UI select options | 64 |
+| Extension UI list items | 128 |
+| Extension UI response value entries | 64 |
+| Extension UI response string bytes | 4096 |
 | File search traversal | 50,000 entries, depth 32, 2 seconds |

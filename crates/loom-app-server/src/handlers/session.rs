@@ -16,6 +16,7 @@ use loom_protocol::results::{
     SessionCancelResult, SessionCompactResult, SessionIdResult, SessionLoadResult,
     SessionPromptResult, SessionSubscribeResult,
 };
+use loom_protocol::ui::{ExtensionUiResolveParams, ExtensionUiResolveResult, ExtensionUiResponse};
 use loom_protocol::{SessionEvent, SessionEventParams};
 use loom_session::SessionStore;
 use serde_json::Value;
@@ -26,6 +27,7 @@ use super::{parse_params, parse_params_or_default, to_value};
 use crate::backend::{BackendRequest, SessionBackend};
 use crate::broker::{ProtocolPermissionBroker, try_resolve_interaction};
 use crate::error::{internal_error, map_loom_error, map_session_error};
+use crate::extension_ui::ProtocolExtensionUiBroker;
 use crate::runtime::{
     ActiveTurnState, QueuedTurn, RuntimeShared, RuntimeState, SessionRuntime, apply_context_info,
     latest_session_name, resolve_stale_pending,
@@ -96,6 +98,9 @@ async fn create_runtime(
     let broker = Arc::new(ProtocolPermissionBroker::new(shared.clone()));
     backend.set_permission_broker(Some(broker.clone()));
     backend.set_user_input_broker(Some(broker));
+    backend.set_extension_ui_broker(Some(Arc::new(ProtocolExtensionUiBroker::new(
+        state.extension_ui.clone(),
+    ))));
     Ok(Arc::new(SessionRuntime {
         shared,
         backend: AsyncMutex::new(backend),
@@ -440,6 +445,10 @@ pub(super) async fn cancel(
         }
     };
     if status == CancelStatus::Cancelling {
+        state
+            .extension_ui
+            .close_session(&params.session_id, "cancelled")
+            .await;
         let _ = crate::broker::resolve_all_pending(&runtime.shared, "cancelled").await;
     }
     to_value(SessionCancelResult { status })
@@ -527,6 +536,27 @@ pub(super) async fn compact(
     shared.state.lock().await.compacting = false;
     let status = outcome?;
     to_value(SessionCompactResult { status })
+}
+
+/// Resolves a pending extension UI request. Runs without backend or runtime
+/// locks so a backend blocked in `wait` under its own lock can be released.
+pub(super) async fn resolve_extension_ui(
+    state: &Arc<ConnectionState>,
+    request: &Request,
+) -> Result<Value, RpcError> {
+    let params: ExtensionUiResolveParams = parse_params(request)?;
+    let response = ExtensionUiResponse {
+        action: params.action,
+        values: params.values,
+    };
+    let resolved = state
+        .extension_ui
+        .resolve(&params.session_id, &params.request_id, response)
+        .map_err(|error| map_loom_error(error, error_codes::INVALID_PARAMS))?;
+    to_value(ExtensionUiResolveResult {
+        request_id: params.request_id,
+        resolved,
+    })
 }
 
 pub(super) async fn resolve_interaction(

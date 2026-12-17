@@ -15,6 +15,7 @@ pub mod attachments;
 pub mod backend;
 pub mod broker;
 pub mod error;
+pub mod extension_ui;
 pub mod handlers;
 pub mod journal;
 pub mod runtime;
@@ -26,5 +27,9 @@ pub mod turn;
 pub use backend::{
     ApprovalRecorder, BackendFactory, BackendRequest, PlanState, RememberedApproval,
     SessionBackend, SteerSink,
+};
+pub use extension_ui::{
+    DEFAULT_EXTENSION_UI_TIMEOUT, ExtensionUiBroker, ExtensionUiHandle, ExtensionUiRequest,
+    ProtocolExtensionUiBroker, REASON_EXTENSION_UI_UNSUPPORTED,
 };
 pub use server::{ServerConfig, serve};

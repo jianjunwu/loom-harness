@@ -126,11 +126,12 @@ Subsystem details live in:
   mapping, handoff thinking filtering, and media request validation/capability
   gating.
 - `crates/loom-protocol` — wire-only JSON-RPC 2.0 app-server protocol: envelope,
-  LF codec, 32 methods (session, control, interaction, attachment, artifact,
-  model catalog, command, extension, file search), error codes, params/results,
-  `InitializeResult` with `protocol_version`/`api_version`, snapshot
-  `info`/`messages`/usage summaries, `state_changed`, and streaming
-  `SessionEvent` types (depends on `loom-core` contracts only).
+  LF codec, 33 methods (session, control, interaction, attachment, artifact,
+  model catalog, command, extension, file search, extension UI), error codes,
+  params/results, `InitializeResult` with `protocol_version`/`api_version`,
+  snapshot `info`/`messages`/usage summaries, `state_changed`, bounded
+  extension UI documents/notifications, and streaming `SessionEvent` types
+  (depends on `loom-core` contracts only).
 - `crates/loom-app-server` — app-server host library: connection/session
   dispatch, event translation/journal/snapshots, permission and user-input
   broker bridge, control-method handlers (`handlers/control.rs`), command and

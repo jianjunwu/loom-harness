@@ -52,6 +52,14 @@ pub use loom_protocol::results::{
     SessionSubscribeResult, SessionSwitchLeafResult, SessionTreeNode, SessionTreeResult, Snapshot,
     SnapshotMessage,
 };
+pub use loom_protocol::ui::{
+    ExtensionUiAction, ExtensionUiCloseParams, ExtensionUiResolveParams, ExtensionUiResolveResult,
+    ExtensionUiResponse, ExtensionUiShowParams, ExtensionUiUpdateParams, MAX_UI_DEPTH,
+    MAX_UI_DOCUMENT_BYTES, MAX_UI_ID_BYTES, MAX_UI_LIST_ITEMS, MAX_UI_NODES, MAX_UI_OPTIONS,
+    MAX_UI_TEXT_BYTES, MAX_UI_VALUE_BYTES, MAX_UI_VALUES, REASON_INVALID_UI_DOCUMENT,
+    REASON_INVALID_UI_VALUES, UiDocument, UiListItem, UiNode, validate_ui_document,
+    validate_ui_response, validate_ui_values,
+};
 pub use loom_protocol::{DEFAULT_MAX_FRAME_BYTES, RpcError, error_codes, methods};
 
 pub use loom_core::{

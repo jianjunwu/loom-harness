@@ -198,9 +198,10 @@ run through the session command path without a model call.
 
 ### Protocol extensions
 
-`loom-protocol` now defines 32 request methods, adding `command/list`,
+`loom-protocol` now defines 33 request methods, adding `command/list`,
 `command/run`, `extension/list`, `extension/reload`, `files/search`,
-`files/search/cancel`, and (with the TUI note) `session/set_thinking`.
+`files/search/cancel`, `extension/ui/resolve`, and (with the TUI note)
+`session/set_thinking`.
 `initialize` results
 include `api_version` alongside `protocol_version`. `command/list` exposes
 `extension`, `skill`, `template`, and `builtin` kinds; `command/run` returns
@@ -209,7 +210,9 @@ and errors; `extension/reload` reports `reloaded`. Command/extension mutations
 require an idle session, while `command/list` and `extension/list` are
 read-only and load on demand. Workspace file search (`files/search`,
 `files/search/cancel`) is session-free and bounds traversal by entries, depth,
-and time.
+and time. Extension custom UI uses bounded declarative documents with
+`extension/ui/show`/`update`/`close` notifications and idempotent client
+resolution.
 
 ### Personal-assistant rationale consolidated
 

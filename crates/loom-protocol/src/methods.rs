@@ -37,11 +37,19 @@ pub const COMMAND_RUN: &str = "command/run";
 pub const EXTENSION_LIST: &str = "extension/list";
 pub const EXTENSION_RELOAD: &str = "extension/reload";
 
+pub const EXTENSION_UI_RESOLVE: &str = "extension/ui/resolve";
+
 pub const FILES_SEARCH: &str = "files/search";
 pub const FILES_SEARCH_CANCEL: &str = "files/search/cancel";
 
 /// Server-to-client notification carrying a [`crate::SessionEventParams`].
 pub const SESSION_EVENT: &str = "session/event";
+/// Server-to-client notification carrying [`crate::ExtensionUiShowParams`].
+pub const EXTENSION_UI_SHOW: &str = "extension/ui/show";
+/// Server-to-client notification carrying [`crate::ExtensionUiUpdateParams`].
+pub const EXTENSION_UI_UPDATE: &str = "extension/ui/update";
+/// Server-to-client notification carrying [`crate::ExtensionUiCloseParams`].
+pub const EXTENSION_UI_CLOSE: &str = "extension/ui/close";
 
 /// Every request method the protocol defines, in a stable order. Advertised in
 /// `initialize` capabilities so clients can feature-detect methods.
@@ -76,6 +84,7 @@ pub const ALL: &[&str] = &[
     COMMAND_RUN,
     EXTENSION_LIST,
     EXTENSION_RELOAD,
+    EXTENSION_UI_RESOLVE,
     FILES_SEARCH,
     FILES_SEARCH_CANCEL,
 ];

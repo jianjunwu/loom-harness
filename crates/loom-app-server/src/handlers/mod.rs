@@ -62,6 +62,13 @@ pub async fn initialize(state: &ConnectionState, request: &Request) -> Result<Va
             error,
         ));
     }
+    let extension_ui = params
+        .capabilities
+        .as_ref()
+        .and_then(|capabilities| capabilities.get("extension_ui"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    state.extension_ui.set_enabled(extension_ui);
     state.mark_initialized();
     let result = InitializeResult {
         server_info: ServerInfo {
@@ -146,6 +153,7 @@ pub async fn dispatch(state: Arc<ConnectionState>, request: Request) {
         methods::COMMAND_RUN => commands::command_run(&state, &request).await,
         methods::EXTENSION_LIST => commands::extension_list(&state, &request).await,
         methods::EXTENSION_RELOAD => commands::extension_reload(&state, &request).await,
+        methods::EXTENSION_UI_RESOLVE => session::resolve_extension_ui(&state, &request).await,
         methods::FILES_SEARCH => files::file_search(&state, &request).await,
         methods::FILES_SEARCH_CANCEL => files::file_search_cancel(&state, &request).await,
         other => Err(RpcError::method_not_found(other)),

@@ -1,0 +1,459 @@
+//! Extension custom UI broker: server-initiated bounded UI documents resolved
+//! by client requests. The broker keeps its own registry so backends can
+//! `show`/`update`/`wait` while holding their own locks, and the
+//! `extension/ui/resolve` handler never needs the backend or runtime locks.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use loom_core::{CancellationToken, ErrorKind, LoomError};
+use loom_protocol::jsonrpc::Notification;
+use loom_protocol::methods;
+use loom_protocol::ui::{
+    ExtensionUiCloseParams, ExtensionUiResponse, ExtensionUiShowParams, ExtensionUiUpdateParams,
+    UiDocument, validate_ui_document, validate_ui_response,
+};
+use serde_json::json;
+use tokio::sync::{mpsc, oneshot};
+use uuid::Uuid;
+
+use crate::server::Outbound;
+
+/// Default time a backend wait blocks for a client resolution before the
+/// server closes the request and fails the waiter with a timeout error.
+pub const DEFAULT_EXTENSION_UI_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Structured `InvalidRequest` details reason when the connected client did
+/// not advertise the `extension_ui` capability during `initialize`.
+pub const REASON_EXTENSION_UI_UNSUPPORTED: &str = "extension_ui_unsupported";
+
+/// One UI request raised by an extension through the host backend.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExtensionUiRequest {
+    pub session_id: String,
+    pub extension: String,
+    pub generation: u64,
+    pub document: UiDocument,
+}
+
+/// Identifier for a pending extension UI request, returned by
+/// [`ExtensionUiBroker::show`] and passed to update/close/wait.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtensionUiHandle {
+    pub request_id: String,
+    pub session_id: String,
+    pub extension: String,
+    pub generation: u64,
+}
+
+/// Host-facing broker installed on a [`crate::SessionBackend`].
+///
+/// `show` validates the document and emits `extension/ui/show` before returning
+/// the handle; `wait` blocks until the client resolves or the request is
+/// closed/times out. None of these methods take the backend or runtime state
+/// lock, so a backend can drive a UI request from `run_command` or `run_turn`
+/// while the connection resolves it concurrently.
+#[async_trait]
+pub trait ExtensionUiBroker: Send + Sync {
+    async fn show(&self, request: ExtensionUiRequest) -> Result<ExtensionUiHandle, LoomError>;
+    async fn update(
+        &self,
+        handle: &ExtensionUiHandle,
+        document: UiDocument,
+    ) -> Result<(), LoomError>;
+    async fn close(
+        &self,
+        handle: &ExtensionUiHandle,
+        reason: Option<String>,
+    ) -> Result<(), LoomError>;
+    async fn wait(&self, handle: &ExtensionUiHandle) -> Result<ExtensionUiResponse, LoomError>;
+    async fn close_session(&self, _session_id: &str, _reason: &str) {}
+}
+
+struct PendingUi {
+    handle: ExtensionUiHandle,
+    sender: oneshot::Sender<Result<ExtensionUiResponse, LoomError>>,
+}
+
+#[derive(Default)]
+struct Registry {
+    pending: HashMap<String, PendingUi>,
+    waiters: HashMap<String, oneshot::Receiver<Result<ExtensionUiResponse, LoomError>>>,
+}
+
+fn invalid_request(reason: &str, message: impl Into<String>) -> LoomError {
+    LoomError::new(ErrorKind::InvalidRequest, message).with_details(json!({ "reason": reason }))
+}
+
+fn close_error(reason: Option<&str>) -> LoomError {
+    if reason == Some("timeout") {
+        return LoomError::new(ErrorKind::Timeout, "extension UI request timed out")
+            .with_details(json!({ "reason": "timeout" }));
+    }
+    let message = match reason {
+        Some(reason) if !reason.is_empty() => format!("extension UI closed: {reason}"),
+        _ => "extension UI closed".to_string(),
+    };
+    LoomError::new(ErrorKind::Cancelled, message)
+        .with_details(json!({ "reason": reason.unwrap_or("closed") }))
+}
+
+/// Per-connection extension UI state shared by the connection, the
+/// `extension/ui/resolve` handler, and every runtime's broker.
+pub struct ExtensionUiShared {
+    enabled: AtomicBool,
+    timeout: Duration,
+    outbound: mpsc::Sender<Outbound>,
+    outbound_close: CancellationToken,
+    registry: Mutex<Registry>,
+}
+
+impl ExtensionUiShared {
+    pub fn new(
+        outbound: mpsc::Sender<Outbound>,
+        outbound_close: CancellationToken,
+        timeout: Duration,
+    ) -> Self {
+        Self {
+            enabled: AtomicBool::new(false),
+            timeout,
+            outbound,
+            outbound_close,
+            registry: Mutex::new(Registry::default()),
+        }
+    }
+
+    pub fn set_enabled(&self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::SeqCst);
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::SeqCst)
+    }
+
+    fn lock_registry(&self) -> MutexGuard<'_, Registry> {
+        self.registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    async fn emit(&self, method: &str, params: serde_json::Value) -> bool {
+        if self.outbound_close.is_cancelled() {
+            return false;
+        }
+        let notification = Notification::new(method).with_params(params);
+        tokio::select! {
+            biased;
+            _ = self.outbound_close.cancelled() => false,
+            result = self.outbound.send(Outbound::Notification(notification)) => result.is_ok(),
+        }
+    }
+
+    /// Resolves one pending request bound to `session_id`. Returns `false` for
+    /// unknown, already resolved, or wrong-session requests without touching
+    /// pending state. Invalid response values fail closed with
+    /// `InvalidRequest` and leave the request pending.
+    pub fn resolve(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        response: ExtensionUiResponse,
+    ) -> Result<bool, LoomError> {
+        validate_ui_response(&response)?;
+        let entry = {
+            let mut registry = self.lock_registry();
+            let matches = registry
+                .pending
+                .get(request_id)
+                .is_some_and(|entry| entry.handle.session_id == session_id);
+            if !matches {
+                return Ok(false);
+            }
+            registry
+                .pending
+                .remove(request_id)
+                .expect("pending entry checked")
+        };
+        let _ = entry.sender.send(Ok(response));
+        Ok(true)
+    }
+
+    async fn close_matching(&self, predicate: impl Fn(&str) -> bool, reason: &str) {
+        let (closed, senders) = {
+            let mut registry = self.lock_registry();
+            let ids: Vec<String> = registry
+                .pending
+                .keys()
+                .filter(|id| predicate(id))
+                .cloned()
+                .collect();
+            let mut closed = Vec::with_capacity(ids.len());
+            let mut senders = Vec::with_capacity(ids.len());
+            for request_id in ids {
+                registry.waiters.remove(&request_id);
+                if let Some(entry) = registry.pending.remove(&request_id) {
+                    closed.push(entry.handle.request_id.clone());
+                    senders.push(entry.sender);
+                }
+            }
+            (closed, senders)
+        };
+        for request_id in &closed {
+            let params = ExtensionUiCloseParams {
+                request_id: request_id.clone(),
+                reason: Some(reason.to_string()),
+            };
+            let value = serde_json::to_value(&params).expect("close params serialize");
+            let _ = self.emit(methods::EXTENSION_UI_CLOSE, value).await;
+        }
+        for sender in senders {
+            let _ = sender.send(Err(close_error(Some(reason))));
+        }
+    }
+
+    /// Closes every pending UI request bound to `session_id` (session delete,
+    /// cancel, extension reload). Waiters fail with a cancelled error.
+    pub async fn close_session(&self, session_id: &str, reason: &str) {
+        let target = session_id.to_string();
+        let session_ids = {
+            let registry = self.lock_registry();
+            registry
+                .pending
+                .iter()
+                .filter(|(_, entry)| entry.handle.session_id == target)
+                .map(|(id, _)| id.clone())
+                .collect::<Vec<_>>()
+        };
+        if session_ids.is_empty() {
+            return;
+        }
+        self.close_matching(|id| session_ids.iter().any(|target| target == id), reason)
+            .await;
+    }
+
+    /// Closes every pending UI request on the connection.
+    pub async fn close_all(&self, reason: &str) {
+        self.close_matching(|_| true, reason).await;
+    }
+
+    async fn show(&self, request: ExtensionUiRequest) -> Result<ExtensionUiHandle, LoomError> {
+        validate_ui_document(&request.document)?;
+        if !self.is_enabled() {
+            return Err(invalid_request(
+                REASON_EXTENSION_UI_UNSUPPORTED,
+                "client does not support extension UI",
+            ));
+        }
+        if self.outbound_close.is_cancelled() {
+            return Err(LoomError::cancel());
+        }
+        let request_id = Uuid::new_v4().simple().to_string();
+        let handle = ExtensionUiHandle {
+            request_id: request_id.clone(),
+            session_id: request.session_id.clone(),
+            extension: request.extension.clone(),
+            generation: request.generation,
+        };
+        let (sender, receiver) = oneshot::channel();
+        {
+            let mut registry = self.lock_registry();
+            registry.pending.insert(
+                request_id.clone(),
+                PendingUi {
+                    handle: handle.clone(),
+                    sender,
+                },
+            );
+            registry.waiters.insert(request_id.clone(), receiver);
+        }
+        let params = ExtensionUiShowParams {
+            session_id: request.session_id,
+            request_id: request_id.clone(),
+            extension: request.extension,
+            generation: request.generation,
+            document: request.document,
+        };
+        let value = serde_json::to_value(&params).expect("show params serialize");
+        if !self.emit(methods::EXTENSION_UI_SHOW, value).await {
+            let mut registry = self.lock_registry();
+            registry.pending.remove(&request_id);
+            registry.waiters.remove(&request_id);
+            return Err(LoomError::cancel());
+        }
+        Ok(handle)
+    }
+
+    async fn update(
+        &self,
+        handle: &ExtensionUiHandle,
+        document: UiDocument,
+    ) -> Result<(), LoomError> {
+        validate_ui_document(&document)?;
+        {
+            let registry = self.lock_registry();
+            let pending = registry
+                .pending
+                .get(&handle.request_id)
+                .filter(|entry| entry.handle.session_id == handle.session_id);
+            if pending.is_none() {
+                return Err(invalid_request(
+                    "unknown_extension_ui_request",
+                    "extension UI request is not pending",
+                ));
+            }
+        }
+        let params = ExtensionUiUpdateParams {
+            request_id: handle.request_id.clone(),
+            document,
+        };
+        let value = serde_json::to_value(&params).expect("update params serialize");
+        if !self.emit(methods::EXTENSION_UI_UPDATE, value).await {
+            return Err(LoomError::cancel());
+        }
+        Ok(())
+    }
+
+    async fn close(
+        &self,
+        handle: &ExtensionUiHandle,
+        reason: Option<String>,
+    ) -> Result<(), LoomError> {
+        let sender = {
+            let mut registry = self.lock_registry();
+            let matches = registry
+                .pending
+                .get(&handle.request_id)
+                .is_some_and(|entry| entry.handle.session_id == handle.session_id);
+            if !matches {
+                return Ok(());
+            }
+            // Keep the receiver buffered so a `wait` that starts after `close`
+            // still observes the close error rather than an unknown-request
+            // error. A concurrent `wait` already took its receiver out.
+            registry
+                .pending
+                .remove(&handle.request_id)
+                .map(|entry| entry.sender)
+        };
+        let params = ExtensionUiCloseParams {
+            request_id: handle.request_id.clone(),
+            reason: reason.clone(),
+        };
+        let value = serde_json::to_value(&params).expect("close params serialize");
+        let _ = self.emit(methods::EXTENSION_UI_CLOSE, value).await;
+        if let Some(sender) = sender {
+            let _ = sender.send(Err(close_error(reason.as_deref())));
+        }
+        Ok(())
+    }
+
+    async fn wait(&self, handle: &ExtensionUiHandle) -> Result<ExtensionUiResponse, LoomError> {
+        let mut receiver = {
+            let mut registry = self.lock_registry();
+            let receiver = registry.waiters.remove(&handle.request_id).ok_or_else(|| {
+                invalid_request(
+                    "unknown_extension_ui_request",
+                    "extension UI request is not pending or was already awaited",
+                )
+            })?;
+            if let Some(entry) = registry.pending.get(&handle.request_id)
+                && entry.handle.session_id != handle.session_id
+            {
+                registry.waiters.insert(handle.request_id.clone(), receiver);
+                return Err(invalid_request(
+                    "unknown_extension_ui_request",
+                    "extension UI request belongs to another session",
+                ));
+            }
+            receiver
+        };
+        let timeout = self.timeout;
+        tokio::select! {
+            biased;
+            outcome = &mut receiver => match outcome {
+                Ok(result) => result,
+                Err(_) => Err(close_error(Some("closed"))),
+            },
+            _ = tokio::time::sleep(timeout) => {
+                let timed_out = {
+                    let mut registry = self.lock_registry();
+                    let matches = registry
+                        .pending
+                        .get(&handle.request_id)
+                        .is_some_and(|entry| entry.handle.session_id == handle.session_id);
+                    if matches {
+                        registry.pending.remove(&handle.request_id).map(|entry| entry.sender)
+                    } else {
+                        None
+                    }
+                };
+                match timed_out {
+                    Some(sender) => {
+                        let params = ExtensionUiCloseParams {
+                            request_id: handle.request_id.clone(),
+                            reason: Some("timeout".to_string()),
+                        };
+                        let value = serde_json::to_value(&params).expect("close params serialize");
+                        let _ = self.emit(methods::EXTENSION_UI_CLOSE, value).await;
+                        let _ = sender.send(Err(close_error(Some("timeout"))));
+                        Err(close_error(Some("timeout")))
+                    }
+                    None => {
+                        // Resolution won the race with the timeout; the sender
+                        // already delivered the response on the channel.
+                        match receiver.await {
+                            Ok(result) => result,
+                            Err(_) => Err(close_error(Some("closed"))),
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Concrete broker constructed by the app-server and installed on each
+/// backend runtime. Delegates to the connection-wide [`ExtensionUiShared`].
+pub struct ProtocolExtensionUiBroker {
+    shared: Arc<ExtensionUiShared>,
+}
+
+impl ProtocolExtensionUiBroker {
+    pub fn new(shared: Arc<ExtensionUiShared>) -> Self {
+        Self { shared }
+    }
+}
+
+#[async_trait]
+impl ExtensionUiBroker for ProtocolExtensionUiBroker {
+    async fn show(&self, request: ExtensionUiRequest) -> Result<ExtensionUiHandle, LoomError> {
+        self.shared.show(request).await
+    }
+
+    async fn update(
+        &self,
+        handle: &ExtensionUiHandle,
+        document: UiDocument,
+    ) -> Result<(), LoomError> {
+        self.shared.update(handle, document).await
+    }
+
+    async fn close(
+        &self,
+        handle: &ExtensionUiHandle,
+        reason: Option<String>,
+    ) -> Result<(), LoomError> {
+        self.shared.close(handle, reason).await
+    }
+
+    async fn wait(&self, handle: &ExtensionUiHandle) -> Result<ExtensionUiResponse, LoomError> {
+        self.shared.wait(handle).await
+    }
+
+    async fn close_session(&self, session_id: &str, reason: &str) {
+        self.shared.close_session(session_id, reason).await;
+    }
+}

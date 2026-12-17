@@ -45,13 +45,13 @@ crates/                Cargo workspace members (crates/*, edition 2024, resolver
   loom-ext/            Extension manifest/api version/capabilities, generation registry, host/api/lifecycle/types
   loom-packages/       Package sources (local/git/archive/registry index), PackageManager, lockfile, consent
   loom-script/         Lua extension layer on loom-ext: per-generation actor VM, hooks/middleware/tools/etc., behind `scripting`
-  loom-protocol/       Wire-only JSON-RPC 2.0 app-server protocol (envelope, LF codec, 32 methods, error codes,
-                       params/results, SessionEvent, initialize protocol_version/api_version)
+  loom-protocol/       Wire-only JSON-RPC 2.0 app-server protocol (envelope, LF codec, 33 methods, error codes,
+                       params/results, SessionEvent, extension UI documents, initialize protocol_version/api_version)
   loom-app-server/     App-server host library (dispatch, runtime snapshots, durable journal, event translation,
-                       broker bridge, attachments, commands/extensions, bounded workspace file search,
+                       broker bridge, extension UI broker, attachments, commands/extensions, bounded workspace file search,
                        handlers/control.rs, search.rs)
-  loom-app-client/     App-server protocol client: typed methods, event stream, session cursor, pending interactions,
-                       attachment upload (client.rs, events.rs, cursor.rs, interactions.rs, error.rs)
+  loom-app-client/     App-server protocol client: typed methods, event stream, extension UI events/resolve, session cursor,
+                       pending interactions, attachment upload (client.rs, events.rs, cursor.rs, interactions.rs, error.rs)
   loom-tui/            Coding-agent terminal frontend: terminal engine/drawing, input and keymap, theme, width/wrapping,
                        editor/composer, markdown and syntax highlighting, diff and tool renderers, transcript cells,
                        view/footer/modals, app state/effects/modal keys, async runner (lib.rs, term.rs, input.rs, theme.rs,
@@ -466,13 +466,14 @@ frontends.
   `loom-protocol` depends only on `loom-core` contracts (+ serde/thiserror and
   optional tokio `io`); `loom-app-server` depends on core/protocol/session, not
   on the coding agent.
-- App-server has 32 request methods, including control (`model/list`,
+- App-server has 33 request methods, including control (`model/list`,
   `session/list`, `session/set_model`, `session/set_permission_mode`,
   `session/set_thinking`, `session/fork`, `session/tree`,
   `session/history`, `session/switch_leaf`, `session/plan`, `session/set_name`,
   `session/delete`), commands (`command/list`, `command/run`), extensions
-  (`extension/list`, `extension/reload`), and workspace file search
-  (`files/search`, `files/search/cancel`). Control and command/extension
+  (`extension/list`, `extension/reload`), workspace file search
+  (`files/search`, `files/search/cancel`), and extension UI resolution
+  (`extension/ui/resolve`). Control and command/extension
   mutations go through default `SessionBackend` hooks and require an idle
   session; `command/list`/`extension/list` are read-only and load on demand.
   `command/list` kinds are `extension`, `skill`, `template`, `builtin`;
@@ -480,7 +481,7 @@ frontends.
   and extension metadata/errors; `extension/reload` reports `reloaded`.
   `initialize` advertises `protocol_version` (1), `api_version`
   (`loom_protocol::EXTENSION_API_VERSION`, 1) in its result, `capabilities.methods`
-  (all 32 methods), `durable_journal`, and optional `workspace`
+  (all 33 methods), `durable_journal`, and optional `workspace`
   (`WorkspaceInfo { root, name? }`, set via `ServerConfig::with_workspace`;
   coding-agent `app_server_components` reports the workspace path and
   directory basename, and unset servers omit the field). Snapshots carry `info: SessionInfo`
@@ -497,6 +498,22 @@ frontends.
   `ContextUsage` rides `info.context`, assistant `message_end`, `turn_end`, and
   successful manual `compaction_end`; `session/list` entries include
   `updated_at` (Unix ms) and latest branch `model`, sorted newest first.
+- Extension custom UI is server-initiated bounded data: `extension/ui/show`,
+  `update`, and `close` notifications carry validated `UiDocument` trees
+  (bounded bytes/nodes/depth/text/ids, http(s)-only links, scalar response
+  values), and clients answer with idempotent `extension/ui/resolve { session_id,
+  request_id, action, values? }` -> `{ request_id, resolved }`. A connection
+  enables it with `initialize.capabilities.extension_ui: true`; without the
+  capability broker `show` fails immediately with `-32602`
+  (`extension_ui_unsupported`) and no pending state or notification.
+  `ExtensionUiBroker` (`show`/`update`/`close`/`wait`/`close_session`) is
+  installed per runtime through `SessionBackend::set_extension_ui_broker` and
+  keeps its own lock-free-of-backend registry so a backend can wait from command
+  or turn execution while `extension/ui/resolve` completes without taking
+  backend/runtime locks. Waits time out after `ServerConfig.extension_ui_timeout`
+  (default 300s), emit `close` with reason `timeout`, and fail with a structured
+  timeout error; session cancel/delete, extension reload, and connection shutdown
+  close pending requests with `close` notifications and cancelled waiters.
 - Workspace file search (`loom-app-server::search` and `handlers/files.rs`)
   runs on demand with no persistent index and no session, using
   `ServerConfig.workspace.root` as the boundary (`-32003` when unconfigured or
@@ -543,7 +560,12 @@ frontends.
   coding-agent runtime only through `loom-app-client` over the app-server
   protocol (in-process duplex in `loom`) and never depends on
   `loom-coding-agent`; `loom-protocol` stays wire-only with no client runtime,
-  and `loom-app-client` depends only on `loom-core`/`loom-protocol`. The TUI
+  and `loom-app-client` depends only on `loom-core`/`loom-protocol`. Extension
+  custom UI notifications are delivered as typed `ClientEvent::ExtensionUiShow`,
+  `ExtensionUiUpdate`, and `ExtensionUiClose` variants with unknown methods
+  falling back to `ClientEvent::Notification`, and clients opt in with
+  `ClientConfig::with_extension_ui(true)` and answer through
+  `AppClient::extension_ui_resolve`. The TUI
   enters the alternate screen with raw mode and bracketed paste, restores the
   terminal on normal exit, error, or panic hook, and resolves `[ui] theme`
   before entering the terminal.
@@ -556,8 +578,9 @@ frontends.
   stream, spawns reader/writer tasks, surfaces protocol errors as
   `ClientError`, exposes `initialize`, session create/subscribe/load/resume,
   control/command/extension/history methods, workspace file search
-  (`files_search`/`files_search_cancel`), interaction resolution, and
-  attachment upload; callers must subscribe with the snapshot cursor before consuming
+  (`files_search`/`files_search_cancel`), interaction resolution, extension UI
+  typed events and `extension_ui_resolve`, and attachment upload; callers must
+  subscribe with the snapshot cursor before consuming
   live events. Tests use `loom_tui` snapshot/`TestBackend`-style frame checks
   for rendering and a `portable-pty` + `vt100` + wiremock end-to-end test in
   `loom-coding-agent` (redirected streams also exercise the line REPL

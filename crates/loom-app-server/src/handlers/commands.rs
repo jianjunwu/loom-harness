@@ -118,6 +118,12 @@ pub(super) async fn extension_reload(
     let extensions = backend.list_extensions(&session_id).await;
     let models = backend.models();
     drop(backend);
+    // Extension generations are immutable; pending UI from the old generation
+    // must not survive a reload.
+    state
+        .extension_ui
+        .close_session(&session_id, "extensions_reloaded")
+        .await;
     {
         let mut state = runtime.shared.state.lock().await;
         state.commands = Some(commands);

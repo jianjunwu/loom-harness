@@ -39,9 +39,11 @@ grows to 26 methods with command/extension discovery and `api_version`;
 coding-agent built-ins are registered through `loom-ext`. The
 [TUI frontend and app client](2026-12-17-tui-frontend-and-app-client.md) note
 adds `loom-app-client`/`loom-tui`, `session/set_thinking` and workspace file
-search (`files/search`, `files/search/cancel`; 32 methods total),
-snapshot `info`/`state_changed` and context usage, structured user-input
-options, and `approved_always` persistence.
+search (`files/search`, `files/search/cancel`), snapshot `info`/`state_changed`
+and context usage, structured user-input options, and `approved_always`
+persistence. Extension custom UI adds bounded declarative UI documents,
+`extension/ui/show`/`update`/`close` notifications, and `extension/ui/resolve`
+(33 methods total).
 
 ## Decision
 
@@ -188,8 +190,9 @@ parsed as raw JSON, a fenced ```json block, or the span from first `{` to last
 `session/set_permission_mode`, `session/fork`, `session/plan`,
 `session/set_name`, and `session/delete`; the redesign adds `command/list`,
 `command/run`, `extension/list`, and `extension/reload`; the TUI note adds
-`session/set_thinking`, and workspace file search adds `files/search` and
-`files/search/cancel` (32 request methods total). `loom-app-server`
+`session/set_thinking`, workspace file search adds `files/search` and
+`files/search/cancel`, and extension custom UI adds `extension/ui/resolve`
+(33 request methods total). `loom-app-server`
 implements them via default `SessionBackend` hooks, requiring idle sessions for
 mutations; session names are persisted as a custom entry in the `session`
 namespace. `initialize` capabilities advertise `methods` (all request methods),

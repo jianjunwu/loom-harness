@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
@@ -28,9 +28,10 @@ use loom_protocol::results::{
     SessionSetModelResult, SessionSetNameResult, SessionSetPermissionModeResult,
     SessionSetThinkingResult, SessionSubscribeResult, SessionSwitchLeafResult, SessionTreeResult,
 };
+use loom_protocol::ui::{ExtensionUiAction, ExtensionUiResolveParams, ExtensionUiResolveResult};
 use loom_protocol::{
-    DEFAULT_MAX_FRAME_BYTES, FrameError, PROTOCOL_VERSION, SessionEventParams, parse_frame_bytes,
-    parse_incoming, read_frame, write_frame,
+    DEFAULT_MAX_FRAME_BYTES, FrameError, PROTOCOL_VERSION, parse_frame_bytes, parse_incoming,
+    read_frame, write_frame,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -56,6 +57,9 @@ pub struct ClientConfig {
     pub client_info: ClientInfo,
     pub protocol_version: u32,
     pub max_frame_bytes: usize,
+    /// Advertises the `extension_ui` initialize capability when true. Off by
+    /// default so existing clients keep their handshake unchanged.
+    pub extension_ui: bool,
 }
 
 impl ClientConfig {
@@ -68,7 +72,14 @@ impl ClientConfig {
             },
             protocol_version: PROTOCOL_VERSION,
             max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
+            extension_ui: false,
         }
+    }
+
+    /// Enables advertising the `extension_ui` initialize capability.
+    pub fn with_extension_ui(mut self, enabled: bool) -> Self {
+        self.extension_ui = enabled;
+        self
     }
 }
 
@@ -189,10 +200,15 @@ impl AppClient {
     /// Performs the `initialize` handshake with the configured client info and
     /// protocol version. Connecting does not call this automatically.
     pub async fn initialize(&self) -> Result<InitializeResult, ClientError> {
+        let capabilities = self
+            .inner
+            .config
+            .extension_ui
+            .then(|| serde_json::json!({"extension_ui": true}));
         let params = InitializeParams {
             client_info: self.inner.config.client_info.clone(),
             protocol_version: self.inner.config.protocol_version,
-            capabilities: None,
+            capabilities,
         };
         self.request_typed(methods::INITIALIZE, Some(&params)).await
     }
@@ -630,6 +646,25 @@ impl AppClient {
         .await
     }
 
+    /// Resolves a pending server-initiated extension UI request. Returns
+    /// `resolved: false` for unknown, already-resolved, or wrong-session ids.
+    pub async fn extension_ui_resolve(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        action: ExtensionUiAction,
+        values: BTreeMap<String, Value>,
+    ) -> Result<ExtensionUiResolveResult, ClientError> {
+        let params = ExtensionUiResolveParams {
+            session_id: session_id.to_string(),
+            request_id: request_id.to_string(),
+            action,
+            values,
+        };
+        self.request_typed(methods::EXTENSION_UI_RESOLVE, Some(&params))
+            .await
+    }
+
     /// Searches workspace file paths for `query` under `search_id`. The server
     /// returns ranked workspace-relative matches bounded by `limit` (default
     /// 50, maximum 200).
@@ -847,27 +882,30 @@ async fn reader_task<R>(
                 match parse_incoming(line) {
                     Incoming::Response(response) => inner.resolve_response(response),
                     Incoming::Notification(notification) => {
-                        let event = if notification.method == methods::SESSION_EVENT {
-                            match notification.params {
-                                Some(params) => {
-                                    match serde_json::from_value::<SessionEventParams>(params) {
-                                        Ok(params) => ClientEvent::Session(params),
-                                        Err(error) => {
-                                            ClientEvent::ProtocolError(RpcError::invalid_params(
-                                                format!("invalid session/event params: {error}"),
-                                            ))
-                                        }
-                                    }
-                                }
-                                None => ClientEvent::ProtocolError(RpcError::invalid_params(
-                                    "session/event notification is missing params",
-                                )),
-                            }
-                        } else {
-                            ClientEvent::Notification {
-                                method: notification.method,
-                                params: notification.params,
-                            }
+                        let method = notification.method;
+                        let params = notification.params;
+                        let event = match method.as_str() {
+                            methods::SESSION_EVENT => parse_notification(
+                                methods::SESSION_EVENT,
+                                params,
+                                ClientEvent::Session,
+                            ),
+                            methods::EXTENSION_UI_SHOW => parse_notification(
+                                methods::EXTENSION_UI_SHOW,
+                                params,
+                                ClientEvent::ExtensionUiShow,
+                            ),
+                            methods::EXTENSION_UI_UPDATE => parse_notification(
+                                methods::EXTENSION_UI_UPDATE,
+                                params,
+                                ClientEvent::ExtensionUiUpdate,
+                            ),
+                            methods::EXTENSION_UI_CLOSE => parse_notification(
+                                methods::EXTENSION_UI_CLOSE,
+                                params,
+                                ClientEvent::ExtensionUiClose,
+                            ),
+                            _ => ClientEvent::Notification { method, params },
                         };
                         let _ = events_tx.send(event);
                     }
@@ -904,6 +942,24 @@ async fn reader_task<R>(
                 break;
             }
         }
+    }
+}
+
+fn parse_notification<T: DeserializeOwned>(
+    method: &str,
+    params: Option<Value>,
+    wrap: impl FnOnce(T) -> ClientEvent,
+) -> ClientEvent {
+    match params {
+        Some(params) => match serde_json::from_value::<T>(params) {
+            Ok(parsed) => wrap(parsed),
+            Err(error) => ClientEvent::ProtocolError(RpcError::invalid_params(format!(
+                "invalid {method} params: {error}"
+            ))),
+        },
+        None => ClientEvent::ProtocolError(RpcError::invalid_params(format!(
+            "{method} notification is missing params"
+        ))),
     }
 }
 

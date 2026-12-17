@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
 use loom_artifacts::BlobStore;
 use loom_core::{CancellationToken, ErrorKind, ErrorPhase, LoomError};
@@ -15,6 +16,7 @@ use tokio::sync::mpsc;
 
 use crate::attachments::Upload;
 use crate::backend::BackendFactory;
+use crate::extension_ui::{DEFAULT_EXTENSION_UI_TIMEOUT, ExtensionUiShared};
 use crate::handlers;
 use crate::runtime::SessionRuntime;
 
@@ -43,6 +45,10 @@ pub struct ServerConfig {
     pub models: Option<ModelListSource>,
     /// Workspace metadata reported in the `initialize` result.
     pub workspace: Option<loom_protocol::WorkspaceInfo>,
+    /// How long a backend wait blocks for an extension UI resolution before
+    /// the server emits `extension/ui/close` and fails the waiter with a
+    /// timeout error.
+    pub extension_ui_timeout: Duration,
 }
 
 impl ServerConfig {
@@ -59,7 +65,13 @@ impl ServerConfig {
             store: None,
             models: None,
             workspace: None,
+            extension_ui_timeout: DEFAULT_EXTENSION_UI_TIMEOUT,
         }
+    }
+
+    pub fn with_extension_ui_timeout(mut self, timeout: Duration) -> Self {
+        self.extension_ui_timeout = timeout;
+        self
     }
 
     pub fn with_journal_dir(mut self, dir: impl Into<PathBuf>) -> Self {
@@ -123,6 +135,9 @@ pub struct ConnectionState {
     /// the same id.
     pub searches: std::sync::Mutex<HashMap<String, ActiveSearch>>,
     pub(crate) next_search_id: AtomicU64,
+    /// Client extension-UI capability and pending request registry shared by
+    /// all runtimes on this connection.
+    pub extension_ui: Arc<ExtensionUiShared>,
     initialized: AtomicBool,
     /// Cancelled when the connection stops reading so queued outbound sends
     /// release any runtime state locks they hold, letting shutdown cancel and
@@ -136,6 +151,12 @@ impl ConnectionState {
         factory: BackendFactory,
         outbound: mpsc::Sender<Outbound>,
     ) -> Self {
+        let outbound_close = CancellationToken::new();
+        let extension_ui = Arc::new(ExtensionUiShared::new(
+            outbound.clone(),
+            outbound_close.clone(),
+            config.extension_ui_timeout,
+        ));
         Self {
             config,
             factory,
@@ -145,8 +166,9 @@ impl ConnectionState {
             uploads: tokio::sync::Mutex::new(HashMap::new()),
             searches: std::sync::Mutex::new(HashMap::new()),
             next_search_id: AtomicU64::new(0),
+            extension_ui,
             initialized: AtomicBool::new(false),
-            outbound_close: CancellationToken::new(),
+            outbound_close,
         }
     }
 
@@ -356,6 +378,7 @@ async fn shutdown(state: &Arc<ConnectionState>) {
         }
         let _ = crate::broker::resolve_all_pending(&runtime.shared, "cancelled").await;
     }
+    state.extension_ui.close_all("connection_closed").await;
     // Await (bounded) or abort in-flight turn tasks so no background work
     // outlives the connection and keeps mutating storage after serve returns.
     for mut task in tasks {

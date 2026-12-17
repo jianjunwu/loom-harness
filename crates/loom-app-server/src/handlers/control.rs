@@ -576,6 +576,10 @@ pub(super) async fn session_delete(
             .insert(params.session_id.clone());
         (store, runtime, task)
     };
+    state
+        .extension_ui
+        .close_session(&params.session_id, "session_deleted")
+        .await;
     if let Some(runtime) = runtime {
         // Resolve pending interactions while suppression is still off so
         // `interaction_resolved` reaches the client and the turn unblocks.

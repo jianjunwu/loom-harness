@@ -97,6 +97,7 @@ async fn initialize_handshake_sequence_and_capabilities() {
         "command/run",
         "extension/list",
         "extension/reload",
+        "extension/ui/resolve",
         "files/search",
         "files/search/cancel",
     ] {

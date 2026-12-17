@@ -144,6 +144,9 @@ impl AppState {
                     .push_error(format!("protocol error: {}", error.message));
                 Vec::new()
             }
+            ClientEvent::ExtensionUiShow(_)
+            | ClientEvent::ExtensionUiUpdate(_)
+            | ClientEvent::ExtensionUiClose(_) => Vec::new(),
             ClientEvent::Notification { .. } => Vec::new(),
             ClientEvent::Disconnected(detail) => {
                 let message = match detail {

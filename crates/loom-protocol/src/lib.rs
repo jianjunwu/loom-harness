@@ -9,6 +9,7 @@ pub mod jsonrpc;
 pub mod methods;
 pub mod params;
 pub mod results;
+pub mod ui;
 
 pub use codec::{
     DEFAULT_MAX_FRAME_BYTES, FrameError, is_blank, parse_frame_bytes, strip_line_ending,
@@ -51,4 +52,12 @@ pub use results::{
     SessionSetPermissionModeResult, SessionSetThinkingResult, SessionStatus,
     SessionSubscribeResult, SessionSwitchLeafResult, SessionTreeNode, SessionTreeResult, Snapshot,
     SnapshotMessage,
+};
+pub use ui::{
+    ExtensionUiAction, ExtensionUiCloseParams, ExtensionUiResolveParams, ExtensionUiResolveResult,
+    ExtensionUiResponse, ExtensionUiShowParams, ExtensionUiUpdateParams, MAX_UI_DEPTH,
+    MAX_UI_DOCUMENT_BYTES, MAX_UI_ID_BYTES, MAX_UI_LIST_ITEMS, MAX_UI_NODES, MAX_UI_OPTIONS,
+    MAX_UI_TEXT_BYTES, MAX_UI_VALUE_BYTES, MAX_UI_VALUES, REASON_INVALID_UI_DOCUMENT,
+    REASON_INVALID_UI_VALUES, UiDocument, UiListItem, UiNode, validate_ui_document,
+    validate_ui_response, validate_ui_values,
 };

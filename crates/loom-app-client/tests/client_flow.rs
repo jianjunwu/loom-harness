@@ -340,6 +340,9 @@ async fn next_session_event(events: &mut EventStream) -> SessionEventParams {
         .expect("event stream closed");
     match event {
         ClientEvent::Session(params) => params,
+        ClientEvent::ExtensionUiShow(_)
+        | ClientEvent::ExtensionUiUpdate(_)
+        | ClientEvent::ExtensionUiClose(_) => panic!("unexpected extension UI event"),
         ClientEvent::Notification { method, .. } => {
             panic!("unexpected notification {method}")
         }

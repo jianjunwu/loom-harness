@@ -83,7 +83,7 @@ async fn search_returns_ranked_relative_matches_and_indices() {
         .as_array()
         .expect("methods array");
     let advertised: Vec<&str> = advertised.iter().filter_map(Value::as_str).collect();
-    assert_eq!(advertised.len(), 32);
+    assert_eq!(advertised.len(), methods::ALL.len());
     assert!(advertised.contains(&methods::FILES_SEARCH));
     assert!(advertised.contains(&methods::FILES_SEARCH_CANCEL));
 

@@ -9,8 +9,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use loom_app_server::attachments::sha256_hex;
 use loom_app_server::{
-    ApprovalRecorder, BackendFactory, BackendRequest, PlanState, ServerConfig, SessionBackend,
-    SteerSink, serve,
+    ApprovalRecorder, BackendFactory, BackendRequest, ExtensionUiBroker, PlanState, ServerConfig,
+    SessionBackend, SteerSink, serve,
 };
 use loom_artifacts::BlobStore;
 use loom_core::{
@@ -32,6 +32,8 @@ use tempfile::TempDir;
 use tokio::io::{AsyncWriteExt, BufReader, DuplexStream, ReadHalf, WriteHalf};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
+
+pub mod extension_ui;
 
 #[derive(Default)]
 pub struct MemoryBlobStore {
@@ -140,6 +142,7 @@ pub struct SharedHooks {
     pub plan_active: Mutex<bool>,
     pub plan_contents: Mutex<Option<String>>,
     pub switch_leaf_calls: Mutex<Vec<(String, bool)>>,
+    pub extension_ui: extension_ui::ExtensionUiHooks,
 }
 
 struct TestSummarizer;
@@ -165,6 +168,7 @@ struct TestBackend {
     model: Option<String>,
     broker: Option<Arc<dyn PermissionBroker>>,
     user_input_broker: Option<Arc<dyn UserInputBroker>>,
+    extension_ui_broker: Option<Arc<dyn ExtensionUiBroker>>,
     hooks: Arc<SharedHooks>,
 }
 
@@ -200,6 +204,10 @@ impl SessionBackend for TestBackend {
 
     fn set_user_input_broker(&mut self, broker: Option<Arc<dyn UserInputBroker>>) {
         self.user_input_broker = broker;
+    }
+
+    fn set_extension_ui_broker(&mut self, broker: Option<Arc<dyn ExtensionUiBroker>>) {
+        self.extension_ui_broker = broker;
     }
 
     fn steering_handle(&self) -> Box<dyn SteerSink> {
@@ -568,6 +576,15 @@ impl SessionBackend for TestBackend {
             name.to_string(),
             arguments.to_string(),
         ));
+        if let Some(result) = extension_ui::maybe_run_command(
+            self.extension_ui_broker.as_ref(),
+            session_id,
+            &self.hooks,
+        )
+        .await
+        {
+            return result;
+        }
         self.hooks
             .command_results
             .lock()
@@ -636,6 +653,7 @@ impl TestEnv {
             plan_active: Mutex::new(false),
             plan_contents: Mutex::new(None),
             switch_leaf_calls: Mutex::new(Vec::new()),
+            extension_ui: extension_ui::ExtensionUiHooks::default(),
         });
         let requests = Arc::new(Mutex::new(Vec::new()));
         let model = Some("test-model".to_string());
@@ -660,6 +678,7 @@ impl TestEnv {
                 model,
                 broker: None,
                 user_input_broker: None,
+                extension_ui_broker: None,
                 hooks: factory_hooks.clone(),
             }))
         });

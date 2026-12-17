@@ -20,9 +20,11 @@ protocol with command/extension discovery and reload methods and an `api_version
 field in the initialize result. The
 [TUI frontend and app client](2026-12-17-tui-frontend-and-app-client.md) note
 adds `session/set_thinking` and workspace file search (`files/search`,
-`files/search/cancel`; 32 methods total), `loom-app-client`, snapshot
+`files/search/cancel`), plus `loom-app-client`, snapshot
 `info`/`state_changed` and context usage, structured user-input options, and
-`approved_always` persistence.
+`approved_always` persistence. Extension custom UI adds bounded declarative
+`UiDocument` notifications (`extension/ui/show`, `update`, `close`) and
+`extension/ui/resolve` (33 methods total).
 
 ## Decision
 
@@ -44,14 +46,14 @@ adds `session/set_thinking` and workspace file search (`files/search`,
   depends on `loom-core`, `loom-protocol`, and
   `loom-session` only, never on `loom-coding-agent`. Host integration is a
   `SessionBackend` trait (session id, model, store, permission broker,
-  user-input broker, steering handle, `run_turn`, `compact`, plus default
-  control hooks `set_model`, `set_permission_mode`, `set_thinking_level`,
-  `fork`, `plan`, `models`, `session_info`, `context_window`, `context_usage`,
-  `usage_summary`, `list_commands`, `run_command`, `list_extensions`,
-  `reload_extensions`, and `approval_recorder`) plus `SteerSink` and a
-  `BackendFactory`. `ApprovalRecorder::remember_tool_approval` returns a
-  `RememberedApproval` matcher that auto-allows matching calls in the same
-  runtime.
+  user-input broker, extension UI broker, steering handle, `run_turn`,
+  `compact`, plus default control hooks `set_model`, `set_permission_mode`,
+  `set_thinking_level`, `fork`, `plan`, `models`, `session_info`,
+  `context_window`, `context_usage`, `usage_summary`, `list_commands`,
+  `run_command`, `list_extensions`, `reload_extensions`, and
+  `approval_recorder`) plus `SteerSink` and a `BackendFactory`.
+  `ApprovalRecorder::remember_tool_approval` returns a `RememberedApproval`
+  matcher that auto-allows matching calls in the same runtime.
 - **Reference binary**: `loom --app-server [--workspace <dir>]` in
   `loom-coding-agent` (which depends on `loom-app-server`) through
   `app_server_factory`, reusing the existing config, session, tools,
@@ -102,8 +104,11 @@ tool_output }, media: [image, audio, video, file], steering: ["steer",
 "follow_up"], compaction_events, retry_events, methods, durable_journal } }`.
 `api_version` is the extension host API version supported by the server
 (absent or zero from older servers that do not host extensions). `methods`
-lists every request method in `loom_protocol::methods::ALL` (32 methods);
+lists every request method in `loom_protocol::methods::ALL` (33 methods);
 `durable_journal` is true only when `ServerConfig::journal_dir` is set.
+Client `capabilities.extension_ui` is a top-level boolean: `true` enables
+extension custom UI notifications for the connection; absent or false means
+unsupported.
 `PROTOCOL_VERSION` remains 1; added fields/methods are advertised through
 snapshot info and `capabilities.methods` for feature detection. A
 mismatched version returns `-32600 invalid_request` with
@@ -211,7 +216,9 @@ trigger includes `manual`.
 `attachment/begin`, `attachment/chunk`, `attachment/commit`,
 `attachment/abort`, `artifact/read`, `command/list`, `command/run`,
 `extension/list`, `extension/reload`, `files/search`, `files/search/cancel`,
-plus `session/event` notifications. A
+`extension/ui/resolve`, plus `session/event` and extension UI
+(`extension/ui/show`, `extension/ui/update`, `extension/ui/close`)
+notifications. A
 prompt attachment item flattens `AttachmentRef` alongside its `type` tag; the
 server verifies the referenced blob exists before building
 `MediaSource::Artifact` input.
@@ -303,6 +310,43 @@ on-demand workspace path search through `ServerConfig.workspace.root`:
   with `-32003` (`search_already_active`) rather than cancelling the prior
   search so a late cancel cannot target a newer one. A drop guard removes
   completed/failed searches and connection shutdown cancels all active ones.
+
+### Extension custom UI
+
+`loom-protocol::ui` carries bounded declarative UI documents (`UiDocument
+{ title?, body }` with `type`-tagged `text`/`row`/`select`/`confirm`/`input`/
+`form`/`list`/`progress` nodes, `deny_unknown_fields`), `ExtensionUiAction`
+(`submitted`/`cancelled`), `ExtensionUiResponse { action, values }`, show/
+update/close notification params, and `extension/ui/resolve { session_id,
+request_id, action, values? }` -> `{ request_id, resolved }`.
+`validate_ui_document` enforces bounded serialized bytes (64 KiB), nodes
+(256), depth (8), text (4096 bytes), id syntax/uniqueness, http(s)-only links
+with hosts, select defaults, list items, and progress bounds; response values
+are scalar only with bounded keys, strings, and entries. Validation failures are
+structured `InvalidRequest` (`invalid_ui_document`/`invalid_ui_values` with
+`path`) and fail closed before emission or pending-state changes.
+
+`loom-app-server::extension_ui` provides `ExtensionUiShared` and
+`ProtocolExtensionUiBroker` implementing the `SessionBackend`-facing
+`ExtensionUiBroker` trait (`show`, `update`, `close`, `wait`, `close_session`).
+Each connection tracks the `initialize.capabilities.extension_ui` boolean in
+`ConnectionState.extension_ui`; unsupported `show` returns `-32602`
+(`extension_ui_unsupported`) immediately without pending state or notification.
+Requests carry a UUID `request_id` bound to session id, extension name, and
+generation. The broker registry is a private `std::sync::Mutex` never held
+across awaits, so backends can show/update/wait from command or turn execution
+while the resolve handler completes without taking backend or runtime locks.
+`resolve` validates values before state changes and is idempotent: wrong
+session, unknown, and already-resolved ids return `resolved: false` without
+touching pending state. `show`/`update` emit `extension/ui/show`/`update`;
+`close`, timeout (default 300 seconds, `ServerConfig::with_extension_ui_timeout`,
+`-32005` with `details.reason: "timeout"`), `session/cancel`
+(`cancelled`), `session/delete` (`session_deleted`), `extension/reload`
+(`extensions_reloaded`), and connection shutdown (`connection_closed`) emit
+`extension/ui/close` and fail waiters with cancelled errors (timeout for
+timeouts). The resolve handler and broker paths do not acquire backend or
+runtime state locks; session delete and reload close pending UI after
+releasing their backend lock.
 
 ### Concurrency, prompt, cancel and compaction semantics
 
@@ -477,12 +521,16 @@ a single workspace is simpler; multi-workspace routing stays deferred.
   indices, gitignore and skip rules, symlink escapes, truncation, cancelled
   tokens), `workspace_search.rs` (wire results, limits, invalid params and
   workspace state, session-free/active-turn search, cancel registry), and
-  `streaming.rs` (bounded outbound backpressure without drops); protocol
-  `commands_wire` and `files_search_wire` tests round-trip the
-  command/extension and file-search wire types.
+  `streaming.rs` (bounded outbound backpressure without drops),
+  `extension_ui.rs` (submitted/cancelled resolution, wrong-session/unknown
+  idempotence, capability gating, update/close, timeout, document validation
+  rejection, session delete/reload/connection-shutdown cleanup); protocol
+  `commands_wire`, `files_search_wire`, and `extension_ui_wire` tests round-trip
+  the command/extension, file-search, and extension UI wire types.
 - `crates/loom-app-client/tests/*` drive the typed client over in-memory duplex
   streams (client flow, cursors/state helpers, attachment upload, file
-  search, mock peer); `crates/loom-tui/tests/*` cover rendering snapshots and
+  search, extension UI notifications/resolve and capability advertisement,
+  mock peer); `crates/loom-tui/tests/*` cover rendering snapshots and
   app state. `crates/loom-coding-agent/tests/app_server_components.rs` also
   exercises workspace file search through the in-process duplex.
 - `crates/loom-coding-agent/tests/app_server_e2e.rs`, `app_server_flows.rs`,
