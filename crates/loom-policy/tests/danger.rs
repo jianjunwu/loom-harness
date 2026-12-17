@@ -489,3 +489,15 @@ fn flags_env_split_string_payloads() {
         assert_eq!(reason_for(command), None, "command: {command}");
     }
 }
+
+#[test]
+fn ignores_chmod_in_non_command_positions() {
+    for command in [
+        "echo \"chmod -R 777 /\"",
+        "git log --grep='chmod -R 777 /'",
+        "echo chmod -R 777 /",
+        "git commit -m \"chmod -R 777 /\"",
+    ] {
+        assert_eq!(reason_for(command), None, "command: {command}");
+    }
+}

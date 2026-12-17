@@ -686,35 +686,48 @@ fn skip_wrapper_options(command: &[&str], mut index: usize, with_value: &[&str])
     index
 }
 
+fn chmod_arguments<'a>(segment: &'a [&'a str], depth: usize) -> Option<&'a [&'a str]> {
+    if depth == 0 {
+        return None;
+    }
+    let resolved = skip_command_prefix(segment);
+    let (first, rest) = resolved.split_first()?;
+    let name = basename(first);
+    if name == "chmod" {
+        return Some(rest);
+    }
+    if is_shell_name(name)
+        && let Some(payload) = shell_c_payload(rest)
+    {
+        return chmod_arguments(payload, depth - 1);
+    }
+    None
+}
+
 fn is_recursive_chmod_777_root(segments: &[Vec<&str>]) -> bool {
-    for segment in segments {
-        for (position, token) in segment.iter().enumerate() {
-            if basename(token) != "chmod" {
+    segments.iter().any(|segment| {
+        let Some(args) = chmod_arguments(segment, 4) else {
+            return false;
+        };
+        let mut recursive = false;
+        let mut has_777_mode = false;
+        let mut has_root = false;
+        for arg in args {
+            if arg.starts_with('-') {
+                if is_recursive_flag(arg) {
+                    recursive = true;
+                }
                 continue;
             }
-            let mut recursive = false;
-            let mut has_777_mode = false;
-            let mut has_root = false;
-            for arg in &segment[position + 1..] {
-                if arg.starts_with('-') {
-                    if is_recursive_flag(arg) {
-                        recursive = true;
-                    }
-                    continue;
-                }
-                if is_mode_777(arg) {
-                    has_777_mode = true;
-                }
-                if is_chmod_root_target(arg) {
-                    has_root = true;
-                }
+            if is_mode_777(arg) {
+                has_777_mode = true;
             }
-            if recursive && has_777_mode && has_root {
-                return true;
+            if is_chmod_root_target(arg) {
+                has_root = true;
             }
         }
-    }
-    false
+        recursive && has_777_mode && has_root
+    })
 }
 
 /// `env -S`/`--split-string` values carry a nested shell command as one
