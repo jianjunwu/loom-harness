@@ -154,10 +154,9 @@ pub async fn run_headless(
             if let AgentEvent::MessageEnd { message } = event
                 && message.role == Role::Assistant
             {
-                let text = assistant_text(message);
-                if !text.is_empty() {
-                    final_text = text;
-                }
+                // The last assistant message determines headless output even
+                // when it carries no text (for example a thinking-only reply).
+                final_text = assistant_text(message);
             }
             if format != OutputFormat::Json || write_failure.is_some() {
                 return;

@@ -132,6 +132,40 @@ async fn text_mode_prints_nothing_when_final_text_is_empty() {
 }
 
 #[tokio::test]
+async fn text_mode_clears_earlier_text_when_final_assistant_message_has_no_text() {
+    let (_dir, ws) = workspace();
+    std::fs::write(ws.join("notes.txt"), "file data\n").unwrap();
+    let tool_turn = ModelEvent::Message(Message {
+        provider: None,
+        model: None,
+        role: Role::Assistant,
+        content: vec![
+            ContentBlock::text("Checking files."),
+            ContentBlock::tool_call("call-read", "read", json!({"path": "notes.txt"})),
+        ],
+        stop_reason: Some(StopReason::ToolUse),
+        usage: None,
+    });
+    let thinking_reply = ModelEvent::Message(Message::assistant(vec![ContentBlock::thinking(
+        "only thinking",
+    )]));
+    let (mut session, _provider) = session_with(
+        &ws,
+        test_config(None),
+        vec![vec![tool_turn], vec![thinking_reply]],
+    );
+    let mut out = Vec::new();
+
+    let outcome = run_headless(&mut session, "check", OutputFormat::Text, &mut out)
+        .await
+        .unwrap();
+
+    assert_eq!(outcome.end_reason, AgentEndReason::Completed);
+    assert_eq!(outcome.final_text, "");
+    assert!(out.is_empty(), "expected no text output, got {out:?}");
+}
+
+#[tokio::test]
 async fn text_mode_error_end_returns_diagnostic_without_stdout() {
     let (_dir, ws) = workspace();
     let responses = vec![vec![ModelEvent::Error(
