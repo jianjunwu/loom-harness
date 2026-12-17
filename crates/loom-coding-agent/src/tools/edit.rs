@@ -10,37 +10,91 @@ use super::resolve_path;
 
 const UTF8_BOM: char = '\u{feff}';
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LineEnding {
-    Lf,
-    Crlf,
-    Cr,
-}
-
-impl LineEnding {
-    fn detect(text: &str) -> Self {
-        if text.contains("\r\n") {
-            Self::Crlf
-        } else if text.contains('\r') {
-            Self::Cr
-        } else {
-            Self::Lf
-        }
-    }
-
-    fn apply(self, normalized: &str) -> String {
-        match self {
-            Self::Lf => normalized.to_string(),
-            Self::Crlf => normalized.replace('\n', "\r\n"),
-            Self::Cr => normalized.replace('\n', "\r"),
-        }
-    }
-}
-
 /// Normalize CRLF and lone CR to LF so `old_string` from the read tool (which
 /// strips CR) matches files with non-LF line endings.
 fn normalize_newlines(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+/// Line ending of the line containing `offset`: its own LF or CRLF, or that of
+/// the line before for an unterminated last line. A lone CR only counts in
+/// files without any LF (classic Mac line endings); elsewhere it is more likely
+/// a control character inside a line.
+fn line_ending_at(content: &str, offset: usize) -> &'static str {
+    let line_feed = match content.get(offset..).and_then(|rest| rest.find('\n')) {
+        Some(index) => Some(offset + index),
+        None => content[..offset].rfind('\n'),
+    };
+    match line_feed {
+        Some(index) => {
+            if index > 0 && content.as_bytes()[index - 1] == b'\r' {
+                "\r\n"
+            } else {
+                "\n"
+            }
+        }
+        None => {
+            if content.contains('\r') {
+                "\r"
+            } else {
+                "\n"
+            }
+        }
+    }
+}
+
+/// Apply replacements matched on LF-normalized text back to the original body.
+/// Only CRLF changes byte length when normalizing, so mapping a normalized
+/// offset to the original adds the number of CRLFs before it. Untouched ranges
+/// keep their original bytes and line endings; inserted line breaks take the
+/// line ending of the line where the replaced range starts.
+fn apply_replacements_to_original(original: &str, replacements: &[(usize, usize, &str)]) -> String {
+    let mut crlf_before = 0usize;
+    let mut next_crlf = original.find("\r\n");
+    let mut to_original = |offset: usize| {
+        while let Some(position) = next_crlf {
+            if position - crlf_before < offset {
+                crlf_before += 1;
+                next_crlf = original[position + 2..]
+                    .find("\r\n")
+                    .map(|next| position + 2 + next);
+            } else {
+                break;
+            }
+        }
+        offset + crlf_before
+    };
+
+    fn push(part: &str, output: &mut String, ends_with_cr: &mut bool) {
+        if part.is_empty() {
+            return;
+        }
+        // A CR before a seam and an LF after it would merge into one CRLF line
+        // break; insert an LF so the written file keeps the same line breaks.
+        if *ends_with_cr && part.starts_with('\n') {
+            output.push('\n');
+        }
+        output.push_str(part);
+        *ends_with_cr = part.ends_with('\r');
+    }
+
+    let mut output = String::with_capacity(original.len());
+    let mut ends_with_cr = false;
+    let mut position = 0;
+    for &(match_index, match_length, new_text) in replacements {
+        let start = to_original(match_index);
+        push(&original[position..start], &mut output, &mut ends_with_cr);
+        let ending = line_ending_at(original, start);
+        let replacement = if ending == "\n" {
+            new_text.to_string()
+        } else {
+            new_text.replace('\n', ending)
+        };
+        push(&replacement, &mut output, &mut ends_with_cr);
+        position = to_original(match_index + match_length);
+    }
+    push(&original[position..], &mut output, &mut ends_with_cr);
+    output
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -108,7 +162,6 @@ impl Tool for EditTool {
             Some(rest) => (true, rest),
             None => (false, content.as_str()),
         };
-        let eol = LineEnding::detect(body);
         let normalized_content = normalize_newlines(body);
         let old_string = normalize_newlines(&args.old_string);
         let new_string = normalize_newlines(&args.new_string);
@@ -118,7 +171,11 @@ impl Tool for EditTool {
         if old_string == new_string {
             return ToolResult::error("old_string and new_string are identical");
         }
-        let count = normalized_content.matches(&old_string).count();
+        let matches: Vec<usize> = normalized_content
+            .match_indices(&old_string)
+            .map(|(index, _)| index)
+            .collect();
+        let count = matches.len();
         if count == 0 {
             return ToolResult::error(format!("old_string not found in {path}"));
         }
@@ -128,12 +185,13 @@ impl Tool for EditTool {
                 "old_string appears {count} times in {path}; provide more context or set replace_all"
             ));
         }
-        let (normalized_updated, replacements) = if replace_all {
-            (normalized_content.replace(&old_string, &new_string), count)
-        } else {
-            (normalized_content.replacen(&old_string, &new_string, 1), 1)
-        };
-        let updated_body = eol.apply(&normalized_updated);
+        let match_offsets: &[usize] = if replace_all { &matches } else { &matches[..1] };
+        let replacements: Vec<(usize, usize, &str)> = match_offsets
+            .iter()
+            .map(|&index| (index, old_string.len(), new_string.as_str()))
+            .collect();
+        let replacements_count = replacements.len();
+        let updated_body = apply_replacements_to_original(body, &replacements);
         let updated = if has_bom {
             format!("{UTF8_BOM}{updated_body}")
         } else {
@@ -142,7 +200,9 @@ impl Tool for EditTool {
         if let Err(err) = std::fs::write(&full_path, updated.as_bytes()) {
             return ToolResult::error(format!("failed to write {path}: {err}"));
         }
-        ToolResult::text(format!("edited {path} ({replacements} replacement(s))"))
+        ToolResult::text(format!(
+            "edited {path} ({replacements_count} replacement(s))"
+        ))
         })
         .await
     }

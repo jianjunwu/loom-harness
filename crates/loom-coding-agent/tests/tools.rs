@@ -257,6 +257,34 @@ async fn edit_matches_normalized_crlf_and_preserves_line_endings() {
 }
 
 #[tokio::test]
+async fn edit_preserves_untouched_line_endings_in_mixed_files() {
+    let dir = tempdir().unwrap();
+    let tool = EditTool::new(dir.path());
+
+    let crlf_first = dir.path().join("crlf_first.txt");
+    fs::write(&crlf_first, "a\r\nb\nc\r\n").unwrap();
+    let result = tool
+        .execute(
+            json!({"path": "crlf_first.txt", "old_string": "b", "new_string": "B"}),
+            ctx("edit"),
+        )
+        .await;
+    assert!(!result.is_error, "{result:?}");
+    assert_eq!(fs::read_to_string(&crlf_first).unwrap(), "a\r\nB\nc\r\n");
+
+    let lf_first = dir.path().join("lf_first.txt");
+    fs::write(&lf_first, "a\nb\r\nc\n").unwrap();
+    let result = tool
+        .execute(
+            json!({"path": "lf_first.txt", "old_string": "b", "new_string": "B"}),
+            ctx("edit"),
+        )
+        .await;
+    assert!(!result.is_error, "{result:?}");
+    assert_eq!(fs::read_to_string(&lf_first).unwrap(), "a\nB\r\nc\n");
+}
+
+#[tokio::test]
 async fn edit_preserves_utf8_bom_and_crlf() {
     let dir = tempdir().unwrap();
     let file = dir.path().join("bom.txt");
