@@ -291,7 +291,7 @@ fn command_names() -> String {
 
 pub fn usage() -> String {
     let mut text = String::new();
-    text.push_str("loom — line-based coding agent REPL\n\n");
+    text.push_str("loom — coding agent (terminal UI, or line REPL)\n\n");
     text.push_str("USAGE:\n");
     text.push_str(
         "    loom [--resume <id>] [--repl] [--workspace <dir>] [--model <id>] [--permission-mode <mode>]\n",
@@ -311,8 +311,10 @@ pub fn usage() -> String {
     text.push_str("    --session <id>            Resume an existing session id (with --print)\n");
     text.push_str("    --model <id>              Override the configured model for this process\n");
     text.push_str("    --permission-mode <mode>  Override the configured permission mode\n");
-    text.push_str("    --resume <id>             Resume an existing session by id (REPL only)\n");
-    text.push_str("    --repl                    Force the line-based interactive REPL\n");
+    text.push_str("    --resume <id>             Resume an existing session by id\n");
+    text.push_str(
+        "    --repl                    Force the line-based REPL instead of the terminal UI\n",
+    );
     text.push_str(
         "    --app-server              Serve the JSON-RPC app-server protocol over stdio\n",
     );
@@ -321,6 +323,11 @@ pub fn usage() -> String {
     );
     text.push_str("    -h, --help                Show this help\n");
     text.push_str("    -V, --version             Show version\n\n");
+    text.push_str("INTERACTIVE:\n");
+    text.push_str("    Without --print, --app-server, or `ext`, loom opens the terminal UI when\n");
+    text.push_str("    stdin and stdout are terminals. --repl or redirected streams use the\n");
+    text.push_str("    line-based REPL. --resume works with both; --model and\n");
+    text.push_str("    --permission-mode override the configured values for the session.\n\n");
     text.push_str("HEADLESS:\n");
     text.push_str(
         "    --print runs one turn without interactive prompts. Approvals fail closed:\n",

@@ -1433,6 +1433,7 @@ dependencies = [
  "futures-timer",
  "glob",
  "libc",
+ "loom-app-client",
  "loom-app-server",
  "loom-artifacts",
  "loom-compaction",
@@ -1448,6 +1449,8 @@ dependencies = [
  "loom-session",
  "loom-subagent",
  "loom-testing",
+ "loom-tui",
+ "portable-pty",
  "regex",
  "ring",
  "schemars",
@@ -1458,6 +1461,7 @@ dependencies = [
  "tokio",
  "toml",
  "uuid",
+ "vt100",
  "wiremock",
 ]
 

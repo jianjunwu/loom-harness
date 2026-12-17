@@ -12,8 +12,10 @@ default = []
 scripting = ["dep:loom-script"]
 
 [dependencies]
+loom-app-client = { path = "../loom-app-client" }
 loom-app-server = { path = "../loom-app-server" }
 loom-subagent = { path = "../loom-subagent" }
+loom-tui = { path = "../loom-tui" }
 loom-compaction = { path = "../loom-compaction" }
 loom-artifacts = { path = "../loom-artifacts" }
 loom-core = { path = "../loom-core" }
@@ -47,7 +49,9 @@ libc = "0.2"
 [dev-dependencies]
 loom-testing = { path = "../loom-testing" }
 loom-protocol = { path = "../loom-protocol", features = ["io"] }
+portable-pty = "0.9"
 tempfile = "3"
+vt100 = "0.15"
 wiremock = "0.6"
 
 [[test]]

@@ -1,6 +1,7 @@
 //! CLI argument dispatch for the `loom` binary. Returns the process exit code
 //! instead of exiting so `main` stays a thin entry point.
 
+use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -13,6 +14,7 @@ use crate::frontend::app_server::run_app_server;
 use crate::frontend::ext_cli;
 use crate::frontend::headless;
 use crate::frontend::repl::{self, CliArgs};
+use crate::frontend::tui;
 use crate::session::CodingSession;
 
 /// Provider used when a headless prompt is a slash command that never calls
@@ -108,6 +110,23 @@ pub async fn run(args: Vec<String>) -> i32 {
     }
     if let Some(mode) = &parsed.permission_mode {
         config.permission_mode = Some(mode.clone());
+    }
+    if tui::should_use_tui(
+        &parsed,
+        std::io::stdin().is_terminal(),
+        std::io::stdout().is_terminal(),
+    ) {
+        return match tui::run_tui_frontend(
+            workspace.clone(),
+            config,
+            parsed.resume.clone(),
+            parsed.model.clone(),
+        )
+        .await
+        {
+            Ok(()) => 0,
+            Err(error) => fail(error),
+        };
     }
     let catalog = config::build_catalog(&config);
     let resolved = match crate::session::resolve_requested_model_with_env(
