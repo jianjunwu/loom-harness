@@ -564,3 +564,22 @@ async fn mcp_disable_updates_trusted_project_config_entry() {
         serde_json::from_str(&std::fs::read_to_string(&project_path).unwrap()).unwrap();
     assert!(raw["mcpServers"]["fake"].get("disabled").is_none());
 }
+
+#[tokio::test]
+async fn mcp_resource_tool_is_read_only() {
+    use loom_coding_agent::mcp::McpManager;
+
+    let f = fixture();
+    f.write_fake_config();
+    let mut manager = McpManager::new(&f.workspace, &f.user_dir, false).unwrap();
+    manager.ensure_ready().await;
+    let tool = manager
+        .tools()
+        .iter()
+        .find(|tool| tool.name() == "mcp__fake__read_resource")
+        .expect("resource tool");
+    assert!(
+        tool.is_read_only(),
+        "MCP resource reads must be allowed in plan mode"
+    );
+}

@@ -59,6 +59,10 @@ impl Tool for McpResourceTool {
         ExecutionMode::Sequential
     }
 
+    fn is_read_only(&self) -> bool {
+        true
+    }
+
     async fn execute(&self, args: Value, _ctx: ToolContext) -> ToolResult {
         let args: ReadResourceArgs = match parse_tool_args(args) {
             Ok(args) => args,
