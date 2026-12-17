@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use loom_coding_agent::tools::{EditTool, WriteTool, with_file_mutation_lock};
-use loom_core::{CancellationToken, Tool, ToolContext, ToolResult};
+use loom_core::{CancellationToken, Tool, ToolContext};
 use serde_json::json;
 use tempfile::tempdir;
 use tokio::sync::oneshot;
