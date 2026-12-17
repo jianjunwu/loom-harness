@@ -219,6 +219,81 @@ async fn install_over_existing_lock_entry_requires_consent_for_added_caps() {
 }
 
 #[tokio::test]
+async fn lockfile_capabilities_are_not_trusted_as_consent_baseline() {
+    let temp = TempDir::new().unwrap();
+    let source = temp.path().join("source/demo");
+    write_package(&source, "demo", "1.0.0", &["tool:register"]);
+    let manager = manager(&temp);
+    manager
+        .install(
+            PackageScope::User,
+            &local_spec(&source),
+            &InstallOptions::new(),
+        )
+        .await
+        .unwrap();
+
+    // Tamper with the lockfile to claim a wider grant than the installed
+    // manifest actually requested.
+    let lockfile_path = temp.path().join("config/packages.lock");
+    let text = fs::read_to_string(&lockfile_path).unwrap();
+    assert!(text.contains("tool:register"));
+    fs::write(
+        &lockfile_path,
+        text.replace("tool:register", "session:write\",\"tool:register"),
+    )
+    .unwrap();
+    write_package(
+        &source,
+        "demo",
+        "1.1.0",
+        &["tool:register", "session:write"],
+    );
+
+    let error = manager
+        .update(PackageScope::User, Some("demo"), &Consent::new())
+        .await
+        .unwrap_err();
+    match error {
+        PackageError::ConsentRequired { added } => {
+            assert_eq!(added, vec!["session:write".to_string()]);
+        }
+        other => panic!("expected ConsentRequired, got {other:?}"),
+    }
+    assert!(package_dir(&temp, "demo", "1.0.0").is_dir());
+    assert!(!package_dir(&temp, "demo", "1.1.0").exists());
+}
+
+#[tokio::test]
+async fn missing_installed_directory_requires_consent_for_all_capabilities() {
+    let temp = TempDir::new().unwrap();
+    let source = temp.path().join("source/demo");
+    write_package(&source, "demo", "1.0.0", &["tool:register"]);
+    let manager = manager(&temp);
+    manager
+        .install(
+            PackageScope::User,
+            &local_spec(&source),
+            &InstallOptions::new(),
+        )
+        .await
+        .unwrap();
+    fs::remove_dir_all(package_dir(&temp, "demo", "1.0.0")).unwrap();
+    write_package(&source, "demo", "1.1.0", &["tool:register"]);
+
+    let error = manager
+        .update(PackageScope::User, Some("demo"), &Consent::new())
+        .await
+        .unwrap_err();
+    match error {
+        PackageError::ConsentRequired { added } => {
+            assert_eq!(added, vec!["tool:register".to_string()]);
+        }
+        other => panic!("expected ConsentRequired, got {other:?}"),
+    }
+}
+
+#[tokio::test]
 async fn fresh_install_auto_grants_without_consent() {
     let temp = TempDir::new().unwrap();
     let source = temp.path().join("source/fresh");

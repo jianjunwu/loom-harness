@@ -154,6 +154,9 @@ struct PreparedInstall {
     version: String,
     materialized: MaterializedSource,
     capabilities: Vec<String>,
+    /// Previously granted capabilities used for consent, derived from the
+    /// installed package manifest rather than the editable lockfile.
+    consent_baseline: Option<Vec<String>>,
     previous: Option<LockedPackage>,
     staging: StagingDir,
 }
@@ -202,6 +205,29 @@ fn installed_previous_package(
         capabilities,
         installed_path: None,
     })
+}
+
+/// Capabilities considered already granted before this install. The lockfile
+/// is an editable record, so its capability list must not widen the baseline:
+/// when an entry exists, re-validate the installed package at its recorded
+/// version (unreadable or missing installs fail closed to an empty grant).
+/// Without a lockfile entry, fall back to the previously installed directory.
+fn installed_consent_baseline(
+    root: &Path,
+    name: &str,
+    locked_entry: &Option<LockedPackage>,
+    host: &HostCapabilities,
+) -> Option<Vec<String>> {
+    match locked_entry {
+        Some(entry) => {
+            let installed_dir = entry.installed_dir(root);
+            let capabilities = validate_package(&installed_dir, host)
+                .map(|existing| granted_capabilities(&existing.grant))
+                .unwrap_or_default();
+            Some(capabilities)
+        }
+        None => installed_previous_package(root, name, host).map(|pkg| pkg.capabilities),
+    }
 }
 
 struct RegistryReference {
@@ -380,11 +406,8 @@ impl PackageManager {
         }
         let mut added = std::collections::BTreeSet::new();
         for item in &prepared {
-            if let Some(previous) = &item.previous {
-                added.extend(added_capabilities(
-                    Some(&previous.capabilities),
-                    &item.capabilities,
-                ));
+            if let Some(baseline) = &item.consent_baseline {
+                added.extend(added_capabilities(Some(baseline), &item.capabilities));
             }
         }
         if !added.is_empty() {
@@ -548,10 +571,7 @@ impl PackageManager {
         self.ensure_scope(scope)?;
         let prepared = self.prepare_install(scope, target).await?;
         check_consent(
-            prepared
-                .previous
-                .as_ref()
-                .map(|entry| entry.capabilities.as_slice()),
+            prepared.consent_baseline.as_deref(),
             &prepared.capabilities,
             consent,
         )?;
@@ -595,17 +615,25 @@ impl PackageManager {
             )));
         }
         let capabilities = granted_capabilities(&validated.grant);
-        let previous = match lockfile.get(&manifest.name).cloned() {
+        let locked_entry = lockfile.get(&manifest.name).cloned();
+        let previous = match locked_entry.clone() {
             Some(entry) => Some(entry),
             None => {
                 installed_previous_package(&root, &manifest.name, &self.config.host_capabilities)
             }
         };
+        let consent_baseline = installed_consent_baseline(
+            &root,
+            &manifest.name,
+            &locked_entry,
+            &self.config.host_capabilities,
+        );
         Ok(PreparedInstall {
             name: manifest.name,
             version: manifest.version,
             materialized,
             capabilities,
+            consent_baseline,
             previous,
             staging,
         })
@@ -632,6 +660,7 @@ impl PackageManager {
                     version,
                     materialized,
                     capabilities,
+                    consent_baseline: _,
                     previous,
                     staging,
                 } = item;
