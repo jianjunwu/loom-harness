@@ -46,8 +46,14 @@ async fn bash_streams_stdout_and_stderr_deltas_without_losing_output() {
         .await;
     assert!(!result.is_error, "{result:?}");
     let final_text = text_of(&result);
-    assert!(final_text.contains("out-oneout-two"), "{final_text}");
-    assert!(final_text.contains("err-one"), "{final_text}");
+    // stdout and stderr arrive through separate pipes, so the combined text may
+    // interleave them; per-stream ordering is asserted on the deltas below.
+    for piece in ["out-one", "out-two", "err-one"] {
+        assert!(
+            final_text.contains(piece),
+            "missing {piece:?} in {final_text:?}"
+        );
+    }
 
     let mut stdout = String::new();
     let mut stderr = String::new();
