@@ -11,6 +11,9 @@ use crate::error::{PackageError, PackageResult};
 const HTTP_TIMEOUT: Duration = Duration::from_secs(120);
 const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_DOWNLOAD_BYTES: u64 = 128 * 1024 * 1024;
+/// Redirects only follow the same scheme, host, and port and stop after this
+/// many hops.
+const MAX_REDIRECTS: usize = 5;
 
 pub(crate) fn build_client() -> PackageResult<reqwest::Client> {
     build_client_with_timeout(HTTP_TIMEOUT)
@@ -21,6 +24,7 @@ fn build_client_with_timeout(timeout: Duration) -> PackageResult<reqwest::Client
         .user_agent(concat!("loom-packages/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(HTTP_CONNECT_TIMEOUT)
         .timeout(timeout)
+        .redirect(redirect_policy())
         .build()
         .map_err(|error| {
             LoomError::new(
@@ -29,6 +33,35 @@ fn build_client_with_timeout(timeout: Duration) -> PackageResult<reqwest::Client
             )
             .into()
         })
+}
+
+fn redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        match inspect_redirect(attempt.previous(), attempt.url()) {
+            Ok(()) => attempt.follow(),
+            Err(reason) => attempt.error(reason),
+        }
+    })
+}
+
+/// Allows only same-origin redirects (same scheme, host, and port), which
+/// rejects cross-host redirects and scheme changes such as HTTPS downgrades.
+fn inspect_redirect(previous: &[reqwest::Url], next: &reqwest::Url) -> Result<(), &'static str> {
+    if previous.len() > MAX_REDIRECTS {
+        return Err("too many redirects");
+    }
+    let Some(last) = previous.last() else {
+        return Ok(());
+    };
+    if next.scheme() != last.scheme() {
+        return Err("redirect changes scheme");
+    }
+    if next.host_str() != last.host_str()
+        || next.port_or_known_default() != last.port_or_known_default()
+    {
+        return Err("redirect changes host");
+    }
+    Ok(())
 }
 
 pub(crate) async fn get_bytes(url: &str) -> PackageResult<Vec<u8>> {
@@ -87,7 +120,16 @@ fn request_error(context: &str, error: reqwest::Error) -> PackageError {
     } else {
         ErrorKind::Network
     };
-    PackageError::from(LoomError::new(kind, format!("{context}: {error}")))
+    let mut message = format!("{context}: {error}");
+    let mut source = std::error::Error::source(&error);
+    while let Some(cause) = source {
+        let rendered = cause.to_string();
+        if !rendered.is_empty() && !message.contains(&rendered) {
+            message.push_str(&format!(": {rendered}"));
+        }
+        source = cause.source();
+    }
+    PackageError::from(LoomError::new(kind, message))
 }
 
 fn too_large(url: &str, max_bytes: u64) -> PackageError {
@@ -136,5 +178,108 @@ mod tests {
         let error = fetch_bytes_with_limit(&client, &url, 32).await.unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidRequest, "{error:?}");
         assert!(error.to_string().contains("download limit"), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn fetch_bytes_follows_same_origin_redirects() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/start"))
+            .respond_with(ResponseTemplate::new(302).insert_header("location", "/target"))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/target"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("final"))
+            .mount(&server)
+            .await;
+        let client = build_client().unwrap();
+        let url = format!("{}/start", server.uri());
+        let body = fetch_bytes(&client, &url).await.unwrap();
+        assert_eq!(body, b"final");
+    }
+
+    #[tokio::test]
+    async fn fetch_bytes_rejects_cross_host_redirects() {
+        let start_server = MockServer::start().await;
+        let other_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/start"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("location", format!("{}/target", other_server.uri())),
+            )
+            .mount(&start_server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/target"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("target"))
+            .mount(&other_server)
+            .await;
+
+        let client = build_client().unwrap();
+        let url = format!("{}/start", start_server.uri());
+        let error = fetch_bytes(&client, &url).await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Network, "{error:?}");
+        assert!(error.to_string().contains("redirect"), "{error:?}");
+        assert!(
+            other_server.received_requests().await.unwrap().is_empty(),
+            "cross-host redirect target must not be contacted"
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_bytes_caps_redirect_hops() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/loop"))
+            .respond_with(ResponseTemplate::new(302).insert_header("location", "/loop"))
+            .mount(&server)
+            .await;
+        let client = build_client().unwrap();
+        let url = format!("{}/loop", server.uri());
+        let error = fetch_bytes(&client, &url).await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Network, "{error:?}");
+        assert!(
+            error.to_string().contains("too many redirects"),
+            "{error:?}"
+        );
+        assert_eq!(server.received_requests().await.unwrap().len(), 6);
+    }
+
+    #[test]
+    fn redirect_policy_rejects_scheme_changes_and_cross_host_targets() {
+        let origin = reqwest::Url::parse("https://example.invalid/start").unwrap();
+        let next = reqwest::Url::parse("https://example.invalid/next").unwrap();
+        let downgraded = reqwest::Url::parse("http://example.invalid/next").unwrap();
+        let upgraded = reqwest::Url::parse("http://example.invalid/start").unwrap();
+        let https_target = reqwest::Url::parse("https://example.invalid/next").unwrap();
+        let other_port = reqwest::Url::parse("https://example.invalid:444/next").unwrap();
+        let other_host = reqwest::Url::parse("https://other.invalid/next").unwrap();
+        let from_origin = std::slice::from_ref(&origin);
+        let too_many = vec![origin.clone(); MAX_REDIRECTS + 1];
+        let at_limit = vec![origin.clone(); MAX_REDIRECTS];
+        assert_eq!(inspect_redirect(from_origin, &next), Ok(()));
+        assert_eq!(
+            inspect_redirect(from_origin, &downgraded),
+            Err("redirect changes scheme")
+        );
+        assert_eq!(
+            inspect_redirect(&[upgraded], &https_target),
+            Err("redirect changes scheme")
+        );
+        assert_eq!(
+            inspect_redirect(from_origin, &other_port),
+            Err("redirect changes host")
+        );
+        assert_eq!(
+            inspect_redirect(from_origin, &other_host),
+            Err("redirect changes host")
+        );
+        assert_eq!(
+            inspect_redirect(&too_many, &next),
+            Err("too many redirects")
+        );
+        assert_eq!(inspect_redirect(&at_limit, &next), Ok(()));
     }
 }
