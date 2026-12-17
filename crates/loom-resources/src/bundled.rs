@@ -171,9 +171,27 @@ fn require_regular_file(
         ));
         return None;
     }
-    if let (Ok(root), Ok(canonical)) = (fs::canonicalize(package_dir), fs::canonicalize(path))
-        && !canonical.starts_with(root)
-    {
+    let canonical_root = match fs::canonicalize(package_dir) {
+        Ok(root) => root,
+        Err(err) => {
+            errors.push(ResourceError::new(
+                package_dir,
+                format!("failed to resolve package directory: {err}"),
+            ));
+            return None;
+        }
+    };
+    let canonical = match fs::canonicalize(path) {
+        Ok(path) => path,
+        Err(err) => {
+            errors.push(ResourceError::new(
+                path,
+                format!("failed to resolve bundled resource: {err}"),
+            ));
+            return None;
+        }
+    };
+    if !canonical.starts_with(&canonical_root) {
         errors.push(ResourceError::new(
             path,
             "bundled resource escapes the package directory",
@@ -334,4 +352,26 @@ fn load_bundled_prompt(
             path,
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn regular_file_check_fails_closed_when_package_directory_cannot_be_resolved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("prompt.md");
+        fs::write(&path, "content").unwrap();
+        let missing_root = dir.path().join("missing");
+        let mut errors = Vec::new();
+        let result = require_regular_file(&path, &missing_root, &mut errors);
+        assert!(result.is_none());
+        assert!(
+            errors.iter().any(|error| error
+                .message
+                .contains("failed to resolve package directory")),
+            "{errors:?}"
+        );
+    }
 }
