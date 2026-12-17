@@ -49,6 +49,10 @@ fn temp_path(dir: &Path, session_id: &str) -> PathBuf {
     dir.join(format!("{session_id}.jsonl.tmp"))
 }
 
+fn seq_path(dir: &Path, session_id: &str) -> PathBuf {
+    dir.join(format!("{session_id}.seq"))
+}
+
 fn fresh_epoch() -> u64 {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -96,6 +100,7 @@ pub fn remove_files(dir: &Path, session_id: &str) {
         journal_path(dir, session_id),
         epoch_path(dir, session_id),
         temp_path(dir, session_id),
+        seq_path(dir, session_id),
     ] {
         let _ = fs::remove_file(path);
     }
@@ -158,7 +163,17 @@ impl JournalFile {
                 }
             }
         }
-        let seq = entries.back().map(|params| params.seq).unwrap_or(0);
+        let seq_file = seq_path(dir, session_id);
+        let watermark = match fs::read_to_string(&seq_file) {
+            Ok(contents) => contents.trim().parse::<u64>().ok().unwrap_or(0),
+            Err(error) if error.kind() == IoErrorKind::NotFound => 0,
+            Err(error) => return Err(io_error("read", &seq_file, error)),
+        };
+        let seq = entries
+            .back()
+            .map(|params| params.seq)
+            .unwrap_or(0)
+            .max(watermark);
         while entries.len() > max_events {
             entries.pop_front();
         }
@@ -194,6 +209,19 @@ impl JournalFile {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.closed = true;
+    }
+
+    /// Persists the seq watermark for transient events without writing their
+    /// payload; write failures are ignored like other journal writes.
+    pub fn record_seq(&self, seq: u64) {
+        let state = self
+            .writer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.closed {
+            return;
+        }
+        let _ = fs::write(self.path.with_extension("seq"), format!("{seq}\n"));
     }
 
     /// Appends one event line, rewriting the file atomically with the bounded
@@ -258,6 +286,21 @@ mod tests {
                 reason: AgentEndReason::Completed,
             },
         }
+    }
+
+    #[test]
+    fn seq_watermark_restores_a_transient_tail_seq() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (file, restore) = JournalFile::open(dir.path(), "session-1", 10).expect("open");
+        let mut journal = restore.journal;
+        let first = params(1);
+        journal.push_back(first.clone());
+        file.record(&first, &journal).expect("record");
+        file.record_seq(5);
+        drop(file);
+        let (_file, restore) = JournalFile::open(dir.path(), "session-1", 10).expect("reopen");
+        assert_eq!(restore.seq, 5);
+        assert_eq!(restore.journal.len(), 1);
     }
 
     #[test]

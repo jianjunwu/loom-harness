@@ -64,6 +64,10 @@ pub struct RuntimeState {
     pub log_epoch: u64,
     pub seq: u64,
     pub journal: VecDeque<SessionEventParams>,
+    /// Seq numbers of transient events retained in the replay window. Their
+    /// payloads are never journaled, but they still advance `seq`, so replay
+    /// coverage must account for them.
+    pub transient_seqs: VecDeque<u64>,
     pub model: Option<String>,
     pub usage: Option<SessionUsageSummary>,
     pub active: Option<ActiveTurnState>,
@@ -210,6 +214,7 @@ impl RuntimeShared {
                 log_epoch,
                 seq,
                 journal,
+                transient_seqs: VecDeque::new(),
                 model,
                 usage,
                 active: None,
@@ -233,6 +238,10 @@ impl RuntimeShared {
     /// notification while holding the state lock. Holding the lock across the
     /// awaited enqueue keeps seq order, journal order, and outbound order
     /// identical and applies backpressure without dropping events.
+    ///
+    /// Transient events (such as `tool_update`) consume a seq number and stream
+    /// live but are never stored in the journal or durable file, so replay
+    /// never emits them.
     pub async fn emit(&self, event: SessionEvent) {
         if self.is_deleted() {
             return;
@@ -242,21 +251,31 @@ impl RuntimeShared {
             return;
         }
         state.seq += 1;
+        let seq = state.seq;
+        let transient = matches!(event, SessionEvent::ToolUpdate { .. });
         let params = SessionEventParams {
             session_id: self.session_id.clone(),
-            seq: state.seq,
+            seq,
             event_id: Uuid::new_v4().simple().to_string(),
             timestamp: now_unix_ms(),
             event,
         };
-        state.journal.push_back(params.clone());
-        while state.journal.len() > self.max_journal_events {
-            state.journal.pop_front();
-        }
-        if let Some(journal) = &self.journal {
-            // A journal write failure must not break the live event stream; the
-            // client still receives the event and can fall back to a snapshot.
-            let _ = journal.record(&params, &state.journal);
+        if transient {
+            state.transient_seqs.push_back(seq);
+            trim_journal(&mut state, self.max_journal_events);
+            if let Some(journal) = &self.journal {
+                // Keep the durable seq watermark monotonic across restarts
+                // without persisting the transient payload.
+                journal.record_seq(seq);
+            }
+        } else {
+            state.journal.push_back(params.clone());
+            trim_journal(&mut state, self.max_journal_events);
+            if let Some(journal) = &self.journal {
+                // A journal write failure must not break the live event stream
+                // the client still receives the event and can fall back to a snapshot.
+                let _ = journal.record(&params, &state.journal);
+            }
         }
         let value = serde_json::to_value(&params).expect("session event params serialize");
         let notification = Notification::new(methods::SESSION_EVENT).with_params(value);
@@ -309,6 +328,27 @@ impl SessionRuntime {
             usage: state.usage.clone(),
             model: state.model.clone(),
         })
+    }
+}
+
+/// Evicts the oldest retained events (persistent or transient) so the combined
+/// replay window stays within `max` events.
+fn trim_journal(state: &mut RuntimeState, max: usize) {
+    while state.journal.len() + state.transient_seqs.len() > max {
+        let drop_persistent = match (
+            state.journal.front().map(|params| params.seq),
+            state.transient_seqs.front().copied(),
+        ) {
+            (Some(persistent), Some(transient)) => persistent <= transient,
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => break,
+        };
+        if drop_persistent {
+            state.journal.pop_front();
+        } else {
+            state.transient_seqs.pop_front();
+        }
     }
 }
 

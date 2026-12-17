@@ -163,9 +163,7 @@ fn replay_events(
     if needed > state.seq {
         return Some(Vec::new());
     }
-    let front_seq = state.journal.front().map(|params| params.seq)?;
-    let back_seq = state.journal.back().map(|params| params.seq)?;
-    if front_seq > needed || back_seq != state.seq {
+    if !covers_contiguously(state, needed) {
         return None;
     }
     Some(
@@ -176,6 +174,33 @@ fn replay_events(
             .cloned()
             .collect(),
     )
+}
+
+/// True when every seq in `from..=state.seq` is retained either as a
+/// persistent journal event or as a transient event's seq marker.
+fn covers_contiguously(state: &RuntimeState, from: u64) -> bool {
+    let mut expected = from;
+    let mut persistent = state.journal.iter().map(|params| params.seq);
+    let mut transient = state.transient_seqs.iter().copied();
+    let mut next_persistent = persistent.next();
+    let mut next_transient = transient.next();
+    while expected <= state.seq {
+        while next_persistent.is_some_and(|seq| seq < expected) {
+            next_persistent = persistent.next();
+        }
+        while next_transient.is_some_and(|seq| seq < expected) {
+            next_transient = transient.next();
+        }
+        if next_persistent == Some(expected) {
+            next_persistent = persistent.next();
+        } else if next_transient == Some(expected) {
+            next_transient = transient.next();
+        } else {
+            return false;
+        }
+        expected += 1;
+    }
+    true
 }
 
 pub(super) async fn subscribe(

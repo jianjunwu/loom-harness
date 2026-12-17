@@ -2,6 +2,7 @@ mod common;
 
 use common::{
     RunBehavior, TestEnv, assistant_with_usage, create_session, prompt_params, spawn_server,
+    spawn_server_with,
 };
 use loom_core::{
     AgentEndReason, AgentEvent, CompactionOutcome, CompactionTrigger, ContentBlock, LoomError,
@@ -831,4 +832,155 @@ async fn backend_returning_without_agent_end_emits_terminal_turn_and_agent_end()
             reason: AgentEndReason::Completed
         }
     );
+}
+
+fn tool_update_script() -> Vec<AgentEvent> {
+    vec![
+        AgentEvent::AgentStart,
+        AgentEvent::TurnStart { turn: 0 },
+        AgentEvent::MessageStart {
+            message: loom_core::Message::assistant(vec![]),
+        },
+        AgentEvent::MessageEnd {
+            message: assistant_with_usage("hi", Some(sample_usage())),
+        },
+        AgentEvent::ToolExecutionStart {
+            tool_call_id: "call-1".to_string(),
+            tool_name: "bash".to_string(),
+            arguments: json!({}),
+        },
+        AgentEvent::ToolExecutionUpdate {
+            tool_call_id: "call-1".to_string(),
+            tool_name: "bash".to_string(),
+            update: json!({"kind": "stdout_delta", "delta": "streamed"}),
+        },
+        AgentEvent::ToolExecutionEnd {
+            tool_call_id: "call-1".to_string(),
+            tool_name: "bash".to_string(),
+            result: ToolResult::text("done"),
+            is_error: false,
+        },
+        AgentEvent::TurnEnd { turn: 0 },
+        AgentEvent::AgentEnd {
+            reason: AgentEndReason::Completed,
+        },
+    ]
+}
+
+#[tokio::test]
+async fn replay_omits_transient_tool_updates_but_accepts_their_cursor() {
+    let env = TestEnv::new(vec![RunBehavior::Script(tool_update_script())]);
+    let (mut client, _handle) = spawn_server(&env);
+    client.initialize().await;
+    let session_id = create_session(&mut client).await;
+    client
+        .call(
+            "session/prompt",
+            prompt_params(&session_id, "run", "follow_up"),
+        )
+        .await;
+    let live = client.until_agent_end().await;
+    assert_eq!(live.len(), 11);
+    let update_seq = live
+        .iter()
+        .find(|params| matches!(params.event, SessionEvent::ToolUpdate { .. }))
+        .expect("live tool_update")
+        .seq;
+    let load = client
+        .call("session/load", json!({"session_id": session_id}))
+        .await;
+    let epoch = load["snapshot"]["log_epoch"].as_u64().unwrap();
+
+    let response = client
+        .call(
+            "session/subscribe",
+            json!({"session_id": session_id, "after_seq": 0, "log_epoch": epoch}),
+        )
+        .await;
+    assert_eq!(response["replayed"], true);
+    let replayed = client.until_agent_end().await;
+    assert_eq!(replayed.len(), 10);
+    assert!(
+        replayed
+            .iter()
+            .all(|params| !matches!(params.event, SessionEvent::ToolUpdate { .. })),
+        "tool_update must not be replayed: {replayed:?}"
+    );
+    let seqs: Vec<u64> = replayed.iter().map(|params| params.seq).collect();
+    assert_eq!(
+        seqs,
+        (1..=11)
+            .filter(|seq| *seq != update_seq)
+            .collect::<Vec<_>>()
+    );
+
+    // A cursor that sits on the transient event itself still replays cleanly.
+    let response = client
+        .call(
+            "session/subscribe",
+            json!({"session_id": session_id, "after_seq": update_seq, "log_epoch": epoch}),
+        )
+        .await;
+    assert_eq!(response["replayed"], true);
+    let after_update = client.until_agent_end().await;
+    let seqs: Vec<u64> = after_update.iter().map(|params| params.seq).collect();
+    assert_eq!(seqs, vec![9, 10, 11]);
+}
+
+#[tokio::test]
+async fn durable_journal_does_not_persist_tool_updates() {
+    let journal_dir = tempfile::tempdir().unwrap();
+    let env = TestEnv::new(vec![RunBehavior::Script(tool_update_script())]);
+    let config = env
+        .server_config()
+        .with_journal_dir(journal_dir.path().to_path_buf());
+    let (mut client, handle) = spawn_server_with(&env, config.clone(), 64 * 1024);
+    client.initialize().await;
+    let session_id = create_session(&mut client).await;
+    client
+        .call(
+            "session/prompt",
+            prompt_params(&session_id, "run", "follow_up"),
+        )
+        .await;
+    client.until_agent_end().await;
+    let journal_path = journal_dir.path().join(format!("{session_id}.jsonl"));
+    let contents = std::fs::read_to_string(&journal_path).unwrap();
+    assert!(
+        !contents.contains("\"tool_update\""),
+        "transient tool_update must not be persisted: {contents}"
+    );
+    let load = client
+        .call("session/load", json!({"session_id": session_id}))
+        .await;
+    let epoch = load["snapshot"]["log_epoch"].as_u64().unwrap();
+    drop(client);
+    let _ = handle.await;
+
+    // Restarted runtime restores seq from the persisted journal/watermark and
+    // cannot replay across the transient seq gap, falling back to a snapshot.
+    env.push_behavior(RunBehavior::Script(tool_update_script()));
+    let (mut second, handle) = spawn_server_with(&env, config, 64 * 1024);
+    second.initialize().await;
+    let load = second
+        .call("session/load", json!({"session_id": session_id}))
+        .await;
+    assert_eq!(load["snapshot"]["seq"], 11);
+    let response = second
+        .call(
+            "session/subscribe",
+            json!({"session_id": session_id, "after_seq": 0, "log_epoch": epoch}),
+        )
+        .await;
+    assert_eq!(response["replayed"], false);
+    assert_eq!(response["snapshot"]["seq"], 11);
+    second
+        .call(
+            "session/prompt",
+            prompt_params(&session_id, "run again", "follow_up"),
+        )
+        .await;
+    let events = second.until_agent_end().await;
+    assert_eq!(events.first().unwrap().seq, 12);
+    let _ = handle;
 }
