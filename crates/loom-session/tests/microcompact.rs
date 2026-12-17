@@ -208,3 +208,26 @@ fn nested_tool_result_content_counts_and_truncates() {
         )]
     );
 }
+
+#[test]
+fn branch_summary_does_not_protect_or_break_recent_turns() {
+    let large = "a".repeat(300);
+    let summary = Message::user("[branch summary]\nold branch");
+    let messages = vec![
+        Message::user("turn 1"),
+        Message::assistant_text("calling"),
+        tool_message(tool_result("call-old", &large)),
+        summary.clone(),
+        Message::user("turn 2"),
+        Message::assistant_text("done"),
+    ];
+    let config = MicroCompactionConfig {
+        keep_turns: 2,
+        max_tool_result_chars: 100,
+    };
+    let out = microcompact_messages(&messages, &config);
+    assert_eq!(
+        out, messages,
+        "two real user turns must both be protected despite the branch summary"
+    );
+}

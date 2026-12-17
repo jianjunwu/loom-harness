@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use loom_core::{LoomError, Message, Role};
+use loom_core::{ContentBlock, LoomError, Message, Role};
 
 use crate::entry::{EntryId, EntryKind, SessionEntry};
 
@@ -139,6 +139,24 @@ pub(crate) fn project_entry(entry: &SessionEntry) -> Option<Message> {
         }
         _ => None,
     }
+}
+
+/// True for synthetic user-role messages inserted by compaction or branch
+/// summaries. They are transcript context, not user-initiated turn boundaries.
+pub(crate) fn is_synthetic_summary_message(message: &Message) -> bool {
+    if message.role != Role::User {
+        return false;
+    }
+    message
+        .content
+        .iter()
+        .find_map(|block| match block {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .is_some_and(|text| {
+            text.starts_with("[compaction summary]\n") || text.starts_with("[branch summary]\n")
+        })
 }
 
 /// Effective projection messages paired with their backing entry id (if any).

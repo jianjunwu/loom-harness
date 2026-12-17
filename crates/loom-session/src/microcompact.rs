@@ -1,5 +1,7 @@
 use loom_core::{ContentBlock, Message, Role};
 
+use crate::session::is_synthetic_summary_message;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MicroCompactionConfig {
     pub keep_turns: usize,
@@ -96,7 +98,9 @@ pub fn microcompact_messages(messages: &[Message], config: &MicroCompactionConfi
     let user_indices: Vec<usize> = messages
         .iter()
         .enumerate()
-        .filter_map(|(idx, message)| (message.role == Role::User).then_some(idx))
+        .filter_map(|(idx, message)| {
+            (message.role == Role::User && !is_synthetic_summary_message(message)).then_some(idx)
+        })
         .collect();
 
     let protected_start = if config.keep_turns == 0 {

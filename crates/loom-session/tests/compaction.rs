@@ -517,11 +517,10 @@ fn compact_session_returns_none_when_not_needed() {
 }
 
 #[test]
-fn second_compaction_includes_synthetic_summary() {
+fn second_compaction_does_not_resummarize_only_synthetic_summary() {
     let tmp = TempDir::new();
     let store = FileSessionStore::new(tmp.path().join("sessions"));
     let (id, entries) = setup_three_turns(&store);
-    let a2_id = entries[4].id.clone();
 
     let config = CompactionConfig {
         context_window: 100,
@@ -538,41 +537,24 @@ fn second_compaction_includes_synthetic_summary() {
     .unwrap();
 
     let second_summarizer = MockSummarizer::new("SECOND");
-    let second = block_on(compact_session(&store, &id, &config, &second_summarizer))
-        .unwrap()
-        .unwrap();
-
-    assert_eq!(
-        second_summarizer.seen(),
-        vec![Message::user("[compaction summary]\nFIRST")]
+    let second = block_on(compact_session(&store, &id, &config, &second_summarizer)).unwrap();
+    assert!(
+        second.is_none(),
+        "a lone synthetic summary must not count as a turn to re-summarize"
     );
-    assert_eq!(second.parent_id, Some(first.id.clone()));
-    match &second.kind {
-        EntryKind::Compaction {
-            summary,
-            replaces_up_to,
-            tokens_before,
-            first_kept_entry_id,
-        } => {
-            assert_eq!(summary, "SECOND");
-            assert_eq!(replaces_up_to, &a2_id);
-            assert!(tokens_before.is_some());
-            assert_eq!(first_kept_entry_id.as_deref(), Some(entries[5].id.as_str()));
-        }
-        other => panic!("expected compaction entry, got {other:?}"),
-    }
-
+    assert!(second_summarizer.seen().is_empty());
     let loaded = store.load(&id).unwrap();
+    assert_eq!(loaded.entries.len(), entries.len() + 1);
+    assert_eq!(loaded.leaf, Some(first.id.clone()));
     assert_eq!(
         loaded.project().unwrap(),
         vec![
-            Message::user("[compaction summary]\nSECOND"),
+            Message::user("[compaction summary]\nFIRST"),
             Message::user(padded("u3")),
             Message::assistant_text(padded("a3")),
         ]
     );
 }
-
 #[test]
 fn forced_compaction_ignores_threshold() {
     let tmp = TempDir::new();
@@ -607,4 +589,70 @@ fn forced_compaction_ignores_threshold() {
         EntryKind::Compaction { summary, .. } => assert_eq!(summary, "FORCED"),
         other => panic!("expected compaction entry, got {other:?}"),
     }
+}
+
+#[test]
+fn branch_summary_does_not_count_as_a_user_turn_boundary() {
+    let entries = vec![
+        message_entry("u0", None, Message::user("q0")),
+        message_entry("a0", Some("u0"), Message::assistant_text("r0")),
+        message_entry("u1", Some("a0"), Message::user("q1")),
+        message_entry("a1", Some("u1"), Message::assistant_text("r1")),
+        SessionEntry::new(
+            "bs",
+            Some("a1".to_string()),
+            EntryKind::BranchSummary {
+                summary: "old branch".into(),
+                from_leaf: None,
+            },
+        ),
+        message_entry("u2", Some("bs"), Message::user("q2")),
+        message_entry("a2", Some("u2"), Message::assistant_text("r2")),
+    ];
+    let session = session_from(entries, Some("a2"));
+    let config = CompactionConfig {
+        context_window: 1000,
+        reserve_ratio: 0.2,
+        keep_turns: 2,
+    };
+    let plan = plan_compaction_forced(&session, &config)
+        .unwrap()
+        .expect("plan");
+    assert_eq!(
+        plan.messages_to_summarize,
+        vec![Message::user("q0"), Message::assistant_text("r0")],
+        "keep_turns=2 must summarize only the first user turn"
+    );
+    assert!(plan.kept_messages.contains(&Message::user("q1")));
+    assert!(plan.kept_messages.contains(&Message::user("q2")));
+}
+
+#[test]
+fn compaction_summary_preamble_does_not_create_extra_turn() {
+    let entries = vec![
+        message_entry("u0", None, Message::user("q0")),
+        message_entry("a0", Some("u0"), Message::assistant_text("r0")),
+        SessionEntry::new(
+            "comp",
+            Some("a0".to_string()),
+            EntryKind::Compaction {
+                summary: "earlier".into(),
+                replaces_up_to: "a0".into(),
+                tokens_before: None,
+                first_kept_entry_id: Some("u1".into()),
+            },
+        ),
+        message_entry("u1", Some("comp"), Message::user("q1")),
+        message_entry("a1", Some("u1"), Message::assistant_text("r1")),
+    ];
+    let session = session_from(entries, Some("a1"));
+    let config = CompactionConfig {
+        context_window: 1000,
+        reserve_ratio: 0.2,
+        keep_turns: 1,
+    };
+    assert!(
+        plan_compaction_forced(&session, &config).unwrap().is_none(),
+        "a synthetic summary must not count as a turn to re-summarize"
+    );
 }

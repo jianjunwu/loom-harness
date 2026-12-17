@@ -6,7 +6,7 @@ use loom_compaction::{CHARS_PER_TOKEN_ESTIMATE, media_token_estimate};
 use loom_core::{CancellationToken, ContentBlock, LoomError, Message, Role};
 
 use crate::entry::{EntryId, EntryKind, SessionEntry};
-use crate::session::{Session, effective_messages};
+use crate::session::{Session, effective_messages, is_synthetic_summary_message};
 use crate::store::SessionStore;
 
 #[derive(Debug, Clone)]
@@ -125,12 +125,28 @@ pub fn plan_compaction_forced(
 
 fn build_turns(effective: &[(Option<EntryId>, Message)]) -> Vec<Vec<usize>> {
     let mut turns: Vec<Vec<usize>> = Vec::new();
+    let mut preamble: Vec<usize> = Vec::new();
     for (idx, (_, message)) in effective.iter().enumerate() {
+        if is_synthetic_summary_message(message) {
+            // Summaries attach to the surrounding turn instead of starting a
+            // new user turn; leading summaries form the first turn's preamble.
+            if let Some(last) = turns.last_mut() {
+                last.push(idx);
+            } else {
+                preamble.push(idx);
+            }
+            continue;
+        }
         if message.role == Role::User || turns.is_empty() {
-            turns.push(vec![idx]);
+            let mut turn = std::mem::take(&mut preamble);
+            turn.push(idx);
+            turns.push(turn);
         } else if let Some(last) = turns.last_mut() {
             last.push(idx);
         }
+    }
+    if !preamble.is_empty() {
+        turns.push(preamble);
     }
     turns
 }
