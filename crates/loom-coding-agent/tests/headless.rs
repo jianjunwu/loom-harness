@@ -7,7 +7,8 @@ use loom_coding_agent::config::{Config, ModelOverride};
 use loom_coding_agent::headless::{HeadlessOutcome, OutputFormat, run_headless};
 use loom_coding_agent::session::CodingSession;
 use loom_core::{
-    AgentEndReason, ContentBlock, Message, ModelEvent, ModelProvider, Role, StopReason,
+    AgentEndReason, ContentBlock, ErrorKind, LoomError, Message, ModelEvent, ModelProvider, Role,
+    StopReason,
 };
 use loom_protocol::{SessionEvent, SessionEventParams};
 use serde_json::{Value, json};
@@ -128,6 +129,27 @@ async fn text_mode_prints_nothing_when_final_text_is_empty() {
 
     assert_eq!(outcome.final_text, "");
     assert!(out.is_empty(), "expected no text output, got {out:?}");
+}
+
+#[tokio::test]
+async fn text_mode_error_end_returns_diagnostic_without_stdout() {
+    let (_dir, ws) = workspace();
+    let responses = vec![vec![ModelEvent::Error(
+        LoomError::new(ErrorKind::Auth, "bad key").with_retryable(false),
+    )]];
+    let (mut session, _provider) = session_with(&ws, test_config(None), responses);
+    let mut out = Vec::new();
+
+    let error = run_headless(&mut session, "hi", OutputFormat::Text, &mut out)
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.kind, ErrorKind::Auth, "{error}");
+    assert!(error.message.contains("bad key"), "{error}");
+    assert!(
+        out.is_empty(),
+        "text mode errors must not write stdout: {out:?}"
+    );
 }
 
 #[tokio::test]

@@ -141,12 +141,16 @@ pub async fn run_headless(
     let mut translator = Translator::new(turn_id, index);
     let mut seq: u64 = 0;
     let mut final_text = String::new();
+    let mut runtime_error: Option<LoomError> = None;
     let mut write_failure: Option<LoomError> = None;
     let cancel = CancellationToken::new();
     let cancel_on_write_error = cancel.clone();
 
     let result = {
         let mut on_event = |event: &AgentEvent| {
+            if let AgentEvent::Error { error } = event {
+                runtime_error.get_or_insert_with(|| error.clone());
+            }
             if let AgentEvent::MessageEnd { message } = event
                 && message.role == Role::Assistant
             {
@@ -191,6 +195,16 @@ pub async fn run_headless(
     let end_reason = result?;
     if let Some(error) = write_failure {
         return Err(error);
+    }
+    if format == OutputFormat::Text && end_reason == AgentEndReason::Error {
+        // Print mode surfaces failures on stderr via the CLI error path and
+        // keeps stdout empty instead of returning empty output silently.
+        return Err(runtime_error.unwrap_or_else(|| {
+            LoomError::new(
+                loom_core::ErrorKind::Internal,
+                "headless run ended with an error",
+            )
+        }));
     }
     if format == OutputFormat::Text && !final_text.is_empty() {
         out.write_all(final_text.as_bytes())
