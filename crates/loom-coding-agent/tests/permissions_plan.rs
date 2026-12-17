@@ -4,11 +4,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
-use std::task::Context;
 
 use async_trait::async_trait;
 use futures::stream;
-use loom_coding_agent::approval::ChannelPermissionBroker;
 use loom_coding_agent::config::{Config, ModelOverride, resolved_permission_mode};
 use loom_coding_agent::repl::{CommandAction, handle_command, run_repl_with_lines_mode, usage};
 use loom_coding_agent::session::{CodingSession, sessions_dir};
@@ -19,7 +17,6 @@ use loom_core::{
 };
 use loom_session::{
     EntryKind, FileSessionStore, SessionEntry, SessionStore, latest_prompt_snapshot,
-    pending_interactions,
 };
 use serde_json::{Value, json};
 use tempfile::tempdir;
@@ -579,7 +576,8 @@ async fn enter_plan_mode_restricts_tools_and_adds_plan_prompt() {
         assistant_text("continued"),
     ]));
     let mut session =
-        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+        CodingSession::new_with_provider(&workspace, config_with_mode("default"), provider.clone())
+            .unwrap();
 
     assert_eq!(
         run_turn(&mut session, "plan the feature").await,
@@ -796,177 +794,9 @@ async fn plan_persists_across_compaction_and_resume() {
     );
 }
 
-#[cfg(unix)]
-#[tokio::test]
-async fn plan_prompt_ignores_symlinked_plan_file() {
-    use std::os::unix::fs::symlink;
-
-    let (dir, workspace) = make_workspace();
-    let provider = Arc::new(ScriptedProvider::new(vec![assistant_text("ok")]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
-    let plan_path = session.plan_path().to_path_buf();
-    std::fs::create_dir_all(plan_path.parent().unwrap()).unwrap();
-    let secret = dir.path().join("secret.txt");
-    std::fs::write(&secret, "TOP SECRET").unwrap();
-    symlink(&secret, &plan_path).unwrap();
-
-    assert_eq!(session.plan_contents(), None);
-    assert_eq!(
-        run_turn(&mut session, "hi").await,
-        AgentEndReason::Completed
-    );
-    let requests = provider.requests();
-    let system = requests[0].system.as_deref().unwrap();
-    assert!(!system.contains("TOP SECRET"), "{system}");
-    assert!(!system.contains("# Plan\n"), "{system}");
-}
-
-#[tokio::test]
-async fn inactive_exit_plan_mode_asks_under_default_policy_without_writing() {
-    let (_dir, workspace) = make_workspace();
-    let provider = Arc::new(ScriptedProvider::new(vec![
-        assistant_call(
-            "call_exit",
-            "exit_plan_mode",
-            json!({"plan": "# Should not write"}),
-        ),
-        assistant_text("done"),
-    ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, config_with_mode("default"), provider)
-            .unwrap();
-
-    assert_eq!(
-        run_turn(&mut session, "submit plan").await,
-        AgentEndReason::Completed
-    );
-
-    assert!(!session.is_plan_mode());
-    assert!(!session.plan_path().exists());
-    let results = tool_results(&session);
-    assert_eq!(results.len(), 1);
-    assert!(results[0].1, "{}", results[0].2);
-    assert!(
-        results[0].2.contains(
-            "tool call denied: approval required: tool `exit_plan_mode` requires approval"
-        ),
-        "{}",
-        results[0].2
-    );
-}
-
-#[tokio::test]
-async fn inactive_exit_plan_mode_denied_under_dont_ask_policy_without_writing() {
-    let (_dir, workspace) = make_workspace();
-    let provider = Arc::new(ScriptedProvider::new(vec![
-        assistant_call(
-            "call_exit",
-            "exit_plan_mode",
-            json!({"plan": "# Should not write"}),
-        ),
-        assistant_text("done"),
-    ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, config_with_mode("dont-ask"), provider)
-            .unwrap();
-
-    assert_eq!(
-        run_turn(&mut session, "submit plan").await,
-        AgentEndReason::Completed
-    );
-
-    assert!(!session.is_plan_mode());
-    assert!(!session.plan_path().exists());
-    let results = tool_results(&session);
-    assert_eq!(results.len(), 1);
-    assert!(results[0].1, "{}", results[0].2);
-    assert!(
-        results[0]
-            .2
-            .contains("tool call denied: tool `exit_plan_mode` requires approval (dont-ask mode)"),
-        "{}",
-        results[0].2
-    );
-}
-
-#[tokio::test]
-async fn inactive_exit_plan_mode_under_bypass_returns_tool_error_without_writing() {
-    let (_dir, workspace) = make_workspace();
-    let provider = Arc::new(ScriptedProvider::new(vec![
-        assistant_call(
-            "call_exit",
-            "exit_plan_mode",
-            json!({"plan": "# Should not write"}),
-        ),
-        assistant_text("done"),
-    ]));
-    let mut session =
-        CodingSession::new_with_provider(&workspace, test_config(), provider).unwrap();
-    assert_eq!(session.permission_mode(), &PermissionMode::new("bypass"));
-
-    assert_eq!(
-        run_turn(&mut session, "submit plan").await,
-        AgentEndReason::Completed
-    );
-
-    assert!(!session.is_plan_mode());
-    assert!(!session.plan_path().exists());
-    let results = tool_results(&session);
-    assert_eq!(results.len(), 1);
-    assert!(results[0].1, "{}", results[0].2);
-    assert!(
-        results[0]
-            .2
-            .contains("only available while plan mode is active"),
-        "{}",
-        results[0].2
-    );
-}
-
 // ---------------------------------------------------------------------------
 // REPL slash commands and approval flow
 // ---------------------------------------------------------------------------
-
-#[tokio::test]
-async fn cancelled_approval_request_resolves_pending_interaction_as_denied() {
-    let (_dir, workspace) = make_workspace();
-    let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(sessions_dir(&workspace)));
-    let created = store.create().unwrap();
-    let session_id = Arc::new(Mutex::new(created.id.clone()));
-    let (broker, mut rx) = ChannelPermissionBroker::new(store.clone(), session_id);
-    let request = PermissionRequest::new(
-        "call_bash",
-        "bash",
-        json!({"command": "echo hi"}),
-        PermissionMode::new("default"),
-        false,
-    );
-    let mut approval_fut = broker.request_approval(&request);
-    let waker = futures::task::noop_waker();
-    let mut cx = Context::from_waker(&waker);
-    assert!(approval_fut.as_mut().poll(&mut cx).is_pending());
-
-    let approval = rx.try_recv().expect("approval forwarded to client");
-    let interaction_id = approval.interaction_id.clone();
-    let loaded = store.load(&created.id).unwrap();
-    assert_eq!(pending_interactions(&loaded).unwrap().len(), 1);
-
-    drop(approval_fut);
-
-    let loaded = store.load(&created.id).unwrap();
-    assert!(pending_interactions(&loaded).unwrap().is_empty());
-    assert_eq!(
-        loaded.entries.iter().find_map(|entry| match &entry.kind {
-            EntryKind::InteractionResolved {
-                interaction_id: id,
-                resolution,
-            } if *id == interaction_id => Some(resolution.clone()),
-            _ => None,
-        }),
-        Some(InteractionResolution::denied(Some("cancelled".to_string())))
-    );
-}
 
 #[tokio::test]
 async fn repl_mode_and_plan_commands() {

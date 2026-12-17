@@ -162,6 +162,14 @@ impl PolicyEngine {
         &self.rules
     }
 
+    /// True when an explicit ordered rule matches the request, as opposed to
+    /// the mode-based fallback. Hosts that layer extra restrictions (plan mode)
+    /// use this to keep explicit rules authoritative without re-applying their
+    /// mode fallback.
+    pub fn has_matching_rule(&self, request: &PermissionRequest) -> bool {
+        self.rules.iter().any(|rule| rule.matches(request))
+    }
+
     fn fallback(&self, request: &PermissionRequest) -> PermissionDecision {
         let mode = self.mode.as_str();
         if mode == PermissionMode::BYPASS {

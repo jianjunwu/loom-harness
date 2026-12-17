@@ -179,7 +179,11 @@ impl PermissionPolicy for CodingPermissionPolicy {
         if !self.plan.is_active() {
             return base;
         }
-        if !matches!(base, PermissionDecision::Allow) {
+        // Explicit ordered rules from the base policy always win, including
+        // deny/ask. A non-allow decision produced only by the base mode
+        // fallback (for example default mode asking for every write) stays
+        // subject to the plan-mode restriction overlay below.
+        if self.base.has_matching_rule(request) && !matches!(base, PermissionDecision::Allow) {
             return base;
         }
         if request.tool_name == "exit_plan_mode" {
@@ -276,19 +280,18 @@ mod tests {
     fn active_plan_allows_read_only_and_meta_tools() {
         let plan = plan_state();
         plan.set_active(true);
-        let default_policy = policy_with_base("default", &plan);
+        let policy = policy_with_base("default", &plan);
         assert_eq!(
-            default_policy.evaluate(&request("read", json!({"path": "any.txt"}), true)),
+            policy.evaluate(&request("read", json!({"path": "any.txt"}), true)),
             PermissionDecision::allow()
         );
         assert_eq!(
-            default_policy.evaluate(&request("glob", json!({"pattern": "*"}), true)),
+            policy.evaluate(&request("glob", json!({"pattern": "*"}), true)),
             PermissionDecision::allow()
         );
-        let bypass_policy = policy_with_base("bypass", &plan);
         for tool in ["enter_plan_mode", "skill", "tool_search"] {
             assert_eq!(
-                bypass_policy.evaluate(&request(tool, json!({}), false)),
+                policy.evaluate(&request(tool, json!({}), false)),
                 PermissionDecision::allow(),
                 "{tool}"
             );
@@ -479,7 +482,7 @@ mod tests {
     }
 
     #[test]
-    fn active_plan_preserves_base_mode_ask_for_plan_writes() {
+    fn active_plan_ignores_mode_fallback_ask_for_plan_writes() {
         let plan = plan_state();
         plan.set_active(true);
         let policy = policy_with_base("default", &plan);
@@ -489,7 +492,11 @@ mod tests {
                 json!({"path": ".loom/plans/sess1.md"}),
                 false
             )),
-            PermissionDecision::ask("tool `write` requires approval")
+            PermissionDecision::allow()
+        );
+        assert_eq!(
+            policy.evaluate(&request("write", json!({"path": "notes.txt"}), false)),
+            PermissionDecision::deny(PLAN_WRITE_DENIED)
         );
     }
 
