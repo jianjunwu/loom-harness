@@ -6,24 +6,36 @@ use loom_protocol::SessionEvent;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-use crate::runtime::{ActiveTurnState, RuntimeShared, SessionRuntime};
+use crate::runtime::{ActiveTurnState, RuntimeShared, RuntimeState, SessionRuntime};
 use crate::translate::Translator;
 
-/// Emits the user message start/end pair for a prompt or queued follow-up.
-pub async fn emit_user_message(shared: &Arc<RuntimeShared>, turn_id: &str, input: &AgentInput) {
+/// Emits the user message start/end pair for a prompt or queued follow-up
+/// while the caller holds the runtime state lock.
+pub async fn emit_user_message_locked(
+    shared: &Arc<RuntimeShared>,
+    state: &mut RuntimeState,
+    turn_id: &str,
+    input: &AgentInput,
+) {
     let message_id = Uuid::new_v4().simple().to_string();
     shared
-        .emit(SessionEvent::MessageStart {
-            message_id: message_id.clone(),
-            role: Role::User,
-            turn_id: turn_id.to_string(),
-        })
+        .emit_locked(
+            state,
+            SessionEvent::MessageStart {
+                message_id: message_id.clone(),
+                role: Role::User,
+                turn_id: turn_id.to_string(),
+            },
+        )
         .await;
     shared
-        .emit(SessionEvent::MessageEnd {
-            message_id,
-            message: input.to_user_message(),
-        })
+        .emit_locked(
+            state,
+            SessionEvent::MessageEnd {
+                message_id,
+                message: input.to_user_message(),
+            },
+        )
         .await;
 }
 
@@ -39,29 +51,32 @@ fn spawn_turn_task(
     tokio::spawn(run_turn_task(runtime, turn_id, input, cancel, index))
 }
 
-/// Spawns the turn task and records its handle on the matching active turn.
-/// The runtime state lock prevents `session/delete` from missing a task that
-/// is starting concurrently.
-pub async fn spawn_turn(
-    runtime: Arc<SessionRuntime>,
+/// Emits the setup user message and spawns the turn task while the caller
+/// holds the runtime state lock and the matching active turn is installed.
+/// Running under the lock means `session/delete` always sees the task handle
+/// (or the deleting flag) and can never delete storage underneath a starting
+/// turn.
+pub async fn activate_turn_locked(
+    runtime: &Arc<SessionRuntime>,
+    state: &mut RuntimeState,
     turn_id: String,
     input: AgentInput,
     cancel: CancellationToken,
     index: Arc<AtomicUsize>,
 ) {
     let shared = runtime.shared.clone();
-    let mut state = shared.state.lock().await;
-    if shared.is_deleted() {
+    if shared.is_deleted() || shared.is_deleting() {
         return;
     }
-    let Some(active) = state.active.as_mut() else {
-        return;
-    };
-    if active.turn_id != turn_id {
-        return;
+    emit_user_message_locked(&shared, state, &turn_id, &input).await;
+    let handle = spawn_turn_task(runtime.clone(), turn_id.clone(), input, cancel, index);
+    if let Some(active) = state.active.as_mut()
+        && active.turn_id == turn_id
+    {
+        active.task = Some(handle);
+    } else {
+        handle.abort();
     }
-    let handle = spawn_turn_task(runtime, turn_id, input, cancel, index);
-    active.task = Some(handle);
 }
 
 async fn run_turn_task(
@@ -72,11 +87,11 @@ async fn run_turn_task(
     index: Arc<AtomicUsize>,
 ) {
     let shared = runtime.shared.clone();
-    if shared.is_deleted() {
+    if shared.is_deleted() || shared.is_deleting() {
         return;
     }
     let mut backend = runtime.backend.lock().await;
-    if shared.is_deleted() {
+    if shared.is_deleted() || shared.is_deleting() {
         return;
     }
     let commands = backend.list_commands(&shared.session_id).await;
@@ -175,43 +190,39 @@ async fn run_turn_task(
         Ok(_) => {}
     }
     let usage = backend.usage_summary();
-    // Promote a queued follow-up atomically with clearing the active turn so a
-    // concurrent prompt cannot start a second turn in the gap.
-    let next = {
-        let mut state = shared.state.lock().await;
-        if shared.is_deleted() {
-            state.active = None;
-            state.follow_ups.clear();
-            None
-        } else {
-            state.usage = usage;
-            let is_current = state
-                .active
-                .as_ref()
-                .is_some_and(|active| active.turn_id == turn_id);
-            if is_current {
-                if let Some(queued) = state.follow_ups.pop_front() {
-                    let active = ActiveTurnState::new(queued.turn_id.clone());
-                    let next_cancel = active.cancel.clone();
-                    let next_index = active.index.clone();
-                    state.active = Some(active);
-                    Some((queued.turn_id, queued.input, next_cancel, next_index))
-                } else {
-                    state.active = None;
-                    None
-                }
-            } else {
-                None
-            }
-        }
-    };
     let _ = crate::broker::resolve_all_pending(&shared, "cancelled").await;
     drop(backend);
-    if let Some((next_turn_id, next_input, next_cancel, next_index)) = next
-        && !shared.is_deleted()
-    {
-        emit_user_message(&shared, &next_turn_id, &next_input).await;
-        spawn_turn(runtime, next_turn_id, next_input, next_cancel, next_index).await;
+    // Promote a queued follow-up atomically with clearing the active turn so a
+    // concurrent prompt or delete cannot observe a half-started turn.
+    let mut state = shared.state.lock().await;
+    if shared.is_deleted() || shared.is_deleting() {
+        state.active = None;
+        state.follow_ups.clear();
+    } else {
+        state.usage = usage;
+        let is_current = state
+            .active
+            .as_ref()
+            .is_some_and(|active| active.turn_id == turn_id);
+        if is_current {
+            if let Some(queued) = state.follow_ups.pop_front() {
+                let active = ActiveTurnState::new(queued.turn_id.clone());
+                let next_cancel = active.cancel.clone();
+                let next_index = active.index.clone();
+                state.active = Some(active);
+                activate_turn_locked(
+                    &runtime,
+                    &mut state,
+                    queued.turn_id,
+                    queued.input,
+                    next_cancel,
+                    next_index,
+                )
+                .await;
+            } else {
+                state.active = None;
+            }
+        }
     }
 }
 

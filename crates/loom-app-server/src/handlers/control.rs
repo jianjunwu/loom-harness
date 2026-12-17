@@ -293,11 +293,30 @@ pub(super) async fn session_delete(
     request: &Request,
 ) -> Result<Value, RpcError> {
     let params: SessionDeleteParams = parse_params(request)?;
-    let store = resolve_store_for(state, &params.session_id).await?;
-    store.load(&params.session_id).map_err(map_store_error)?;
-    let runtime = {
+    let (store, runtime) = {
         let mut sessions = state.sessions.lock().await;
-        sessions.remove(&params.session_id)
+        let store = if let Some(runtime) = sessions.get(&params.session_id) {
+            runtime.shared.store.clone()
+        } else if let Some(store) = &state.config.store {
+            store.clone()
+        } else if let Some(runtime) = sessions.values().next() {
+            runtime.shared.store.clone()
+        } else {
+            return Err(RpcError::invalid_state("no session store configured"));
+        };
+        store.load(&params.session_id).map_err(map_store_error)?;
+        let runtime = sessions.remove(&params.session_id);
+        if let Some(runtime) = &runtime {
+            runtime.shared.mark_deleting();
+        }
+        // Tombstone the id while deletion is in flight so `load_or_get` cannot
+        // recreate a runtime between removing it and deleting its storage.
+        state
+            .deleting_sessions
+            .lock()
+            .await
+            .insert(params.session_id.clone());
+        (store, runtime)
     };
     if let Some(runtime) = runtime {
         let task = {
@@ -326,15 +345,23 @@ pub(super) async fn session_delete(
         runtime.shared.mark_deleted();
         runtime.shared.close_journal();
     }
-    match store.delete(&params.session_id) {
+    let delete_result = store.delete(&params.session_id);
+    if delete_result.is_ok()
+        && let Some(dir) = &state.config.journal_dir
+    {
+        crate::journal::remove_files(dir, &params.session_id);
+    }
+    state
+        .deleting_sessions
+        .lock()
+        .await
+        .remove(&params.session_id);
+    match delete_result {
         Ok(()) => {}
         Err(error) if is_session_not_found(&error) => {
             return Err(RpcError::session_not_found(&params.session_id));
         }
         Err(error) => return Err(map_store_error(error)),
-    }
-    if let Some(dir) = &state.config.journal_dir {
-        crate::journal::remove_files(dir, &params.session_id);
     }
     to_value(SessionDeleteResult {
         session_id: params.session_id,

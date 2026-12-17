@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -98,6 +98,9 @@ pub struct ConnectionState {
     pub factory: BackendFactory,
     pub outbound: mpsc::Sender<Outbound>,
     pub sessions: tokio::sync::Mutex<HashMap<String, Arc<SessionRuntime>>>,
+    /// Session ids whose `session/delete` is in flight; reloads reject them
+    /// until storage removal finishes.
+    pub deleting_sessions: tokio::sync::Mutex<HashSet<String>>,
     pub uploads: tokio::sync::Mutex<HashMap<String, Upload>>,
     initialized: AtomicBool,
 }
@@ -113,6 +116,7 @@ impl ConnectionState {
             factory,
             outbound,
             sessions: tokio::sync::Mutex::new(HashMap::new()),
+            deleting_sessions: tokio::sync::Mutex::new(HashSet::new()),
             uploads: tokio::sync::Mutex::new(HashMap::new()),
             initialized: AtomicBool::new(false),
         }
@@ -279,13 +283,34 @@ async fn handle_incoming_request(state: Arc<ConnectionState>, request: Request) 
 async fn shutdown(state: &Arc<ConnectionState>) {
     let runtimes: Vec<Arc<SessionRuntime>> =
         state.sessions.lock().await.values().cloned().collect();
-    for runtime in runtimes {
+    let mut tasks = Vec::new();
+    for runtime in &runtimes {
         {
             let mut runtime_state = runtime.shared.state.lock().await;
+            runtime_state.follow_ups.clear();
             if let Some(active) = runtime_state.active.as_mut() {
                 active.cancel.cancel();
+                active.accepting_steer = false;
+                if let Some(task) = active.task.take() {
+                    tasks.push(task);
+                }
             }
         }
         let _ = crate::broker::resolve_all_pending(&runtime.shared, "cancelled").await;
+    }
+    // Await (bounded) or abort in-flight turn tasks so no background work
+    // outlives the connection and keeps mutating storage after serve returns.
+    for mut task in tasks {
+        if tokio::time::timeout(std::time::Duration::from_secs(1), &mut task)
+            .await
+            .is_err()
+        {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+    for runtime in runtimes {
+        runtime.shared.mark_deleted();
+        runtime.shared.close_journal();
     }
 }

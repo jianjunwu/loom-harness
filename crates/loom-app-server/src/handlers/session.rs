@@ -1,9 +1,7 @@
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
 
 use loom_core::{
-    AgentInput, CancellationToken, CompactionOutcome, CompactionTrigger, ContentBlock, ErrorKind,
-    MediaSource,
+    AgentInput, CompactionOutcome, CompactionTrigger, ContentBlock, ErrorKind, MediaSource,
 };
 use loom_protocol::error_codes;
 use loom_protocol::jsonrpc::{Notification, Request, RequestId, RpcError};
@@ -32,7 +30,7 @@ use crate::runtime::{
     ActiveTurnState, QueuedTurn, RuntimeShared, RuntimeState, SessionRuntime, resolve_stale_pending,
 };
 use crate::server::{ConnectionState, Outbound};
-use crate::turn::{emit_user_message, spawn_turn};
+use crate::turn::{activate_turn_locked, emit_user_message_locked};
 
 pub(super) async fn get_registered(
     state: &Arc<ConnectionState>,
@@ -91,7 +89,15 @@ pub(super) async fn load_or_get(
 ) -> Result<Arc<SessionRuntime>, RpcError> {
     let mut sessions = state.sessions.lock().await;
     if let Some(runtime) = sessions.get(session_id) {
+        if runtime.shared.is_deleting() {
+            return Err(RpcError::session_not_found(session_id));
+        }
         return Ok(runtime.clone());
+    }
+    // `session/delete` records the id while storage is being removed; do not
+    // reload a session out from under an in-flight deletion.
+    if state.deleting_sessions.lock().await.contains(session_id) {
+        return Err(RpcError::session_not_found(session_id));
     }
     let backend = (state.factory)(BackendRequest {
         session_id: Some(session_id.to_string()),
@@ -262,20 +268,6 @@ async fn try_subscribe(
     Ok(())
 }
 
-enum PromptAction {
-    Start {
-        turn_id: String,
-        cancel: CancellationToken,
-        index: Arc<AtomicUsize>,
-        input: AgentInput,
-    },
-    Respond {
-        turn_id: String,
-        queued: bool,
-        user_message: Option<AgentInput>,
-    },
-}
-
 pub(super) async fn prompt(state: &Arc<ConnectionState>, request: &Request, request_id: RequestId) {
     if let Err(error) = try_prompt(state, request, &request_id).await {
         state.send_error(request_id, error).await;
@@ -327,88 +319,69 @@ async fn try_prompt(
     }
     let input = AgentInput::new(blocks);
     let shared = runtime.shared.clone();
-    let action = {
-        let mut runtime_state = shared.state.lock().await;
-        if runtime_state.compacting {
-            return Err(RpcError::invalid_state(
-                "cannot prompt while compaction is in progress",
-            ));
-        }
-        if runtime_state.active.is_none() {
-            let turn_id = Uuid::new_v4().simple().to_string();
-            let active = ActiveTurnState::new(turn_id.clone());
-            let cancel = active.cancel.clone();
-            let index = active.index.clone();
-            runtime_state.active = Some(active);
-            PromptAction::Start {
-                turn_id,
-                cancel,
-                index,
-                input,
-            }
-        } else if params.streaming_behavior == StreamingBehavior::Steer
-            && runtime_state
-                .active
-                .as_ref()
-                .is_some_and(|active| active.accepting_steer)
-        {
-            let active = runtime_state.active.as_mut().expect("active turn checked");
-            let turn_id = active.turn_id.clone();
-            let user_message = input.clone();
-            match active.steer.as_ref() {
-                Some(steer) => steer.steer(input),
-                None => active.pending_steers.push(input),
-            }
-            PromptAction::Respond {
-                turn_id,
-                queued: true,
-                user_message: Some(user_message),
-            }
-        } else {
-            let turn_id = Uuid::new_v4().simple().to_string();
-            runtime_state.follow_ups.push_back(QueuedTurn {
-                turn_id: turn_id.clone(),
-                input,
-            });
-            PromptAction::Respond {
-                turn_id,
-                queued: true,
-                user_message: None,
-            }
-        }
-    };
-    match action {
-        PromptAction::Start {
-            turn_id,
-            cancel,
-            index,
-            input,
-        } => {
-            let value = serde_json::to_value(SessionPromptResult {
-                turn_id: Some(turn_id.clone()),
-                queued: false,
-            })
-            .expect("session prompt result serializes");
-            state.send_result(request_id.clone(), value).await;
-            emit_user_message(&shared, &turn_id, &input).await;
-            spawn_turn(runtime, turn_id, input, cancel, index).await;
-        }
-        PromptAction::Respond {
-            turn_id,
-            queued,
-            user_message,
-        } => {
-            let value = serde_json::to_value(SessionPromptResult {
-                turn_id: Some(turn_id.clone()),
-                queued,
-            })
-            .expect("session prompt result serializes");
-            state.send_result(request_id.clone(), value).await;
-            if let Some(input) = user_message {
-                emit_user_message(&shared, &turn_id, &input).await;
-            }
-        }
+    // Hold the runtime state lock across the response, user-message events,
+    // and turn activation so a concurrent delete cannot remove the session
+    // between decision and start, and steer user events precede agent events.
+    let mut runtime_state = shared.state.lock().await;
+    if shared.is_deleted() || shared.is_deleting() {
+        return Err(RpcError::session_not_found(&params.session_id));
     }
+    if runtime_state.compacting {
+        return Err(RpcError::invalid_state(
+            "cannot prompt while compaction is in progress",
+        ));
+    }
+    if runtime_state.active.is_none() {
+        let turn_id = Uuid::new_v4().simple().to_string();
+        let active = ActiveTurnState::new(turn_id.clone());
+        let cancel = active.cancel.clone();
+        let index = active.index.clone();
+        runtime_state.active = Some(active);
+        let value = serde_json::to_value(SessionPromptResult {
+            turn_id: Some(turn_id.clone()),
+            queued: false,
+        })
+        .expect("session prompt result serializes");
+        state.send_result(request_id.clone(), value).await;
+        activate_turn_locked(&runtime, &mut runtime_state, turn_id, input, cancel, index).await;
+    } else if params.streaming_behavior == StreamingBehavior::Steer
+        && runtime_state
+            .active
+            .as_ref()
+            .is_some_and(|active| active.accepting_steer)
+    {
+        let turn_id = runtime_state
+            .active
+            .as_ref()
+            .expect("active turn checked")
+            .turn_id
+            .clone();
+        let value = serde_json::to_value(SessionPromptResult {
+            turn_id: Some(turn_id.clone()),
+            queued: true,
+        })
+        .expect("session prompt result serializes");
+        state.send_result(request_id.clone(), value).await;
+        emit_user_message_locked(&shared, &mut runtime_state, &turn_id, &input).await;
+        let active = runtime_state.active.as_mut().expect("active turn checked");
+        match active.steer.as_ref() {
+            Some(steer) => steer.steer(input),
+            None => active.pending_steers.push(input),
+        }
+    } else {
+        let turn_id = Uuid::new_v4().simple().to_string();
+        runtime_state.follow_ups.push_back(QueuedTurn {
+            turn_id: turn_id.clone(),
+            input,
+        });
+        let value = serde_json::to_value(SessionPromptResult {
+            turn_id: Some(turn_id),
+            queued: true,
+        })
+        .expect("session prompt result serializes");
+        state.send_result(request_id.clone(), value).await;
+    }
+    drop(runtime_state);
     Ok(())
 }
 

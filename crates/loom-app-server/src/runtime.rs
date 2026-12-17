@@ -54,6 +54,9 @@ pub struct RuntimeShared {
     /// Set when `session/delete` removes the runtime; suppresses any further
     /// events or journal writes from a still-running turn task.
     deleted: AtomicBool,
+    /// Set while `session/delete` is shutting down the runtime and deleting
+    /// storage; new prompts/turns and reloads must not attach to it.
+    deleting: AtomicBool,
 }
 
 pub struct RuntimeState {
@@ -230,6 +233,7 @@ impl RuntimeShared {
             max_journal_events,
             journal: journal_file,
             deleted: AtomicBool::new(false),
+            deleting: AtomicBool::new(false),
         }
     }
 
@@ -250,6 +254,16 @@ impl RuntimeShared {
         if self.is_deleted() {
             return;
         }
+        self.emit_locked(&mut state, event).await;
+    }
+
+    /// Emits an event while the caller already holds the runtime state lock.
+    /// Used when an event pair must be ordered atomically with turn setup or
+    /// steering against snapshot/delete decisions.
+    pub async fn emit_locked(&self, state: &mut RuntimeState, event: SessionEvent) {
+        if self.is_deleted() {
+            return;
+        }
         state.seq += 1;
         let seq = state.seq;
         let transient = matches!(event, SessionEvent::ToolUpdate { .. });
@@ -262,7 +276,7 @@ impl RuntimeShared {
         };
         if transient {
             state.transient_seqs.push_back(seq);
-            trim_journal(&mut state, self.max_journal_events);
+            trim_journal(state, self.max_journal_events);
             if let Some(journal) = &self.journal {
                 // Keep the durable seq watermark monotonic across restarts
                 // without persisting the transient payload.
@@ -270,7 +284,7 @@ impl RuntimeShared {
             }
         } else {
             state.journal.push_back(params.clone());
-            trim_journal(&mut state, self.max_journal_events);
+            trim_journal(state, self.max_journal_events);
             if let Some(journal) = &self.journal {
                 // A journal write failure must not break the live event stream
                 // the client still receives the event and can fall back to a snapshot.
@@ -283,6 +297,16 @@ impl RuntimeShared {
             .outbound
             .send(Outbound::Notification(notification))
             .await;
+    }
+
+    /// Marks the runtime as being deleted; new prompts and reloads must reject
+    /// it while deletion cleanup is in progress.
+    pub fn mark_deleting(&self) {
+        self.deleting.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_deleting(&self) -> bool {
+        self.deleting.load(Ordering::SeqCst)
     }
 
     /// Marks the runtime as deleted so late turn events are dropped.

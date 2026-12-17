@@ -6,12 +6,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use common::{MemoryBlobStore, TestClient, prompt_params};
+use common::{MemoryBlobStore, TestClient, prompt_params, upload};
 use loom_app_server::{
     BackendFactory, BackendRequest, ServerConfig, SessionBackend, SteerSink, serve,
 };
+use loom_artifacts::BlobStore;
 use loom_core::{
-    AgentEndReason, AgentEvent, AgentInput, CancellationToken, LoomError, Message,
+    AgentEndReason, AgentEvent, AgentInput, ArtifactRef, CancellationToken, LoomError, Message,
     PermissionBroker, PermissionDecision, PermissionMode, PermissionRequest,
 };
 use loom_protocol::SessionEvent;
@@ -189,14 +190,51 @@ impl GateEnv {
         }
     }
 
-    fn spawn(&self) -> (TestClient, tokio::task::JoinHandle<Result<(), LoomError>>) {
-        let config = ServerConfig::new(self.blobs.clone());
+    fn spawn_with_config(
+        &self,
+        config: ServerConfig,
+    ) -> (TestClient, tokio::task::JoinHandle<Result<(), LoomError>>) {
         let (server_io, client_io) = tokio::io::duplex(64 * 1024);
         let (server_read, server_write) = tokio::io::split(server_io);
         let factory = self.factory.clone();
         let handle =
             tokio::spawn(async move { serve(server_read, server_write, config, factory).await });
         (TestClient::new(client_io), handle)
+    }
+
+    fn spawn(&self) -> (TestClient, tokio::task::JoinHandle<Result<(), LoomError>>) {
+        self.spawn_with_config(ServerConfig::new(self.blobs.clone()))
+    }
+}
+
+struct GatedBlobs {
+    inner: Arc<MemoryBlobStore>,
+    enabled: AtomicBool,
+    entered: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+#[async_trait]
+impl BlobStore for GatedBlobs {
+    async fn put(&self, bytes: Vec<u8>) -> Result<ArtifactRef, LoomError> {
+        self.inner.put(bytes).await
+    }
+
+    async fn len(&self, artifact: &ArtifactRef) -> Result<u64, LoomError> {
+        self.inner.len(artifact).await
+    }
+
+    async fn read(
+        &self,
+        artifact: &ArtifactRef,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<u8>, LoomError> {
+        if self.enabled.load(Ordering::SeqCst) {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+        self.inner.read(artifact, offset, limit).await
     }
 }
 
@@ -304,4 +342,146 @@ async fn delete_bounds_blocking_turn_and_aborts_its_task() {
         "session file must stay deleted after abort"
     );
     assert_eq!(env.state.finished_turns.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn delete_blocks_reload_until_storage_removal_finishes() {
+    let release = Arc::new(Notify::new());
+    let env = GateEnv::new(vec![Behavior::ApprovalThenRelease {
+        release: release.clone(),
+    }]);
+    let (mut client, _handle) = env.spawn();
+    client.initialize().await;
+    let session_id = client.call("session/create", json!({})).await["session_id"]
+        .as_str()
+        .expect("session id")
+        .to_string();
+    client
+        .call(
+            "session/prompt",
+            prompt_params(&session_id, "needs approval", "follow_up"),
+        )
+        .await;
+    client
+        .events_until(|params| matches!(params.event, SessionEvent::InteractionPending { .. }))
+        .await;
+
+    let delete_id = client
+        .request_id("session/delete", json!({"session_id": session_id}))
+        .await;
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        client.events_until(|params| {
+            matches!(params.event, SessionEvent::InteractionResolved { .. })
+        }),
+    )
+    .await
+    .expect("delete resolved pending interaction");
+
+    // Delete is still awaiting the in-flight turn; a reload must not create a
+    // ghost runtime from the not-yet-deleted store.
+    let load = client
+        .call_err("session/load", json!({"session_id": session_id}))
+        .await;
+    assert_eq!(load["code"], -32002, "{load}");
+
+    release.notify_one();
+    let response = tokio::time::timeout(Duration::from_secs(3), client.wait_response(delete_id))
+        .await
+        .expect("delete response")
+        .expect("delete succeeds");
+    assert_eq!(response["deleted"], true);
+    let load = client
+        .call_err("session/load", json!({"session_id": session_id}))
+        .await;
+    assert_eq!(load["code"], -32002, "{load}");
+    assert!(env.store.load(&session_id).is_err());
+}
+
+#[tokio::test]
+async fn delete_rejects_prompt_that_was_reading_an_attachment() {
+    let env = GateEnv::new(vec![]);
+    let gated = Arc::new(GatedBlobs {
+        inner: env.blobs.clone(),
+        enabled: AtomicBool::new(false),
+        entered: Arc::new(Notify::new()),
+        release: Arc::new(Notify::new()),
+    });
+    let (mut client, _handle) = env.spawn_with_config(ServerConfig::new(gated.clone()));
+    client.initialize().await;
+    let session_id = client.call("session/create", json!({})).await["session_id"]
+        .as_str()
+        .expect("session id")
+        .to_string();
+    let committed = upload(
+        &mut client,
+        &session_id,
+        "upload-1",
+        "a.txt",
+        "text/plain",
+        b"hi",
+    )
+    .await;
+    let mut attachment = committed["ref"].as_object().expect("ref").clone();
+    attachment.insert("type".to_string(), json!("attachment"));
+    gated.enabled.store(true, Ordering::SeqCst);
+
+    let prompt_id = client
+        .request_id(
+            "session/prompt",
+            json!({
+                "session_id": session_id,
+                "content": [attachment],
+                "streaming_behavior": "follow_up"
+            }),
+        )
+        .await;
+    tokio::time::timeout(Duration::from_secs(2), gated.entered.notified())
+        .await
+        .expect("prompt read attachment blob");
+
+    let deleted = client
+        .call("session/delete", json!({"session_id": session_id}))
+        .await;
+    assert_eq!(deleted["deleted"], true);
+    gated.release.notify_one();
+    let prompt_result = client.wait_response(prompt_id).await;
+    let error = prompt_result.expect_err("prompt on deleted session must fail");
+    assert_eq!(error["code"], -32002, "{error}");
+}
+
+#[tokio::test]
+async fn shutdown_aborts_in_flight_turn_tasks_before_serving_returns() {
+    let started = Arc::new(Notify::new());
+    let aborted = Arc::new(AtomicBool::new(false));
+    let env = GateEnv::new(vec![Behavior::BlockForever {
+        started: started.clone(),
+        aborted: aborted.clone(),
+    }]);
+    let (mut client, handle) = env.spawn();
+    client.initialize().await;
+    let session_id = client.call("session/create", json!({})).await["session_id"]
+        .as_str()
+        .expect("session id")
+        .to_string();
+    client
+        .call(
+            "session/prompt",
+            prompt_params(&session_id, "block", "follow_up"),
+        )
+        .await;
+    tokio::time::timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("turn started");
+
+    drop(client);
+    let outcome = tokio::time::timeout(Duration::from_secs(3), handle)
+        .await
+        .expect("serve must finish after bounded turn shutdown")
+        .expect("serve task join");
+    assert!(outcome.is_ok(), "serve failed: {outcome:?}");
+    assert!(
+        aborted.load(Ordering::SeqCst),
+        "in-flight turn task must be aborted before serve returns"
+    );
 }
