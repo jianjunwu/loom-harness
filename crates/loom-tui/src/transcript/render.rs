@@ -8,7 +8,7 @@ use crate::theme::Theme;
 use crate::tool::{ToolStatus, ToolView, render_tool};
 use crate::width::{display_width, sanitize_text, truncate_to_width, wrap_line};
 
-use super::{AssistantPart, CellKind, NoticeLevel, RenderOptions, Transcript};
+use super::{AssistantPart, CellKind, NoticeLevel, RenderOptions, Transcript, TranscriptRow};
 
 const COMPACTION_HEADER: &str = "── compaction summary ──";
 const BRANCH_HEADER: &str = "── branch summary ──";
@@ -306,20 +306,21 @@ fn render_error(message: &str, width: usize, theme: &Theme) -> Vec<Line<'static>
 }
 
 impl Transcript {
-    /// Render the visible viewport of the transcript.
+    /// Render the visible viewport rows with cell identity and finalization metadata.
     ///
     /// Each cell's cached lines are ensured for `(width, theme, options)`;
-    /// non-empty cells are separated by one blank line. Exactly the viewport
-    /// rows are returned (fewer when the document is shorter); the caller pads.
-    /// Following the tail shows the last `height` rows, otherwise the stored top
-    /// offset is clamped to the document bounds.
-    pub fn render_visible(
+    /// non-empty cells are separated by one blank separator row. Exactly the
+    /// viewport rows are returned (fewer when the document is shorter); the
+    /// caller pads. Following the tail shows the last `height` rows, otherwise
+    /// the stored top offset is clamped to the document bounds. Separator rows
+    /// are finalized only when both neighboring cells are finalized.
+    pub fn render_rows(
         &mut self,
         width: usize,
         height: usize,
         theme: &Theme,
         options: RenderOptions,
-    ) -> Vec<Line<'static>> {
+    ) -> Vec<TranscriptRow> {
         let width = width.max(1);
         for cell in &mut self.cells {
             cell.ensure_lines(width, theme, options);
@@ -362,14 +363,23 @@ impl Transcript {
         }
         let mut cursor = 0usize;
         let mut first = true;
+        let mut previous_finalized = false;
         for cell in &self.cells {
             let lines = cell.cached_lines();
             if lines.is_empty() {
                 continue;
             }
+            let finalized = cell.is_finalized();
+            let cell_id = cell.id();
             if !first {
                 if cursor >= start && cursor < end {
-                    out.push(Line::default());
+                    out.push(TranscriptRow {
+                        line: Line::default(),
+                        cell_id: None,
+                        line_index: None,
+                        document_row: cursor,
+                        finalized: previous_finalized && finalized,
+                    });
                 }
                 cursor += 1;
             }
@@ -379,10 +389,44 @@ impl Transcript {
             let from = start.max(cell_start);
             let to = end.min(cell_end);
             if from < to {
-                out.extend(lines[from - cell_start..to - cell_start].iter().cloned());
+                for (index, line) in lines
+                    .iter()
+                    .enumerate()
+                    .take(to - cell_start)
+                    .skip(from - cell_start)
+                {
+                    out.push(TranscriptRow {
+                        line: line.clone(),
+                        cell_id: Some(cell_id),
+                        line_index: Some(index),
+                        document_row: cell_start + index,
+                        finalized,
+                    });
+                }
             }
             cursor = cell_end;
+            previous_finalized = finalized;
         }
         out
+    }
+
+    /// Render the visible viewport of the transcript.
+    ///
+    /// Each cell's cached lines are ensured for `(width, theme, options)`;
+    /// non-empty cells are separated by one blank line. Exactly the viewport
+    /// rows are returned (fewer when the document is shorter); the caller pads.
+    /// Following the tail shows the last `height` rows, otherwise the stored top
+    /// offset is clamped to the document bounds.
+    pub fn render_visible(
+        &mut self,
+        width: usize,
+        height: usize,
+        theme: &Theme,
+        options: RenderOptions,
+    ) -> Vec<Line<'static>> {
+        self.render_rows(width, height, theme, options)
+            .into_iter()
+            .map(|row| row.line)
+            .collect()
     }
 }

@@ -1,0 +1,256 @@
+//! Backend-neutral scene composed from application state.
+//!
+//! [`compose`] lays out the terminal view exactly once and returns styled lines
+//! plus region areas, overlay ordering, cursor position, and transcript row
+//! identity/finalization metadata. `render_frame` is a thin adapter that draws
+//! this scene into a ratatui frame; an inline renderer can consume the same
+//! scene without touching ratatui widgets.
+
+use ratatui::layout::{Position, Rect};
+use ratatui::style::Style;
+use ratatui::text::Line;
+
+use crate::app::AppState;
+use crate::theme::Theme;
+use crate::transcript::TranscriptRow;
+
+use super::chrome::{box_inner, framed_box};
+use super::composer::{attachments_line, composer_window, compute_layout};
+use super::footer::footer_line;
+use super::modal::compose_modal;
+use super::palette::compose_palette;
+
+/// One full-screen scene ready for a backend to draw.
+///
+/// Regions use absolute terminal coordinates from the composed `area`. The
+/// draw order is base fill, transcript, attachments, composer, footer, then
+/// `overlays` in vector order (later entries draw on top).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Scene {
+    /// Viewport rectangle the scene was composed for.
+    pub area: Rect,
+    /// Base style filling `area` before any region is drawn.
+    pub base_style: Style,
+    /// Transcript viewport and its rows.
+    pub transcript: TranscriptScene,
+    /// Optional attachment summary row.
+    pub attachments: Option<SceneRegion>,
+    /// Optional bordered composer box.
+    pub composer: Option<SceneRegion>,
+    /// Optional footer status row.
+    pub footer: Option<SceneRegion>,
+    /// Popup overlays in draw order.
+    pub overlays: Vec<SceneOverlay>,
+    /// Absolute cursor position, or `None` when the cursor stays hidden.
+    pub cursor: Option<Position>,
+}
+
+impl Scene {
+    /// Return the first overlay of `kind`, if present.
+    pub fn overlay(&self, kind: OverlayKind) -> Option<&SceneOverlay> {
+        self.overlays.iter().find(|overlay| overlay.kind == kind)
+    }
+}
+
+/// A rectangular region with styled lines rendered top to bottom.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SceneRegion {
+    /// Region area in scene coordinates.
+    pub area: Rect,
+    /// Styled lines occupying `area`.
+    pub lines: Vec<Line<'static>>,
+}
+
+/// Transcript viewport lines plus scroll and inline-boundary metadata.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TranscriptScene {
+    /// Transcript viewport area.
+    pub area: Rect,
+    /// Visible rows from top to bottom.
+    pub rows: Vec<TranscriptRow>,
+    /// Top document row shown in the viewport.
+    pub top: usize,
+    /// Total document rows at the current width and render options.
+    pub total_rows: usize,
+    /// Whether the viewport is following the tail.
+    pub following: bool,
+    /// Whether new content arrived while scrolled away from the tail.
+    pub has_unseen_output: bool,
+}
+
+impl TranscriptScene {
+    /// Number of leading visible rows that are finalized and safe to commit.
+    pub fn finalized_prefix_rows(&self) -> usize {
+        self.rows.iter().take_while(|row| row.finalized).count()
+    }
+
+    /// Index of the first visible row that is still live, if any.
+    pub fn first_live_row(&self) -> Option<usize> {
+        self.rows.iter().position(|row| !row.finalized)
+    }
+}
+
+/// Kind of popup overlay in the scene.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverlayKind {
+    /// Slash-command palette.
+    Palette,
+    /// Topmost modal dialog.
+    Modal,
+}
+
+/// Overlay region drawn above the base regions.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SceneOverlay {
+    /// Which overlay produced this region.
+    pub kind: OverlayKind,
+    /// Overlay area in scene coordinates.
+    pub area: Rect,
+    /// Whether the backend must clear the area before drawing.
+    pub clear: bool,
+    /// Styled lines occupying `area`.
+    pub lines: Vec<Line<'static>>,
+}
+
+/// Compose the complete terminal scene for `state` at `area`.
+///
+/// Updates the app viewport and transcript render cache exactly like
+/// [`super::render_frame`]. A zero-sized area yields an empty scene.
+pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
+    state.set_viewport(area.width as usize, area.height as usize);
+    if area.width == 0 || area.height == 0 {
+        return Scene {
+            area,
+            base_style: theme.base,
+            transcript: empty_transcript_scene(Rect::new(area.x, area.y, 0, 0), state),
+            attachments: None,
+            composer: None,
+            footer: None,
+            overlays: Vec::new(),
+            cursor: None,
+        };
+    }
+
+    let composer_render = state.composer.render(state.composer_width(), theme);
+    let layout = compute_layout(
+        area,
+        !state.attachments.is_empty(),
+        composer_render.lines.len(),
+    );
+    let modal_open = !state.modals.is_empty();
+
+    let transcript = if layout.transcript.height > 0 {
+        let width = layout.transcript.width as usize;
+        let height = layout.transcript.height as usize;
+        let options = state.render_options();
+        let rows = state.transcript.render_rows(width, height, theme, options);
+        TranscriptScene {
+            area: layout.transcript,
+            rows,
+            top: state.transcript.viewport_offset(),
+            total_rows: state.transcript.viewport_total(),
+            following: state.transcript.is_following(),
+            has_unseen_output: state.transcript.has_unseen_output(),
+        }
+    } else {
+        empty_transcript_scene(layout.transcript, state)
+    };
+
+    let attachments = layout.attachments.map(|rect| {
+        let names: Vec<String> = state
+            .attachments
+            .iter()
+            .map(|chip| chip.name.clone())
+            .collect();
+        let line = attachments_line(&names, rect.width as usize, theme);
+        SceneRegion {
+            area: rect,
+            lines: vec![line],
+        }
+    });
+
+    let mut composer_cursor = None;
+    let composer = layout.composer.map(|rect| {
+        let inner = box_inner(rect);
+        let mut inner_lines = Vec::new();
+        if inner.width > 0 && inner.height > 0 {
+            let cursor_row = composer_render.cursor_row as usize;
+            let (offset, rows) = composer_window(
+                composer_render.lines.len(),
+                cursor_row,
+                inner.height as usize,
+            );
+            if rows > 0 && offset < composer_render.lines.len() {
+                let end = (offset + rows).min(composer_render.lines.len());
+                inner_lines = composer_render.lines[offset..end].to_vec();
+            }
+            if !modal_open && cursor_row >= offset && cursor_row < offset + rows {
+                let col = (composer_render.cursor_col as usize)
+                    .min(inner.width.saturating_sub(1) as usize);
+                composer_cursor = Some(Position::new(
+                    inner.x + col as u16,
+                    inner.y + (cursor_row - offset) as u16,
+                ));
+            }
+        }
+        let lines = framed_box(rect, None, theme.border, &inner_lines);
+        SceneRegion { area: rect, lines }
+    });
+
+    let footer = layout.footer.map(|rect| {
+        let line = footer_line(state, rect.width as usize, theme);
+        SceneRegion {
+            area: rect,
+            lines: vec![line],
+        }
+    });
+
+    let mut overlays = Vec::new();
+    if !modal_open && let Some(palette) = compose_palette(area, layout.transcript, state, theme) {
+        overlays.push(SceneOverlay {
+            kind: OverlayKind::Palette,
+            area: palette.area,
+            clear: true,
+            lines: palette.lines,
+        });
+    }
+    let mut modal_cursor = None;
+    if let Some(modal) = state.modals.top()
+        && let Some(modal_scene) = compose_modal(area, modal, theme)
+    {
+        modal_cursor = modal_scene.cursor;
+        overlays.push(SceneOverlay {
+            kind: OverlayKind::Modal,
+            area: modal_scene.area,
+            clear: true,
+            lines: modal_scene.lines,
+        });
+    }
+    let cursor = if modal_open {
+        modal_cursor
+    } else {
+        composer_cursor
+    };
+
+    Scene {
+        area,
+        base_style: theme.base,
+        transcript,
+        attachments,
+        composer,
+        footer,
+        overlays,
+        cursor,
+    }
+}
+
+fn empty_transcript_scene(area: Rect, state: &AppState) -> TranscriptScene {
+    TranscriptScene {
+        area,
+        rows: Vec::new(),
+        top: state.transcript.viewport_offset(),
+        total_rows: state.transcript.viewport_total(),
+        following: state.transcript.is_following(),
+        has_unseen_output: state.transcript.has_unseen_output(),
+    }
+}

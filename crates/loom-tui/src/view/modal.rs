@@ -1,17 +1,16 @@
-//! Centered modal dialog rendering and modal geometry.
+//! Centered modal dialog composition and modal geometry.
 
 use loom_app_client::{InteractionKind, PendingInteraction};
-use ratatui::Frame;
-use ratatui::layout::Rect;
+use ratatui::layout::{Position, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Clear, Padding, Paragraph};
 
 use crate::app::{ApprovalChoice, Modal};
 use crate::editor::Composer;
 use crate::theme::Theme;
 use crate::width::{display_width, sanitize_text, truncate_with_ellipsis, wrap_line, wrap_text};
 
+use super::chrome::{box_inner, framed_box};
 use super::composer::composer_window;
 use super::format::sanitize_inline;
 use super::pickers;
@@ -67,12 +66,19 @@ pub(crate) fn modal_rect(area: Rect, desired_height: u16) -> Rect {
     Rect::new(x, y, width, height)
 }
 
-/// Draw the topmost modal centered over `area`.
-pub(crate) fn render_modal(frame: &mut Frame<'_>, area: Rect, modal: &Modal, theme: &Theme) {
+/// Composed modal overlay lines, area, and cursor position.
+pub(crate) struct ModalScene {
+    pub area: Rect,
+    pub lines: Vec<Line<'static>>,
+    pub cursor: Option<Position>,
+}
+
+/// Compose the topmost modal centered over `area`.
+pub(crate) fn compose_modal(area: Rect, modal: &Modal, theme: &Theme) -> Option<ModalScene> {
     let width = modal_width(area);
     let max_height = modal_max_height(area);
     if width == 0 || max_height == 0 {
-        return;
+        return None;
     }
     let content_width = width.saturating_sub(4).max(1) as usize;
     let max_inner = max_height.saturating_sub(2);
@@ -92,42 +98,39 @@ pub(crate) fn render_modal(frame: &mut Frame<'_>, area: Rect, modal: &Modal, the
     let desired_height = (total_lines + 2).min(u16::MAX as usize) as u16;
     let rect = modal_rect(area, desired_height);
     if rect.width == 0 || rect.height == 0 {
-        return;
+        return None;
     }
 
     let title_width = rect.width.saturating_sub(4).max(1) as usize;
     let title = truncate_with_ellipsis(&sanitize_text(&view.title).replace('\n', " "), title_width);
-    let block = Block::bordered()
-        .title(Line::from(Span::styled(title, theme.accent)))
-        .border_style(theme.accent)
-        .style(theme.base)
-        .padding(Padding::horizontal(1));
-    let inner = block.inner(rect);
-    frame.render_widget(Clear, rect);
-    frame.render_widget(block, rect);
-    if inner.width == 0 || inner.height == 0 {
-        return;
-    }
-
-    let hint_rows = usize::from(hint_line.is_some() && inner.height >= 1);
-    let body_rows = body
-        .len()
-        .min((inner.height as usize).saturating_sub(hint_rows));
-    if body_rows > 0 {
-        let body_area = Rect::new(inner.x, inner.y, inner.width, body_rows as u16);
-        let lines: Vec<Line<'static>> = body.into_iter().take(body_rows).collect();
-        frame.render_widget(Paragraph::new(lines).style(theme.base), body_area);
-        if let Some(cursor) = view.cursor
-            && cursor.row < body_rows
-        {
-            let col = cursor.col.min(inner.width.saturating_sub(1) as usize) as u16;
-            frame.set_cursor_position((inner.x + col, inner.y + cursor.row as u16));
+    let title_line = Line::from(Span::styled(title, theme.accent));
+    let inner = box_inner(rect);
+    let mut inner_lines = Vec::new();
+    let mut cursor_position = None;
+    if inner.width > 0 && inner.height > 0 {
+        let hint_rows = usize::from(hint_line.is_some());
+        let body_rows = body
+            .len()
+            .min((inner.height as usize).saturating_sub(hint_rows));
+        if body_rows > 0 {
+            if let Some(cursor) = view.cursor
+                && cursor.row < body_rows
+            {
+                let col = cursor.col.min(inner.width.saturating_sub(1) as usize) as u16;
+                cursor_position = Some(Position::new(inner.x + col, inner.y + cursor.row as u16));
+            }
+            inner_lines.extend(body.into_iter().take(body_rows));
+        }
+        if let Some(hint) = hint_line.filter(|_| hint_rows == 1) {
+            inner_lines.push(hint);
         }
     }
-    if let Some(hint) = hint_line.filter(|_| hint_rows == 1) {
-        let hint_area = Rect::new(inner.x, inner.y + body_rows as u16, inner.width, 1);
-        frame.render_widget(Paragraph::new(hint).style(theme.base), hint_area);
-    }
+    let lines = framed_box(rect, Some(&title_line), theme.accent, &inner_lines);
+    Some(ModalScene {
+        area: rect,
+        lines,
+        cursor: cursor_position,
+    })
 }
 
 fn build_modal(modal: &Modal, width: usize, body_cap: usize, theme: &Theme) -> ModalView {

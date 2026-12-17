@@ -7,8 +7,10 @@
 
 mod cell;
 mod render;
+mod view;
 
-pub use cell::{AssistantPart, Cell, CellKind, NoticeLevel, RenderOptions};
+pub use cell::{AssistantPart, Cell, CellId, CellKind, NoticeLevel, RenderOptions};
+pub use view::TranscriptRow;
 
 use std::collections::HashMap;
 
@@ -62,6 +64,7 @@ pub struct Transcript {
     cells: Vec<Cell>,
     tool_cells: HashMap<String, usize>,
     active: Option<ActiveMessage>,
+    next_cell_id: u64,
     follow: bool,
     top: usize,
     unseen_output: bool,
@@ -75,6 +78,7 @@ impl Transcript {
             cells: Vec::new(),
             tool_cells: HashMap::new(),
             active: None,
+            next_cell_id: 0,
             follow: true,
             top: 0,
             unseen_output: false,
@@ -99,6 +103,7 @@ impl Transcript {
         self.cells.clear();
         self.tool_cells.clear();
         self.active = None;
+        self.next_cell_id = 0;
         self.follow = true;
         self.top = 0;
         self.unseen_output = false;
@@ -113,19 +118,35 @@ impl Transcript {
         &self.cells
     }
 
+    /// Look up a cell by its stable id.
+    pub fn cell(&self, id: CellId) -> Option<&Cell> {
+        self.cells.iter().find(|cell| cell.id() == id)
+    }
+
+    fn push_cell(&mut self, kind: CellKind, finalized: bool) -> usize {
+        let id = CellId::new(self.next_cell_id);
+        self.next_cell_id += 1;
+        let index = self.cells.len();
+        self.cells.push(Cell::new(id, kind, finalized));
+        index
+    }
+
     fn push_snapshot_message(&mut self, message: &Message) {
         match message.role {
             Role::System => {}
             Role::User => {
                 let kind = user_cell_kind(message);
-                self.cells.push(Cell::new(kind));
+                self.push_cell(kind, true);
             }
             Role::Assistant => {
                 let parts = assistant_parts(&message.content);
-                self.cells.push(Cell::new(CellKind::Assistant {
-                    parts,
-                    markdown: MarkdownCache::new(),
-                }));
+                self.push_cell(
+                    CellKind::Assistant {
+                        parts,
+                        markdown: MarkdownCache::new(),
+                    },
+                    true,
+                );
                 for block in &message.content {
                     if let ContentBlock::ToolCall {
                         id,
@@ -133,17 +154,19 @@ impl Transcript {
                         arguments,
                     } = block
                     {
-                        let index = self.cells.len();
-                        self.cells.push(Cell::new(CellKind::Tool {
-                            call_id: id.clone(),
-                            name: name.clone(),
-                            arguments: arguments.clone(),
-                            output: String::new(),
-                            status: ToolStatus::Running,
-                            is_error: false,
-                            duration_ms: None,
-                            truncated: false,
-                        }));
+                        let index = self.push_cell(
+                            CellKind::Tool {
+                                call_id: id.clone(),
+                                name: name.clone(),
+                                arguments: arguments.clone(),
+                                output: String::new(),
+                                status: ToolStatus::Running,
+                                is_error: false,
+                                duration_ms: None,
+                                truncated: false,
+                            },
+                            false,
+                        );
                         self.tool_cells.insert(id.clone(), index);
                     }
                 }
@@ -171,18 +194,21 @@ impl Transcript {
                                 *cell_error = *is_error;
                             }
                             self.cells[index].invalidate();
+                            self.cells[index].set_finalized(true);
                         } else {
-                            let index = self.cells.len();
-                            self.cells.push(Cell::new(CellKind::Tool {
-                                call_id: tool_call_id.clone(),
-                                name: tool_name.clone().unwrap_or_else(|| "tool".to_string()),
-                                arguments: Value::Null,
-                                output,
-                                status: ToolStatus::Done,
-                                is_error: *is_error,
-                                duration_ms: None,
-                                truncated: false,
-                            }));
+                            let index = self.push_cell(
+                                CellKind::Tool {
+                                    call_id: tool_call_id.clone(),
+                                    name: tool_name.clone().unwrap_or_else(|| "tool".to_string()),
+                                    arguments: Value::Null,
+                                    output,
+                                    status: ToolStatus::Done,
+                                    is_error: *is_error,
+                                    duration_ms: None,
+                                    truncated: false,
+                                },
+                                true,
+                            );
                             self.tool_cells.insert(tool_call_id.clone(), index);
                         }
                     }
@@ -326,9 +352,12 @@ impl Transcript {
                 true
             }
             SessionEvent::Error { error, .. } => {
-                self.cells.push(Cell::new(CellKind::Error {
-                    message: error.message.clone(),
-                }));
+                self.push_cell(
+                    CellKind::Error {
+                        message: error.message.clone(),
+                    },
+                    true,
+                );
                 true
             }
             SessionEvent::AgentStart
@@ -342,12 +371,13 @@ impl Transcript {
     }
 
     fn push_assistant_cell(&mut self) -> usize {
-        let index = self.cells.len();
-        self.cells.push(Cell::new(CellKind::Assistant {
-            parts: Vec::new(),
-            markdown: MarkdownCache::new(),
-        }));
-        index
+        self.push_cell(
+            CellKind::Assistant {
+                parts: Vec::new(),
+                markdown: MarkdownCache::new(),
+            },
+            false,
+        )
     }
 
     /// Append a notice line to the transcript.
@@ -355,10 +385,13 @@ impl Transcript {
     /// Marks unseen output when the viewport is scrolled away from the tail,
     /// matching the rule applied to live session events.
     pub fn push_notice(&mut self, text: impl Into<String>, level: NoticeLevel) {
-        self.cells.push(Cell::new(CellKind::Notice {
-            text: text.into(),
-            level,
-        }));
+        self.push_cell(
+            CellKind::Notice {
+                text: text.into(),
+                level,
+            },
+            true,
+        );
         if !self.follow {
             self.unseen_output = true;
         }
@@ -369,9 +402,12 @@ impl Transcript {
     /// Used for local failures such as RPC errors that do not come from a
     /// session event.
     pub fn push_error(&mut self, message: impl Into<String>) {
-        self.cells.push(Cell::new(CellKind::Error {
-            message: message.into(),
-        }));
+        self.push_cell(
+            CellKind::Error {
+                message: message.into(),
+            },
+            true,
+        );
         if !self.follow {
             self.unseen_output = true;
         }
@@ -459,7 +495,7 @@ impl Transcript {
     fn apply_message_end(&mut self, message_id: &str, message: &Message) -> bool {
         match message.role {
             Role::User => {
-                self.cells.push(Cell::new(user_cell_kind(message)));
+                self.push_cell(user_cell_kind(message), true);
                 true
             }
             Role::Assistant => {
@@ -477,11 +513,15 @@ impl Transcript {
                         *cell_parts = parts;
                     }
                     self.cells[index].invalidate();
+                    self.cells[index].set_finalized(true);
                 } else {
-                    self.cells.push(Cell::new(CellKind::Assistant {
-                        parts,
-                        markdown: MarkdownCache::new(),
-                    }));
+                    self.push_cell(
+                        CellKind::Assistant {
+                            parts,
+                            markdown: MarkdownCache::new(),
+                        },
+                        true,
+                    );
                 }
                 self.active = None;
                 true
@@ -512,18 +552,21 @@ impl Transcript {
                 *truncated = false;
             }
             self.cells[index].invalidate();
+            self.cells[index].set_finalized(false);
         } else {
-            let index = self.cells.len();
-            self.cells.push(Cell::new(CellKind::Tool {
-                call_id: tool_call_id.to_string(),
-                name: tool_name.to_string(),
-                arguments: arguments.clone(),
-                output: String::new(),
-                status: ToolStatus::Running,
-                is_error: false,
-                duration_ms: None,
-                truncated: false,
-            }));
+            let index = self.push_cell(
+                CellKind::Tool {
+                    call_id: tool_call_id.to_string(),
+                    name: tool_name.to_string(),
+                    arguments: arguments.clone(),
+                    output: String::new(),
+                    status: ToolStatus::Running,
+                    is_error: false,
+                    duration_ms: None,
+                    truncated: false,
+                },
+                false,
+            );
             self.tool_cells.insert(tool_call_id.to_string(), index);
         }
     }
@@ -547,6 +590,7 @@ impl Transcript {
         };
         if changed {
             self.cells[index].invalidate();
+            self.cells[index].set_finalized(false);
         }
         changed
     }
@@ -593,18 +637,21 @@ impl Transcript {
                 *cell_truncated = truncated;
             }
             self.cells[index].invalidate();
+            self.cells[index].set_finalized(true);
         } else {
-            let index = self.cells.len();
-            self.cells.push(Cell::new(CellKind::Tool {
-                call_id: tool_call_id.to_string(),
-                name: tool_name.to_string(),
-                arguments: Value::Null,
-                output,
-                status: ToolStatus::Done,
-                is_error,
-                duration_ms,
-                truncated,
-            }));
+            let index = self.push_cell(
+                CellKind::Tool {
+                    call_id: tool_call_id.to_string(),
+                    name: tool_name.to_string(),
+                    arguments: Value::Null,
+                    output,
+                    status: ToolStatus::Done,
+                    is_error,
+                    duration_ms,
+                    truncated,
+                },
+                true,
+            );
             self.tool_cells.insert(tool_call_id.to_string(), index);
         }
     }

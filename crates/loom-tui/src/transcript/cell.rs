@@ -102,6 +102,26 @@ pub struct RenderOptions {
     pub thinking_visible: bool,
 }
 
+/// Stable identity of one transcript cell.
+///
+/// Ids are assigned monotonically as cells are created and stay attached to the
+/// cell through streaming updates and finalization. Snapshot replacement clears
+/// all cells and restarts ids from zero so reconstructed transcripts are
+/// deterministic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct CellId(u64);
+
+impl CellId {
+    pub(crate) const fn new(value: u64) -> Self {
+        Self(value)
+    }
+
+    /// Numeric id value, unique among cells since the last snapshot replacement.
+    pub const fn value(self) -> u64 {
+        self.0
+    }
+}
+
 /// Cached rendered lines for one cell under a specific render configuration.
 #[derive(Debug)]
 struct CachedLines {
@@ -115,23 +135,43 @@ struct CachedLines {
 ///
 /// The cached lines are invalidated whenever the cell mutates or when width,
 /// theme, or options change. A per-cell render counter is exposed for cache
-/// tests.
+/// tests. Each cell carries a stable [`CellId`] and a finalization flag used by
+/// future selection, search, and inline commit boundaries; neither changes the
+/// rendered content or revision.
 #[derive(Debug)]
 pub struct Cell {
     pub(crate) kind: CellKind,
+    id: CellId,
+    finalized: bool,
     cache: Option<CachedLines>,
     revision: u64,
     render_count: u64,
 }
 
 impl Cell {
-    pub(crate) fn new(kind: CellKind) -> Self {
+    pub(crate) fn new(id: CellId, kind: CellKind, finalized: bool) -> Self {
         Self {
             kind,
+            id,
+            finalized,
             cache: None,
             revision: 0,
             render_count: 0,
         }
+    }
+
+    /// Stable identity of this cell within its transcript.
+    pub fn id(&self) -> CellId {
+        self.id
+    }
+
+    /// Whether this cell's content is complete and no longer streaming.
+    ///
+    /// Streaming assistant and running tool cells stay live until their
+    /// `message_end`/`tool_end`; snapshot cells are final except tools that are
+    /// still running. Notices and error lines are final immediately.
+    pub fn is_finalized(&self) -> bool {
+        self.finalized
     }
 
     /// Visible content of this cell.
@@ -147,6 +187,10 @@ impl Cell {
     /// Number of times this cell's content has been rendered from scratch.
     pub fn render_count(&self) -> u64 {
         self.render_count
+    }
+
+    pub(crate) fn set_finalized(&mut self, finalized: bool) {
+        self.finalized = finalized;
     }
 
     pub(crate) fn invalidate(&mut self) {

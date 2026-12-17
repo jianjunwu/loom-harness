@@ -65,8 +65,12 @@ pub use theme::{
     parse_osc11_background, query_background_from_terminal, resolve_theme,
 };
 pub use tool::{ToolStatus, ToolView, render_tool, render_tool_call, render_tool_output};
-pub use transcript::{AssistantPart, Cell, CellKind, NoticeLevel, RenderOptions, Transcript};
-pub use view::render_frame;
+pub use transcript::{
+    AssistantPart, Cell, CellId, CellKind, NoticeLevel, RenderOptions, Transcript, TranscriptRow,
+};
+pub use view::{
+    OverlayKind, Scene, SceneOverlay, SceneRegion, TranscriptScene, compose, render_frame,
+};
 pub use width::{
     display_width, sanitize_text, truncate_to_width, truncate_with_ellipsis, wrap_line, wrap_text,
 };
