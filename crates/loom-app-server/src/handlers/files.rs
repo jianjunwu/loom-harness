@@ -81,7 +81,13 @@ pub(super) async fn artifact_read(
         .await
         .map_err(storage_error)?;
     let end = params.offset.saturating_add(bytes.len());
-    let next_offset = if end < total_bytes { Some(end) } else { None };
+    // An empty read (limit 0 or offset at EOF) makes no progress, so it must
+    // not advertise a next offset that would repeat forever.
+    let next_offset = if !bytes.is_empty() && end < total_bytes {
+        Some(end)
+    } else {
+        None
+    };
     to_value(ArtifactReadResult {
         data_base64: STANDARD.encode(bytes),
         total_bytes,

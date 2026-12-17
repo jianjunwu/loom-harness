@@ -383,7 +383,7 @@ async fn artifact_read_slices_clamps_and_maps_storage_errors() {
     assert_eq!(beyond["data_base64"], "");
     assert!(beyond.get("next_offset").is_none());
 
-    // Zero limit returns no bytes.
+    // Zero limit returns no bytes and no progress offset.
     let zero = client
         .call(
             "artifact/read",
@@ -391,6 +391,7 @@ async fn artifact_read_slices_clamps_and_maps_storage_errors() {
         )
         .await;
     assert_eq!(zero["data_base64"], "");
+    assert!(zero.get("next_offset").is_none());
 
     // Missing artifact maps to storage_error (-32008) with LoomError data.
     let missing_ref = json!({
