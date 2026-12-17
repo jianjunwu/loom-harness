@@ -71,7 +71,9 @@ async fn openai_from_api_key_with_custom_base_url() {
     Mock::given(method("POST"))
         .and(path("/v1/chat/completions"))
         .and(header("authorization", "Bearer explicit-openai-key"))
-        .respond_with(sse_template("data: [DONE]\n\n"))
+        .respond_with(sse_template(
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+        ))
         .mount(&server)
         .await;
 

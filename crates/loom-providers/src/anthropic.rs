@@ -980,6 +980,12 @@ fn handle_anthropic_payload(payload: &str, state: &mut AnthropicState) -> (Vec<M
             }
         }
         "message_stop" => {
+            let Some(stop_reason) = state.stop_reason.clone() else {
+                events.push(ModelEvent::Error(stream_protocol_error(
+                    "anthropic stream ended without a stop_reason",
+                )));
+                return (events, true);
+            };
             let mut content = Vec::new();
             // Truncated tool arguments are expected on a max_tokens cutoff;
             // the core turns them into synthetic tool errors for a retry.
@@ -1031,7 +1037,7 @@ fn handle_anthropic_payload(payload: &str, state: &mut AnthropicState) -> (Vec<M
             events.push(ModelEvent::Message(Message {
                 role: Role::Assistant,
                 content,
-                stop_reason: Some(state.stop_reason.clone().unwrap_or(StopReason::EndTurn)),
+                stop_reason: Some(stop_reason),
                 usage: Some(state.usage.finish()),
                 provider: Some("anthropic".to_string()),
                 model: Some(state.model.clone()),

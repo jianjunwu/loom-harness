@@ -216,7 +216,7 @@ async fn anthropic_count_tokens_classifies_http_and_parse_errors() {
 #[tokio::test]
 async fn streaming_still_works_with_token_helpers_enabled() {
     let server = MockServer::start().await;
-    let sse = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+    let sse = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
     Mock::given(method("POST"))
         .and(path("/v1/messages"))
         .respond_with(

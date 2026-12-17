@@ -708,10 +708,15 @@ impl OpenAiState {
                 }
             }
         }
+        let Some(stop_reason) = self.stop_reason.clone() else {
+            return vec![ModelEvent::Error(stream_protocol_error(
+                "openai stream ended without a finish_reason",
+            ))];
+        };
         block_ends.push(ModelEvent::Message(Message {
             role: Role::Assistant,
             content,
-            stop_reason: Some(self.stop_reason.clone().unwrap_or(StopReason::EndTurn)),
+            stop_reason: Some(stop_reason),
             usage: Some(self.usage()),
             provider: Some("openai".to_string()),
             model: Some(self.model.clone()),

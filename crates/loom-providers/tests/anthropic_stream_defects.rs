@@ -134,3 +134,19 @@ async fn deltas_and_ends_for_unopened_indices_are_ignored() {
         .collect();
     assert_eq!(block_ends, vec![0]);
 }
+
+#[tokio::test]
+async fn missing_stop_reason_is_a_stream_protocol_error() {
+    let sse = concat!(
+        "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":0}}}\n\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"call_1\",\"name\":\"read\",\"input\":{\"path\":\"a\"}}}\n\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "data: {\"type\":\"message_stop\"}\n\n"
+    );
+    let events = stream_anthropic(sse).await;
+    let last = events.last().expect("terminal event");
+    assert!(
+        matches!(last, ModelEvent::Error(error) if error.message.contains("stop_reason")),
+        "missing stop reason must not finalize as a message: {events:?}"
+    );
+}
