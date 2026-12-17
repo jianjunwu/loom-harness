@@ -94,6 +94,40 @@ async fn build_input_turns_supported_at_path_into_artifact_media() {
 }
 
 #[tokio::test]
+async fn build_input_preserves_prompt_whitespace_around_attachment() {
+    let dir = tempdir().unwrap();
+    std::fs::write(dir.path().join("pixel.png"), PNG_BYTES).unwrap();
+    let store = FileBlobStore::for_workspace(dir.path());
+
+    let prompt = "line one\n  indented  text @pixel.png\tand   more\nlast";
+    let input = build_input(prompt, dir.path(), &store).await;
+    assert_eq!(input.content.len(), 2);
+    assert_eq!(
+        text_of_build_input(&input),
+        "line one\n  indented  text and   more\nlast"
+    );
+}
+
+#[tokio::test]
+async fn build_input_rejects_oversized_attachment_without_storing() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("huge.png");
+    let file = std::fs::File::create(&path).unwrap();
+    // Sparse file with an oversized length so the test does not write 20 MiB.
+    file.set_len(20 * 1024 * 1024 + 1).unwrap();
+    let store = FileBlobStore::for_workspace(dir.path());
+
+    let input = build_input("describe @huge.png", dir.path(), &store).await;
+    assert_eq!(input.content.len(), 1, "got: {input:?}");
+    let text = text_of_build_input(&input);
+    assert!(text.contains("exceeds maximum size"), "got: {text}");
+    assert!(
+        !dir.path().join(".loom/blobs").exists(),
+        "oversized attachment must not be stored"
+    );
+}
+
+#[tokio::test]
 async fn build_input_without_attachments_is_plain_text() {
     let dir = tempdir().unwrap();
     let store = FileBlobStore::for_workspace(dir.path());
