@@ -169,7 +169,11 @@ impl AppState {
                 Vec::new()
             }
             RpcOutcome::Reloaded(Ok(result)) => {
-                self.apply_reloaded(&result.snapshot);
+                // A stale reload from a session the user already switched away
+                // from must not replace the current transcript.
+                if result.snapshot.session_id == self.session_id {
+                    self.apply_reloaded(&result.snapshot);
+                }
                 Vec::new()
             }
             RpcOutcome::Reloaded(Err(error)) => {
@@ -178,10 +182,12 @@ impl AppState {
             }
             RpcOutcome::Refreshed(Ok(result)) => {
                 let snapshot = &result.snapshot;
-                self.info = snapshot.info.clone();
-                self.usage = snapshot.usage.clone();
-                self.context = snapshot.info.context.clone();
-                self.fork_choices = fork_choices_from_snapshot(snapshot);
+                if snapshot.session_id == self.session_id {
+                    self.info = snapshot.info.clone();
+                    self.usage = snapshot.usage.clone();
+                    self.context = snapshot.info.context.clone();
+                    self.fork_choices = fork_choices_from_snapshot(snapshot);
+                }
                 Vec::new()
             }
             RpcOutcome::Refreshed(Err(error)) => {
@@ -520,8 +526,9 @@ impl AppState {
     }
 
     fn handle_ctrl_c(&mut self) -> Vec<Effect> {
-        if !self.composer.is_empty() {
+        if !self.composer.is_empty() || !self.attachments.is_empty() {
             self.composer.clear();
+            self.attachments.clear();
             self.palette.reset();
             return Vec::new();
         }

@@ -231,6 +231,24 @@ fn refreshed_error_is_reported() {
 }
 
 #[test]
+fn stale_reload_and_refresh_for_another_session_are_ignored() {
+    let mut state = new_state();
+    let mut other = snapshot_with(vec![entry("u1", user_message("other session"))]);
+    other.session_id = "session-2".to_string();
+    other.info.model = Some("other-model".to_string());
+    other.info.context = None;
+
+    state.apply_rpc(RpcOutcome::Refreshed(Ok(load_result(other.clone()))));
+    assert_eq!(state.info.model.as_deref(), Some("claude-sonnet"));
+    assert_eq!(state.context.as_ref().map(|c| c.prompt_tokens), Some(100));
+
+    let effects = state.apply_rpc(RpcOutcome::Reloaded(Ok(load_result(other))));
+    assert!(effects.is_empty());
+    assert_eq!(state.session_id, SESSION);
+    assert!(!render(&mut state).contains("other session"));
+}
+
+#[test]
 fn prompt_ok_is_silent_and_error_is_reported() {
     let mut state = new_state();
     let effects = state.apply_rpc(RpcOutcome::Prompt(Ok(SessionPromptResult {

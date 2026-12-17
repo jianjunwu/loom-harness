@@ -3,7 +3,7 @@ mod app_support;
 use app_support::*;
 use crossterm::event::{KeyCode, KeyModifiers};
 use loom_app_client::{PromptContent, StreamingBehavior};
-use loom_tui::{Activity, KeyStroke, Modal, TermInput};
+use loom_tui::{Activity, AttachmentChip, KeyStroke, Modal, TermInput};
 
 #[test]
 fn from_snapshot_initializes_fields() {
@@ -129,6 +129,22 @@ fn ctrl_c_clears_then_arms_then_quits() {
     let effects = press(&mut state, ctrl('c'));
     assert_eq!(effects, vec![Effect::Quit]);
     assert!(state.quit);
+}
+
+#[test]
+fn ctrl_c_clears_attachments_before_arming_quit() {
+    let mut state = new_state();
+    state.attachments.push(AttachmentChip {
+        attachment: attachment_ref(),
+        name: "note.txt".to_string(),
+    });
+    assert!(press(&mut state, ctrl('c')).is_empty());
+    assert!(state.attachments.is_empty());
+    assert!(!state.quit_armed);
+
+    assert!(press(&mut state, ctrl('c')).is_empty());
+    assert!(state.quit_armed);
+    assert!(!state.quit);
 }
 
 #[test]
