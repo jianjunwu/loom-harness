@@ -55,14 +55,130 @@ fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-fn matches_glob(pattern: &glob::Pattern, file: &Path, base_dir: &Path) -> bool {
-    if let Ok(relative) = file.strip_prefix(base_dir) {
-        pattern.matches_path(relative)
-    } else if let Some(file_name) = file.file_name() {
-        pattern.matches_path(Path::new(file_name))
-    } else {
-        false
+/// Glob filter matching ripgrep-style semantics:
+/// - a pattern without `/` matches the file name at any depth;
+/// - a pattern with `/` is anchored at the search root and `*` never crosses
+///   a directory separator; `**/` matches zero or more directories;
+/// - a leading `!` negates the filter (excludes matching files);
+/// - leading `./` segments are ignored.
+struct GlobFilter {
+    regex: Regex,
+    basename_only: bool,
+    negated: bool,
+}
+
+impl GlobFilter {
+    fn new(raw: &str) -> Result<Self, String> {
+        let (negated, mut pattern) = match raw.strip_prefix('!') {
+            Some(rest) => (true, rest),
+            None => (false, raw),
+        };
+        while let Some(rest) = pattern.strip_prefix("./") {
+            pattern = rest;
+        }
+        if pattern.is_empty() {
+            return Err(format!("invalid glob pattern `{raw}`: pattern is empty"));
+        }
+        let basename_only = !pattern.contains('/');
+        let source = glob_to_regex(pattern)?;
+        let regex =
+            Regex::new(&source).map_err(|err| format!("invalid glob pattern `{raw}`: {err}"))?;
+        Ok(Self {
+            regex,
+            basename_only,
+            negated,
+        })
     }
+
+    fn allows(&self, relative: &Path, file_name: &str) -> bool {
+        let matched = if self.basename_only {
+            self.regex.is_match(file_name)
+        } else {
+            let relative = relative.to_string_lossy().replace('\\', "/");
+            self.regex.is_match(&relative)
+        };
+        matched != self.negated
+    }
+}
+
+fn glob_to_regex(pattern: &str) -> Result<String, String> {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut out = String::from("^");
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '*' => {
+                if i + 1 < chars.len() && chars[i + 1] == '*' {
+                    while i < chars.len() && chars[i] == '*' {
+                        i += 1;
+                    }
+                    let at_segment_start = out == "^" || out.ends_with('/');
+                    if at_segment_start && i < chars.len() && chars[i] == '/' {
+                        out.push_str("(?:[^/]+/)*");
+                        i += 1;
+                    } else {
+                        out.push_str(".*");
+                    }
+                } else {
+                    out.push_str("[^/]*");
+                    i += 1;
+                }
+            }
+            '?' => {
+                out.push_str("[^/]");
+                i += 1;
+            }
+            '[' => {
+                i += 1;
+                let mut class = String::from("[");
+                if i < chars.len() && chars[i] == '!' {
+                    class.push('^');
+                    i += 1;
+                }
+                let mut closed = false;
+                let mut first = true;
+                while i < chars.len() {
+                    let c = chars[i];
+                    if c == ']' && !first {
+                        closed = true;
+                        i += 1;
+                        break;
+                    }
+                    match c {
+                        '\\' => class.push_str("\\\\"),
+                        '[' => class.push_str("\\["),
+                        '^' => class.push_str("\\^"),
+                        ']' => class.push_str("\\]"),
+                        other => class.push(other),
+                    }
+                    first = false;
+                    i += 1;
+                }
+                if !closed {
+                    return Err(format!(
+                        "invalid glob pattern `{pattern}`: unclosed character class"
+                    ));
+                }
+                class.push(']');
+                out.push_str(&class);
+            }
+            '\\' => {
+                i += 1;
+                if i < chars.len() {
+                    out.push_str(&regex::escape(&chars[i].to_string()));
+                    i += 1;
+                } else {
+                    out.push_str("\\\\");
+                }
+            }
+            c => {
+                out.push_str(&regex::escape(&c.to_string()));
+                i += 1;
+            }
+        }
+    }
+    out.push('$');
+    Ok(out)
 }
 
 #[async_trait]
@@ -104,9 +220,9 @@ impl Tool for GrepTool {
             }
         };
         let glob_filter = match &args.glob {
-            Some(glob) => match glob::Pattern::new(glob) {
-                Ok(pattern) => Some(pattern),
-                Err(err) => return ToolResult::error(format!("invalid glob pattern: {err}")),
+            Some(glob) => match GlobFilter::new(glob) {
+                Ok(filter) => Some(filter),
+                Err(err) => return ToolResult::error(err),
             },
             None => None,
         };
@@ -143,7 +259,14 @@ impl Tool for GrepTool {
         let mut files: Vec<PathBuf> = files
             .into_iter()
             .filter(|file| match &glob_filter {
-                Some(pattern) => matches_glob(pattern, file, &base_dir),
+                Some(filter) => {
+                    let relative = file.strip_prefix(&base_dir).unwrap_or(file.as_path());
+                    let file_name = file
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    filter.allows(relative, &file_name)
+                }
                 None => true,
             })
             .collect();

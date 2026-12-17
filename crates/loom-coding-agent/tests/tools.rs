@@ -708,3 +708,87 @@ async fn read_caps_explicit_limit_at_default_and_hints_next_offset() {
         &text[text.len().saturating_sub(120)..]
     );
 }
+
+async fn grep_glob_files(files: &[(&str, &str)], glob: &str) -> Vec<String> {
+    let dir = tempdir().unwrap();
+    for (path, content) in files {
+        let full = dir.path().join(path);
+        fs::create_dir_all(full.parent().unwrap()).unwrap();
+        fs::write(full, content).unwrap();
+    }
+    let tool = GrepTool::new(dir.path());
+    let result = tool
+        .execute(json!({"pattern": "needle", "glob": glob}), ctx("grep"))
+        .await;
+    assert!(!result.is_error, "{glob}: {result:?}");
+    let text = text_of(&result);
+    if text == "no matches" {
+        return Vec::new();
+    }
+    text.lines()
+        .map(|line| line.split(':').next().unwrap().to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn grep_glob_uses_basename_and_anchored_separator_semantics() {
+    let files = [
+        ("root.rs", "needle\n"),
+        ("src/b.rs", "needle\n"),
+        ("src/deep/c.rs", "needle\n"),
+        ("notes.md", "needle\n"),
+        ("src/doc.md", "needle\n"),
+    ];
+    // A pattern without a slash matches file names at any depth.
+    assert_eq!(
+        grep_glob_files(&files, "*.rs").await,
+        vec!["root.rs", "src/b.rs", "src/deep/c.rs"]
+    );
+    // A pattern with a slash is anchored at the search root and `*` does not
+    // cross a directory separator.
+    assert_eq!(grep_glob_files(&files, "src/*.rs").await, vec!["src/b.rs"]);
+    // `**/` matches zero or more directories.
+    assert_eq!(
+        grep_glob_files(&files, "src/**/*.rs").await,
+        vec!["src/b.rs", "src/deep/c.rs"]
+    );
+    assert_eq!(
+        grep_glob_files(&files, "**/*.md").await,
+        vec!["notes.md", "src/doc.md"]
+    );
+}
+
+#[tokio::test]
+async fn grep_glob_strips_leading_dot_slash_and_supports_negation() {
+    let files = [
+        ("root.rs", "needle\n"),
+        ("src/b.rs", "needle\n"),
+        ("src/deep/c.rs", "needle\n"),
+        ("notes.md", "needle\n"),
+        ("src/doc.md", "needle\n"),
+    ];
+    assert_eq!(
+        grep_glob_files(&files, "./src/*.rs").await,
+        vec!["src/b.rs"]
+    );
+    assert_eq!(
+        grep_glob_files(&files, "!*.md").await,
+        vec!["root.rs", "src/b.rs", "src/deep/c.rs"]
+    );
+    assert_eq!(
+        grep_glob_files(&files, "!src/*.rs").await,
+        vec!["notes.md", "root.rs", "src/deep/c.rs", "src/doc.md"]
+    );
+
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("a.rs"), "needle\n").unwrap();
+    let tool = GrepTool::new(dir.path());
+    let result = tool
+        .execute(
+            json!({"pattern": "needle", "glob": "[unterminated"}),
+            ctx("grep"),
+        )
+        .await;
+    assert!(result.is_error);
+    assert!(text_of(&result).contains("invalid glob"), "{result:?}");
+}
