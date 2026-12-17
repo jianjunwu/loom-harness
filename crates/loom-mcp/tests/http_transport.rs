@@ -912,3 +912,95 @@ async fn custom_headers_replace_defaults_session_and_oauth_headers() {
     assert_eq!(single("mcp-protocol-version"), "2025-03-26");
     assert_eq!(single("mcp-session-id"), "custom-sess");
 }
+
+async fn mount_session_server(server: &MockServer, session_id: Option<&str>) {
+    let mut init = json_response(1, initialize_result());
+    if let Some(session_id) = session_id {
+        init = init.insert_header("Mcp-Session-Id", session_id);
+    }
+    Mock::given(method("POST"))
+        .and(path("/mcp"))
+        .and(body_partial_json(json!({"method": "initialize"})))
+        .respond_with(init)
+        .mount(server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/mcp"))
+        .and(body_partial_json(
+            json!({"method": "notifications/initialized"}),
+        ))
+        .respond_with(ResponseTemplate::new(202))
+        .mount(server)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path("/mcp"))
+        .respond_with(ResponseTemplate::new(202))
+        .mount(server)
+        .await;
+}
+
+#[tokio::test]
+async fn http_close_sends_delete_with_session_and_protocol_headers() {
+    let server = MockServer::start().await;
+    mount_session_server(&server, Some("sess-close")).await;
+    let client = McpClient::connect_http(HttpConfig::new(format!("{}/mcp", server.uri())))
+        .await
+        .unwrap();
+    client.close().await;
+
+    let received = server.received_requests().await.unwrap();
+    let delete = received
+        .iter()
+        .find(|request| request.method.as_str() == "DELETE")
+        .expect("DELETE request sent on close");
+    assert_eq!(delete.url.path(), "/mcp");
+    assert_eq!(header_str(delete, "mcp-session-id"), Some("sess-close"));
+    assert_eq!(
+        header_str(delete, "mcp-protocol-version"),
+        Some("2025-06-18")
+    );
+}
+
+#[tokio::test]
+async fn http_drop_sends_delete_with_session_header() {
+    let server = MockServer::start().await;
+    mount_session_server(&server, Some("sess-drop")).await;
+    let client = McpClient::connect_http(HttpConfig::new(format!("{}/mcp", server.uri())))
+        .await
+        .unwrap();
+    drop(client);
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let received = server.received_requests().await.unwrap();
+        if let Some(delete) = received
+            .iter()
+            .find(|request| request.method.as_str() == "DELETE")
+        {
+            assert_eq!(header_str(delete, "mcp-session-id"), Some("sess-drop"));
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "DELETE request was not sent after client drop"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn http_close_without_session_header_skips_delete() {
+    let server = MockServer::start().await;
+    mount_session_server(&server, None).await;
+    let client = McpClient::connect_http(HttpConfig::new(format!("{}/mcp", server.uri())))
+        .await
+        .unwrap();
+    client.close().await;
+    let received = server.received_requests().await.unwrap();
+    assert!(
+        received
+            .iter()
+            .all(|request| request.method.as_str() != "DELETE"),
+        "no DELETE expected without an MCP session"
+    );
+}

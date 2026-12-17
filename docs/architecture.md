@@ -354,10 +354,12 @@ Still planned: later `loom-tui` and `loom-app` frontends.
   tool updates, stream SSE responses incrementally (returning on the matching
   response without waiting for EOF), run a background stdio reader so idle
   notifications arrive, and use the server-negotiated `protocolVersion` on
-  HTTP; OAuth token persistence is an app-provided `OAuthTokenStore`. HTTP
-  reinitialization runs with isolated handshake headers and commits the new
-  session/protocol version only after success, so concurrent requests keep
-  using the previous session while the handshake is in flight. Null-id JSON-RPC
+  HTTP; OAuth token persistence is an app-provided `OAuthTokenStore`. Closing
+  or dropping an HTTP connection sends a best-effort 1 s `DELETE` carrying the
+  session and protocol headers. HTTP reinitialization runs with isolated
+  handshake headers and commits the new session/protocol version only after
+  success, so concurrent requests keep using the previous session while the
+  handshake is in flight. Null-id JSON-RPC
   error replies are delivered (stdio fails all pending requests; SSE matches
   the request stream). Text-like MCP resource blobs are base64-decoded to text.
   HTTP 401 errors preserve the raw `WWW-Authenticate` header under

@@ -21,6 +21,8 @@ use crate::transport::{
 
 const SESSION_HEADER: &str = "mcp-session-id";
 const MAX_ERROR_BODY_CHARS: usize = 500;
+/// Bound best-effort session termination so shutdown never blocks long.
+const SESSION_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OAuthToken {
@@ -310,6 +312,33 @@ impl Drop for InFlightGuard<'_> {
     }
 }
 
+async fn send_session_delete(
+    client: Client,
+    endpoint: String,
+    headers: Vec<(HeaderName, HeaderValue)>,
+) {
+    let mut request = client.delete(&endpoint);
+    for (name, value) in headers {
+        request = request.header(name, value);
+    }
+    let _ = tokio::time::timeout(SESSION_CLOSE_TIMEOUT, request.send()).await;
+}
+
+impl Drop for HttpTransport {
+    fn drop(&mut self) {
+        let Some(headers) = self.take_session_headers() else {
+            return;
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(send_session_delete(
+                self.client.clone(),
+                self.endpoint.clone(),
+                headers,
+            ));
+        }
+    }
+}
+
 impl HttpTransport {
     pub fn new(config: HttpConfig) -> Self {
         // The timeout is applied per request so `McpClient::with_request_timeout`
@@ -365,6 +394,31 @@ impl HttpTransport {
             .session_id
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(session_id);
+    }
+
+    /// Takes the session id and builds DELETE headers once so close and drop
+    /// cannot both terminate the same session.
+    fn take_session_headers(&self) -> Option<Vec<(HeaderName, HeaderValue)>> {
+        let session_id = self
+            .session_id
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()?;
+        let protocol_version = self
+            .protocol_version()
+            .unwrap_or_else(|| PROTOCOL_VERSION.to_string());
+        self.build_headers_for(Some(&session_id), &protocol_version)
+            .ok()
+    }
+
+    /// Best-effort MCP session termination: streamable HTTP servers expect a
+    /// DELETE carrying the negotiated session id. Failures are ignored because
+    /// the session may already be gone.
+    async fn delete_session(&self) {
+        let Some(headers) = self.take_session_headers() else {
+            return;
+        };
+        send_session_delete(self.client.clone(), self.endpoint.clone(), headers).await;
     }
 
     fn cancel_context(
@@ -693,6 +747,10 @@ impl Transport for HttpTransport {
         let payload = rpc_notification(method, params);
         self.send(&payload, &self.build_headers()?).await?;
         Ok(())
+    }
+
+    async fn close(&self) {
+        self.delete_session().await;
     }
 
     fn set_request_timeout(&self, timeout: Duration) {

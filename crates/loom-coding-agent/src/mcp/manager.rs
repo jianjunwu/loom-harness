@@ -58,6 +58,18 @@ fn is_list_changed(method: &str) -> bool {
     matches!(method, TOOLS_LIST_CHANGED | RESOURCES_LIST_CHANGED)
 }
 
+/// Best-effort transport shutdown for clients leaving the manager. Each close
+/// runs detached so replacing settings or dropping the manager never blocks on
+/// network or process shutdown.
+fn close_clients_detached(clients: impl IntoIterator<Item = Arc<McpClient>>) {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    for client in clients {
+        handle.spawn(async move { client.close().await });
+    }
+}
+
 fn tool_signature(tools: &[Arc<dyn Tool>]) -> Vec<(String, String, String)> {
     tools
         .iter()
@@ -208,7 +220,7 @@ impl McpManager {
         while self.refresh_rx.try_recv().is_ok() {}
         self.settings = settings;
         self.state.clear();
-        self.clients.clear();
+        close_clients_detached(std::mem::take(&mut self.clients).into_values());
         self.server_tools.clear();
         self.server_groups.clear();
         self.last_errors.clear();
@@ -399,7 +411,9 @@ impl McpManager {
                         resources: discovered.resource_count,
                     },
                 );
-                self.clients.insert(name.clone(), client.clone());
+                if let Some(previous) = self.clients.insert(name.clone(), client.clone()) {
+                    close_clients_detached(std::iter::once(previous));
+                }
                 let _ = self.set_server_contents(&name, discovered);
                 self.start_listener(&name, client);
                 true
@@ -507,5 +521,6 @@ impl Drop for McpManager {
     fn drop(&mut self) {
         self.abort_pending();
         self.abort_listeners();
+        close_clients_detached(std::mem::take(&mut self.clients).into_values());
     }
 }
