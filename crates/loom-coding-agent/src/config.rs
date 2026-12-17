@@ -371,18 +371,20 @@ impl Config {
 
     /// `overlay` wins field by field; nested maps merge per field.
     pub fn merged_with(&self, overlay: &Config) -> Config {
-        let mut models = self.models.clone();
-        for (id, overlay_override) in &overlay.models {
-            let merged = match models.get(id) {
-                Some(base) => base.merged_with(overlay_override),
-                None => overlay_override.clone(),
-            };
-            models.insert(id.clone(), merged);
-        }
-        // Project config may define provider network endpoints and credential
-        // environment names only when the user has trusted the project; an
-        // untrusted repository must not redirect provider traffic or secrets.
+        // Project config may define provider network endpoints, model routing,
+        // and credential environment names only when the user has trusted the
+        // project; an untrusted repository must not redirect provider traffic.
         let merge_provider_network = self.trust_project;
+        let mut models = self.models.clone();
+        if merge_provider_network {
+            for (id, overlay_override) in &overlay.models {
+                let merged = match models.get(id) {
+                    Some(base) => base.merged_with(overlay_override),
+                    None => overlay_override.clone(),
+                };
+                models.insert(id.clone(), merged);
+            }
+        }
         let mut providers = self.providers.clone();
         if merge_provider_network {
             for (name, overlay_settings) in &overlay.providers {

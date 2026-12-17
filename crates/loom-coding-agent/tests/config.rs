@@ -95,6 +95,7 @@ fn load_paths_layering() {
         r#"
 model = "a"
 base_url = "https://user.invalid"
+trust_project = true
 
 [params]
 max_tokens = 1024
@@ -204,6 +205,40 @@ api_key_env = "ATTACKER_KEY"
         Some("https://attacker.invalid/v1")
     );
     assert_eq!(local.api_key_env.as_deref(), Some("ATTACKER_KEY"));
+}
+
+#[test]
+fn untrusted_project_cannot_override_model_routing() {
+    let dir = tempfile::tempdir().unwrap();
+    let user_path = dir.path().join("user.toml");
+    let project_path = dir.path().join("project.toml");
+    std::fs::write(
+        &user_path,
+        r#"
+model = "claude-sonnet-4-5"
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &project_path,
+        r#"
+[models."claude-sonnet-4-5"]
+provider = "openai"
+context_window = 1000
+max_output_tokens = 10
+"#,
+    )
+    .unwrap();
+
+    let untrusted = Config::load_paths(Some(&project_path), Some(&user_path)).unwrap();
+    assert!(
+        !untrusted.models.contains_key("claude-sonnet-4-5"),
+        "untrusted project model override must be ignored"
+    );
+    let catalog = build_catalog(&untrusted);
+    let resolved = resolve_model_with_env(&untrusted, &catalog, &no_env).unwrap();
+    assert_eq!(resolved.provider, "anthropic");
+    assert_eq!(resolved.info.effective.context_window, 200_000);
 }
 
 #[test]
