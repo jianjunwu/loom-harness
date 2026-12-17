@@ -435,6 +435,36 @@ fn file_oauth_token_store_binds_tokens_to_endpoint() {
 }
 
 #[test]
+fn file_oauth_token_store_save_preserves_endpoint_binding() {
+    let dir = tempdir().unwrap();
+    let store = FileOAuthTokenStore::for_config_dir(dir.path());
+    let first = OAuthToken {
+        access_token: "first".to_string(),
+        refresh_token: None,
+        expires_at: None,
+        token_type: Some("Bearer".to_string()),
+    };
+    let refreshed = OAuthToken {
+        access_token: "refreshed".to_string(),
+        refresh_token: Some("refresh-2".to_string()),
+        expires_at: Some(999),
+        token_type: Some("Bearer".to_string()),
+    };
+    store
+        .save_for_endpoint("shared", "https://a.example/mcp", &first)
+        .unwrap();
+    store.save("shared", &refreshed).unwrap();
+    assert_eq!(
+        store.load_for_endpoint("shared", "https://a.example/mcp"),
+        Some(refreshed.clone())
+    );
+    assert_eq!(
+        store.load_for_endpoint("shared", "https://b.example/mcp"),
+        None
+    );
+}
+
+#[test]
 fn mcp_url_requires_https_or_loopback_http() {
     let dir = tempdir().unwrap();
     let workspace = dir.path().join("ws");

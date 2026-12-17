@@ -520,7 +520,12 @@ impl OAuthTokenStore for FileOAuthTokenStore {
     fn save(&self, server: &str, token: &OAuthToken) -> Result<(), LoomError> {
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut tokens = self.read_tokens()?;
-        tokens.insert(server.to_string(), StoredToken::new(token, None));
+        // Preserve an existing endpoint binding so a refresh that uses the
+        // base `save` method keeps the token visible to `load_for_endpoint`.
+        let endpoint = tokens
+            .get(server)
+            .and_then(|existing| existing.endpoint.clone());
+        tokens.insert(server.to_string(), StoredToken::new(token, endpoint));
         self.write_tokens(&tokens)
     }
 
