@@ -44,6 +44,7 @@ pub fn snapshot_with(messages: Vec<SnapshotMessage>) -> Snapshot {
             }),
         },
         messages,
+        history_cursor: None,
         pending_interactions: Vec::new(),
         usage: Some(SessionUsageSummary {
             input_tokens: 120,

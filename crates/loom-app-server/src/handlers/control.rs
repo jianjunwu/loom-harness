@@ -1,26 +1,27 @@
 use std::sync::Arc;
 
-use loom_core::PermissionMode;
+use loom_core::{ErrorKind, LoomError, PermissionMode};
 use loom_protocol::SessionPlanState;
 use loom_protocol::error_codes;
 use loom_protocol::jsonrpc::{Request, RpcError};
 use loom_protocol::params::{
-    ModelListParams, SessionDeleteParams, SessionForkParams, SessionListParams, SessionPlanParams,
+    DEFAULT_SESSION_HISTORY_LIMIT, MAX_SESSION_HISTORY_LIMIT, ModelListParams, SessionDeleteParams,
+    SessionForkParams, SessionHistoryParams, SessionListParams, SessionPlanParams,
     SessionSetModelParams, SessionSetNameParams, SessionSetPermissionModeParams,
     SessionSetThinkingParams, SessionSwitchLeafParams, SessionTreeParams,
 };
 use loom_protocol::results::{
-    ModelListResult, ModelSummary, SessionDeleteResult, SessionForkResult, SessionListEntry,
-    SessionListResult, SessionPlanResult, SessionSetModelResult, SessionSetNameResult,
-    SessionSetPermissionModeResult, SessionSetThinkingResult, SessionSwitchLeafResult,
-    SessionTreeNode, SessionTreeResult,
+    ModelListResult, ModelSummary, SessionDeleteResult, SessionForkResult, SessionHistoryResult,
+    SessionListEntry, SessionListResult, SessionPlanResult, SessionSetModelResult,
+    SessionSetNameResult, SessionSetPermissionModeResult, SessionSetThinkingResult,
+    SessionSwitchLeafResult, SessionTreeNode, SessionTreeResult, SnapshotMessage,
 };
 use loom_session::{EntryKind, Session, SessionStore, session_tree as build_session_tree};
 use serde_json::{Value, json};
 
 use super::session::{get_registered, load_or_get};
 use super::{parse_params, parse_params_or_default, to_value};
-use crate::error::{is_session_not_found, map_loom_error, map_store_error};
+use crate::error::{is_session_not_found, map_loom_error, map_session_error, map_store_error};
 use crate::runtime::{
     SessionRuntime, apply_context_info, latest_session_model, latest_session_name,
 };
@@ -339,6 +340,61 @@ pub(super) async fn session_tree(
         leaf: tree.leaf,
         active_path: tree.active_path,
         nodes,
+    })
+}
+
+fn invalid_param(message: impl Into<String>) -> RpcError {
+    map_loom_error(
+        LoomError::new(ErrorKind::InvalidRequest, message),
+        error_codes::INTERNAL_ERROR,
+    )
+}
+
+/// Bounded page of the projected persisted transcript for the current leaf.
+/// Reads the store directly so it works during an active turn and emits no
+/// events; pending synthetic user messages are intentionally excluded.
+pub(super) async fn session_history(
+    state: &Arc<ConnectionState>,
+    request: &Request,
+) -> Result<Value, RpcError> {
+    let params: SessionHistoryParams = parse_params(request)?;
+    let limit = params.limit.unwrap_or(DEFAULT_SESSION_HISTORY_LIMIT);
+    if limit == 0 || limit > MAX_SESSION_HISTORY_LIMIT {
+        return Err(invalid_param(format!(
+            "limit must be between 1 and {MAX_SESSION_HISTORY_LIMIT}"
+        )));
+    }
+    let runtime = load_or_get(state, &params.session_id).await?;
+    let session = runtime
+        .shared
+        .store
+        .load(&runtime.shared.session_id)
+        .map_err(map_store_error)?;
+    let projected: Vec<SnapshotMessage> = session
+        .project_entries()
+        .map_err(map_session_error)?
+        .into_iter()
+        .map(|(entry_id, message)| SnapshotMessage { entry_id, message })
+        .collect();
+    let end = match params.before_entry_id.as_deref() {
+        Some(cursor) => projected
+            .iter()
+            .position(|item| item.entry_id.as_deref() == Some(cursor))
+            .ok_or_else(|| invalid_param(format!("unknown history cursor: {cursor}")))?,
+        None => projected.len(),
+    };
+    let start = end.saturating_sub(limit as usize);
+    let messages = projected[start..end].to_vec();
+    let next_cursor = if start > 0 {
+        messages.first().and_then(|item| item.entry_id.clone())
+    } else {
+        None
+    };
+    to_value(SessionHistoryResult {
+        session_id: runtime.shared.session_id.clone(),
+        leaf: session.leaf.clone(),
+        messages,
+        next_cursor,
     })
 }
 

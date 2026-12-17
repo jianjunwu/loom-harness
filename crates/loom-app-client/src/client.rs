@@ -12,8 +12,8 @@ use loom_protocol::params::{
     AttachmentCommitParams, ClientInfo, CommandListParams, CommandRunParams, ExtensionListParams,
     ExtensionReloadParams, InitializeParams, InitializeResult, InteractionResolveParams,
     ModelListParams, PromptContent, SessionCancelParams, SessionCompactParams, SessionCreateParams,
-    SessionDeleteParams, SessionForkParams, SessionLoadParams, SessionPlanParams,
-    SessionPromptParams, SessionSetModelParams, SessionSetNameParams,
+    SessionDeleteParams, SessionForkParams, SessionHistoryParams, SessionLoadParams,
+    SessionPlanParams, SessionPromptParams, SessionSetModelParams, SessionSetNameParams,
     SessionSetPermissionModeParams, SessionSetThinkingParams, SessionSubscribeParams,
     SessionSwitchLeafParams, SessionTreeParams, StreamingBehavior,
 };
@@ -22,9 +22,10 @@ use loom_protocol::results::{
     AttachmentChunkResult, AttachmentCommitResult, CommandListResult, CommandRunResult,
     ExtensionListResult, ExtensionReloadResult, InteractionResolveResult, ModelListResult,
     SessionCancelResult, SessionCompactResult, SessionDeleteResult, SessionForkResult,
-    SessionIdResult, SessionListResult, SessionLoadResult, SessionPlanResult, SessionPromptResult,
-    SessionSetModelResult, SessionSetNameResult, SessionSetPermissionModeResult,
-    SessionSetThinkingResult, SessionSubscribeResult, SessionSwitchLeafResult, SessionTreeResult,
+    SessionHistoryResult, SessionIdResult, SessionListResult, SessionLoadResult, SessionPlanResult,
+    SessionPromptResult, SessionSetModelResult, SessionSetNameResult,
+    SessionSetPermissionModeResult, SessionSetThinkingResult, SessionSubscribeResult,
+    SessionSwitchLeafResult, SessionTreeResult,
 };
 use loom_protocol::{
     DEFAULT_MAX_FRAME_BYTES, FrameError, PROTOCOL_VERSION, SessionEventParams, parse_frame_bytes,
@@ -436,6 +437,21 @@ impl AppClient {
             session_id: session_id.to_string(),
         };
         self.request_typed(methods::SESSION_TREE, Some(&params))
+            .await
+    }
+
+    pub async fn session_history(
+        &self,
+        session_id: &str,
+        before_entry_id: Option<&str>,
+        limit: Option<u32>,
+    ) -> Result<SessionHistoryResult, ClientError> {
+        let params = SessionHistoryParams {
+            session_id: session_id.to_string(),
+            before_entry_id: before_entry_id.map(str::to_string),
+            limit,
+        };
+        self.request_typed(methods::SESSION_HISTORY, Some(&params))
             .await
     }
 

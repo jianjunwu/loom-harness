@@ -12,6 +12,11 @@ pub const PROTOCOL_VERSION: u32 = 1;
 /// extension crate defines the same value so both sides agree on the contract.
 pub const EXTENSION_API_VERSION: u32 = 1;
 
+/// Default number of projected messages returned by `session/history`.
+pub const DEFAULT_SESSION_HISTORY_LIMIT: u32 = 100;
+/// Hard maximum limit accepted by `session/history`.
+pub const MAX_SESSION_HISTORY_LIMIT: u32 = 500;
+
 fn default_protocol_version() -> u32 {
     PROTOCOL_VERSION
 }
@@ -206,6 +211,18 @@ pub struct SessionForkParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionTreeParams {
     pub session_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionHistoryParams {
+    pub session_id: String,
+    /// Return messages older than this projected entry id (exclusive).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_entry_id: Option<String>,
+    /// Maximum number of projected messages to return; omitted means
+    /// [`DEFAULT_SESSION_HISTORY_LIMIT`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -34,6 +34,7 @@ fn test_state() -> AppState {
         active_turn: None,
         info: SessionInfo::default(),
         messages: Vec::new(),
+        history_cursor: None,
         pending_interactions: Vec::new(),
         usage: None,
     };

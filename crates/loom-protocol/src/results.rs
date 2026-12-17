@@ -156,6 +156,20 @@ pub struct SessionTreeResult {
     pub nodes: Vec<SessionTreeNode>,
 }
 
+/// One bounded page of the projected persisted transcript for the current
+/// leaf, in chronological order. `next_cursor` is the oldest page entry id
+/// when older projected messages exist and can be passed as `before_entry_id`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionHistoryResult {
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leaf: Option<String>,
+    #[serde(default)]
+    pub messages: Vec<SnapshotMessage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionSwitchLeafResult {
     pub session_id: String,
@@ -206,9 +220,15 @@ pub struct SnapshotMessage {
     pub message: Message,
 }
 
+/// Maximum number of persisted projected messages included in a `Snapshot`.
+/// Older messages are fetched through `session/history` using `history_cursor`.
+pub const SNAPSHOT_MESSAGE_LIMIT: usize = 200;
+
 /// Point-in-time view of a session used for `session/load`, `session/subscribe`
-/// and `session/resume` responses. `messages` is the projected model-visible
-/// transcript; pending interactions must be resolved via `interaction/resolve`.
+/// and `session/resume` responses. `messages` is the newest page of the
+/// projected model-visible transcript (bounded to [`SNAPSHOT_MESSAGE_LIMIT`]
+/// persisted messages plus pending synthesized user messages); pending
+/// interactions must be resolved via `interaction/resolve`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Snapshot {
     pub session_id: String,
@@ -221,6 +241,10 @@ pub struct Snapshot {
     pub info: SessionInfo,
     #[serde(default)]
     pub messages: Vec<SnapshotMessage>,
+    /// Entry id of the oldest persisted message in `messages` when older
+    /// persisted messages exist; pass it as `session/history` `before_entry_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_cursor: Option<String>,
     #[serde(default)]
     pub pending_interactions: Vec<PendingInteraction>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

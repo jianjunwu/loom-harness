@@ -216,3 +216,65 @@ async fn session_switch_leaf_preserves_structured_rpc_error() {
     assert_eq!(data.kind, loom_core::ErrorKind::InvalidRequest);
     assert_eq!(data.message, "unknown session entry: missing");
 }
+
+#[tokio::test]
+async fn session_history_serializes_options_and_parses_page() {
+    let (client, _events, mut peer) = connect_pair().await;
+
+    let task = tokio::spawn({
+        let client = client.clone();
+        async move { client.session_history("s1", Some("e3"), Some(2)).await }
+    });
+    let request = peer.read_line().await.expect("session/history request");
+    assert_eq!(request["method"], methods::SESSION_HISTORY);
+    assert_eq!(
+        request["params"],
+        json!({"session_id": "s1", "before_entry_id": "e3", "limit": 2})
+    );
+    peer.send(&json!({
+        "jsonrpc": "2.0",
+        "id": request["id"],
+        "result": {
+            "session_id": "s1",
+            "leaf": "e4",
+            "messages": [
+                {"entry_id": "e1", "message": {"role": "user", "content": []}},
+                {"entry_id": "e2", "message": {"role": "assistant", "content": []}}
+            ],
+            "next_cursor": "e1"
+        }
+    }))
+    .await;
+    let result = timeout(Duration::from_secs(5), task)
+        .await
+        .expect("timeout")
+        .expect("join")
+        .expect("result");
+    assert_eq!(result.session_id, "s1");
+    assert_eq!(result.leaf.as_deref(), Some("e4"));
+    assert_eq!(result.messages.len(), 2);
+    assert_eq!(result.messages[0].entry_id.as_deref(), Some("e1"));
+    assert_eq!(result.messages[1].entry_id.as_deref(), Some("e2"));
+    assert_eq!(result.next_cursor.as_deref(), Some("e1"));
+
+    let minimal = tokio::spawn({
+        let client = client.clone();
+        async move { client.session_history("s1", None, None).await }
+    });
+    let request = peer.read_line().await.expect("minimal history request");
+    assert_eq!(request["params"], json!({"session_id": "s1"}));
+    peer.send(&json!({
+        "jsonrpc": "2.0",
+        "id": request["id"],
+        "result": {"session_id": "s1", "messages": []}
+    }))
+    .await;
+    let result = timeout(Duration::from_secs(5), minimal)
+        .await
+        .expect("timeout")
+        .expect("join")
+        .expect("result");
+    assert_eq!(result.leaf, None);
+    assert!(result.messages.is_empty());
+    assert_eq!(result.next_cursor, None);
+}

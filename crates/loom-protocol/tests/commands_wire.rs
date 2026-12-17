@@ -219,6 +219,7 @@ fn method_names_are_listed_for_feature_detection() {
     assert_eq!(methods::EXTENSION_RELOAD, "extension/reload");
     assert_eq!(methods::SESSION_SET_THINKING, "session/set_thinking");
     assert_eq!(methods::SESSION_TREE, "session/tree");
+    assert_eq!(methods::SESSION_HISTORY, "session/history");
     assert_eq!(methods::SESSION_SWITCH_LEAF, "session/switch_leaf");
     for method in [
         methods::COMMAND_LIST,
@@ -227,6 +228,7 @@ fn method_names_are_listed_for_feature_detection() {
         methods::EXTENSION_RELOAD,
         methods::SESSION_SET_THINKING,
         methods::SESSION_TREE,
+        methods::SESSION_HISTORY,
         methods::SESSION_SWITCH_LEAF,
     ] {
         assert!(
@@ -234,7 +236,7 @@ fn method_names_are_listed_for_feature_detection() {
             "methods::ALL missing {method}"
         );
     }
-    assert_eq!(methods::ALL.len(), 29);
+    assert_eq!(methods::ALL.len(), 30);
 }
 
 #[test]

@@ -8,7 +8,9 @@ use loom_core::{
     AgentInput, CancellationToken, InteractionResolution, LoomError, Message, PermissionDecision,
 };
 use loom_protocol::methods;
-use loom_protocol::results::{CommandInfo, ExtensionInfo, ModelSummary, SnapshotMessage};
+use loom_protocol::results::{
+    CommandInfo, ExtensionInfo, ModelSummary, SNAPSHOT_MESSAGE_LIMIT, SnapshotMessage,
+};
 use loom_protocol::{
     ActiveTurn, ContextUsage, Notification, SessionEvent, SessionEventParams, SessionInfo,
     SessionStatus, SessionUsageSummary, Snapshot,
@@ -530,7 +532,7 @@ impl SessionRuntime {
     /// lock so the snapshot is consistent with journal/seq.
     pub fn snapshot_locked(&self, state: &mut RuntimeState) -> Result<Snapshot, LoomError> {
         let session = self.shared.store.load(&self.shared.session_id)?;
-        let entries = session.project_entries()?;
+        let mut entries = session.project_entries()?;
         let store_messages: Vec<Message> =
             entries.iter().map(|(_, message)| message.clone()).collect();
         // A synthesized user message_end may have advanced seq before the
@@ -541,6 +543,16 @@ impl SessionRuntime {
             std::mem::take(&mut state.pending_user_messages),
             &store_messages,
         );
+        // Bound persisted transcript messages so snapshots stay small; older
+        // pages are fetched through `session/history` using `history_cursor`.
+        let history_cursor = if entries.len() > SNAPSHOT_MESSAGE_LIMIT {
+            let start = entries.len() - SNAPSHOT_MESSAGE_LIMIT;
+            let cursor = entries[start].0.clone();
+            entries.drain(..start);
+            cursor
+        } else {
+            None
+        };
         let mut messages: Vec<SnapshotMessage> = entries
             .into_iter()
             .map(|(entry_id, message)| SnapshotMessage { entry_id, message })
@@ -568,6 +580,7 @@ impl SessionRuntime {
             }),
             info: state.info.clone(),
             messages,
+            history_cursor,
             pending_interactions,
             usage: state.usage.clone(),
         })

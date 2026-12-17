@@ -362,6 +362,7 @@ fn results_roundtrip_and_wire_names() {
             entry_id: Some("e1".into()),
             message: assistant_message_with_media(),
         }],
+        history_cursor: Some("e1".into()),
         pending_interactions: vec![PendingInteraction::tool_approval(
             "i1",
             "call-1",
@@ -378,6 +379,7 @@ fn results_roundtrip_and_wire_names() {
     assert_eq!(value["info"]["plan"]["active"], true);
     assert_eq!(value["info"]["context"]["prompt_tokens"], 1200);
     assert_eq!(value["messages"][0]["entry_id"], "e1");
+    assert_eq!(value["history_cursor"], "e1");
     assert_eq!(
         value["messages"][0]["message"]["content"][2]["type"],
         "media"
@@ -397,11 +399,13 @@ fn results_roundtrip_and_wire_names() {
         active_turn: None,
         info: SessionInfo::default(),
         messages: vec![],
+        history_cursor: None,
         pending_interactions: vec![],
         usage: None,
     };
     let value = serde_json::to_value(&idle).unwrap();
     assert!(value.get("active_turn").is_none());
+    assert!(value.get("history_cursor").is_none());
     assert!(value.get("usage").is_none());
     assert!(value["info"].get("model").is_none());
     assert_eq!(value["info"]["plan"], json!({"active": false}));

@@ -17,6 +17,7 @@ fn snapshot(
         active_turn: None,
         info: SessionInfo::default(),
         messages: Vec::<SnapshotMessage>::new(),
+        history_cursor: None,
         pending_interactions,
         usage: None,
     }

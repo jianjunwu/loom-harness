@@ -38,7 +38,7 @@ extension packages ship through `loom-packages`/`/ext`/`loom ext`; the protocol
 grows to 26 methods with command/extension discovery and `api_version`;
 coding-agent built-ins are registered through `loom-ext`. The
 [TUI frontend and app client](2026-12-17-tui-frontend-and-app-client.md) note
-adds `loom-app-client`/`loom-tui`, `session/set_thinking` (29 methods total),
+adds `loom-app-client`/`loom-tui`, `session/set_thinking` (30 methods total),
 snapshot `info`/`state_changed` and context usage, structured user-input
 options, and `approved_always` persistence.
 
@@ -187,7 +187,7 @@ parsed as raw JSON, a fenced ```json block, or the span from first `{` to last
 `session/set_permission_mode`, `session/fork`, `session/plan`,
 `session/set_name`, and `session/delete`; the redesign adds `command/list`,
 `command/run`, `extension/list`, and `extension/reload`, and the TUI note adds
-`session/set_thinking` (29 request methods total). `loom-app-server`
+`session/set_thinking` (30 request methods total). `loom-app-server`
 implements them via default `SessionBackend` hooks, requiring idle sessions for
 mutations; session names are persisted as a custom entry in the `session`
 namespace. `initialize` capabilities advertise `methods` (all request methods),

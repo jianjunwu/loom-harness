@@ -10,6 +10,7 @@ fn snapshot(usage: Option<SessionUsageSummary>) -> Snapshot {
         active_turn: None,
         info: SessionInfo::default(),
         messages: vec![],
+        history_cursor: None,
         pending_interactions: vec![],
         usage,
     }

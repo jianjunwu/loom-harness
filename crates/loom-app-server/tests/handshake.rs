@@ -80,6 +80,7 @@ async fn initialize_handshake_sequence_and_capabilities() {
         "session/set_thinking",
         "session/fork",
         "session/tree",
+        "session/history",
         "session/switch_leaf",
         "session/plan",
         "session/set_name",

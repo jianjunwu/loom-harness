@@ -139,9 +139,9 @@ A session must be registered on the connection before prompting, cancelling, or
 compacting it: `session/create`, `session/load`, `session/subscribe`, or
 `session/resume` register it. `session/set_model`,
 `session/set_permission_mode`, `session/set_thinking`, `session/fork`,
-`session/tree`, `session/switch_leaf`, `session/plan`, `command/list`,
-`command/run`, `extension/list`, and `extension/reload` load the session on
-demand through the backend factory.
+`session/tree`, `session/history`, `session/switch_leaf`, `session/plan`,
+`command/list`, `command/run`, `extension/list`, and `extension/reload` load the
+session on demand through the backend factory.
 `session/prompt`, `session/cancel`, and `session/compact` do
 not and return `-32002` for an unregistered session.
 
@@ -347,6 +347,44 @@ summary entries), and `on_path` marking the root-to-leaf active branch.
 `active_path` lists the active entry ids from root to leaf; `leaf` and optional
 fields are omitted when absent. This is a read-only store query and can run
 while a turn or compaction is active.
+
+### `session/history`
+
+Params:
+
+```json
+{"session_id": "<id>", "before_entry_id": "<entry id>", "limit": 100}
+```
+
+`before_entry_id` and `limit` are optional. `limit` defaults to `100`
+(`loom_protocol::DEFAULT_SESSION_HISTORY_LIMIT`) and must be between `1` and
+`500` (`loom_protocol::MAX_SESSION_HISTORY_LIMIT`); zero or larger values fail
+with `-32602`.
+
+Result:
+
+```json
+{
+  "session_id": "<id>",
+  "leaf": "<current leaf entry id>",
+  "messages": [{"entry_id": "<entry id>", "message": {"role": "user", "content": []}}],
+  "next_cursor": "<oldest entry id in this page>"
+}
+```
+
+Loads the session on demand and returns one bounded page of the projected
+persisted transcript for the current leaf, in chronological order. Pages use
+the same projection as `Snapshot.messages` (compaction and branch summaries
+included, `System` messages excluded) and exclude pending synthesized user
+messages that have not been persisted. `before_entry_id` is exclusive and must
+name an entry present on the current projected transcript; a missing, stale,
+or compacted-away entry fails with `-32602` (`kind: "invalid_request"`).
+`next_cursor` is the `entry_id` of the oldest message in the page when older
+projected messages exist and can be passed as `before_entry_id` for the next
+page; it is omitted when the page reaches the start, including pages that
+contain the synthetic compaction summary (which has no `entry_id`). `leaf` is
+omitted when the session has no leaf. This is a read-only store query that can
+run while a turn or compaction is active and emits no events.
 
 ### `session/switch_leaf`
 
@@ -801,6 +839,7 @@ not leak into the next turn.
   "messages": [
     {"entry_id": "<entry id>", "message": {"role": "user", "content": []}}
   ],
+  "history_cursor": "<entry id>",
   "pending_interactions": [],
   "usage": {
     "input_tokens": 1200,
@@ -817,11 +856,18 @@ not leak into the next turn.
   {active, contents?}`, and `context: {prompt_tokens, context_window}?`. Absent
   fields are omitted. `model` is no longer a top-level snapshot field; read it
   from `info.model`.
-- `messages` is the projected model-visible transcript (compaction applied,
-  never containing `System` messages), each item as
-  `{entry_id?: string, message}`. `entry_id` is the session-store entry backing
-  the message; synthesized user messages for prompts, steers, and follow-ups
-  covered by `seq` but not yet persisted carry no `entry_id`.
+- `messages` is the newest page of the projected model-visible transcript
+  (compaction applied, never containing `System` messages), each item as
+  `{entry_id?: string, message}`. Persisted projected messages are capped to the
+  newest `loom_protocol::SNAPSHOT_MESSAGE_LIMIT` (200), and pending synthesized
+  user messages for prompts, steers, and follow-ups covered by `seq` but not yet
+  persisted are appended after them with no `entry_id`. `entry_id` is the
+  session-store entry backing a persisted message.
+- `history_cursor` is the `entry_id` of the oldest persisted message included in
+  `messages` when older persisted messages exist; pass it as
+  `session/history` `before_entry_id` to backfill older transcript pages. It is
+  omitted when `messages` already reaches the start of the projected persisted
+  transcript.
 - `active_turn` is present only while a turn is running.
 - `pending_interactions` lists persisted unresolved interactions, which must be
   resolved with `interaction/resolve`.

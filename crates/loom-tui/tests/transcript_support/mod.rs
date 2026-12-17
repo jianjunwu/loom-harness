@@ -24,6 +24,7 @@ pub fn snapshot(messages: Vec<Message>) -> Snapshot {
                 message,
             })
             .collect(),
+        history_cursor: None,
         pending_interactions: Vec::new(),
         usage: None,
     }
