@@ -128,7 +128,9 @@ fn number_to_json(n: f64) -> Result<serde_json::Value, String> {
             "non-finite number {n} cannot be represented in JSON"
         ));
     }
-    if n.fract() == 0.0 && n >= i64::MIN as f64 && n <= i64::MAX as f64 {
+    // `i64::MAX as f64` rounds up to 2^63, so an inclusive upper bound would
+    // accept 2^63 and saturate it to i64::MAX; keep the upper bound exclusive.
+    if n.fract() == 0.0 && n >= i64::MIN as f64 && n < 9_223_372_036_854_775_808.0 {
         return Ok(serde_json::Value::Number(Number::from(n as i64)));
     }
     Number::from_f64(n)
@@ -299,5 +301,16 @@ mod tests {
             let back = lua_to_json(value).unwrap();
             assert_eq!(back, json);
         }
+    }
+
+    #[test]
+    fn two_to_the_63_is_not_saturated_to_i64_max() {
+        let converted = number_to_json(9_223_372_036_854_775_808.0).unwrap();
+        assert_eq!(converted.as_i64(), None, "{converted}");
+        assert_eq!(converted.as_f64(), Some(9_223_372_036_854_775_808.0));
+        let min = number_to_json(i64::MIN as f64).unwrap();
+        assert_eq!(min.as_i64(), Some(i64::MIN));
+        let exact = number_to_json(9_223_372_036_854_774_784.0).unwrap();
+        assert_eq!(exact.as_i64(), Some(9_223_372_036_854_774_784));
     }
 }
