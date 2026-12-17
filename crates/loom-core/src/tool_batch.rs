@@ -509,6 +509,26 @@ pub(crate) fn run_tool_batch(
                     result: result.clone(),
                     is_error: result.is_error,
                 });
+                if let Err(e) = guard_hook(exec.hooks.emit(&HookEvent::ToolCallEnd {
+                    tool_call_id: call.id.clone(),
+                    tool_name: call.name.clone(),
+                    is_error: result.is_error,
+                }))
+                .instrument(turn_span.clone())
+                .await
+                {
+                    // Keep the batch reason that already closed these calls;
+                    // a hook failure here must not mask the original error.
+                    if matches!(&end, BatchEnd::Completed) {
+                        end = BatchEnd::Failed(e);
+                    } else {
+                        tracing::debug!(
+                            error = %e,
+                            tool_call_id = %call.id,
+                            "tool call end hook failed while closing an aborted batch"
+                        );
+                    }
+                }
             }
         }
         let mut blocks = Vec::with_capacity(count);
