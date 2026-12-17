@@ -964,3 +964,26 @@ async fn provider_summarizer_errors() {
         .unwrap_err();
     assert_eq!(err, LoomError::provider("summarizer returned no text"));
 }
+
+#[tokio::test]
+async fn provider_summarizer_includes_custom_instructions() {
+    let provider = Arc::new(ScriptedProvider::new(vec![assistant_text("summary")]));
+    let summarizer =
+        ProviderSummarizer::new(provider.clone(), "test-model", ModelParams::default());
+    let summary = summarizer
+        .summarize_with_instructions_and_cancel(
+            &[Message::user("hi")],
+            Some("KEEP_SENTINEL"),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(summary, "summary");
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 1);
+    let system = requests[0].system.as_deref().unwrap_or_default();
+    assert!(
+        system.contains("KEEP_SENTINEL"),
+        "custom instructions must reach the summarizer prompt: {system}"
+    );
+}

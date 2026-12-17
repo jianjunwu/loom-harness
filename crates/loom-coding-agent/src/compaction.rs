@@ -162,14 +162,21 @@ impl ProviderSummarizer {
     async fn summarize_inner(
         &self,
         messages: &[Message],
+        instructions: Option<&str>,
         cancel: &CancellationToken,
     ) -> Result<String, LoomError> {
         if cancel.is_cancelled() {
             return Err(LoomError::cancel());
         }
+        let system = match instructions.map(str::trim) {
+            Some(instructions) if !instructions.is_empty() => {
+                format!("{SUMMARIZER_SYSTEM_PROMPT}\n\n{instructions}")
+            }
+            _ => SUMMARIZER_SYSTEM_PROMPT.to_string(),
+        };
         let request = ModelRequest {
             model: self.model.clone(),
-            system: Some(SUMMARIZER_SYSTEM_PROMPT.to_string()),
+            system: Some(system),
             messages: vec![Message::user(render_transcript(messages))],
             tools: Vec::new(),
             params: summarizer_params(&self.params),
@@ -213,7 +220,7 @@ impl ProviderSummarizer {
 impl Summarizer for ProviderSummarizer {
     async fn summarize(&self, messages: &[Message]) -> Result<String, LoomError> {
         let cancel = self.cancel.clone().unwrap_or_default();
-        self.summarize_inner(messages, &cancel).await
+        self.summarize_inner(messages, None, &cancel).await
     }
 
     async fn summarize_with_cancel(
@@ -221,16 +228,16 @@ impl Summarizer for ProviderSummarizer {
         messages: &[Message],
         cancel: &CancellationToken,
     ) -> Result<String, LoomError> {
-        self.summarize_inner(messages, cancel).await
+        self.summarize_inner(messages, None, cancel).await
     }
 
     async fn summarize_with_instructions_and_cancel(
         &self,
         messages: &[Message],
-        _instructions: Option<&str>,
+        instructions: Option<&str>,
         cancel: &CancellationToken,
     ) -> Result<String, LoomError> {
-        self.summarize_inner(messages, cancel).await
+        self.summarize_inner(messages, instructions, cancel).await
     }
 }
 
