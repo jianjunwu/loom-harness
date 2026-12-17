@@ -6,9 +6,10 @@ use async_trait::async_trait;
 use futures::executor::block_on;
 use loom_core::{ErrorKind, LoomError, Message};
 use loom_session::{
-    EntryKind, FileSessionStore, Session, SessionEntry, SessionStore, Summarizer,
-    append_branch_summary, branch_messages_within_budget, branch_since, fork_with_summary,
-    fork_with_summary_with_budget, summarize_branch, summarize_branch_with_budget,
+    EntryId, EntryKind, FileSessionStore, Session, SessionEntry, SessionStore, SessionSummary,
+    Summarizer, append_branch_summary, branch_messages_within_budget, branch_since,
+    fork_with_summary, fork_with_summary_with_budget, summarize_branch,
+    summarize_branch_with_budget,
 };
 
 struct TempDir {
@@ -287,6 +288,104 @@ fn append_messages(store: &FileSessionStore, id: &str, messages: &[Message]) -> 
                 .unwrap()
         })
         .collect()
+}
+
+/// Simulates a concurrent branch switch in the window between `load` and the
+/// subsequent append by moving the leaf after returning the loaded snapshot.
+struct ForkOnLoadStore {
+    inner: FileSessionStore,
+    fork_target: EntryId,
+    mutated: Mutex<bool>,
+}
+
+impl SessionStore for ForkOnLoadStore {
+    fn create(&self) -> Result<Session, LoomError> {
+        self.inner.create()
+    }
+
+    fn load(&self, id: &str) -> Result<Session, LoomError> {
+        let session = self.inner.load(id)?;
+        let mutate = {
+            let mut mutated = self.mutated.lock().unwrap();
+            let was_mutated = *mutated;
+            *mutated = true;
+            !was_mutated
+        };
+        if mutate {
+            self.inner.fork(id, &self.fork_target)?;
+        }
+        Ok(session)
+    }
+
+    fn list(&self) -> Result<Vec<SessionSummary>, LoomError> {
+        self.inner.list()
+    }
+
+    fn append(&self, id: &str, kind: EntryKind) -> Result<SessionEntry, LoomError> {
+        self.inner.append(id, kind)
+    }
+
+    fn append_from(
+        &self,
+        id: &str,
+        parent_id: &EntryId,
+        kind: EntryKind,
+    ) -> Result<SessionEntry, LoomError> {
+        self.inner.append_from(id, parent_id, kind)
+    }
+
+    fn set_leaf(&self, id: &str, leaf: &EntryId) -> Result<(), LoomError> {
+        self.inner.set_leaf(id, leaf)
+    }
+
+    fn fork(&self, id: &str, entry_id: &EntryId) -> Result<Session, LoomError> {
+        self.inner.fork(id, entry_id)
+    }
+
+    fn append_transaction(
+        &self,
+        id: &str,
+        decide: &mut dyn FnMut(&Session) -> Result<Option<EntryKind>, LoomError>,
+    ) -> Result<Option<SessionEntry>, LoomError> {
+        self.inner.append_transaction(id, decide)
+    }
+}
+
+#[test]
+fn append_branch_summary_rejects_concurrent_leaf_change() {
+    let tmp = TempDir::new();
+    let inner = FileSessionStore::new(tmp.path().join("sessions"));
+    let id = inner.create().unwrap().id;
+    let entries = append_messages(
+        &inner,
+        &id,
+        &[
+            Message::user("q1"),
+            Message::assistant_text("r1"),
+            Message::user("q2"),
+        ],
+    );
+    let u1 = &entries[0];
+    let store = ForkOnLoadStore {
+        inner,
+        fork_target: u1.id.clone(),
+        mutated: Mutex::new(false),
+    };
+
+    let error = append_branch_summary(&store, &id, "stale summary", Some(&u1.id))
+        .expect_err("concurrent leaf change must abort the summary append");
+    assert_eq!(error.kind, ErrorKind::Session, "{error:?}");
+    let after = store.inner.load(&id).unwrap();
+    assert_eq!(after.leaf.as_deref(), Some(u1.id.as_str()));
+    assert_eq!(after.entries.len(), entries.len());
+    assert!(
+        after
+            .entries
+            .iter()
+            .all(|entry| !matches!(entry.kind, EntryKind::BranchSummary { .. })),
+        "stale summary must not be appended at the new leaf: {:?}",
+        after.entries
+    );
 }
 
 #[test]

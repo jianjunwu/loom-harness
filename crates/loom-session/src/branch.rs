@@ -15,28 +15,41 @@ pub struct ForkOutcome {
 }
 
 /// Append a branch summary entry. When `from_leaf` is provided it must name an
-/// entry that exists in the session.
+/// entry that exists in the session. The leaf observed during validation must
+/// still be current when the summary is appended, so a concurrent branch
+/// switch cannot attach the summary to a different branch.
 pub fn append_branch_summary(
     store: &dyn SessionStore,
     session_id: &str,
     summary: &str,
     from_leaf: Option<&str>,
 ) -> Result<SessionEntry, LoomError> {
-    if let Some(leaf) = from_leaf {
-        let session = store.load(session_id)?;
-        if session.get(leaf).is_none() {
+    let session = store.load(session_id)?;
+    if let Some(leaf) = from_leaf
+        && session.get(leaf).is_none()
+    {
+        return Err(LoomError::session(format!(
+            "unknown from_leaf entry: {leaf}"
+        )));
+    }
+    let expected_leaf = session.leaf.clone();
+    let entry = store.append_transaction(session_id, &mut |latest| {
+        if latest.leaf != expected_leaf {
+            return Err(LoomError::session("session branch changed concurrently"));
+        }
+        if let Some(leaf) = from_leaf
+            && latest.get(leaf).is_none()
+        {
             return Err(LoomError::session(format!(
                 "unknown from_leaf entry: {leaf}"
             )));
         }
-    }
-    store.append(
-        session_id,
-        EntryKind::BranchSummary {
+        Ok(Some(EntryKind::BranchSummary {
             summary: summary.to_string(),
             from_leaf: from_leaf.map(str::to_string),
-        },
-    )
+        }))
+    })?;
+    entry.ok_or_else(|| LoomError::session("branch summary transaction produced no entry"))
 }
 
 /// Messages projected on the current path strictly after `ancestor_id`.
