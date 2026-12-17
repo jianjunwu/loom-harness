@@ -2,7 +2,8 @@ use futures::StreamExt;
 use loom_core::{
     CancellationToken, ContentBlock, Message, ModelEvent, ModelParams, ModelProvider, ModelRequest,
 };
-use loom_providers::OpenAiResponsesProvider;
+use loom_providers::{OpenAiResponsesProvider, build_responses_request};
+use serde_json::json;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -113,4 +114,55 @@ async fn reasoning_signature_is_captured_from_output_item_done() {
     let parsed: serde_json::Value = serde_json::from_str(signature).unwrap();
     assert_eq!(parsed["id"], "rs_2");
     assert_eq!(parsed["encrypted_content"], "enc");
+}
+
+#[tokio::test]
+async fn reasoning_item_with_empty_summary_and_encrypted_content_is_kept_and_replayed() {
+    let sse = concat!(
+        "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"rs_1\",\"type\":\"reasoning\",\"summary\":[]}}\n\n",
+        "data: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[]}}\n\n",
+        "data: {\"type\":\"response.output_text.delta\",\"output_index\":1,\"item_id\":\"msg_1\",\"content_index\":0,\"delta\":\"hi\"}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"id\":\"rs_1\",\"type\":\"reasoning\",\"summary\":[],\"encrypted_content\":\"opaque\"},{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"hi\"}]}],\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n"
+    );
+    let events = stream_responses(sse).await;
+    let message = message_of(&events);
+    let signature = match message.content.as_slice() {
+        [
+            ContentBlock::Thinking {
+                thinking,
+                signature: Some(signature),
+            },
+            ContentBlock::Text { text },
+        ] => {
+            assert!(thinking.is_empty(), "thinking: {thinking:?}");
+            assert_eq!(text, "hi");
+            signature
+        }
+        other => panic!("expected empty thinking then text, got {other:?}"),
+    };
+    let parsed: serde_json::Value = serde_json::from_str(signature).unwrap();
+    assert_eq!(parsed["id"], "rs_1");
+    assert_eq!(parsed["type"], "reasoning");
+    assert_eq!(parsed["encrypted_content"], "opaque");
+
+    let mut req = request("gpt-4.1");
+    req.messages.push(message.clone());
+    let body = build_responses_request(&req).unwrap();
+    let input = body["input"].as_array().unwrap();
+    assert_eq!(
+        input[1],
+        json!({
+            "id": "rs_1",
+            "type": "reasoning",
+            "summary": [],
+            "encrypted_content": "opaque"
+        })
+    );
+    assert_eq!(
+        input[2],
+        json!({
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "hi"}]
+        })
+    );
 }

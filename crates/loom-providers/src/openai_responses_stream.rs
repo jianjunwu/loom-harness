@@ -192,6 +192,9 @@ impl ResponsesState {
             );
             return matches.then_some(index);
         }
+        if kind == SlotKind::Tool {
+            self.prune_trailing_empty_thinking();
+        }
         let index = self.slots.len();
         self.slots.push(match kind {
             SlotKind::Thinking => ResponsesSlot::Thinking(ResponsesTextState::default()),
@@ -311,10 +314,17 @@ impl ResponsesState {
         entry.sync_canonical(text, index, events, true);
     }
 
+    /// Reserve the thinking block slot when a reasoning item starts streaming
+    /// so later content keeps its block index even if the summary is empty.
+    fn register_thinking(&mut self, key: OutputKey) {
+        self.slot_index(key, SlotKind::Thinking);
+    }
+
     /// Store the canonical reasoning item JSON as the thinking block signature
     /// so later requests can replay the item (including encrypted content).
+    /// Allocates the thinking slot when the reasoning item was never streamed.
     fn set_thinking_signature(&mut self, key: OutputKey, item: &Value) {
-        let Some(&index) = self.output_slots.get(&key) else {
+        let Some(index) = self.slot_index(key, SlotKind::Thinking) else {
             return;
         };
         let ResponsesSlot::Thinking(entry) = &mut self.slots[index] else {
@@ -324,6 +334,23 @@ impl ResponsesState {
             Some(existing) => merge_reasoning_signature(&existing, item),
             None => item.to_string(),
         });
+    }
+
+    /// Tool call deltas emit their block index as soon as the item is added,
+    /// while finalize omits an empty unsigned thinking slot. Drop such a slot
+    /// before allocating the tool so streamed tool indices stay aligned with
+    /// the terminal message.
+    fn prune_trailing_empty_thinking(&mut self) {
+        while matches!(
+            self.slots.last(),
+            Some(ResponsesSlot::Thinking(entry))
+                if entry.text.is_empty() && !has_replay_signature(entry.signature.as_deref())
+        ) {
+            let index = self.slots.len() - 1;
+            self.slots.pop();
+            self.output_slots.retain(|_, slot| *slot != index);
+            self.item_slots.retain(|_, slot| *slot != index);
+        }
     }
 
     fn register_tool(
@@ -601,13 +628,20 @@ pub(crate) fn handle_responses_payload(
             state.sync_thinking_part(key, part_index, text, &mut events);
         }
         "response.output_item.added" => {
-            let key = event_output_key(&value, SlotKind::Tool);
-            if let Some(item) = value.get("item")
-                && item.get("type").and_then(Value::as_str) == Some("function_call")
-            {
-                let call_id = function_call_id(item);
-                let name = item.get("name").and_then(Value::as_str).unwrap_or("");
-                state.register_tool(key, call_id, name, &mut events);
+            if let Some(item) = value.get("item") {
+                match item.get("type").and_then(Value::as_str) {
+                    Some("function_call") => {
+                        let key = event_output_key(&value, SlotKind::Tool);
+                        let call_id = function_call_id(item);
+                        let name = item.get("name").and_then(Value::as_str).unwrap_or("");
+                        state.register_tool(key, call_id, name, &mut events);
+                    }
+                    Some("reasoning") => {
+                        let key = event_output_key(&value, SlotKind::Thinking);
+                        state.register_thinking(key);
+                    }
+                    _ => {}
+                }
             }
         }
         "response.function_call_arguments.delta" => {
@@ -718,6 +752,24 @@ fn message_item_text(item: &Value) -> String {
 
 /// Reasoning items carry summaries in `summary` and optional raw reasoning in
 /// `content`; prefer the summary text, matching the Responses stream events.
+/// True when a stored reasoning signature carries opaque data that must be
+/// replayed even without summary text. An empty reasoning item with only
+/// id/type/summary has nothing to replay and stays omitted.
+fn has_replay_signature(signature: Option<&str>) -> bool {
+    let Some(signature) = signature else {
+        return false;
+    };
+    let Ok(Value::Object(object)) = serde_json::from_str::<Value>(signature) else {
+        return false;
+    };
+    ["encrypted_content", "signature"].into_iter().any(|field| {
+        object
+            .get(field)
+            .and_then(Value::as_str)
+            .is_some_and(|value| !value.is_empty())
+    })
+}
+
 /// Merge a terminal reasoning item into a stored signature, filling in
 /// `encrypted_content` that some providers only include in the completed
 /// response output.
@@ -933,7 +985,7 @@ fn finalize_responses(
     for slot in &state.slots {
         match slot {
             ResponsesSlot::Thinking(entry) => {
-                if !entry.text.is_empty() {
+                if !entry.text.is_empty() || has_replay_signature(entry.signature.as_deref()) {
                     let index = content.len();
                     content.push(ContentBlock::Thinking {
                         thinking: entry.text.clone(),
