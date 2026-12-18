@@ -294,13 +294,22 @@ fn usage_prompt_tokens_includes_cache_tokens() {
         output_tokens: 20,
         cache_read_input_tokens: Some(30),
         cache_creation_input_tokens: Some(5),
+        budget_units: Some(2.5),
     };
     assert_eq!(usage.prompt_tokens(), 135);
+    assert_roundtrip(&usage);
     let plain = loom_core::Usage {
         input_tokens: 7,
         output_tokens: 1,
         cache_read_input_tokens: None,
         cache_creation_input_tokens: None,
+        budget_units: None,
     };
     assert_eq!(plain.prompt_tokens(), 7);
+    assert_roundtrip(&plain);
+    let value = serde_json::to_value(plain).unwrap();
+    assert!(
+        value.get("budget_units").is_none(),
+        "absent units must stay omitted: {value}"
+    );
 }

@@ -142,10 +142,16 @@ impl RolloutBudget {
         }
     }
 
-    /// Record weighted cost for a provider response. Returns whether the
-    /// budget is now exhausted.
+    /// Record cost for a provider response. Returns whether the budget is now
+    /// exhausted. Provider-supplied `budget_units` take precedence for that
+    /// call because they already reflect the provider's own accounting; without
+    /// them, fall back to weighted tokens. Invalid provider units are ignored
+    /// by [`Self::record_units`], matching its fail-closed behavior.
     pub fn record_usage(&self, usage: &Usage) -> bool {
-        self.record_units(self.weighted_cost(usage))
+        match usage.budget_units {
+            Some(units) => self.record_units(units),
+            None => self.record_units(self.weighted_cost(usage)),
+        }
     }
 
     /// Record provider-supplied budget units, taking precedence for that call.

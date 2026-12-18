@@ -354,6 +354,7 @@ data: {"type":"response.completed","response":{"id":"resp_1","status":"completed
                 output_tokens: 34,
                 cache_read_input_tokens: Some(5),
                 cache_creation_input_tokens: None,
+                budget_units: None,
             }),
         }),
     ];
@@ -426,6 +427,7 @@ data: {"type":"response.completed","response":{"id":"resp_2","status":"completed
                 output_tokens: 4,
                 cache_read_input_tokens: None,
                 cache_creation_input_tokens: None,
+                budget_units: None,
             }),
         }),
     ];
@@ -593,10 +595,57 @@ data: {"type":"response.incomplete","response":{"status":"incomplete","incomplet
                 output_tokens: 2,
                 cache_read_input_tokens: None,
                 cache_creation_input_tokens: None,
+                budget_units: None,
             }),
         }),
     ];
     assert_eq!(events, expected);
+}
+
+fn terminal_usage(events: &[ModelEvent]) -> &Usage {
+    events
+        .iter()
+        .find_map(|event| match event {
+            ModelEvent::Message(message) => message.usage.as_ref(),
+            _ => None,
+        })
+        .expect("terminal message usage")
+}
+
+#[tokio::test]
+async fn responses_usage_parses_budget_units_and_omits_absent_field() {
+    let server = MockServer::start().await;
+    let sse = r#"data: {"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"hi"}
+
+data: {"type":"response.completed","response":{"status":"completed","output":[{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"output_text","text":"hi"}]}],"usage":{"input_tokens":5,"output_tokens":6,"budget_units":9.25}}}
+
+"#;
+    Mock::given(method("POST"))
+        .and(path("/responses"))
+        .respond_with(sse_template(sse))
+        .mount(&server)
+        .await;
+    let provider = OpenAiResponsesProvider::from_api_key("test-key").with_base_url(server.uri());
+    let events: Vec<ModelEvent> = provider.stream(stream_request("gpt-4.1")).collect().await;
+    assert_eq!(terminal_usage(&events).budget_units, Some(9.25));
+
+    let server = MockServer::start().await;
+    let sse = r#"data: {"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"hi"}
+
+data: {"type":"response.completed","response":{"status":"completed","output":[{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"output_text","text":"hi"}]}],"usage":{"input_tokens":5,"output_tokens":6}}}
+
+"#;
+    Mock::given(method("POST"))
+        .and(path("/responses"))
+        .respond_with(sse_template(sse))
+        .mount(&server)
+        .await;
+    let provider = OpenAiResponsesProvider::from_api_key("test-key").with_base_url(server.uri());
+    let events: Vec<ModelEvent> = provider.stream(stream_request("gpt-4.1")).collect().await;
+    let usage = terminal_usage(&events);
+    assert_eq!(usage.budget_units, None);
+    let value = json!(usage);
+    assert!(value.get("budget_units").is_none(), "{value}");
 }
 
 #[tokio::test]

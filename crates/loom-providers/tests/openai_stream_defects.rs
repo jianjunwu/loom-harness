@@ -41,3 +41,37 @@ async fn missing_finish_reason_is_a_stream_protocol_error() {
         "missing finish reason must not finalize as a message: {events:?}"
     );
 }
+
+fn terminal_usage(events: &[ModelEvent]) -> &loom_core::Usage {
+    events
+        .iter()
+        .find_map(|event| match event {
+            ModelEvent::Message(message) => message.usage.as_ref(),
+            _ => None,
+        })
+        .expect("terminal message usage")
+}
+
+#[tokio::test]
+async fn openai_usage_parses_budget_units_and_omits_absent_field() {
+    let sse = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":4,\"budget_units\":7.5}}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let events = stream_openai(sse).await;
+    assert_eq!(terminal_usage(&events).budget_units, Some(7.5));
+
+    let sse = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":4}}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let events = stream_openai(sse).await;
+    let usage = terminal_usage(&events);
+    assert_eq!(usage.budget_units, None);
+    let value = serde_json::to_value(usage).unwrap();
+    assert!(value.get("budget_units").is_none(), "{value}");
+}

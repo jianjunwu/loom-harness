@@ -11,7 +11,59 @@ fn usage(input: u64, output: u64) -> Usage {
         output_tokens: output,
         cache_read_input_tokens: None,
         cache_creation_input_tokens: None,
+        budget_units: None,
     }
+}
+
+fn usage_with_units(input: u64, output: u64, units: f64) -> Usage {
+    Usage {
+        input_tokens: input,
+        output_tokens: output,
+        cache_read_input_tokens: None,
+        cache_creation_input_tokens: None,
+        budget_units: Some(units),
+    }
+}
+
+#[test]
+fn provider_budget_units_take_precedence_over_weighted_tokens() {
+    let budget =
+        RolloutBudget::new(RolloutBudgetConfig::new(100, true).with_weights(2.0, 0.5)).unwrap();
+    // Provider units win even though weighted tokens would be 100 * 0.5 + 20 * 2 = 90.
+    let charged = usage_with_units(100, 20, 12.5);
+    assert!(!budget.record_usage(&charged));
+    assert_eq!(budget.used_weighted_tokens(), 12.5);
+    assert!(budget.check_exhausted().is_ok());
+
+    // Usage without provider units falls back to weighted tokens.
+    assert!(budget.record_usage(&usage(100, 20)));
+    assert_eq!(budget.used_weighted_tokens(), 102.5);
+    assert!(budget.is_exhausted());
+    assert_eq!(budget.remaining_tokens(), 0.0);
+}
+
+#[test]
+fn provider_budget_units_overflow_saturates_and_exhausts() {
+    let budget = RolloutBudget::new(RolloutBudgetConfig::new(100, true)).unwrap();
+    assert!(budget.record_usage(&usage_with_units(0, 0, f64::MAX)));
+    assert!(budget.record_usage(&usage_with_units(0, 0, f64::MAX)));
+    assert_eq!(budget.used_weighted_tokens(), f64::MAX);
+    assert!(budget.used_weighted_tokens().is_finite());
+    assert!(budget.is_exhausted());
+    assert!(budget.check_exhausted().is_err());
+}
+
+#[test]
+fn invalid_provider_budget_units_do_not_corrupt_accumulator() {
+    let budget = RolloutBudget::new(RolloutBudgetConfig::new(100, true)).unwrap();
+    assert!(!budget.record_usage(&usage(10, 5)));
+    assert_eq!(budget.used_weighted_tokens(), 15.0);
+    for units in [f64::NAN, -5.0, f64::INFINITY, f64::NEG_INFINITY] {
+        assert!(!budget.record_usage(&usage_with_units(10, 5, units)));
+        assert_eq!(budget.used_weighted_tokens(), 15.0);
+    }
+    assert_eq!(budget.remaining_tokens(), 85.0);
+    assert!(!budget.is_exhausted());
 }
 
 #[test]
@@ -24,6 +76,7 @@ fn weighted_cost_charges_output_and_non_cached_input() {
         output_tokens: 20,
         cache_read_input_tokens: Some(900),
         cache_creation_input_tokens: Some(50),
+        budget_units: None,
     };
     assert_eq!(budget.weighted_cost(&cached), 20.0 * 2.0 + 100.0 * 0.5);
     budget.record_usage(&cached);

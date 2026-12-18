@@ -674,6 +674,7 @@ struct AnthropicUsageState {
     output_tokens: u64,
     cache_read_input_tokens: Option<u64>,
     cache_creation_input_tokens: Option<u64>,
+    budget_units: Option<f64>,
 }
 
 impl AnthropicUsageState {
@@ -695,6 +696,12 @@ impl AnthropicUsageState {
             self.cache_creation_input_tokens =
                 Some(self.cache_creation_input_tokens.unwrap_or(0).max(value));
         }
+        if let Some(value) = usage.get("budget_units").and_then(Value::as_f64) {
+            self.budget_units = Some(
+                self.budget_units
+                    .map_or(value, |current| current.max(value)),
+            );
+        }
     }
 
     fn finish(&self) -> Usage {
@@ -703,6 +710,7 @@ impl AnthropicUsageState {
             output_tokens: self.output_tokens,
             cache_read_input_tokens: self.cache_read_input_tokens,
             cache_creation_input_tokens: self.cache_creation_input_tokens,
+            budget_units: self.budget_units,
         }
     }
 }

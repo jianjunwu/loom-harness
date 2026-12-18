@@ -58,6 +58,7 @@ fn subagent_notification_wire_format_and_roundtrip() {
                 output_tokens: 4,
                 cache_read_input_tokens: Some(5),
                 cache_creation_input_tokens: None,
+                budget_units: None,
             }),
         },
     );

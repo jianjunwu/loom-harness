@@ -60,6 +60,19 @@ fn usage_text(text: &str, input: u64, output: u64) -> Vec<ModelEvent> {
         output_tokens: output,
         cache_read_input_tokens: None,
         cache_creation_input_tokens: None,
+        budget_units: None,
+    });
+    vec![ModelEvent::Message(message)]
+}
+
+fn usage_text_with_units(text: &str, input: u64, output: u64, units: f64) -> Vec<ModelEvent> {
+    let mut message = Message::assistant_text(text);
+    message.usage = Some(Usage {
+        input_tokens: input,
+        output_tokens: output,
+        cache_read_input_tokens: None,
+        cache_creation_input_tokens: None,
+        budget_units: Some(units),
     });
     vec![ModelEvent::Message(message)]
 }
@@ -297,6 +310,59 @@ async fn reminder_tracks_remaining_tokens_and_never_persists() {
     assert!(
         !contains_reminder_text(&entries),
         "session log must never store reminder text"
+    );
+}
+
+#[tokio::test]
+async fn provider_budget_units_charge_units_instead_of_weighted_tokens() {
+    let (_dir, ws) = workspace();
+    let provider = Arc::new(ScriptedProvider::new(vec![usage_text_with_units(
+        "ok", 100, 100, 12.5,
+    )]));
+    let mut session = CodingSession::new_with_provider(
+        &ws,
+        budget_config(false, 1000, vec![]),
+        provider as Arc<dyn ModelProvider>,
+    )
+    .unwrap();
+    assert_eq!(run(&mut session, "hello").await, AgentEndReason::Completed);
+    let budget = session.budget().unwrap();
+    assert_eq!(
+        budget.used_weighted_tokens(),
+        12.5,
+        "provider units must replace weighted tokens (which would be 200)"
+    );
+    assert_eq!(budget.remaining_tokens(), 987.5);
+}
+
+#[tokio::test]
+async fn summarizer_budget_units_charge_units_instead_of_weighted_tokens() {
+    let (_dir, ws) = workspace();
+    let mut config = budget_config(false, 1000, vec![]);
+    config.compaction = Some(CompactionSettings {
+        reserve_ratio: None,
+        keep_turns: Some(1),
+        keep_recent_tokens: None,
+    });
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        usage_text("one", 100, 50),
+        usage_text("two", 100, 50),
+        usage_text_with_units("summary text", 100, 200, 42.5),
+    ]));
+    let mut session =
+        CodingSession::new_with_provider(&ws, config, provider as Arc<dyn ModelProvider>).unwrap();
+    assert_eq!(run(&mut session, "u1").await, AgentEndReason::Completed);
+    assert_eq!(run(&mut session, "u2").await, AgentEndReason::Completed);
+    assert_eq!(session.budget().unwrap().used_weighted_tokens(), 300.0);
+    session
+        .compact(true)
+        .await
+        .unwrap()
+        .expect("compaction entry");
+    assert_eq!(
+        session.budget().unwrap().used_weighted_tokens(),
+        342.5,
+        "summarizer provider units must replace weighted tokens (which would add 300)"
     );
 }
 

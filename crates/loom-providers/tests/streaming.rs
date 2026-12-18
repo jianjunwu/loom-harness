@@ -166,6 +166,7 @@ data: {"type":"message_stop"}
                 output_tokens: 25,
                 cache_read_input_tokens: Some(3),
                 cache_creation_input_tokens: Some(2),
+                budget_units: None,
             }),
         }),
     ];
@@ -292,6 +293,7 @@ data: [DONE]
                 output_tokens: 34,
                 cache_read_input_tokens: Some(5),
                 cache_creation_input_tokens: None,
+                budget_units: None,
             }),
         }),
     ];

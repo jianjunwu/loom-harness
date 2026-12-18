@@ -338,7 +338,7 @@ impl ToolResult {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 pub struct Usage {
     #[serde(default)]
     pub input_tokens: u64,
@@ -348,6 +348,11 @@ pub struct Usage {
     pub cache_read_input_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_creation_input_tokens: Option<u64>,
+    /// Provider-supplied budget units for this response. Absent when the
+    /// provider does not report it, so existing wire/session JSON stays
+    /// unchanged and callers fall back to weighted token accounting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_units: Option<f64>,
 }
 
 impl Usage {

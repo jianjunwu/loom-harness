@@ -348,6 +348,7 @@ impl SessionBackend for TestBackend {
             output_tokens: 5,
             cache_read_input_tokens: None,
             cache_creation_input_tokens: None,
+            budget_units: None,
         });
         let mut emit = |event: AgentEvent| on_event(&event);
         match behavior {

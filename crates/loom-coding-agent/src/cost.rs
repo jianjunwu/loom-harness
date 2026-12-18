@@ -37,6 +37,7 @@ pub(crate) fn cost_report_for(
             output_tokens: total.output_tokens,
             cache_read_input_tokens: Some(total.cache_read_input_tokens),
             cache_creation_input_tokens: Some(total.cache_creation_input_tokens),
+            budget_units: None,
         };
         let cost_usd = total
             .model

@@ -630,6 +630,7 @@ struct OpenAiState {
     output_tokens: u64,
     cache_read_input_tokens: Option<u64>,
     cache_creation_input_tokens: Option<u64>,
+    budget_units: Option<f64>,
     model: String,
 }
 
@@ -736,6 +737,7 @@ impl OpenAiState {
             output_tokens: self.output_tokens,
             cache_read_input_tokens: self.cache_read_input_tokens,
             cache_creation_input_tokens: self.cache_creation_input_tokens,
+            budget_units: self.budget_units,
         }
     }
 
@@ -892,6 +894,9 @@ fn handle_openai_payload(payload: &str, state: &mut OpenAiState) -> Vec<ModelEve
         }
         if let Some(value) = usage.get("completion_tokens").and_then(Value::as_u64) {
             state.output_tokens = value;
+        }
+        if let Some(units) = usage.get("budget_units").and_then(Value::as_f64) {
+            state.budget_units = Some(units);
         }
     }
 

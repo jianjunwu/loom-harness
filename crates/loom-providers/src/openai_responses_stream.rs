@@ -1086,10 +1086,12 @@ fn responses_usage(usage: Option<&Value>) -> Usage {
         .get("output_tokens")
         .and_then(Value::as_u64)
         .unwrap_or(0);
+    let budget_units = usage.get("budget_units").and_then(Value::as_f64);
     Usage {
         input_tokens,
         output_tokens,
         cache_read_input_tokens: cached,
         cache_creation_input_tokens: cache_write,
+        budget_units,
     }
 }

@@ -106,6 +106,7 @@ fn sample_usage(input_tokens: u64) -> Usage {
         output_tokens: 7,
         cache_read_input_tokens: None,
         cache_creation_input_tokens: None,
+        budget_units: None,
     }
 }
 
