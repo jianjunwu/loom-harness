@@ -47,6 +47,7 @@ Do not destroy work outside your own changes.
 
 - When reviewers (subagents or other sessions) report while others are still reviewing, do not summarize or relay their findings piecemeal. Wait until every report is in, then give one report that covers all of them.
 - Before reporting a change as done, re-read the final diff (or every changed file) top to bottom as a stranger would. Passing tests and checks are necessary, not sufficient.
+- Review new features and fixes against harness positioning: name the layer owning each new contract or invariant, say how a secondary host can enable, replace, or disable it, and confirm app-only fixes do not leak application assumptions into harness crates.
 - Do not run `gh pr checkout`, `git switch`, or otherwise move the worktree to a PR branch unless the user explicitly asks. Use `gh pr view`, `gh pr diff`, `gh api`, and `git show <ref>:<path>` to read a PR without changing branches.
 - Prompt templates for issue analysis, PR review, and wrap-up live in `.agents/commands/` (`/issue-analyze`, `/pr-review`, `/wrap-up`).
 
@@ -172,6 +173,7 @@ contract set, configuration surface, and pitfalls are in
 [docs/architecture.md](docs/architecture.md); design rationale is in the
 `.agents/notes/` design records (see Agent Notes below).
 
+- Harness positioning (features and fixes): reusable capability contracts and invariants live in harness crates, app-specific wiring/config/tools/UI live in `loom-coding-agent`, and every new capability or fix is reachable, replaceable, or fixable through public contracts/extensions for secondary hosts without patching harness crates; fix defects at the layer owning the invariant rather than adding a coding-agent workaround ([docs/architecture.md](docs/architecture.md)).
 - `loom-core` stays pure and minimal: no filesystem, network, storage, or UI. It owns the loop and contracts; every capability crate depends on it, never the reverse.
 - The loop hard-codes no storage, filesystem, or UI: it runs on an injected streaming `ModelProvider`, toolkit, hooks, middleware, permission policy/broker, and steering.
 - Context assembly is a two-stage request pipeline: `Hook::on_system_prompt` then system-prompt middleware (fallible `Result`, fail-closed) build `SystemPrompt`; `Hook::transform_context` mutates the working transcript; `convert_to_llm` and `before_provider_request` (fail-closed) run on a request-only copy. `PromptSnapshot` entries are change-driven; the system prompt is never stored as `Role::System` transcript messages in v2.
