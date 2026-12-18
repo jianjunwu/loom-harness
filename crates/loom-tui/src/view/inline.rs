@@ -15,14 +15,13 @@ use crate::theme::Theme;
 
 use super::chrome::box_inner;
 use super::composer::{attachments_line, composer_window, compute_layout};
+use super::file_palette::{compose_file_palette, popup_rows as file_popup_rows};
 use super::footer::footer_line;
 use super::modal::compose_modal;
-use super::palette::compose_palette;
+use super::palette::{MAX_VISIBLE_ROWS as PALETTE_MAX_VISIBLE_ROWS, compose_palette};
 
 /// Maximum height reserved for modal dialogs in the inline live region.
 const MODAL_LIVE_MIN_HEIGHT: u16 = 16;
-/// Maximum visible palette rows when reserving live transcript space.
-const PALETTE_MAX_VISIBLE_ROWS: usize = 7;
 
 /// Composed live region ready for ANSI serialization.
 pub(crate) struct InlineLive {
@@ -74,6 +73,12 @@ pub(crate) fn compose_inline_live(
     } else {
         0
     };
+    let file_palette_active = !modal_open && !palette_active && state.file_search.is_open();
+    let file_palette_height = if file_palette_active {
+        (file_popup_rows(state).min(PALETTE_MAX_VISIBLE_ROWS) + 2) as u16
+    } else {
+        0
+    };
 
     let mut live_height = max_height;
     for _ in 0..4 {
@@ -83,6 +88,9 @@ pub(crate) fn compose_inline_live(
         let mut wanted_transcript = total.min(max_height as usize) as u16;
         if palette_active {
             wanted_transcript = wanted_transcript.max(palette_height);
+        }
+        if file_palette_active {
+            wanted_transcript = wanted_transcript.max(file_palette_height);
         }
         let wanted_transcript = wanted_transcript.min(max_height);
         let mut desired = chrome.saturating_add(wanted_transcript);
@@ -172,6 +180,14 @@ pub(crate) fn compose_inline_live(
         Paragraph::new(palette.lines)
             .style(theme.base)
             .render(palette.area, &mut buffer);
+    }
+    if file_palette_active
+        && let Some(file_palette) = compose_file_palette(area, layout.transcript, state, theme)
+    {
+        Clear.render(file_palette.area, &mut buffer);
+        Paragraph::new(file_palette.lines)
+            .style(theme.base)
+            .render(file_palette.area, &mut buffer);
     }
     if let Some(modal) = state.modals.top()
         && let Some(modal_scene) = compose_modal(area, modal, theme)

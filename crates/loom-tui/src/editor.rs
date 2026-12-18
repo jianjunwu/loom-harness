@@ -303,6 +303,24 @@ impl Editor {
         }
     }
 
+    /// Replace the atom range `start..end` with sanitized plain text and put
+    /// the cursor after the replacement. Indices are clamped to the buffer and
+    /// an inverted range becomes empty. The replacement is one undo step;
+    /// surrounding atoms and paste blocks are preserved.
+    pub fn replace_range(&mut self, start: usize, end: usize, text: &str) -> bool {
+        let len = self.atoms.len();
+        let start = start.min(len);
+        let end = end.clamp(start, len);
+        let sanitized = sanitize_text(text);
+        let replacement = sanitized_atoms(&sanitized);
+        self.begin_edit(false);
+        let inserted = replacement.len();
+        self.atoms.splice(start..end, replacement);
+        self.cursor = start + inserted;
+        self.coalesce_insert = false;
+        true
+    }
+
     /// Insert a line break at the cursor.
     pub fn newline(&mut self) {
         self.begin_edit(false);
@@ -980,6 +998,11 @@ impl Composer {
     /// Insert one character.
     pub fn insert_char(&mut self, ch: char) {
         self.editor.insert_char(ch);
+    }
+
+    /// Replace an atom range with plain text, preserving history browsing.
+    pub fn replace_range(&mut self, start: usize, end: usize, text: &str) -> bool {
+        self.editor.replace_range(start, end, text)
     }
 
     /// Insert a line break.

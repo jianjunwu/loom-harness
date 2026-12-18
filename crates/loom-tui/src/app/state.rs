@@ -9,6 +9,7 @@ use loom_app_client::{
 use loom_core::{ContentBlock, Message, Role};
 
 use crate::editor::Composer;
+use crate::file_search::{FileSearchState, detect_file_token};
 use crate::keymap::KeyMap;
 use crate::notify::{
     AppNotification, FocusState, NotificationContext, NotificationPolicy, NotificationSettings,
@@ -19,7 +20,7 @@ use crate::term::TerminalMode;
 use crate::transcript::{RenderOptions, Transcript};
 use crate::width::{sanitize_text, truncate_with_ellipsis};
 
-use super::effects::{Activity, AttachmentChip, ForkChoice};
+use super::effects::{Activity, AttachmentChip, Effect, ForkChoice};
 use super::modals::{ModalStack, modal_for_interaction};
 
 /// Default terminal width before the first resize event.
@@ -54,6 +55,8 @@ pub struct AppState {
     pub composer: Composer,
     /// Slash-command completion palette.
     pub palette: SlashPalette,
+    /// `@` workspace file-search popup state.
+    pub file_search: FileSearchState,
     /// Open modal dialogs; the last entry is the topmost.
     pub modals: ModalStack,
     /// Pending tool approvals and user-input questions.
@@ -123,6 +126,7 @@ impl AppState {
             transcript: Transcript::from_snapshot(snapshot),
             composer: Composer::new(),
             palette,
+            file_search: FileSearchState::new(),
             modals: ModalStack::new(),
             pending: PendingInteractions::from_snapshot(snapshot),
             models: Vec::new(),
@@ -197,9 +201,21 @@ impl AppState {
             .update_from_input(&self.composer.display_text());
     }
 
-    /// Advance the spinner animation tick.
-    pub fn handle_tick(&mut self) {
+    /// Recompute `@` file-search state from the composer cursor and token.
+    ///
+    /// An open modal suppresses file search and resets any active search.
+    pub fn sync_file_search(&mut self) -> Vec<Effect> {
+        if !self.modals.is_empty() {
+            return self.file_search.reset();
+        }
+        let token = detect_file_token(self.composer.atoms(), self.composer.cursor());
+        self.file_search.sync(token, self.spinner_tick)
+    }
+
+    /// Advance the spinner animation tick and emit any due file-search effect.
+    pub fn handle_tick(&mut self) -> Vec<Effect> {
         self.spinner_tick = self.spinner_tick.wrapping_add(1);
+        self.file_search.on_tick(self.spinner_tick)
     }
 
     /// Open modals for every pending interaction that lacks one, in pending

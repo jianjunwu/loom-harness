@@ -658,3 +658,47 @@ fn handle_edit_key_uses_width_for_vertical_movement() {
     assert!(editor.handle_edit_key(KeyStroke::new(KeyCode::Down, KeyModifiers::NONE), 4));
     assert_eq!(editor.cursor(), 7);
 }
+
+#[test]
+fn replace_range_preserves_paste_atoms_and_undoes_once() {
+    let mut editor = Editor::new();
+    editor.insert_str("before ");
+    editor.insert_str("a\nb\nc\nd\ne");
+    assert!(
+        editor
+            .atoms()
+            .iter()
+            .any(|atom| matches!(atom, Atom::Paste(_)))
+    );
+    editor.insert_str(" @qu tail");
+    let original = editor.expanded_text();
+    let at = editor
+        .atoms()
+        .iter()
+        .position(|atom| matches!(atom, Atom::Text(text) if text == "@"))
+        .expect("@ atom");
+    assert!(editor.replace_range(at, at + 3, "@path/x.rs "));
+    assert_eq!(
+        editor.expanded_text(),
+        original.replacen("@qu", "@path/x.rs ", 1)
+    );
+    assert_eq!(editor.cursor(), at + "@path/x.rs ".chars().count());
+    assert!(
+        editor
+            .atoms()
+            .iter()
+            .any(|atom| matches!(atom, Atom::Paste(_)))
+    );
+
+    assert!(editor.undo());
+    assert_eq!(editor.expanded_text(), original);
+    assert!(
+        editor
+            .atoms()
+            .iter()
+            .any(|atom| matches!(atom, Atom::Paste(_)))
+    );
+    let len = editor.atoms().len();
+    assert!(editor.replace_range(len, len + 5, "X"));
+    assert_eq!(editor.expanded_text(), format!("{original}X"));
+}

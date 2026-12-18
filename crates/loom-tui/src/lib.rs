@@ -15,6 +15,7 @@ pub mod app;
 pub mod diff;
 pub mod editor;
 pub mod error;
+pub mod file_search;
 pub mod frame;
 pub mod highlight;
 pub mod input;
@@ -42,6 +43,9 @@ pub use editor::{
     MAX_HISTORY, MAX_UNDO, PASTE_MAX_CHARS, PASTE_MAX_NEWLINES, PasteBlock, paste_label,
 };
 pub use error::TuiError;
+pub use file_search::{
+    FILE_SEARCH_DEBOUNCE_TICKS, FileSearchState, FileToken, detect_file_token, mention_text,
+};
 pub use frame::FrameCoalescer;
 pub use highlight::highlight_code;
 pub use input::{KeyAction, KeyStroke, TermInput, TermKey, convert_event, default_action};

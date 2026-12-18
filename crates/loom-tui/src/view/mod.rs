@@ -7,6 +7,7 @@
 
 mod chrome;
 mod composer;
+mod file_palette;
 mod footer;
 mod format;
 pub(crate) mod inline;

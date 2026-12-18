@@ -12,12 +12,33 @@ use super::format::{sanitize_inline, spans_width, truncate_spans};
 
 const MAX_PALETTE_WIDTH: u16 = 72;
 const MIN_PALETTE_WIDTH: u16 = 10;
-const MAX_VISIBLE_ROWS: usize = 7;
+pub(crate) const MAX_VISIBLE_ROWS: usize = 7;
 
 /// Composed palette popup lines and area.
 pub(crate) struct PaletteScene {
     pub area: Rect,
     pub lines: Vec<Line<'static>>,
+}
+
+/// Compute the popup rectangle clamped to the bottom of `transcript`.
+pub(crate) fn palette_rect(area: Rect, transcript: Rect, rows: usize) -> Option<Rect> {
+    if transcript.width < 3 || transcript.height < 3 {
+        return None;
+    }
+    let width = MAX_PALETTE_WIDTH
+        .min(area.width.saturating_sub(2).max(MIN_PALETTE_WIDTH))
+        .min(area.width);
+    if width < 3 {
+        return None;
+    }
+    let desired_height = (rows.min(MAX_VISIBLE_ROWS) + 2) as u16;
+    let height = desired_height.min(transcript.height);
+    if height < 3 {
+        return None;
+    }
+    let x = area.x + (area.width - width) / 2;
+    let y = transcript.y + transcript.height - height;
+    Some(Rect::new(x, y, width, height))
 }
 
 /// Compose the slash-command palette over the bottom of the transcript area.
@@ -34,24 +55,10 @@ pub(crate) fn compose_palette(
         return None;
     }
     let matches = state.palette.matches();
-    if matches.is_empty() || transcript.width < 3 || transcript.height < 3 {
+    if matches.is_empty() {
         return None;
     }
-
-    let width = MAX_PALETTE_WIDTH
-        .min(area.width.saturating_sub(2).max(MIN_PALETTE_WIDTH))
-        .min(area.width);
-    if width < 3 {
-        return None;
-    }
-    let desired_height = (matches.len().min(MAX_VISIBLE_ROWS) + 2) as u16;
-    let height = desired_height.min(transcript.height);
-    if height < 3 {
-        return None;
-    }
-    let x = area.x + (area.width - width) / 2;
-    let y = transcript.y + transcript.height - height;
-    let rect = Rect::new(x, y, width, height);
+    let rect = palette_rect(area, transcript, matches.len())?;
 
     let inner = box_inner(rect);
     let mut inner_lines = Vec::new();

@@ -392,8 +392,8 @@ fn focus_events_are_ignored() {
 #[test]
 fn tick_increments_spinner() {
     let mut state = new_state();
-    state.handle_tick();
-    state.handle_tick();
+    let _ = state.handle_tick();
+    let _ = state.handle_tick();
     assert_eq!(state.spinner_tick, 2);
 }
 

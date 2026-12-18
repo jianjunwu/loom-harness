@@ -553,6 +553,29 @@ frontends.
   `ProtocolExtensionUiBroker` after session creation, headless/direct sessions
   fail closed without hanging, and reloads keep the adapter attached while
   stale generations fail before any broker call. No protocol methods are added.
+  The line REPL installs `ReplUiBroker` in `run_repl_with_lines_mode` before
+  processing commands and clears it on exit; headless and direct sessions still
+  have no broker and fail closed immediately. The broker implements
+  `loom_app_server::ExtensionUiBroker` by queueing commands to `ReplUiPump`,
+  which runs on the REPL task and shares the REPL's own input line stream and
+  output writer, so no lock is held across line I/O and extension UI works both
+  while a command future is awaited and during a turn. Documents are validated
+  with the protocol validator; title/text/list/progress render sanitized and
+  bounded without terminal escapes, and interactive confirm/select/input fields
+  (including those nested in rows and forms) are prompted sequentially in
+  traversal order, accepting `y`/`yes`/`n`/`no`, 1-based numbers or exact
+  options, and blank defaults, re-prompting on invalid answers; values use
+  protocol scalar types keyed by control id. Input hints render as
+  `hint: ...`, `secret` input is not masked, and `multiline` input is read as a
+  single line. A trimmed `:cancel` line cancels the active request with
+  `action = cancelled` and empty values; end of input cancels all pending and
+  queued requests and cancels later ones immediately, so no wait can hang.
+  Documents without interactive nodes stay pending until `wait`, which resolves
+  them as `submitted` with empty values; `update` re-renders the pending
+  document (notice plus first prompt), resets collected values, and wakes a
+  waiter if the updated document is static; `close` and `close_session` fail
+  waiters with a `Cancelled` error and clear the display. REPL exit fails any
+  pending requests and rejects new ones.
 - Workspace file search (`loom-app-server::search` and `handlers/files.rs`)
   runs on demand with no persistent index and no session, using
   `ServerConfig.workspace.root` as the boundary (`-32003` when unconfigured or
@@ -658,6 +681,18 @@ frontends.
   entry; load and switch errors keep the picker open with the error reported,
   stale session results are ignored, and a successful switch or fork closes
   the picker and reloads the transcript. `/fork` keeps its fork-point picker.
+  `@` workspace file search opens a popup over the transcript in both
+  fullscreen and inline live regions for a token at the composer cursor (`@` at
+  the start or after whitespace, non-whitespace query up to the cursor). Query
+  changes debounce on animation ticks, cancel any in-flight search, and ignore
+  stale search ids/queries; `files/search` and `files/search/cancel` effects run
+  on concurrently spawned tasks instead of the ordered mutation worker so a
+  cancel never queues behind an in-flight search, and the runner aborts and
+  joins them on exit. The popup highlights matched path character indices,
+  selects with Up/Down, renders loading/empty/error/truncated states, and keeps
+  search errors out of the transcript. Tab/Enter replace the `@query` range
+  with `@path ` in one undo step; accepted paths may contain spaces (the typed
+  query cannot); Esc dismisses the popup without cancelling a running turn.
   Tests use `loom_tui` snapshot/`TestBackend`-style frame checks
   for rendering and a `portable-pty` + `vt100` + wiremock end-to-end test in
   `loom-coding-agent` (redirected streams also exercise the line REPL

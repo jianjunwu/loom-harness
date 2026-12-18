@@ -3,17 +3,18 @@ mod transcript_support;
 
 use app_support::*;
 use crossterm::event::KeyCode;
+use loom_app_client::{FileSearchMatch, FileSearchResult};
 use loom_core::{ContentBlock, Message, Role};
 use loom_tui::app::modal_for_interaction;
 use loom_tui::{
-    Activity, AppState, AttachmentChip, OverlayKind, Scene, Theme, compose, display_width,
-    render_frame,
+    Activity, AppState, AttachmentChip, FILE_SEARCH_DEBOUNCE_TICKS, OverlayKind, RpcOutcome, Scene,
+    Theme, compose, display_width, render_frame,
 };
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Line;
 use serde_json::json;
 
@@ -607,4 +608,225 @@ fn tiny_areas_render_frame_matches_composed_scene() {
         type_text(&mut ask, "answer");
         assert_scene_parity(&mut ask, width, height);
     }
+}
+
+fn file_match(path: &str, indices: &[usize]) -> FileSearchMatch {
+    FileSearchMatch {
+        path: path.to_string(),
+        score: 10,
+        indices: indices.to_vec(),
+    }
+}
+
+fn drive_file_search(
+    state: &mut AppState,
+    query: &str,
+    matches: Vec<FileSearchMatch>,
+    truncated: bool,
+) {
+    type_text(state, query);
+    let search_id = state
+        .file_search
+        .active_search_id()
+        .expect("search id")
+        .to_string();
+    let mut effects = Vec::new();
+    for _ in 0..FILE_SEARCH_DEBOUNCE_TICKS {
+        effects.extend(state.handle_tick());
+    }
+    assert!(effects.iter().any(|effect| matches!(
+        effect,
+        loom_tui::Effect::FileSearch { search_id: id, .. } if id == &search_id
+    )));
+    state.apply_rpc(RpcOutcome::FileSearch {
+        search_id: search_id.clone(),
+        query: query.trim_start_matches('@').to_string(),
+        result: Ok(FileSearchResult {
+            search_id,
+            query: query.trim_start_matches('@').to_string(),
+            matches,
+            truncated,
+        }),
+    });
+}
+
+fn overlay_text(overlay: &loom_tui::SceneOverlay) -> String {
+    overlay
+        .lines
+        .iter()
+        .map(|line| {
+            line.spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn scene_parity_for_file_search_palette_and_highlight() {
+    let mut state = new_state();
+    drive_file_search(
+        &mut state,
+        "@ma",
+        vec![
+            file_match("src/main.rs", &[0, 1, 4]),
+            file_match("src/lib.rs", &[0, 1, 2]),
+            file_match("docs/readme.md", &[0, 1]),
+        ],
+        true,
+    );
+    press(&mut state, key(KeyCode::Down));
+    assert_eq!(state.file_search.selected_index(), 1);
+
+    let theme = Theme::dark();
+    let scene = assert_scene_parity(&mut state, 80, 20);
+    let overlay = scene
+        .overlay(OverlayKind::FileSearch)
+        .expect("file search overlay");
+    assert!(overlay.clear);
+    assert!(overlay.area.width <= 72);
+    assert!(overlay.area.y >= scene.transcript.area.y);
+    assert!(
+        overlay.area.y + overlay.area.height
+            <= scene.transcript.area.y + scene.transcript.area.height
+    );
+    assert_eq!(overlay.lines.len(), overlay.area.height as usize);
+    let text = overlay_text(overlay);
+    assert!(text.contains("Files (truncated)"), "{text}");
+    assert!(text.contains("src/main.rs"), "{text}");
+    assert!(text.contains("src/lib.rs"), "{text}");
+    assert!(text.contains("› "), "{text}");
+
+    let unselected = overlay
+        .lines
+        .iter()
+        .find(|line| {
+            line.spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>()
+                .contains("src/main.rs")
+        })
+        .expect("unselected row");
+    let spans: Vec<(&str, Style)> = unselected
+        .spans
+        .iter()
+        .map(|span| (span.content.as_ref(), span.style))
+        .collect();
+    assert!(
+        spans
+            .iter()
+            .any(|(text, style)| *text == "sr" && *style == theme.accent),
+        "{spans:?}"
+    );
+    assert!(
+        spans
+            .iter()
+            .any(|(text, style)| *text == "c/" && *style == theme.base),
+        "{spans:?}"
+    );
+
+    let selected = overlay
+        .lines
+        .iter()
+        .find(|line| {
+            line.spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>()
+                .contains("src/lib.rs")
+        })
+        .expect("selected row");
+    assert!(selected.spans[0].content.as_ref() == "│");
+    let highlight = theme
+        .selection
+        .add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
+    assert!(
+        selected
+            .spans
+            .iter()
+            .any(|span| { span.content.as_ref() == "src" && span.style == highlight }),
+        "{:?}",
+        selected.spans
+    );
+    assert!(
+        selected
+            .spans
+            .iter()
+            .any(|span| { span.content.as_ref() == "/lib.rs" && span.style == theme.selection }),
+        "{:?}",
+        selected.spans
+    );
+
+    // Very narrow or tiny terminals compose without panicking.
+    for (width, height) in [(12, 5), (10, 4), (4, 3), (0, 0)] {
+        let _ = compose(&mut state, Rect::new(0, 0, width, height), &theme);
+    }
+    let wide = compose(&mut state, Rect::new(0, 0, 200, 20), &theme);
+    assert!(
+        wide.overlay(OverlayKind::FileSearch)
+            .is_none_or(|overlay| overlay.area.width <= 72)
+    );
+}
+
+#[test]
+fn file_search_palette_renders_loading_empty_and_error_states() {
+    let mut state = new_state();
+    type_text(&mut state, "@");
+    let theme = Theme::dark();
+    let scene = compose(&mut state, Rect::new(0, 0, 80, 20), &theme);
+    let overlay = scene
+        .overlay(OverlayKind::FileSearch)
+        .expect("bare @ popup");
+    assert!(overlay_text(overlay).contains("Type a file name after @"));
+
+    let mut state = new_state();
+    type_text(&mut state, "@ma");
+    let search_id = state
+        .file_search
+        .active_search_id()
+        .expect("search id")
+        .to_string();
+    let mut effects = Vec::new();
+    for _ in 0..FILE_SEARCH_DEBOUNCE_TICKS {
+        effects.extend(state.handle_tick());
+    }
+    assert!(!effects.is_empty());
+    assert!(state.file_search.is_loading());
+    let scene = compose(&mut state, Rect::new(0, 0, 80, 20), &theme);
+    let overlay = scene
+        .overlay(OverlayKind::FileSearch)
+        .expect("loading popup");
+    let text = overlay_text(overlay);
+    assert!(text.contains("Files"), "{text}");
+    assert!(text.contains("Searching files"), "{text}");
+
+    state.apply_rpc(RpcOutcome::FileSearch {
+        search_id: search_id.clone(),
+        query: "ma".to_string(),
+        result: Ok(FileSearchResult {
+            search_id: search_id.clone(),
+            query: "ma".to_string(),
+            matches: Vec::new(),
+            truncated: false,
+        }),
+    });
+    let scene = compose(&mut state, Rect::new(0, 0, 80, 20), &theme);
+    let overlay = scene.overlay(OverlayKind::FileSearch).expect("empty popup");
+    assert!(overlay_text(overlay).contains("No matching files"));
+
+    state.apply_rpc(RpcOutcome::FileSearch {
+        search_id,
+        query: "ma".to_string(),
+        result: Err(loom_app_client::ClientError::Rpc(
+            loom_app_client::RpcError::new(-32000, "workspace is not configured"),
+        )),
+    });
+    let scene = compose(&mut state, Rect::new(0, 0, 80, 20), &theme);
+    let overlay = scene.overlay(OverlayKind::FileSearch).expect("error popup");
+    let text = overlay_text(overlay);
+    assert!(text.contains("workspace is not configured"), "{text}");
+    assert!(state.status_hint.is_none());
 }

@@ -23,6 +23,10 @@ pub(crate) enum DispatchOutcome {
 
 impl AppState {
     pub(super) fn handle_key(&mut self, key: KeyStroke) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        if !self.modals.is_empty() {
+            effects.extend(self.file_search.reset());
+        }
         let clears_or_quits =
             self.keymap.resolve(&DEFAULT_LOOKUP_CONTEXTS, key) == Some(Action::ClearOrQuit);
         if !clears_or_quits {
@@ -30,15 +34,19 @@ impl AppState {
             self.status_hint = None;
         }
         match self.dispatch_key(key) {
-            DispatchOutcome::Handled(effects) => effects,
-            DispatchOutcome::Declined => Vec::new(),
+            DispatchOutcome::Handled(mut handled) => {
+                effects.append(&mut handled);
+                effects
+            }
+            DispatchOutcome::Declined => effects,
         }
     }
 
     fn dispatch_key(&mut self, key: KeyStroke) -> DispatchOutcome {
-        let handlers: [fn(&mut AppState, KeyStroke) -> DispatchOutcome; 3] = [
+        let handlers: [fn(&mut AppState, KeyStroke) -> DispatchOutcome; 4] = [
             Self::dispatch_modal_key,
             Self::dispatch_palette_key,
+            Self::dispatch_file_palette_key,
             Self::dispatch_main_key,
         ];
         for handler in handlers {
@@ -100,12 +108,57 @@ impl AppState {
         }
     }
 
+    fn dispatch_file_palette_key(&mut self, key: KeyStroke) -> DispatchOutcome {
+        if !self.file_search.is_open() {
+            return DispatchOutcome::Declined;
+        }
+        match self.keymap.resolve(&[Context::Palette], key) {
+            Some(Action::PaletteDismiss) => {
+                let effects = self.file_search.dismiss();
+                DispatchOutcome::Handled(effects)
+            }
+            Some(Action::PalettePrev) if !self.file_search.matches().is_empty() => {
+                self.file_search.move_selection(-1);
+                DispatchOutcome::Handled(Vec::new())
+            }
+            Some(Action::PaletteNext) if !self.file_search.matches().is_empty() => {
+                self.file_search.move_selection(1);
+                DispatchOutcome::Handled(Vec::new())
+            }
+            Some(Action::PaletteAccept) if !self.file_search.matches().is_empty() => {
+                let effects = self.accept_file_search();
+                DispatchOutcome::Handled(effects)
+            }
+            _ => DispatchOutcome::Declined,
+        }
+    }
+
+    fn accept_file_search(&mut self) -> Vec<Effect> {
+        let Some(path) = self
+            .file_search
+            .selected_match()
+            .map(|found| found.path.clone())
+        else {
+            return Vec::new();
+        };
+        let Some(token) = self.file_search.token().cloned() else {
+            return Vec::new();
+        };
+        let mention = crate::file_search::mention_text(&path);
+        self.composer
+            .replace_range(token.start, token.end, &mention);
+        let effects = self.file_search.reset();
+        self.sync_palette();
+        effects
+    }
+
     fn dispatch_main_key(&mut self, key: KeyStroke) -> DispatchOutcome {
         match self.keymap.resolve(&DEFAULT_LOOKUP_CONTEXTS, key) {
             Some(action) => DispatchOutcome::Handled(self.perform_action(action, key)),
             None => {
-                if self.delegate_edit(key) {
-                    DispatchOutcome::Handled(Vec::new())
+                let (handled, effects) = self.delegate_edit(key);
+                if handled {
+                    DispatchOutcome::Handled(effects)
                 } else {
                     DispatchOutcome::Declined
                 }
@@ -129,15 +182,16 @@ impl AppState {
                 Vec::new()
             }
             Action::Help => {
+                let effects = self.file_search.reset();
                 self.open_help();
-                Vec::new()
+                effects
             }
             Action::Cancel => {
                 if self.running {
                     vec![Effect::Cancel]
                 } else {
                     self.palette.reset();
-                    Vec::new()
+                    self.file_search.reset()
                 }
             }
             Action::Submit => self.submit(false),
@@ -155,46 +209,49 @@ impl AppState {
             Action::ScrollTop => {
                 if self.composer.is_empty() {
                     self.transcript.scroll_top();
+                    Vec::new()
                 } else {
-                    self.delegate_edit(key);
+                    self.delegate_edit(key).1
                 }
-                Vec::new()
             }
             Action::ScrollBottom => {
                 if self.composer.is_empty() {
                     self.transcript.scroll_bottom();
+                    Vec::new()
                 } else {
-                    self.delegate_edit(key);
+                    self.delegate_edit(key).1
                 }
-                Vec::new()
             }
             Action::HistoryPrev => {
                 if self.composer.is_empty() || self.composer.history_index().is_some() {
+                    let mut effects = Vec::new();
                     if self.composer.history_prev() {
                         self.sync_palette();
+                        effects.extend(self.sync_file_search());
                     }
+                    effects
                 } else {
-                    self.delegate_edit(key);
+                    self.delegate_edit(key).1
                 }
-                Vec::new()
             }
             Action::HistoryNext => {
                 if self.composer.is_empty() || self.composer.history_index().is_some() {
+                    let mut effects = Vec::new();
                     if self.composer.history_next() {
                         self.sync_palette();
+                        effects.extend(self.sync_file_search());
                     }
+                    effects
                 } else {
-                    self.delegate_edit(key);
+                    self.delegate_edit(key).1
                 }
-                Vec::new()
             }
             Action::Complete => Vec::new(),
             Action::Suspend => {
                 if self.composer.is_empty() {
                     vec![Effect::Suspend]
                 } else {
-                    self.delegate_edit(key);
-                    Vec::new()
+                    self.delegate_edit(key).1
                 }
             }
             // Context-specific palette and modal actions are consumed by their
@@ -208,7 +265,7 @@ impl AppState {
             self.composer.clear();
             self.attachments.clear();
             self.palette.reset();
-            return Vec::new();
+            return self.file_search.reset();
         }
         if self.quit_armed {
             self.quit = true;
@@ -226,13 +283,15 @@ impl AppState {
         }
     }
 
-    pub(super) fn delegate_edit(&mut self, key: KeyStroke) -> bool {
+    pub(super) fn delegate_edit(&mut self, key: KeyStroke) -> (bool, Vec<Effect>) {
         let width = self.composer_width();
         let handled = self.composer.handle_edit_key(key, width);
+        let mut effects = Vec::new();
         if handled {
             self.sync_palette();
+            effects.extend(self.sync_file_search());
         }
-        handled
+        (handled, effects)
     }
 
     fn page_rows(&self) -> usize {

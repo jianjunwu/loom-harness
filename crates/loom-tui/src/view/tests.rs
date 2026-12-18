@@ -291,3 +291,91 @@ fn modal_geometry_clamps_for_tiny_terminals() {
     assert_eq!(modal_rect(area(80, 24), 10), Rect::new(2, 7, 76, 10));
     assert_eq!(modal_rect(area(100, 24), 10), Rect::new(10, 7, 80, 10));
 }
+
+#[test]
+fn inline_live_composes_file_search_popup_with_highlight_and_selection() {
+    use super::inline::compose_inline_live;
+    use crate::app::RpcOutcome;
+    use crate::file_search::FILE_SEARCH_DEBOUNCE_TICKS;
+    use loom_app_client::{FileSearchMatch, FileSearchResult};
+
+    let mut state = test_state();
+    state.composer.set_text("@ma");
+    let _ = state.sync_file_search();
+    let search_id = state
+        .file_search
+        .active_search_id()
+        .expect("search id")
+        .to_string();
+    let mut effects = Vec::new();
+    for _ in 0..FILE_SEARCH_DEBOUNCE_TICKS {
+        effects.extend(state.handle_tick());
+    }
+    assert!(
+        effects
+            .iter()
+            .any(|effect| matches!(effect, crate::app::Effect::FileSearch { .. }))
+    );
+    state.apply_rpc(RpcOutcome::FileSearch {
+        search_id: search_id.clone(),
+        query: "ma".to_string(),
+        result: Ok(FileSearchResult {
+            search_id: search_id.clone(),
+            query: "ma".to_string(),
+            matches: vec![
+                FileSearchMatch {
+                    path: "src/main.rs".to_string(),
+                    score: 10,
+                    indices: vec![0, 1, 4],
+                },
+                FileSearchMatch {
+                    path: "src/lib.rs".to_string(),
+                    score: 9,
+                    indices: vec![0, 1, 2],
+                },
+            ],
+            truncated: false,
+        }),
+    });
+    state.file_search.move_selection(1);
+
+    let theme = Theme::dark();
+    let live = compose_inline_live(&mut state, 0, false, 80, 24, &theme);
+    let lines: Vec<String> = (0..live.height)
+        .map(|y| {
+            (0..80)
+                .map(|x| live.buffer[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect();
+    let text = lines.join("\n");
+    assert!(text.contains("Files"), "{text}");
+    assert!(text.contains("src/main.rs"), "{text}");
+    assert!(text.contains("src/lib.rs"), "{text}");
+    assert!(text.contains("› "), "{text}");
+
+    let first_y = lines
+        .iter()
+        .position(|line| line.contains("src/main.rs"))
+        .expect("unselected row");
+    let first_x = char_offset(&lines[first_y], "src/main.rs");
+    let cell = &live.buffer[(first_x, first_y as u16)];
+    assert_eq!(cell.fg, theme.accent.fg.unwrap_or_default());
+    let selected_y = lines
+        .iter()
+        .position(|line| line.contains("src/lib.rs"))
+        .expect("selected row");
+    let selected_x = char_offset(&lines[selected_y], "src/lib.rs");
+    let selected_cell = &live.buffer[(selected_x, selected_y as u16)];
+    assert_eq!(selected_cell.bg, theme.selection.bg.unwrap_or_default());
+
+    // Tiny inline live regions stay bounded and do not panic.
+    for (width, height) in [(10, 4), (4, 2), (0, 0)] {
+        let _ = compose_inline_live(&mut state, 0, false, width, height, &theme);
+    }
+}
+
+fn char_offset(line: &str, needle: &str) -> u16 {
+    let byte = line.find(needle).expect("needle in line");
+    line[..byte].chars().count() as u16
+}

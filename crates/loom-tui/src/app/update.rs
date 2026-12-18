@@ -142,6 +142,7 @@ impl AppState {
                     kind: interaction.kind.clone(),
                 };
                 self.queue_notification_trigger(&trigger);
+                return self.file_search.reset();
             }
             SessionEvent::InteractionResolved { interaction_id, .. } => {
                 self.pending.apply(event);
@@ -186,7 +187,7 @@ impl AppState {
         match outcome {
             RpcOutcome::Opened(Ok(opened)) => {
                 self.apply_opened(opened);
-                Vec::new()
+                self.file_search.reset()
             }
             RpcOutcome::Opened(Err(error)) => {
                 self.report_error("open session", &error);
@@ -197,6 +198,7 @@ impl AppState {
                 // from must not replace the current transcript.
                 if result.snapshot.session_id == self.session_id {
                     self.apply_reloaded(&result.snapshot);
+                    return self.file_search.reset();
                 }
                 Vec::new()
             }
@@ -353,6 +355,7 @@ impl AppState {
                             body,
                             scroll: 0,
                         });
+                        return self.file_search.reset();
                     }
                     Err(error) => self.report_error("list extensions", &error),
                 }
@@ -384,6 +387,15 @@ impl AppState {
                 }
                 Vec::new()
             }
+            RpcOutcome::FileSearch {
+                search_id,
+                query,
+                result,
+            } => {
+                self.file_search.apply_result(&search_id, &query, result);
+                Vec::new()
+            }
+            RpcOutcome::FileSearchCancelled { .. } => Vec::new(),
             RpcOutcome::Error { context, error } => {
                 self.report_error(context, &error);
                 Vec::new()
@@ -400,7 +412,7 @@ impl AppState {
         }
         self.composer.insert_str(text);
         self.sync_palette();
-        Vec::new()
+        self.sync_file_search()
     }
 
     fn set_context(&mut self, context: Option<ContextUsage>) {

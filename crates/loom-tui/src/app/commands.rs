@@ -38,6 +38,7 @@ impl AppState {
         if text_is_blank && self.attachments.is_empty() {
             return Vec::new();
         }
+        let search_effects = self.file_search.reset();
 
         let invocation = if self.attachments.is_empty() {
             parse_slash(&text)
@@ -48,7 +49,9 @@ impl AppState {
             self.composer.set_text("");
             self.palette.reset();
             self.attachments.clear();
-            return self.dispatch_slash(&invocation.name, &invocation.arguments);
+            let mut effects = search_effects;
+            effects.extend(self.dispatch_slash(&invocation.name, &invocation.arguments));
+            return effects;
         }
 
         let mut content = Vec::new();
@@ -72,7 +75,9 @@ impl AppState {
         }
         self.composer.set_text("");
         self.palette.reset();
-        vec![Effect::Prompt { content, behavior }]
+        let mut effects = search_effects;
+        effects.push(Effect::Prompt { content, behavior });
+        effects
     }
 
     fn dispatch_slash(&mut self, original_name: &str, arguments: &str) -> Vec<Effect> {

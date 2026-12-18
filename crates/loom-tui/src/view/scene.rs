@@ -16,6 +16,7 @@ use crate::transcript::TranscriptRow;
 
 use super::chrome::{box_inner, framed_box};
 use super::composer::{attachments_line, composer_window, compute_layout};
+use super::file_palette::compose_file_palette;
 use super::footer::footer_line;
 use super::modal::compose_modal;
 use super::palette::compose_palette;
@@ -95,6 +96,8 @@ impl TranscriptScene {
 pub enum OverlayKind {
     /// Slash-command palette.
     Palette,
+    /// `@` file-search popup.
+    FileSearch,
     /// Topmost modal dialog.
     Modal,
 }
@@ -206,12 +209,25 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
     });
 
     let mut overlays = Vec::new();
+    let mut palette_shown = false;
     if !modal_open && let Some(palette) = compose_palette(area, layout.transcript, state, theme) {
+        palette_shown = true;
         overlays.push(SceneOverlay {
             kind: OverlayKind::Palette,
             area: palette.area,
             clear: true,
             lines: palette.lines,
+        });
+    }
+    if !modal_open
+        && !palette_shown
+        && let Some(file_palette) = compose_file_palette(area, layout.transcript, state, theme)
+    {
+        overlays.push(SceneOverlay {
+            kind: OverlayKind::FileSearch,
+            area: file_palette.area,
+            clear: true,
+            lines: file_palette.lines,
         });
     }
     let mut modal_cursor = None;

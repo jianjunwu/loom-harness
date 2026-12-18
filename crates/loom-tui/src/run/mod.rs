@@ -15,6 +15,7 @@ use loom_app_client::{
     AppClient, ClientError, ClientEvent, EventStream as ClientEventStream, SessionEventParams,
 };
 use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 use tokio::time::{MissedTickBehavior, interval_at, sleep_until};
 
 use crate::app::{AppState, Effect, OpenedSession, RpcOutcome, SessionTarget};
@@ -168,19 +169,22 @@ async fn event_loop(
     let (rpc_tx, rpc_rx) = mpsc::unbounded_channel::<RpcOutcome>();
     let (effect_tx, effect_rx) = mpsc::unbounded_channel::<(Effect, String)>();
     let worker_client = client.clone();
+    let search_rpc_tx = rpc_tx.clone();
     let mut worker = tokio::spawn(async move {
         effect_worker(worker_client, effect_rx, rpc_tx).await;
     });
 
-    let result = event_loop_inner(
+    let result = event_loop_inner(EventLoopInputs {
         session,
         state,
         theme,
         events,
         term_events,
-        &effect_tx,
+        effect_tx: &effect_tx,
         rpc_rx,
-    )
+        client,
+        search_rpc_tx: &search_rpc_tx,
+    })
     .await;
 
     drop(effect_tx);
@@ -214,147 +218,150 @@ async fn wait_for_frame(target: Option<tokio::time::Instant>) {
     }
 }
 
-async fn event_loop_inner(
-    session: &mut TerminalSession,
-    state: &mut AppState,
-    theme: &Theme,
-    events: &mut ClientEventStream,
-    term_events: &mut TermEventStream,
-    effect_tx: &mpsc::UnboundedSender<(Effect, String)>,
-    mut rpc_rx: mpsc::UnboundedReceiver<RpcOutcome>,
-) -> Result<(), TuiError> {
-    let start = Instant::now();
-    let mut coalescer = FrameCoalescer::new(FRAME_INTERVAL);
-    coalescer.request_immediate(Duration::ZERO);
+struct EventLoopInputs<'a> {
+    session: &'a mut TerminalSession,
+    state: &'a mut AppState,
+    theme: &'a Theme,
+    events: &'a mut ClientEventStream,
+    term_events: &'a mut TermEventStream,
+    effect_tx: &'a mpsc::UnboundedSender<(Effect, String)>,
+    rpc_rx: mpsc::UnboundedReceiver<RpcOutcome>,
+    client: &'a AppClient,
+    search_rpc_tx: &'a mpsc::UnboundedSender<RpcOutcome>,
+}
+
+struct LoopShared<'a> {
+    effect_tx: &'a mpsc::UnboundedSender<(Effect, String)>,
+    client: &'a AppClient,
+    rpc_tx: &'a mpsc::UnboundedSender<RpcOutcome>,
+    search_tasks: JoinSet<()>,
+    pending_switches: usize,
+    coalescer: FrameCoalescer,
+    start: Instant,
+}
+
+async fn event_loop_inner(inputs: EventLoopInputs<'_>) -> Result<(), TuiError> {
+    let EventLoopInputs {
+        session,
+        state,
+        theme,
+        events,
+        term_events,
+        effect_tx,
+        mut rpc_rx,
+        client,
+        search_rpc_tx,
+    } = inputs;
+    let mut shared = LoopShared {
+        effect_tx,
+        client,
+        rpc_tx: search_rpc_tx,
+        search_tasks: JoinSet::new(),
+        pending_switches: 0,
+        coalescer: FrameCoalescer::new(FRAME_INTERVAL),
+        start: Instant::now(),
+    };
+    shared.coalescer.request_immediate(Duration::ZERO);
     let mut ticker = interval_at(tokio::time::Instant::now() + TICK_INTERVAL, TICK_INTERVAL);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    let mut pending_switches = 0usize;
     let mut buffered_events: VecDeque<SessionEventParams> = VecDeque::new();
     let mut disconnected = false;
 
-    loop {
-        let frame_target = coalescer.next_deadline().map(|deadline| {
-            let remaining = deadline.saturating_sub(start.elapsed());
-            tokio::time::Instant::now() + remaining
-        });
+    let result: Result<(), TuiError> = async {
+        loop {
+            let frame_target = shared.coalescer.next_deadline().map(|deadline| {
+                let remaining = deadline.saturating_sub(shared.start.elapsed());
+                tokio::time::Instant::now() + remaining
+            });
 
-        tokio::select! {
-            term = term_events.next() => {
-                match term {
-                    Some(Ok(event)) => {
-                        if let Some(input) = convert_event(event) {
-                            let effects = state.handle_term(input);
-                            dispatch_effects(
-                                effects,
-                                state,
-                                session,
-                                effect_tx,
-                                &mut pending_switches,
-                                &mut coalescer,
-                                start,
-                            )?;
-                            coalescer.request_immediate(start.elapsed());
-                        }
-                    }
-                    Some(Err(_)) | None => break Ok(()),
-                }
-            }
-            event = events.recv() => {
-                match event {
-                    Some(ClientEvent::Session(params)) if pending_switches > 0 => {
-                        buffered_events.push_back(params);
-                    }
-                    Some(ClientEvent::Disconnected(detail)) => {
-                        let effects = state.handle_client_event(ClientEvent::Disconnected(detail));
-                        dispatch_effects(
-                            effects,
-                            state,
-                            session,
-                            effect_tx,
-                            &mut pending_switches,
-                            &mut coalescer,
-                            start,
-                        )?;
-                        disconnected = true;
-                        coalescer.request_immediate(start.elapsed());
-                    }
-                    None => {
-                        let effects = state.handle_client_event(ClientEvent::Disconnected(None));
-                        dispatch_effects(
-                            effects,
-                            state,
-                            session,
-                            effect_tx,
-                            &mut pending_switches,
-                            &mut coalescer,
-                            start,
-                        )?;
-                        disconnected = true;
-                        coalescer.request_immediate(start.elapsed());
-                    }
-                    Some(other) => {
-                        let effects = state.handle_client_event(other);
-                        dispatch_effects(
-                            effects,
-                            state,
-                            session,
-                            effect_tx,
-                            &mut pending_switches,
-                            &mut coalescer,
-                            start,
-                        )?;
-                        coalescer.request(start.elapsed());
-                    }
-                }
-            }
-            outcome = rpc_rx.recv() => {
-                match outcome {
-                    Some(outcome) => {
-                        let was_switch = matches!(
-                            &outcome,
-                            RpcOutcome::Opened(_) | RpcOutcome::Reloaded(_)
-                        );
-                        let mut effects = state.apply_rpc(outcome);
-                        if was_switch {
-                            pending_switches = pending_switches.saturating_sub(1);
-                            while let Some(params) = buffered_events.pop_front() {
-                                effects.extend(state.handle_session_event(&params));
+            tokio::select! {
+                term = term_events.next() => {
+                    match term {
+                        Some(Ok(event)) => {
+                            if let Some(input) = convert_event(event) {
+                                let effects = state.handle_term(input);
+                                dispatch_effects(effects, state, session, &mut shared)?;
+                                shared.coalescer.request_immediate(shared.start.elapsed());
                             }
                         }
-                        dispatch_effects(
-                            effects,
-                            state,
-                            session,
-                            effect_tx,
-                            &mut pending_switches,
-                            &mut coalescer,
-                            start,
-                        )?;
-                        coalescer.request(start.elapsed());
+                        Some(Err(_)) | None => break Ok(()),
                     }
-                    None => break Err(TuiError::terminal("effect worker stopped")),
+                }
+                event = events.recv() => {
+                    match event {
+                        Some(ClientEvent::Session(params)) if shared.pending_switches > 0 => {
+                            buffered_events.push_back(params);
+                        }
+                        Some(ClientEvent::Disconnected(detail)) => {
+                            let effects =
+                                state.handle_client_event(ClientEvent::Disconnected(detail));
+                            dispatch_effects(effects, state, session, &mut shared)?;
+                            disconnected = true;
+                            shared.coalescer.request_immediate(shared.start.elapsed());
+                        }
+                        None => {
+                            let effects =
+                                state.handle_client_event(ClientEvent::Disconnected(None));
+                            dispatch_effects(effects, state, session, &mut shared)?;
+                            disconnected = true;
+                            shared.coalescer.request_immediate(shared.start.elapsed());
+                        }
+                        Some(other) => {
+                            let effects = state.handle_client_event(other);
+                            dispatch_effects(effects, state, session, &mut shared)?;
+                            shared.coalescer.request(shared.start.elapsed());
+                        }
+                    }
+                }
+                outcome = rpc_rx.recv() => {
+                    match outcome {
+                        Some(outcome) => {
+                            let was_switch = matches!(
+                                &outcome,
+                                RpcOutcome::Opened(_) | RpcOutcome::Reloaded(_)
+                            );
+                            let mut effects = state.apply_rpc(outcome);
+                            if was_switch {
+                                shared.pending_switches =
+                                    shared.pending_switches.saturating_sub(1);
+                                while let Some(params) = buffered_events.pop_front() {
+                                    effects.extend(state.handle_session_event(&params));
+                                }
+                            }
+                            dispatch_effects(effects, state, session, &mut shared)?;
+                            shared.coalescer.request(shared.start.elapsed());
+                        }
+                        None => break Err(TuiError::terminal("effect worker stopped")),
+                    }
+                }
+                Some(_) = shared.search_tasks.join_next(), if !shared.search_tasks.is_empty() => {}
+                _ = wait_for_frame(frame_target) => {}
+                _ = ticker.tick() => {
+                    let effects = state.handle_tick();
+                    let search_due = !effects.is_empty();
+                    dispatch_effects(effects, state, session, &mut shared)?;
+                    if state.activity.is_busy() || search_due {
+                        shared.coalescer.request(shared.start.elapsed());
+                    }
                 }
             }
-            _ = wait_for_frame(frame_target) => {}
-            _ = ticker.tick() => {
-                state.handle_tick();
-                if state.activity.is_busy() {
-                    coalescer.request(start.elapsed());
-                }
-            }
-        }
 
-        if coalescer.take_due(start.elapsed()) {
-            session.draw_state(state, theme)?;
-        }
-        emit_notifications(state, session)?;
-        if disconnected {
-            break Err(TuiError::Client(ClientError::Disconnected));
-        }
-        if state.quit {
-            break Ok(());
+            if shared.coalescer.take_due(shared.start.elapsed()) {
+                session.draw_state(state, theme)?;
+            }
+            emit_notifications(state, session)?;
+            if disconnected {
+                break Err(TuiError::Client(ClientError::Disconnected));
+            }
+            if state.quit {
+                break Ok(());
+            }
         }
     }
+    .await;
+    shared.search_tasks.abort_all();
+    while shared.search_tasks.join_next().await.is_some() {}
+    result
 }
 
 /// Emit queued notifications between frames through the serialized output
@@ -381,11 +388,9 @@ fn dispatch_effects(
     effects: Vec<Effect>,
     state: &mut AppState,
     session: &mut TerminalSession,
-    effect_tx: &mpsc::UnboundedSender<(Effect, String)>,
-    pending_switches: &mut usize,
-    coalescer: &mut FrameCoalescer,
-    start: Instant,
+    shared: &mut LoopShared<'_>,
 ) -> Result<(), TuiError> {
+    let start = shared.start;
     for effect in effects {
         match effect {
             Effect::Quit => state.quit = true,
@@ -397,7 +402,7 @@ fn dispatch_effects(
                     state.status_hint = Some(
                         "cannot switch display mode during a dialog or active turn".to_string(),
                     );
-                    coalescer.request_immediate(start.elapsed());
+                    shared.coalescer.request_immediate(start.elapsed());
                     continue;
                 }
                 match session.set_mode(mode) {
@@ -409,24 +414,70 @@ fn dispatch_effects(
                         state.status_hint = Some(format!("failed to switch display mode: {error}"));
                     }
                 }
-                coalescer.request_immediate(start.elapsed());
+                shared.coalescer.request_immediate(start.elapsed());
             }
             Effect::Suspend => {
                 session.suspend()?;
                 let (width, height) = session.size()?;
                 state.set_viewport(width as usize, height as usize);
-                coalescer.request_immediate(start.elapsed());
+                shared.coalescer.request_immediate(start.elapsed());
             }
             Effect::OpenSession { target } => {
-                *pending_switches = pending_switches.saturating_add(1);
-                send_effect(effect_tx, Effect::OpenSession { target }, &state.session_id)?;
+                shared.pending_switches = shared.pending_switches.saturating_add(1);
+                send_effect(
+                    shared.effect_tx,
+                    Effect::OpenSession { target },
+                    &state.session_id,
+                )?;
             }
             Effect::ReloadTranscript => {
-                *pending_switches = pending_switches.saturating_add(1);
-                send_effect(effect_tx, Effect::ReloadTranscript, &state.session_id)?;
+                shared.pending_switches = shared.pending_switches.saturating_add(1);
+                send_effect(
+                    shared.effect_tx,
+                    Effect::ReloadTranscript,
+                    &state.session_id,
+                )?;
             }
-            other => send_effect(effect_tx, other, &state.session_id)?,
+            Effect::FileSearch { .. } | Effect::FileSearchCancel { .. } => {
+                let client = shared.client;
+                let rpc_tx = shared.rpc_tx;
+                spawn_file_search_effect(effect, client, rpc_tx, &mut shared.search_tasks);
+            }
+            other => send_effect(shared.effect_tx, other, &state.session_id)?,
         }
     }
     Ok(())
+}
+
+/// Spawn a file-search or cancel effect concurrently so cancels never queue
+/// behind an in-flight search on the sequential mutation worker.
+fn spawn_file_search_effect(
+    effect: Effect,
+    client: &AppClient,
+    rpc_tx: &mpsc::UnboundedSender<RpcOutcome>,
+    search_tasks: &mut JoinSet<()>,
+) {
+    match effect {
+        Effect::FileSearch { search_id, query } => {
+            let client = client.clone();
+            let tx = rpc_tx.clone();
+            search_tasks.spawn(async move {
+                let result = client.files_search(&search_id, &query, None).await;
+                let _ = tx.send(RpcOutcome::FileSearch {
+                    search_id,
+                    query,
+                    result,
+                });
+            });
+        }
+        Effect::FileSearchCancel { search_id } => {
+            let client = client.clone();
+            let tx = rpc_tx.clone();
+            search_tasks.spawn(async move {
+                let result = client.files_search_cancel(&search_id).await;
+                let _ = tx.send(RpcOutcome::FileSearchCancelled { search_id, result });
+            });
+        }
+        _ => {}
+    }
 }

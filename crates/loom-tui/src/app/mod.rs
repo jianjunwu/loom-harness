@@ -27,6 +27,7 @@
 //! | `RunCommand` | `command/run` | `RpcOutcome::CommandRun` |
 //! | `ListExtensions` / `ReloadExtensions` | `extension/list` / `extension/reload` | `RpcOutcome::Extensions` / `RpcOutcome::ExtensionsReloaded` |
 //! | `AttachFile` | read file, infer mime, `upload_attachment` | `RpcOutcome::Attachment` |
+//! | `FileSearch` / `FileSearchCancel` | `files/search` / `files/search/cancel` spawned concurrently | `RpcOutcome::FileSearch` / `RpcOutcome::FileSearchCancelled` |
 //! | `Suspend` / `Quit` | terminal lifecycle owned by the runner | none |
 
 mod commands;

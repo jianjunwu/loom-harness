@@ -133,6 +133,18 @@ pub(crate) async fn execute_effect(
             RpcOutcome::ExtensionsReloaded(client.extension_reload(session_id).await)
         }
         Effect::AttachFile { path } => attach_file(client, session_id, path).await,
+        Effect::FileSearch { search_id, query } => {
+            let result = client.files_search(&search_id, &query, None).await;
+            RpcOutcome::FileSearch {
+                search_id,
+                query,
+                result,
+            }
+        }
+        Effect::FileSearchCancel { search_id } => {
+            let result = client.files_search_cancel(&search_id).await;
+            RpcOutcome::FileSearchCancelled { search_id, result }
+        }
         Effect::SetTerminalMode(_) | Effect::Suspend | Effect::Quit => RpcOutcome::Error {
             context: "effect",
             error: ClientError::Protocol(

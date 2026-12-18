@@ -9,9 +9,10 @@ use std::path::PathBuf;
 
 use loom_app_client::{
     AttachmentCommitResult, AttachmentRef, ClientError, CommandInfo, CommandRunResult,
-    ExtensionListResult, ExtensionReloadResult, InteractionResolution, InteractionResolveResult,
-    ModelListResult, ModelSummary, SessionDeleteResult, SessionForkResult, SessionListResult,
-    SessionLoadResult, SessionPromptResult, SessionSwitchLeafResult, SessionTreeResult, Snapshot,
+    ExtensionListResult, ExtensionReloadResult, FileSearchCancelResult, FileSearchResult,
+    InteractionResolution, InteractionResolveResult, ModelListResult, ModelSummary,
+    SessionDeleteResult, SessionForkResult, SessionListResult, SessionLoadResult,
+    SessionPromptResult, SessionSwitchLeafResult, SessionTreeResult, Snapshot,
 };
 use loom_protocol::{PromptContent, StreamingBehavior};
 
@@ -174,6 +175,21 @@ pub enum Effect {
         /// Path to the file to attach.
         path: PathBuf,
     },
+    /// Search workspace files via `files/search`. The runner executes this
+    /// concurrently with other file searches and mutations. Report
+    /// [`RpcOutcome::FileSearch`].
+    FileSearch {
+        /// Client-generated unique search id.
+        search_id: String,
+        /// Non-empty query after the `@` token.
+        query: String,
+    },
+    /// Cancel an in-flight `files/search` via `files/search/cancel`. Report
+    /// [`RpcOutcome::FileSearchCancelled`].
+    FileSearchCancel {
+        /// Search id to cancel.
+        search_id: String,
+    },
     /// Switch the terminal UI between fullscreen and inline display modes.
     SetTerminalMode(TerminalMode),
     /// Suspend the terminal UI and hand control back to the shell.
@@ -265,6 +281,22 @@ pub enum RpcOutcome {
         name: String,
         /// Success or failure.
         result: Result<AttachmentCommitResult, ClientError>,
+    },
+    /// Result of [`Effect::FileSearch`].
+    FileSearch {
+        /// Search id that was requested.
+        search_id: String,
+        /// Query that was requested.
+        query: String,
+        /// Ranked matches or a client/RPC failure.
+        result: Result<FileSearchResult, ClientError>,
+    },
+    /// Result of [`Effect::FileSearchCancel`].
+    FileSearchCancelled {
+        /// Search id that was cancelled.
+        search_id: String,
+        /// Cancel acknowledgement or failure.
+        result: Result<FileSearchCancelResult, ClientError>,
     },
     /// Generic transport or protocol failure for any effect.
     Error {

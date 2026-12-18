@@ -270,3 +270,98 @@ async fn switch_leaf_effect_passes_summary_flag_and_decodes_result() {
         other => panic!("unexpected outcome: {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn file_search_and_cancel_spawn_concurrently() {
+    let (client, _events, mut peer) = connect_pair().await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
+    super::spawn_file_search_effect(
+        Effect::FileSearch {
+            search_id: "s1".to_string(),
+            query: "ma".to_string(),
+        },
+        &client,
+        &tx,
+        &mut tasks,
+    );
+    super::spawn_file_search_effect(
+        Effect::FileSearchCancel {
+            search_id: "s1".to_string(),
+        },
+        &client,
+        &tx,
+        &mut tasks,
+    );
+
+    // Both requests must reach the peer before either response is written; a
+    // cancel sent through the sequential effect worker would stay queued.
+    let mut seen = std::collections::HashMap::new();
+    for _ in 0..2 {
+        let request = timeout(Duration::from_secs(5), peer.read_line())
+            .await
+            .expect("request timeout")
+            .expect("request frame");
+        let method = request["method"].as_str().expect("method").to_string();
+        seen.insert(method, request);
+    }
+    let search = seen.remove("files/search").expect("files/search request");
+    let cancel = seen
+        .remove("files/search/cancel")
+        .expect("files/search/cancel request");
+    assert_eq!(search["params"]["search_id"], "s1");
+    assert_eq!(search["params"]["query"], "ma");
+    assert_eq!(cancel["params"]["search_id"], "s1");
+
+    peer.send(&json!({
+        "jsonrpc": "2.0",
+        "id": cancel["id"],
+        "result": {"search_id": "s1", "cancelled": true}
+    }))
+    .await;
+    peer.send(&json!({
+        "jsonrpc": "2.0",
+        "id": search["id"],
+        "result": {
+            "search_id": "s1",
+            "query": "ma",
+            "matches": [],
+            "truncated": false
+        }
+    }))
+    .await;
+
+    let mut got_search = false;
+    let mut got_cancel = false;
+    for _ in 0..2 {
+        let outcome = timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("outcome timeout")
+            .expect("outcome");
+        match outcome {
+            RpcOutcome::FileSearch {
+                search_id,
+                query,
+                result,
+            } => {
+                assert_eq!(search_id, "s1");
+                assert_eq!(query, "ma");
+                assert!(matches!(result, Ok(found) if found.matches.is_empty()));
+                got_search = true;
+            }
+            RpcOutcome::FileSearchCancelled { search_id, result } => {
+                assert_eq!(search_id, "s1");
+                assert!(matches!(result, Ok(ack) if ack.cancelled));
+                got_cancel = true;
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+    }
+    assert!(got_search && got_cancel);
+    while let Some(joined) = timeout(Duration::from_secs(5), tasks.join_next())
+        .await
+        .expect("task join timeout")
+    {
+        joined.expect("search task panicked");
+    }
+}
