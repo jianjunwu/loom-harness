@@ -176,6 +176,11 @@ impl AppState {
         self.models = models;
     }
 
+    /// Replace the active keymap, for example with user-configured bindings.
+    pub fn set_keymap(&mut self, keymap: KeyMap) {
+        self.keymap = keymap;
+    }
+
     /// Update the viewport size in columns and rows.
     pub fn set_viewport(&mut self, width: usize, height: usize) {
         self.viewport_width = width;

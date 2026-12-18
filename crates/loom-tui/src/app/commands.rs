@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use loom_protocol::{PromptContent, StreamingBehavior};
 
 use crate::editor::Composer;
+use crate::keymap_config::keymap_report;
 use crate::slash::{SlashCommand, parse_slash};
 use crate::term::TerminalMode;
 
@@ -267,6 +268,10 @@ impl AppState {
                         path: PathBuf::from(trimmed),
                     }]
                 }
+            }
+            "keymap" => {
+                self.open_info("Keymap".to_string(), keymap_report(&self.keymap));
+                Vec::new()
             }
             "help" => {
                 self.open_help();

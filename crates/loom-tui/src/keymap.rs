@@ -14,6 +14,7 @@ use crossterm::event::{KeyCode, KeyModifiers};
 
 use crate::action::Action;
 use crate::input::KeyStroke;
+use crate::keymap_config::key_label;
 
 /// Keyboard context a binding belongs to.
 ///
@@ -391,10 +392,6 @@ impl KeyMap {
         }
         None
     }
-}
-
-fn key_label(key: KeyStroke) -> String {
-    format!("{:?}+{:?}", key.modifiers, key.code)
 }
 
 /// Built-in default bindings.

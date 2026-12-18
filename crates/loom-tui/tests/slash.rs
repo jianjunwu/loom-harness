@@ -16,7 +16,7 @@ fn builtin_commands_are_unique_ordered_and_described() {
         names(&commands),
         [
             "model", "new", "sessions", "rename", "fork", "tree", "compact", "mode", "display",
-            "plan", "thinking", "cost", "init", "attach", "mcp", "ext", "help", "quit",
+            "plan", "thinking", "cost", "init", "attach", "mcp", "ext", "keymap", "help", "quit",
         ]
     );
     let mut sorted = names(&commands);

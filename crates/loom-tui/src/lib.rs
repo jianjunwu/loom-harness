@@ -20,6 +20,7 @@ pub mod frame;
 pub mod highlight;
 pub mod input;
 pub mod keymap;
+pub mod keymap_config;
 pub mod markdown;
 pub mod notify;
 pub mod run;
@@ -53,6 +54,10 @@ pub use input::{KeyAction, KeyStroke, TermInput, TermKey, convert_event, default
 pub use keymap::{
     BindingTarget, Context, KeyBinding, KeyMap, KeymapConflict, KeymapError, default_bindings,
     default_keymap,
+};
+pub use keymap_config::{
+    KeyParseError, KeymapConfigError, KeymapSettings, KeymapValue, is_reserved_key, key_label,
+    keymap_report, parse_key, resolve_keymap,
 };
 pub use markdown::{MarkdownCache, render_markdown};
 pub use notify::{

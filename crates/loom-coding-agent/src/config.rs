@@ -15,7 +15,9 @@ use loom_providers::{
 use loom_session::CompactionConfig;
 use loom_subagent::SubagentLimits;
 
+mod keymap;
 mod notifications;
+pub use keymap::{UiKeymapSettings, resolved_ui_keymap};
 pub use notifications::{UiNotificationsSettings, resolved_ui_notifications};
 
 pub const DEFAULT_MODEL: &str = "claude-sonnet-4-5";
@@ -78,6 +80,7 @@ pub struct Config {
 
 /// `[ui]`: terminal UI preferences from the user config layer only.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UiSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub theme: Option<String>,
@@ -85,6 +88,8 @@ pub struct UiSettings {
     pub mode: Option<String>,
     #[serde(default, skip_serializing_if = "UiNotificationsSettings::is_empty")]
     pub notifications: UiNotificationsSettings,
+    #[serde(default, skip_serializing_if = "UiKeymapSettings::is_empty")]
+    pub keymap: UiKeymapSettings,
 }
 
 /// `[packages]`: package registry locator from the user config layer only.

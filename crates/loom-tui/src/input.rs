@@ -77,7 +77,14 @@ pub fn convert_event(event: Event) -> Option<TermInput> {
     match event {
         Event::Key(key) => match key.kind {
             KeyEventKind::Press | KeyEventKind::Repeat => {
-                Some(TermInput::Key(KeyStroke::new(key.code, key.modifiers)))
+                let mut modifiers = key.modifiers;
+                if key.code == KeyCode::BackTab {
+                    // Crossterm reports CSI Z as BackTab+SHIFT; canonical
+                    // BackTab has no Shift modifier so keymaps match real
+                    // terminals and test key strokes identically.
+                    modifiers.remove(KeyModifiers::SHIFT);
+                }
+                Some(TermInput::Key(KeyStroke::new(key.code, modifiers)))
             }
             KeyEventKind::Release => None,
         },
@@ -276,6 +283,30 @@ mod tests {
             modifiers: KeyModifiers::NONE,
         });
         assert_eq!(convert_event(mouse), None);
+    }
+
+    #[test]
+    fn backtab_strips_crossterm_shift_modifier() {
+        let event = key_event(KeyCode::BackTab, KeyModifiers::SHIFT, KeyEventKind::Press);
+        assert_eq!(
+            convert_event(event),
+            Some(TermInput::Key(KeyStroke::new(
+                KeyCode::BackTab,
+                KeyModifiers::NONE
+            )))
+        );
+        let event = key_event(
+            KeyCode::BackTab,
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            KeyEventKind::Press,
+        );
+        assert_eq!(
+            convert_event(event),
+            Some(TermInput::Key(KeyStroke::new(
+                KeyCode::BackTab,
+                KeyModifiers::CONTROL
+            )))
+        );
     }
 
     #[test]

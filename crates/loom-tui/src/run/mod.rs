@@ -22,6 +22,7 @@ use crate::app::{AppState, Effect, OpenedSession, RpcOutcome, SessionTarget};
 use crate::error::TuiError;
 use crate::frame::FrameCoalescer;
 use crate::input::convert_event;
+use crate::keymap::{KeyMap, default_keymap};
 use crate::notify::{NotificationSettings, resolve_notifications};
 use crate::term::{CapabilityProfile, TerminalMode, TerminalSession};
 use crate::theme::{Theme, ThemeMode, resolve_theme};
@@ -50,6 +51,8 @@ pub struct RunOptions {
     pub terminal_mode: Option<TerminalMode>,
     /// Terminal notification settings applied against the detected profile.
     pub notifications: NotificationSettings,
+    /// Resolved keymap applied to application state before the event loop.
+    pub keymap: KeyMap,
 }
 
 impl RunOptions {
@@ -62,6 +65,7 @@ impl RunOptions {
             model_override: None,
             terminal_mode: None,
             notifications: NotificationSettings::default(),
+            keymap: default_keymap(),
         }
     }
 
@@ -88,6 +92,17 @@ impl RunOptions {
         self.notifications = notifications;
         self
     }
+
+    /// Set the resolved keymap applied before the event loop starts.
+    pub fn with_keymap(mut self, keymap: KeyMap) -> Self {
+        self.keymap = keymap;
+        self
+    }
+}
+
+/// Apply run options to freshly built application state before input dispatch.
+pub(crate) fn apply_run_options(state: &mut AppState, options: &RunOptions) {
+    state.set_keymap(options.keymap.clone());
 }
 
 /// Whether an initial model override request should be sent.
@@ -129,6 +144,7 @@ pub async fn run_tui(
     let mut state = AppState::from_snapshot(&snapshot, options.workspace.clone());
     state.set_commands(commands);
     state.set_models(models);
+    apply_run_options(&mut state, &options);
     if let Some(model) = options.model_override.as_deref()
         && model_override_needed(state.info.model.as_deref(), model)
     {

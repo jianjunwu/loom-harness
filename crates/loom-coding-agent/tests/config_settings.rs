@@ -3,13 +3,14 @@ use std::time::Duration;
 use loom_coding_agent::config::{
     Config, DEFAULT_MAX_CONTEXT_IMAGES, DEFAULT_READ_MAX_IMAGE_BYTES, MediaSettings,
     PermissionRuleConfig, PermissionsSettings, RetrySettings, ToolsSettings, permission_rules,
-    resolved_ui_mode, resolved_ui_notifications, resolved_ui_theme, validate_tool_groups,
+    resolved_ui_keymap, resolved_ui_mode, resolved_ui_notifications, resolved_ui_theme,
+    validate_tool_groups,
 };
 use loom_core::{ErrorKind, PermissionDecision};
 use loom_policy::PermissionRule;
 use loom_tui::{
-    NotificationCondition, NotificationMethodSetting, NotificationMode, NotificationPassthrough,
-    NotificationSettings,
+    Action, BindingTarget, Context, KeyStroke, NotificationCondition, NotificationMethodSetting,
+    NotificationMode, NotificationPassthrough, NotificationSettings, default_keymap, parse_key,
 };
 
 fn parse(toml_str: &str) -> Config {
@@ -570,4 +571,104 @@ active_groups = ["files", "bogus"]
         error.message.contains("unknown tool group: bogus"),
         "{error}"
     );
+}
+
+#[test]
+fn ui_keymap_resolves_overrides_and_ignores_project_layer() {
+    let default = parse("");
+    assert_eq!(resolved_ui_keymap(&default).unwrap(), default_keymap());
+
+    let dir = tempfile::tempdir().unwrap();
+    let user_path = dir.path().join("user.toml");
+    let project_path = dir.path().join("project.toml");
+    std::fs::write(
+        &user_path,
+        r#"
+[ui.keymap.global]
+help = ["f1", "f2"]
+
+[ui.keymap.composer]
+submit = []
+
+[ui.keymap.palette]
+palette_accept = "enter"
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &project_path,
+        r#"
+[ui.keymap.global]
+toggle_tools = "ctrl+k"
+"#,
+    )
+    .unwrap();
+
+    let config = Config::load_paths(Some(&project_path), Some(&user_path)).unwrap();
+    let keymap = resolved_ui_keymap(&config).unwrap();
+    let global = [Context::Global, Context::Composer, Context::Transcript];
+    let f2 = parse_key("f2").unwrap();
+    assert_eq!(keymap.resolve(&global, f2), Some(Action::Help));
+    assert_eq!(
+        keymap.resolve(&global, KeyStroke::ctrl('o')),
+        Some(Action::ToggleTools),
+        "project [ui.keymap] must be ignored"
+    );
+    assert_eq!(
+        keymap.resolve(&global, KeyStroke::ctrl('k')),
+        None,
+        "project [ui.keymap] must be ignored"
+    );
+    let enter = parse_key("enter").unwrap();
+    assert_eq!(
+        keymap.binding(Context::Composer, enter),
+        Some(BindingTarget::Unbind)
+    );
+    assert_eq!(keymap.resolve(&global, enter), None);
+    assert_eq!(
+        keymap.resolve(&[Context::Palette], parse_key("tab").unwrap()),
+        None,
+        "palette_accept override replaces its default Tab alias"
+    );
+    assert_eq!(
+        keymap.resolve(&[Context::Palette], enter),
+        Some(Action::PaletteAccept)
+    );
+
+    let project_only = Config::load_paths(Some(&project_path), None).unwrap();
+    assert!(project_only.ui.keymap.is_empty());
+    assert_eq!(resolved_ui_keymap(&project_only).unwrap(), default_keymap());
+
+    let cases = [
+        (
+            "[ui.keymap.composer]\nsubmit = \"enter space\"\n",
+            "ui.keymap.composer.submit",
+        ),
+        (
+            "[ui.keymap.global]\nhelp = \"ctrl+c\"\n",
+            "ui.keymap.global.help",
+        ),
+        ("[ui.keymap.global]\nquit = []\n", "ui.keymap.global.quit"),
+        (
+            "[ui.keymap.global]\nbogus = \"f2\"\n",
+            "ui.keymap.global.bogus",
+        ),
+        ("[ui.keymap.bogus]\nhelp = \"f2\"\n", "ui.keymap.bogus"),
+        (
+            "[ui.keymap.global]\ntoggle_tools = \"ctrl+k\"\ntoggle_thinking = \"ctrl+k\"\n",
+            "ui.keymap.global",
+        ),
+    ];
+    for (body, path) in cases {
+        let parsed = parse(body);
+        let error = resolved_ui_keymap(&parsed).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Config);
+        assert!(error.message.contains(path), "body={body}\n{error}");
+    }
+
+    let unknown_field = dir.path().join("unknown.toml");
+    std::fs::write(&unknown_field, "[ui]\nbogus = true\n").unwrap();
+    let error = Config::load_paths(Some(&unknown_field), None).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Config);
+    assert!(error.message.contains("unknown field"), "{error}");
 }

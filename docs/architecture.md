@@ -788,8 +788,18 @@ secrets come from env vars (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or
 (`registry`, user layer only), `[ui]` (`theme`: `auto`, `dark`, `light`;
 `mode`: `fullscreen`, `inline`, `auto`; `[ui.notifications]` `mode`: `auto`,
 `off`; `condition`: `unfocused`, `always`; `method`: `auto`, `osc777`, `osc9`,
-`bel`; `passthrough`: `auto`, `on`, `off`; user layer only, project `[ui]` is
-ignored), `permission_mode` (user layer only),
+`bel`; `passthrough`: `auto`, `on`, `off`; `[ui.keymap.<context>.<action>]`
+with contexts `global`, `composer`, `transcript`, `modal`, `palette`, `vim`
+and stable `Action` ids (`submit`, `help`, `toggle_tools`, `modal_cancel`,
+etc., as printed by `/keymap`); each value is one key string, an array of key
+strings, or `[]` to disable that action in the context and leave unbind
+tombstones on its default keys; modifiers `ctrl`/`shift`/`alt`/`super` and
+named keys are case-insensitive, one value is one chord, an override replaces
+the action's defaults in that context, and reserved `Esc`, `Ctrl+C`, `Ctrl+D`,
+`Ctrl+Z` cannot be rebound or unbound; unknown contexts/actions/fields,
+malformed keys, and same-context key conflicts are config errors naming the
+`ui.keymap` path; user layer only, project `[ui]` is ignored),
+`permission_mode` (user layer only),
 `trust_project` (user layer only), `max_turns`, `output_budget_chars`. MCP
 servers use `mcp.json` (user `<config_dir>/mcp.json` plus trusted project
 `.loom/mcp.json`); instruction files are `AGENTS.md`, `SYSTEM.md`,
@@ -833,7 +843,7 @@ servers use `mcp.json` (user `<config_dir>/mcp.json` plus trusted project
   `permission_mode` is `bypass` when omitted. The dangerous-command heuristic
   is advisory only, not a security boundary, and escalates allow/read-only
   rules to Ask/Deny (explicit deny wins; bypass skips it). `trust_project`,
-  `permission_mode`, `[ui]` (`theme`, `mode`, `notifications`), and
+  `permission_mode`, `[ui]` (`theme`, `mode`, `notifications`, `keymap`), and
   `[packages].registry` come only from the user config layer, never project
   config.
 - Context-window usage is `Usage::prompt_tokens()` (input plus cache
@@ -908,7 +918,7 @@ servers use `mcp.json` (user `<config_dir>/mcp.json` plus trusted project
   fail the gate.
 - Permission rules come only from the user config layer; project
   `.loom/config.toml` cannot define `permissions`, `permission_mode`,
-  `[ui]` (`theme`, `mode`, `notifications`), `trust_project`, or
+  `[ui]` (`theme`, `mode`, `notifications`, `keymap`), `trust_project`, or
   `[packages].registry` (merge preserves the user layer).
   Always-allow rules from the REPL escape glob metacharacters in `command`
   (bash) and `path` arguments and are written to the user config after the
@@ -1005,12 +1015,18 @@ servers use `mcp.json` (user `<config_dir>/mcp.json` plus trusted project
   preferred over a server error. `loom` enters the TUI only when stdin and
   stdout are both TTYs and `--repl`/`--app-server`/`--print`/help/version are
   absent, so redirected or piped streams keep the line REPL.
-- TUI theme, display-mode, and notification resolution happens before terminal
-  startup from user config `[ui]` (`theme = "auto"` probes the terminal if
-  needed; `mode` is `fullscreen`, `inline`, or `auto`; `[ui.notifications]`
-  `mode` is `auto`/`off`, `condition` is `unfocused`/`always`, `method` is
-  `auto`/`osc777`/`osc9`/`bel`, and `passthrough` is `auto`/`on`/`off`;
-  unknown values are config errors); project `[ui]` is ignored. Tests pin
+- TUI theme, display-mode, notification, and keymap resolution happens before
+  terminal startup from user config `[ui]` (`theme = "auto"` probes the
+  terminal if needed; `mode` is `fullscreen`, `inline`, or `auto`;
+  `[ui.notifications]` `mode` is `auto`/`off`, `condition` is
+  `unfocused`/`always`, `method` is `auto`/`osc777`/`osc9`/`bel`, and
+  `passthrough` is `auto`/`on`/`off`; `[ui.keymap.<context>.<action>]`
+  overrides default keys, `[]` disables an action with unbind tombstones, and
+  reserved `Esc`/`Ctrl+C`/`Ctrl+D`/`Ctrl+Z` stay on their default actions;
+  unknown values, actions, contexts, malformed keys, and key conflicts are
+  config errors); project `[ui]` is ignored. The resolved keymap travels
+  through `RunOptions` and is applied to `AppState` before the event loop;
+  `/keymap` shows every effective binding and tombstone by context. Tests pin
   `theme = "dark"` so no OSC 11 probe is emitted, clear terminal identity env,
   and pass `--ui-mode` where fullscreen coverage is required because xterm
   defaults to inline. The terminal session enters/leaves the alternate screen

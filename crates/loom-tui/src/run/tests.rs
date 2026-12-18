@@ -3,16 +3,20 @@ use std::path::Path;
 use std::time::Duration;
 
 use loom_app_client::{
-    AppClient, ClientConfig, ClientError, EventStream, ExtensionUiAction, connect_stream,
+    AppClient, ClientConfig, ClientError, EventStream, ExtensionUiAction, SessionInfo,
+    SessionPlanState, SessionStatus, Snapshot, connect_stream,
 };
-use loom_protocol::{parse_frame_bytes, read_frame, write_frame};
+use loom_protocol::{PromptContent, StreamingBehavior, parse_frame_bytes, read_frame, write_frame};
 use serde_json::{Value, json};
 use tokio::io::{BufReader, DuplexStream, ReadHalf, WriteHalf};
 use tokio::time::timeout;
 
 use super::effects::{execute_effect, mime_for_path};
-use super::{RunOptions, model_override_needed};
-use crate::app::{Effect, RpcOutcome, SessionTarget};
+use super::{RunOptions, apply_run_options, model_override_needed};
+use crate::app::{AppState, Effect, RpcOutcome, SessionTarget};
+use crate::input::{KeyStroke, TermInput};
+use crate::keymap::{KeyMap, default_keymap};
+use crate::keymap_config::KeymapSettings;
 use crate::notify::{
     NotificationCondition, NotificationMethodSetting, NotificationMode, NotificationPassthrough,
     NotificationSettings,
@@ -39,6 +43,7 @@ fn run_options_defaults_and_builders() {
     assert_eq!(options.model_override, None);
     assert_eq!(options.terminal_mode, None);
     assert_eq!(options.notifications, NotificationSettings::default());
+    assert_eq!(options.keymap, default_keymap());
 
     let notifications = NotificationSettings {
         mode: NotificationMode::Auto,
@@ -46,15 +51,97 @@ fn run_options_defaults_and_builders() {
         method: NotificationMethodSetting::Osc777,
         passthrough: NotificationPassthrough::Off,
     };
+    let mut keymap = KeyMap::default_keymap();
+    keymap
+        .bind(
+            crate::keymap::Context::Global,
+            KeyStroke::ctrl('k'),
+            crate::action::Action::ToggleTools,
+        )
+        .expect("bind");
     let options = options
         .with_theme_mode(ThemeMode::Light)
         .with_model_override("claude-opus")
         .with_terminal_mode(TerminalMode::Inline)
-        .with_notifications(notifications);
+        .with_notifications(notifications)
+        .with_keymap(keymap.clone());
     assert_eq!(options.theme_mode, ThemeMode::Light);
     assert_eq!(options.model_override.as_deref(), Some("claude-opus"));
     assert_eq!(options.terminal_mode, Some(TerminalMode::Inline));
     assert_eq!(options.notifications, notifications);
+    assert_eq!(options.keymap, keymap);
+}
+
+fn minimal_snapshot() -> Snapshot {
+    Snapshot {
+        session_id: "session-1".to_string(),
+        log_epoch: 0,
+        seq: 0,
+        status: SessionStatus::Idle,
+        active_turn: None,
+        info: SessionInfo {
+            name: None,
+            model: None,
+            permission_mode: None,
+            thinking_level: None,
+            plan: SessionPlanState {
+                active: false,
+                contents: None,
+            },
+            context: None,
+        },
+        messages: Vec::new(),
+        history_cursor: None,
+        pending_interactions: Vec::new(),
+        usage: None,
+    }
+}
+
+#[test]
+fn run_options_keymap_applies_before_event_loop_dispatch() {
+    let settings: KeymapSettings = serde_json::from_value(json!({
+        "global": {"toggle_tools": "ctrl+k"},
+        "composer": {"submit": "ctrl+s"},
+    }))
+    .expect("settings");
+    let keymap = settings.resolve().expect("resolves");
+    let options = RunOptions::new("/work", SessionTarget::New { model: None }).with_keymap(keymap);
+    let mut state = AppState::from_snapshot(&minimal_snapshot(), "/work".to_string());
+    apply_run_options(&mut state, &options);
+
+    assert!(
+        state
+            .handle_term(TermInput::Key(KeyStroke::ctrl('o')))
+            .is_empty()
+    );
+    assert!(!state.options.tools_expanded);
+    assert!(
+        state
+            .handle_term(TermInput::Key(KeyStroke::ctrl('k')))
+            .is_empty()
+    );
+    assert!(state.options.tools_expanded);
+
+    state.composer.set_text("hello");
+    assert!(
+        state
+            .handle_term(TermInput::Key(KeyStroke::new(
+                crossterm::event::KeyCode::Enter,
+                crossterm::event::KeyModifiers::NONE
+            )))
+            .is_empty()
+    );
+    assert_eq!(state.composer.expanded_text(), "hello");
+    let effects = state.handle_term(TermInput::Key(KeyStroke::ctrl('s')));
+    assert_eq!(
+        effects,
+        vec![Effect::Prompt {
+            content: vec![PromptContent::Text {
+                text: "hello".to_string()
+            }],
+            behavior: StreamingBehavior::FollowUp,
+        }]
+    );
 }
 
 #[test]

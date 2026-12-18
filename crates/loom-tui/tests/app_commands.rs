@@ -5,7 +5,9 @@ use std::path::PathBuf;
 use app_support::*;
 use crossterm::event::KeyCode;
 use loom_app_client::{CommandKind, PromptContent, StreamingBehavior};
-use loom_tui::{AttachmentChip, Effect, INIT_PROMPT, Modal, PickerMode, THINKING_LEVELS};
+use loom_tui::{
+    AttachmentChip, Effect, INIT_PROMPT, KeymapSettings, Modal, PickerMode, THINKING_LEVELS,
+};
 
 #[test]
 fn model_with_argument_sets_model() {
@@ -413,6 +415,7 @@ fn help_lists_commands_including_server_commands() {
             assert_eq!(title, "Help");
             assert!(body.contains("/model"), "{body}");
             assert!(body.contains("/display"), "{body}");
+            assert!(body.contains("/keymap"), "{body}");
             assert!(body.contains("/deploy"), "{body}");
             assert!(body.contains("Deploy the app"), "{body}");
         }
@@ -452,7 +455,7 @@ fn server_commands_are_dispatched_case_insensitively() {
         }]
     );
     // Server overrides merge in place, keeping the builtin count plus deploy.
-    assert_eq!(state.commands.len(), 19);
+    assert_eq!(state.commands.len(), 20);
     assert_eq!(
         state
             .commands
@@ -568,6 +571,61 @@ fn blank_slash_text_is_sent_as_prompt_only_when_composer_has_text() {
         vec![Effect::Prompt {
             content: vec![PromptContent::Text {
                 text: "/".to_string()
+            }],
+            behavior: StreamingBehavior::FollowUp,
+        }]
+    );
+}
+
+#[test]
+fn keymap_command_shows_effective_bindings_and_tombstones() {
+    let mut state = new_state();
+    let settings: KeymapSettings = serde_json::from_value(serde_json::json!({
+        "global": {"help": "f2", "toggle_tools": "ctrl+k"},
+        "composer": {"history_prev": []},
+    }))
+    .expect("settings");
+    state.set_keymap(settings.resolve().expect("resolves"));
+    assert!(run_slash(&mut state, "/keymap").is_empty());
+    match state.modals.top() {
+        Some(Modal::Info { title, body, .. }) => {
+            assert_eq!(title, "Keymap");
+            assert!(body.contains("[global]"), "{body}");
+            assert!(body.contains("help: F2"), "{body}");
+            assert!(body.contains("toggle_tools: Ctrl+K"), "{body}");
+            assert!(body.contains("clear_or_quit: Ctrl+C"), "{body}");
+            assert!(body.contains("[composer]"), "{body}");
+            assert!(
+                body.contains("history_prev: (disabled) [unbound Up]"),
+                "{body}"
+            );
+            assert!(body.contains("[modal]"), "{body}");
+            assert!(body.contains("modal_cancel: Esc"), "{body}");
+        }
+        other => panic!("expected keymap modal, got {other:?}"),
+    }
+    // Esc stays reserved and closes the info modal.
+    assert!(press(&mut state, key(KeyCode::Esc)).is_empty());
+    assert!(state.modals.is_empty());
+}
+
+#[test]
+fn keymap_command_reflects_remapped_submit_behavior() {
+    let mut state = new_state();
+    let settings: KeymapSettings = serde_json::from_value(serde_json::json!({
+        "composer": {"submit": "ctrl+s"},
+    }))
+    .expect("settings");
+    state.set_keymap(settings.resolve().expect("resolves"));
+    type_text(&mut state, "hello");
+    assert!(press(&mut state, key(KeyCode::Enter)).is_empty());
+    assert_eq!(state.composer.expanded_text(), "hello");
+    let effects = press(&mut state, ctrl('s'));
+    assert_eq!(
+        effects,
+        vec![Effect::Prompt {
+            content: vec![PromptContent::Text {
+                text: "hello".to_string()
             }],
             behavior: StreamingBehavior::FollowUp,
         }]
