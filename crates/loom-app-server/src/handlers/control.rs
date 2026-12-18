@@ -23,7 +23,8 @@ use super::session::{get_registered, load_or_get};
 use super::{parse_params, parse_params_or_default, to_value};
 use crate::error::{is_session_not_found, map_loom_error, map_session_error, map_store_error};
 use crate::runtime::{
-    SessionRuntime, apply_context_info, latest_session_model, latest_session_name,
+    SessionRuntime, apply_context_info, latest_parent_session_id, latest_session_model,
+    latest_session_name,
 };
 use crate::server::ConnectionState;
 
@@ -134,6 +135,7 @@ pub(super) async fn session_list(
             message_count: summary.message_count,
             updated_at: summary.updated_at,
             model: latest_session_model(&session),
+            parent_session_id: latest_parent_session_id(&session),
         });
     }
     sessions.sort_by(|a, b| match (a.updated_at, b.updated_at) {

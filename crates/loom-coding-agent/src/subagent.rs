@@ -15,8 +15,8 @@ use loom_resources::ResourceSet;
 use loom_session::{EntryKind, SessionStore, record_prompt_snapshot, record_usage};
 use loom_subagent::{
     ChildRunResult, ChildRunSpec, ChildSessionHandle, ChildSessionSpec, DELEGATE_TOOL_NAME,
-    SubagentDefinition, SubagentProgress, SubagentRegistry, SubagentRuntime, apply_tool_filter,
-    ensure_toolset_non_empty,
+    ParentChildRecord, SubagentDefinition, SubagentProgress, SubagentRegistry, SubagentRuntime,
+    apply_tool_filter, ensure_toolset_non_empty,
 };
 use serde_json::json;
 
@@ -161,10 +161,28 @@ impl SubagentHost {
                 data,
             },
         ) {
-            if let Some(path) = &worktree_path {
-                let _ = remove_worktree(&context.workspace, path);
-            }
-            let _ = context.store.delete(&child.id);
+            cleanup_spawned_child(&context, &child.id, worktree_path.as_deref());
+            return Err(error);
+        }
+        let parent_record =
+            match serde_json::to_value(ParentChildRecord::from_spec(&spec, child.id.clone())) {
+                Ok(value) => value,
+                Err(error) => {
+                    cleanup_spawned_child(&context, &child.id, worktree_path.as_deref());
+                    return Err(LoomError::new(
+                        ErrorKind::Internal,
+                        format!("failed to serialize parent-child record: {error}"),
+                    ));
+                }
+            };
+        if let Err(error) = context.store.append(
+            &spec.parent_session_id,
+            EntryKind::Custom {
+                namespace: Some("subagent".to_string()),
+                data: parent_record,
+            },
+        ) {
+            cleanup_spawned_child(&context, &child.id, worktree_path.as_deref());
             return Err(error);
         }
         Ok(ChildSessionHandle {
@@ -172,6 +190,13 @@ impl SubagentHost {
             mode: spec.mode,
         })
     }
+}
+
+fn cleanup_spawned_child(context: &SubagentContext, child_id: &str, worktree_path: Option<&Path>) {
+    if let Some(path) = worktree_path {
+        let _ = remove_worktree(&context.workspace, path);
+    }
+    let _ = context.store.delete(child_id);
 }
 
 impl SubagentHost {

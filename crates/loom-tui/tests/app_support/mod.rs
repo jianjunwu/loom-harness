@@ -202,6 +202,7 @@ pub fn session_entry(session_id: &str, name: Option<&str>) -> SessionListEntry {
         message_count: 1,
         updated_at: None,
         model: None,
+        parent_session_id: None,
     }
 }
 

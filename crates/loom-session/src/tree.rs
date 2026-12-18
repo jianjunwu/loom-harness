@@ -84,6 +84,7 @@ fn entry_kind_name(kind: &EntryKind) -> &'static str {
         EntryKind::PromptSnapshot { .. } => "prompt_snapshot",
         EntryKind::PendingInteraction { .. } => "pending_interaction",
         EntryKind::InteractionResolved { .. } => "interaction_resolved",
+        EntryKind::SubagentNotification { .. } => "subagent_notification",
     }
 }
 
@@ -132,6 +133,11 @@ fn entry_label(entry: &SessionEntry) -> Option<String> {
             loom_core::InteractionResolution::Answered { .. } => "answered",
         }
         .to_string(),
+        EntryKind::SubagentNotification {
+            child_session_id,
+            kind,
+            ..
+        } => format!("subagent {}: {child_session_id}", kind.as_str()),
     };
     preview(&label)
 }

@@ -497,6 +497,7 @@ fn results_roundtrip_and_wire_names() {
                 message_count: 2,
                 updated_at: Some(1_700_000_000_000),
                 model: Some("claude-sonnet".into()),
+                parent_session_id: Some("s0".into()),
             }],
         })
         .unwrap(),

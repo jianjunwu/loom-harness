@@ -24,13 +24,15 @@ pub use compaction::{
 };
 pub use entry::{
     CURRENT_SCHEMA_VERSION, EntryId, EntryKind, LeafRecord, ParsedLine, SessionEntry,
-    migrate_entry, parse_entry_line, parse_entry_line_at,
+    SubagentNotificationKind, migrate_entry, parse_entry_line, parse_entry_line_at,
 };
 pub use interaction::{pending_interactions, resolve_interaction};
 pub use media::{count_context_media, limit_context_media};
 pub use microcompact::{MicroCompactionConfig, microcompact_messages};
 pub use prompt::{PromptSnapshotRecord, latest_prompt_snapshot, record_prompt_snapshot};
-pub use session::{Session, project_messages};
+pub use session::{
+    Session, is_subagent_notification_message, project_messages, subagent_notification_message,
+};
 pub use store::{FileSessionStore, SessionStore, SessionSummary, validate_session_id};
 pub use tree::{SessionTree, SessionTreeNode, session_tree};
 pub use usage::{ModelUsageTotals, latest_usage, record_usage, usage_totals};

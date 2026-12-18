@@ -112,6 +112,7 @@ pub fn reconcile_pending_user_messages(
 }
 
 const SESSION_NAME_NAMESPACE: &str = "session";
+const SUBAGENT_NAMESPACE: &str = "subagent";
 
 /// Latest display name recorded on the session's custom metadata entries.
 pub(crate) fn latest_session_name(session: &Session) -> Option<String> {
@@ -128,6 +129,29 @@ pub(crate) fn latest_session_name(session: &Session) -> Option<String> {
         }
     }
     name
+}
+
+/// Latest parent session id recorded on subagent metadata custom entries.
+pub(crate) fn latest_parent_session_id(session: &Session) -> Option<String> {
+    let mut parent = None;
+    for entry in &session.entries {
+        if let EntryKind::Custom {
+            namespace: Some(namespace),
+            data,
+        } = &entry.kind
+            && namespace == SUBAGENT_NAMESPACE
+            // Parent-side ParentChildRecord entries also name the parent
+            // session; they are identified by `child_session_id`.
+            && data.get("child_session_id").is_none()
+            && let Some(value) = data
+                .get("parent_session_id")
+                .and_then(serde_json::Value::as_str)
+            && value != session.id
+        {
+            parent = Some(value.to_string());
+        }
+    }
+    parent
 }
 
 /// Latest model recorded on the current branch: a `ModelChange` entry, or the

@@ -14,6 +14,27 @@ fn default_schema_version() -> u32 {
     1
 }
 
+/// Kind of parent-visible notification recorded for a subagent child session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubagentNotificationKind {
+    Completed,
+    Failed,
+    Stopped,
+    Message,
+}
+
+impl SubagentNotificationKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Stopped => "stopped",
+            Self::Message => "message",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum EntryKind {
@@ -69,6 +90,19 @@ pub enum EntryKind {
     InteractionResolved {
         interaction_id: String,
         resolution: InteractionResolution,
+    },
+    /// Synthetic notification injected into the parent transcript when a
+    /// subagent child session reports a result.
+    SubagentNotification {
+        child_session_id: String,
+        kind: SubagentNotificationKind,
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        definition: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_use_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<Usage>,
     },
 }
 

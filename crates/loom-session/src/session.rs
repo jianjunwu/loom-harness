@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use loom_core::{ContentBlock, LoomError, Message, Role};
 
-use crate::entry::{EntryId, EntryKind, SessionEntry};
+use crate::entry::{EntryId, EntryKind, SessionEntry, SubagentNotificationKind};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Session {
@@ -144,8 +144,58 @@ pub(crate) fn project_entry(entry: &SessionEntry) -> Option<Message> {
         EntryKind::BranchSummary { summary, .. } => {
             Some(Message::user(format!("[branch summary]\n{summary}")))
         }
+        EntryKind::SubagentNotification {
+            child_session_id,
+            kind,
+            text,
+            definition,
+            ..
+        } => Some(Message::user(subagent_notification_message(
+            *kind,
+            child_session_id,
+            definition.as_deref(),
+            text,
+        ))),
         _ => None,
     }
+}
+
+/// Render a subagent notification entry as the fixed user-role framing seen by
+/// the model. The header prefix intentionally differs from compaction/branch
+/// summary markers so synthetic-summary handling does not treat it as one.
+pub fn subagent_notification_message(
+    kind: SubagentNotificationKind,
+    child_session_id: &str,
+    definition: Option<&str>,
+    text: &str,
+) -> String {
+    let mut lines = vec![format!("[subagent notification: {}]", kind.as_str())];
+    if !child_session_id.is_empty() {
+        lines.push(format!("child: {child_session_id}"));
+    }
+    if let Some(definition) = definition.filter(|name| !name.is_empty()) {
+        lines.push(format!("definition: {definition}"));
+    }
+    if !text.is_empty() {
+        lines.push(text.to_string());
+    }
+    lines.join("\n")
+}
+
+/// True for the synthetic user-role framing produced by a subagent
+/// notification entry, using the same detection rule across hosts and UIs.
+pub fn is_subagent_notification_message(message: &Message) -> bool {
+    if message.role != Role::User {
+        return false;
+    }
+    message
+        .content
+        .iter()
+        .find_map(|block| match block {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .is_some_and(|text| text.starts_with("[subagent notification: "))
 }
 
 /// True for synthetic user-role messages inserted by compaction or branch

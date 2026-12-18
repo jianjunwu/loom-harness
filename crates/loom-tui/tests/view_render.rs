@@ -290,6 +290,7 @@ fn rich_entry(
         message_count,
         updated_at,
         model: model.map(str::to_string),
+        parent_session_id: None,
     }
 }
 

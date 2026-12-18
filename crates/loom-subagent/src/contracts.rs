@@ -85,16 +85,23 @@ pub struct ParentChildRecord {
     pub mode: ChildSessionMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub definition: Option<String>,
 }
 
 impl ParentChildRecord {
     pub fn from_spec(spec: &ChildSessionSpec, child_session_id: impl Into<String>) -> Self {
+        let definition = {
+            let name = spec.definition.name.trim();
+            (!name.is_empty()).then(|| spec.definition.name.clone())
+        };
         Self {
             parent_session_id: spec.parent_session_id.clone(),
             child_session_id: child_session_id.into(),
             parent_entry_id: spec.parent_entry_id.clone(),
             mode: spec.mode,
             name: spec.name.clone(),
+            definition,
         }
     }
 }
