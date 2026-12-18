@@ -20,7 +20,10 @@ pub(crate) struct ChildMetadata {
 }
 
 pub(crate) fn child_metadata(session: &Session) -> Option<ChildMetadata> {
-    session.entries.iter().rev().find_map(|entry| {
+    // Spawn metadata is the earliest subagent entry and never carries a
+    // child_session_id; parent-side records and status records do. Scanning
+    // forward keeps a later nested ParentChildRecord from shadowing it.
+    session.entries.iter().find_map(|entry| {
         let EntryKind::Custom {
             namespace: Some(namespace),
             data,
@@ -29,8 +32,11 @@ pub(crate) fn child_metadata(session: &Session) -> Option<ChildMetadata> {
             return None;
         };
         if namespace != "subagent"
-            || data.get("record").is_some()
+            || data.get("child_session_id").is_some()
             || data.get("parent_session_id").is_none()
+            || data
+                .get("record")
+                .is_some_and(|record| record.as_str() != Some("child_metadata"))
         {
             return None;
         }
@@ -96,6 +102,7 @@ impl SubagentHost {
             None
         };
         let mut data = json!({
+            "record": "child_metadata",
             "parent_session_id": spec.parent_session_id.clone(),
             "parent_entry_id": spec.parent_entry_id.clone(),
             "mode": "fresh",
@@ -142,5 +149,117 @@ impl SubagentHost {
             child_session_id: child.id,
             mode: spec.mode,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use loom_session::SessionEntry;
+    use loom_subagent::ChildSessionMode;
+
+    fn custom(id: &str, data: Value) -> SessionEntry {
+        SessionEntry::new(
+            id,
+            None,
+            EntryKind::Custom {
+                namespace: Some("subagent".to_string()),
+                data,
+            },
+        )
+    }
+
+    fn session(entries: Vec<SessionEntry>) -> Session {
+        Session {
+            id: "child".to_string(),
+            entries,
+            leaf: None,
+        }
+    }
+
+    fn definition(name: &str) -> SubagentDefinition {
+        SubagentDefinition {
+            name: name.to_string(),
+            prompt: Some("pinned".to_string()),
+            ..SubagentDefinition::default()
+        }
+    }
+
+    #[test]
+    fn child_metadata_reads_pinned_entry_before_later_parent_child_record() {
+        let metadata = json!({
+            "parent_session_id": "root",
+            "mode": "fresh",
+            "worktree": false,
+            "depth": 2,
+            "definition_spec": serde_json::to_value(definition("worker")).unwrap(),
+        });
+        let nested_record = serde_json::to_value(ParentChildRecord {
+            parent_session_id: "child".to_string(),
+            child_session_id: "grandchild".to_string(),
+            parent_entry_id: None,
+            mode: ChildSessionMode::Fresh,
+            name: None,
+            definition: None,
+        })
+        .unwrap();
+        let parsed = child_metadata(&session(vec![
+            custom("metadata", metadata),
+            custom("nested-record", nested_record),
+        ]))
+        .expect("child metadata");
+        assert_eq!(parsed.parent_session_id.as_deref(), Some("root"));
+        assert_eq!(parsed.depth, Some(2));
+        assert_eq!(
+            parsed.definition_spec.map(|spec| spec.name),
+            Some("worker".into())
+        );
+    }
+
+    #[test]
+    fn child_metadata_accepts_legacy_and_tagged_entries() {
+        let legacy = json!({"parent_session_id": "root", "depth": 1, "worktree": false});
+        let parsed = child_metadata(&session(vec![custom("legacy", legacy)])).expect("legacy");
+        assert_eq!(parsed.parent_session_id.as_deref(), Some("root"));
+
+        let tagged = json!({
+            "record": "child_metadata",
+            "parent_session_id": "root",
+            "depth": 2,
+            "worktree": false,
+        });
+        let parsed = child_metadata(&session(vec![custom("tagged", tagged)])).expect("tagged");
+        assert_eq!(parsed.parent_session_id.as_deref(), Some("root"));
+        assert_eq!(parsed.depth, Some(2));
+    }
+
+    #[test]
+    fn child_metadata_rejects_parent_records_and_other_tagged_records() {
+        let parent_record = serde_json::to_value(ParentChildRecord {
+            parent_session_id: "root".to_string(),
+            child_session_id: "other".to_string(),
+            parent_entry_id: None,
+            mode: ChildSessionMode::Fresh,
+            name: None,
+            definition: None,
+        })
+        .unwrap();
+        let status = json!({
+            "record": "status",
+            "child_session_id": "other",
+            "status": "running",
+        });
+        let other_tagged = json!({
+            "record": "status",
+            "parent_session_id": "root",
+        });
+        let non_string_tag = json!({
+            "record": 7,
+            "parent_session_id": "root",
+        });
+        assert!(child_metadata(&session(vec![custom("parent", parent_record)])).is_none());
+        assert!(child_metadata(&session(vec![custom("status", status)])).is_none());
+        assert!(child_metadata(&session(vec![custom("other", other_tagged)])).is_none());
+        assert!(child_metadata(&session(vec![custom("number", non_string_tag)])).is_none());
     }
 }

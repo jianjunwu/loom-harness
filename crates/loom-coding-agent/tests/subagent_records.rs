@@ -135,6 +135,19 @@ async fn delegate_records_parent_child_link_and_status_entries() {
         AgentEndReason::Completed
     );
     let child_id = child_id_from_result(&session);
+    let child = session.store().load(&child_id).unwrap();
+    let metadata = child
+        .entries
+        .iter()
+        .find_map(|entry| match &entry.kind {
+            EntryKind::Custom {
+                namespace: Some(namespace),
+                data,
+            } if namespace == "subagent" => Some(data.clone()),
+            _ => None,
+        })
+        .expect("child metadata entry");
+    assert_eq!(metadata["record"], json!("child_metadata"));
     let parent = session.store().load(&parent_id).unwrap();
     let records = subagent_records(&parent);
     assert_eq!(

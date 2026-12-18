@@ -216,7 +216,20 @@ fn find_parent_child_record(
     child_session_id: &str,
 ) -> Result<ParentChildRecord, LoomError> {
     let parent = context.store.load(caller_session_id)?;
-    let record = parent.entries.iter().rev().find_map(|entry| {
+    parent_child_record(&parent, caller_session_id, child_session_id).ok_or_else(|| {
+        LoomError::new(
+            ErrorKind::InvalidRequest,
+            format!("unknown child session `{child_session_id}`"),
+        )
+    })
+}
+
+fn parent_child_record(
+    parent: &loom_session::Session,
+    caller_session_id: &str,
+    child_session_id: &str,
+) -> Option<ParentChildRecord> {
+    parent.entries.iter().rev().find_map(|entry| {
         let EntryKind::Custom {
             namespace: Some(namespace),
             data,
@@ -224,18 +237,99 @@ fn find_parent_child_record(
         else {
             return None;
         };
-        if namespace != "subagent" {
+        if namespace != "subagent"
+            || data.get("record").is_some()
+            || data
+                .get("child_session_id")
+                .and_then(|value| value.as_str())
+                .is_none()
+            || data
+                .get("parent_session_id")
+                .and_then(|value| value.as_str())
+                .is_none()
+        {
             return None;
         }
         let record: ParentChildRecord = serde_json::from_value(data.clone()).ok()?;
         (record.parent_session_id == caller_session_id
             && record.child_session_id == child_session_id)
             .then_some(record)
-    });
-    record.ok_or_else(|| {
-        LoomError::new(
-            ErrorKind::InvalidRequest,
-            format!("unknown child session `{child_session_id}`"),
-        )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use loom_session::{Session, SessionEntry};
+    use serde_json::json;
+
+    fn custom(id: &str, data: serde_json::Value) -> SessionEntry {
+        SessionEntry::new(
+            id,
+            None,
+            EntryKind::Custom {
+                namespace: Some("subagent".to_string()),
+                data,
+            },
+        )
+    }
+
+    #[test]
+    fn parent_child_lookup_requires_link_record_fields() {
+        let caller = "parent";
+        let child = "child";
+        let session = Session {
+            id: caller.to_string(),
+            entries: vec![
+                // Child metadata shares the namespace and parent field but is
+                // not an ownership link.
+                custom(
+                    "child-metadata",
+                    json!({
+                        "record": "child_metadata",
+                        "parent_session_id": caller,
+                        "depth": 1,
+                        "worktree": false,
+                    }),
+                ),
+                // Status records carry child_session_id but no parent id.
+                custom(
+                    "status",
+                    json!({
+                        "record": "status",
+                        "child_session_id": child,
+                        "status": "running",
+                    }),
+                ),
+                // A tagged record that happens to include both ids is not a
+                // ParentChildRecord either.
+                custom(
+                    "tagged",
+                    json!({
+                        "record": "status",
+                        "parent_session_id": caller,
+                        "child_session_id": child,
+                    }),
+                ),
+            ],
+            leaf: None,
+        };
+        assert!(parent_child_record(&session, caller, child).is_none());
+
+        let linked = Session {
+            id: caller.to_string(),
+            entries: vec![custom(
+                "link",
+                json!({
+                    "parent_session_id": caller,
+                    "child_session_id": child,
+                    "mode": "fresh",
+                }),
+            )],
+            leaf: None,
+        };
+        let record = parent_child_record(&linked, caller, child).expect("valid link");
+        assert_eq!(record.parent_session_id, caller);
+        assert_eq!(record.child_session_id, child);
+    }
 }

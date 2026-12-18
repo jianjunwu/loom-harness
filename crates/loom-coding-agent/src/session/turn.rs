@@ -49,8 +49,7 @@ impl CodingSession {
         cancel: CancellationToken,
         on_event: &mut F,
     ) -> Result<AgentEndReason, LoomError> {
-        let _ = input;
-        self.notifications.note_wake_turn();
+        self.notifications.begin_wake_turn(&input);
         self.run_turn_inner(AgentInput::default(), TurnMode::Wake, cancel, on_event)
             .await
     }

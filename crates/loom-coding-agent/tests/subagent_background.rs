@@ -169,6 +169,7 @@ async fn delegate_background_returns_running_and_notifies_next_turn_once() {
                 ))
     )));
     let metadata = child_metadata(&child_entries).expect("child metadata");
+    assert_eq!(metadata["record"], json!("child_metadata"));
     assert_eq!(metadata["depth"], json!(1));
     assert_eq!(metadata["definition_spec"]["name"], json!("worker"));
     assert_eq!(metadata["definition_spec"]["model"], json!("child-model"));
@@ -421,6 +422,45 @@ async fn app_server_wake_turn_runs_on_background_notification() {
             .count(),
         1
     );
+
+    app_server_support::wait_idle(&mut client, &session_id).await;
+    let framed = |messages: &serde_json::Value| -> Vec<serde_json::Value> {
+        messages
+            .as_array()
+            .expect("messages array")
+            .iter()
+            .filter(|item| {
+                let message = &item["message"];
+                message["role"] == "user"
+                    && message["content"].as_array().is_some_and(|blocks| {
+                        blocks.iter().any(|block| {
+                            block["text"].as_str().is_some_and(|text| {
+                                text.starts_with("[subagent notification: completed]")
+                            })
+                        })
+                    })
+            })
+            .cloned()
+            .collect()
+    };
+    let history = client
+        .call(
+            "session/history",
+            json!({"session_id": session_id, "limit": 100}),
+        )
+        .await;
+    let history_framed = framed(&history["messages"]);
+    assert_eq!(history_framed.len(), 1, "{history:?}");
+    let loaded = client
+        .call("session/load", json!({"session_id": session_id}))
+        .await;
+    let loaded_framed = framed(&loaded["snapshot"]["messages"]);
+    assert_eq!(loaded_framed, history_framed);
+    let subscribed = client
+        .call("session/subscribe", json!({"session_id": session_id}))
+        .await;
+    let subscribed_framed = framed(&subscribed["snapshot"]["messages"]);
+    assert_eq!(subscribed_framed, history_framed);
 }
 
 #[tokio::test]

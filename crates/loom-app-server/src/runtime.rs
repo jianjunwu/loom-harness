@@ -79,18 +79,48 @@ pub struct PendingUserMessage {
     /// Occurrences of `message` in the store projection when this synthetic
     /// message was emitted, before the backend persisted this copy.
     pub persisted_before: usize,
+    /// True when the wake input is already represented by a persisted
+    /// `SubagentNotification` entry; reconciliation matches it against
+    /// notification entries instead of counting plain user-message copies.
+    pub entry_backed: bool,
 }
 
 /// Drops pending synthetic user messages that are now present in the store
 /// projection, matching by per-message occurrence counts so identical
-/// duplicate prompts stay distinct from copies persisted earlier.
+/// duplicate prompts stay distinct from copies persisted earlier. Entry-backed
+/// messages match one-to-one against notification-projected messages.
 pub fn reconcile_pending_user_messages(
     pending: Vec<PendingUserMessage>,
     store_messages: &[Message],
+    notification_messages: &[Message],
 ) -> Vec<PendingUserMessage> {
     let mut remaining = Vec::new();
     let mut matched: Vec<(Message, usize)> = Vec::new();
+    let mut matched_notifications: Vec<(Message, usize)> = Vec::new();
     for entry in pending {
+        if entry.entry_backed {
+            let notification_count = notification_messages
+                .iter()
+                .filter(|candidate| **candidate == entry.message)
+                .count();
+            let already_matched = matched_notifications
+                .iter()
+                .find(|(message, _)| *message == entry.message)
+                .map(|(_, count)| *count)
+                .unwrap_or(0);
+            if notification_count > already_matched {
+                match matched_notifications
+                    .iter_mut()
+                    .find(|(message, _)| *message == entry.message)
+                {
+                    Some((_, count)) => *count += 1,
+                    None => matched_notifications.push((entry.message.clone(), 1)),
+                }
+            } else {
+                remaining.push(entry);
+            }
+            continue;
+        }
         let store_count = store_messages
             .iter()
             .filter(|candidate| **candidate == entry.message)
@@ -198,6 +228,16 @@ pub(crate) fn projected_store_messages(shared: &RuntimeShared) -> Option<Vec<Mes
         .and_then(|session| session.project().ok())
 }
 
+/// Notification-framed messages currently in the store projection, matched
+/// one-to-one with entry-backed pending wake inputs.
+pub(crate) fn notification_messages(messages: &[Message]) -> Vec<Message> {
+    messages
+        .iter()
+        .filter(|message| loom_session::is_subagent_notification_message(message))
+        .cloned()
+        .collect()
+}
+
 pub struct RuntimeState {
     /// Fixed for the lifetime of this runtime unless restored from a durable
     /// journal. A process restart without a durable journal (or a new runtime
@@ -294,6 +334,9 @@ pub struct QueuedTurn {
     /// Preserved across follow-up promotion so a wake turn queued behind an
     /// active or compacting session still runs through `run_wake_turn`.
     pub wake: bool,
+    /// Preserved across follow-up promotion so notification-backed wake turns
+    /// do not synthesize a second user message.
+    pub entry_backed: bool,
 }
 
 pub struct SessionRuntime {
@@ -627,6 +670,7 @@ impl SessionRuntime {
         let pending = reconcile_pending_user_messages(
             std::mem::take(&mut state.pending_user_messages),
             &store_messages,
+            &notification_messages(&store_messages),
         );
         // Bound persisted transcript messages so snapshots stay small; older
         // pages are fetched through `session/history` using `history_cursor`.

@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
+use loom_app_server::WakeInput;
 use loom_artifacts::BlobStore;
 use loom_core::{
     Agent, AgentEvent, AgentInput, HookRegistry, LoomError, Message, Middleware, ModelProvider,
@@ -1032,7 +1033,7 @@ impl CodingSession {
     }
 
     /// Drain queued background-child wake inputs in delivery order.
-    pub fn take_wake_inputs(&self) -> Vec<AgentInput> {
+    pub fn take_wake_inputs(&self) -> Vec<WakeInput> {
         self.notifications.take_wake_inputs()
     }
 

@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use loom_app_server::{
     ApprovalRecorder, BackendFactory, BackendRequest, ExtensionUiBroker, PlanState,
-    RememberedApproval, SessionBackend, SteerSink,
+    RememberedApproval, SessionBackend, SteerSink, WakeInput,
 };
 use loom_core::{
     AgentEndReason, AgentEvent, AgentInput, CancellationToken, ErrorKind, InteractionKind,
@@ -114,7 +114,7 @@ impl SessionBackend for CodingSessionBackend {
         self.session.set_child_event_sink(sink);
     }
 
-    fn take_wake_inputs(&mut self) -> Vec<AgentInput> {
+    fn take_wake_inputs(&mut self) -> Vec<WakeInput> {
         self.session.take_wake_inputs()
     }
 

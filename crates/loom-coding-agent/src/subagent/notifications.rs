@@ -1,6 +1,7 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
+use loom_app_server::WakeInput;
 use loom_core::{AgentEvent, AgentInput, LoomError};
 use loom_session::{
     EntryKind, SessionStore, SubagentNotificationKind, subagent_notification_message,
@@ -23,12 +24,21 @@ pub const ADVISORY_WAKE_TURN_LIMIT: u32 = 8;
 type WakerSlot = Arc<StdMutex<Option<Arc<dyn Fn() + Send + Sync>>>>;
 type ChildEventSink = Arc<dyn Fn(String, AgentEvent) + Send + Sync>;
 
+#[derive(Default)]
+struct WakeQueue {
+    inputs: Vec<AgentInput>,
+    /// Inputs whose wake slot is still waiting for their wake turn to start.
+    /// A reserved input was counted when queued; starting its wake turn must
+    /// not increment the consecutive wake-turn counter again.
+    reserved: Vec<AgentInput>,
+}
+
 /// Shared handle that appends subagent notifications to a parent session log
 /// and wakes the live session runtime.
 #[derive(Clone)]
 pub struct SubagentNotifications {
     store: Arc<dyn SessionStore>,
-    wake: Arc<StdMutex<Vec<AgentInput>>>,
+    wake: Arc<StdMutex<WakeQueue>>,
     waker: WakerSlot,
     /// Session id of the live runtime that owns this wake channel. Only
     /// notifications addressed to this session wake it; nested children whose
@@ -47,7 +57,7 @@ impl SubagentNotifications {
     pub fn new(store: Arc<dyn SessionStore>) -> Self {
         Self {
             store,
-            wake: Arc::new(StdMutex::new(Vec::new())),
+            wake: Arc::new(StdMutex::new(WakeQueue::default())),
             waker: Arc::new(StdMutex::new(None)),
             owner: Arc::new(StdMutex::new(None)),
             wake_turn_limit: Arc::new(StdMutex::new(None)),
@@ -94,13 +104,37 @@ impl SubagentNotifications {
         );
     }
 
-    /// Reset the consecutive wake-turn counter on a normal user turn.
+    /// Reset the consecutive wake-turn counter and any unclaimed reservations
+    /// on a normal user turn.
     pub fn reset_wake_turns(&self) {
+        self.wake
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .reserved
+            .clear();
         self.consecutive_wake_turns.store(0, Ordering::Release);
     }
 
     pub fn consecutive_wake_turns(&self) -> u32 {
         self.consecutive_wake_turns.load(Ordering::Acquire)
+    }
+
+    /// Account for a wake turn started with `input`. A queued notification
+    /// input already owns its slot from delivery time, so claiming it must not
+    /// double-count; direct calls without a queued input still advance the
+    /// consecutive wake-turn counter.
+    pub(crate) fn begin_wake_turn(&self, input: &AgentInput) {
+        let reserved = {
+            let mut queue = self.wake.lock().unwrap_or_else(|error| error.into_inner());
+            queue
+                .reserved
+                .iter()
+                .position(|pending| pending == input)
+                .map(|index| queue.reserved.remove(index))
+        };
+        if reserved.is_none() {
+            self.note_wake_turn();
+        }
     }
 
     fn wake_cap_reached(&self) -> bool {
@@ -149,13 +183,26 @@ impl SubagentNotifications {
             .unwrap_or_else(|error| error.into_inner())
             .as_deref()
             == Some(parent_session_id);
-        if !is_owner || self.wake_cap_reached() {
+        if !is_owner {
             return Ok(());
         }
-        self.wake
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .push(AgentInput::text(framed));
+        let input = AgentInput::text(framed);
+        // Reserve the wake slot under the same lock that pushes the input so a
+        // burst of deliveries cannot all pass the cap before the first wake
+        // turn starts.
+        {
+            let mut queue = self.wake.lock().unwrap_or_else(|error| error.into_inner());
+            if self.wake_cap_reached() {
+                return Ok(());
+            }
+            let _ = self.consecutive_wake_turns.fetch_update(
+                Ordering::AcqRel,
+                Ordering::Acquire,
+                |count| Some(count.saturating_add(1)),
+            );
+            queue.inputs.push(input.clone());
+            queue.reserved.push(input);
+        }
         let waker = self
             .waker
             .lock()
@@ -168,9 +215,12 @@ impl SubagentNotifications {
     }
 
     /// Drain queued wake inputs in delivery order.
-    pub fn take_wake_inputs(&self) -> Vec<AgentInput> {
+    pub fn take_wake_inputs(&self) -> Vec<WakeInput> {
         let mut guard = self.wake.lock().unwrap_or_else(|error| error.into_inner());
-        std::mem::take(&mut *guard)
+        std::mem::take(&mut guard.inputs)
+            .into_iter()
+            .map(WakeInput::entry_backed)
+            .collect()
     }
 
     /// Drop queued wake inputs; their notification entries are already in the
@@ -179,6 +229,7 @@ impl SubagentNotifications {
         self.wake
             .lock()
             .unwrap_or_else(|error| error.into_inner())
+            .inputs
             .clear();
     }
 

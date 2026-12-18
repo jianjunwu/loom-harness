@@ -234,13 +234,16 @@ pub fn status_records(entries: &[EntryKind]) -> Vec<Value> {
 }
 
 pub fn child_metadata(entries: &[EntryKind]) -> Option<Value> {
-    entries.iter().rev().find_map(|kind| match kind {
+    entries.iter().find_map(|kind| match kind {
         EntryKind::Custom {
             namespace: Some(namespace),
             data,
         } if namespace == "subagent"
-            && data.get("record").is_none()
-            && data.get("parent_session_id").is_some() =>
+            && data.get("child_session_id").is_none()
+            && data.get("parent_session_id").is_some()
+            && !data
+                .get("record")
+                .is_some_and(|record| record.as_str() != Some("child_metadata")) =>
         {
             Some(data.clone())
         }

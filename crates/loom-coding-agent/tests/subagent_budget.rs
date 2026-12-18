@@ -621,6 +621,100 @@ async fn advisory_wake_cap_skips_wake_but_still_appends_entry() {
 }
 
 #[tokio::test]
+async fn advisory_wake_burst_reserves_slots_and_caps_wake_inputs() {
+    let (_dir, ws) = workspace();
+    let responses = (0..ADVISORY_WAKE_TURN_LIMIT)
+        .map(|index| {
+            vec![ModelEvent::Message(Message::assistant_text(format!(
+                "wake {index}"
+            )))]
+        })
+        .collect();
+    let provider = Arc::new(ScriptedProvider::new(responses));
+    let mut session = CodingSession::new_with_provider(
+        &ws,
+        budget_config(false, 1000, vec![]),
+        provider as Arc<dyn ModelProvider>,
+    )
+    .unwrap();
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_cb = wakes.clone();
+    session.set_wake_notifier(Arc::new(move || {
+        wakes_cb.fetch_add(1, Ordering::SeqCst);
+    }));
+    let burst = ADVISORY_WAKE_TURN_LIMIT + 2;
+    for index in 0..burst {
+        session
+            .notifications()
+            .deliver(
+                session.session_id(),
+                SubagentNotificationKind::Completed,
+                &format!("child-{index}"),
+                None,
+                &format!("burst {index}"),
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        wakes.load(Ordering::SeqCst),
+        ADVISORY_WAKE_TURN_LIMIT as usize
+    );
+    assert_eq!(
+        session.notifications().consecutive_wake_turns(),
+        ADVISORY_WAKE_TURN_LIMIT
+    );
+    let inputs = session.take_wake_inputs();
+    assert_eq!(inputs.len(), ADVISORY_WAKE_TURN_LIMIT as usize);
+    assert!(
+        inputs
+            .iter()
+            .all(|input| input.entry_backed && input.reserved_slot)
+    );
+    assert_eq!(
+        notification_entries(&session_entries(&session)).len(),
+        burst as usize,
+        "entries beyond the cap are still appended"
+    );
+
+    let mut noop = |_: &AgentEvent| {};
+    for input in inputs {
+        assert_eq!(
+            session
+                .run_wake_turn(input.input, CancellationToken::new(), &mut noop)
+                .await
+                .unwrap(),
+            AgentEndReason::Completed
+        );
+    }
+    assert_eq!(
+        session.notifications().consecutive_wake_turns(),
+        ADVISORY_WAKE_TURN_LIMIT,
+        "reserved queued inputs must not double-count when their wake turn starts"
+    );
+
+    session
+        .notifications()
+        .deliver(
+            session.session_id(),
+            SubagentNotificationKind::Completed,
+            "child-over-cap",
+            None,
+            "still capped",
+        )
+        .unwrap();
+    assert_eq!(
+        wakes.load(Ordering::SeqCst),
+        ADVISORY_WAKE_TURN_LIMIT as usize
+    );
+    assert!(session.take_wake_inputs().is_empty());
+    assert_eq!(
+        notification_entries(&session_entries(&session)).len(),
+        burst as usize + 1,
+        "entry beyond the cap is appended without queueing a wake input"
+    );
+}
+
+#[tokio::test]
 async fn enforced_budget_has_no_advisory_wake_cap() {
     let (_dir, ws) = workspace();
     let provider = Arc::new(ScriptedProvider::new(vec![]));

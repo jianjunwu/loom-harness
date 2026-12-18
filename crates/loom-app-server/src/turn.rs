@@ -8,17 +8,21 @@ use uuid::Uuid;
 
 use crate::runtime::{
     ActiveTurnState, PauseRequest, PendingUserMessage, QueuedTurn, RuntimeShared, RuntimeState,
-    SessionRuntime, apply_context_info, projected_store_messages, reconcile_pending_user_messages,
+    SessionRuntime, apply_context_info, notification_messages, projected_store_messages,
+    reconcile_pending_user_messages,
 };
 use crate::translate::Translator;
 
 /// Emits the user message start/end pair for a prompt or queued follow-up
-/// while the caller holds the runtime state lock.
+/// while the caller holds the runtime state lock. Entry-backed wake inputs are
+/// already represented by a persisted notification entry, so their pending
+/// message reconciles against notification entries instead of plain copies.
 pub async fn emit_user_message_locked(
     shared: &Arc<RuntimeShared>,
     state: &mut RuntimeState,
     turn_id: &str,
     input: &AgentInput,
+    entry_backed: bool,
 ) {
     let message_id = Uuid::new_v4().simple().to_string();
     let message = input.to_user_message();
@@ -43,24 +47,30 @@ pub async fn emit_user_message_locked(
         )
         .await;
     let projection = projected_store_messages(shared);
-    let persisted_before = projection
-        .as_deref()
-        .map(|messages| {
-            messages
-                .iter()
-                .filter(|candidate| *candidate == &message)
-                .count()
-        })
-        .unwrap_or(0);
+    let persisted_before = if entry_backed {
+        0
+    } else {
+        projection
+            .as_deref()
+            .map(|messages| {
+                messages
+                    .iter()
+                    .filter(|candidate| *candidate == &message)
+                    .count()
+            })
+            .unwrap_or(0)
+    };
     if let Some(messages) = projection.as_deref() {
         state.pending_user_messages = reconcile_pending_user_messages(
             std::mem::take(&mut state.pending_user_messages),
             messages,
+            &notification_messages(messages),
         );
     }
     state.pending_user_messages.push(PendingUserMessage {
         message,
         persisted_before,
+        entry_backed,
     });
 }
 
@@ -85,6 +95,7 @@ fn spawn_turn_task(
 /// Running under the lock means `session/delete` always sees the task handle
 /// (or the deleting flag) and can never delete storage underneath a starting
 /// turn.
+#[allow(clippy::too_many_arguments)]
 pub async fn activate_turn_locked(
     runtime: &Arc<SessionRuntime>,
     state: &mut RuntimeState,
@@ -93,12 +104,13 @@ pub async fn activate_turn_locked(
     cancel: CancellationToken,
     index: Arc<AtomicUsize>,
     wake: bool,
+    entry_backed: bool,
 ) {
     let shared = runtime.shared.clone();
     if shared.is_deleted() {
         return;
     }
-    emit_user_message_locked(&shared, state, &turn_id, &input).await;
+    emit_user_message_locked(&shared, state, &turn_id, &input, entry_backed).await;
     let (pause_tx, pause_rx) = mpsc::unbounded_channel();
     let handle = spawn_turn_task(
         runtime.clone(),
@@ -140,6 +152,7 @@ pub(crate) async fn promote_follow_up_locked(
         next_cancel,
         next_index,
         queued.wake,
+        queued.entry_backed,
     )
     .await;
     true
@@ -169,11 +182,17 @@ pub(crate) async fn handle_wake_signal(runtime: &Arc<SessionRuntime>) {
         return;
     }
     for input in inputs {
+        if !input.reserved_slot {
+            continue;
+        }
+        let entry_backed = input.entry_backed;
+        let input = input.input;
         if state.compacting {
             state.follow_ups.push_back(QueuedTurn {
                 turn_id: Uuid::new_v4().simple().to_string(),
                 input,
                 wake: true,
+                entry_backed,
             });
             continue;
         }
@@ -183,7 +202,9 @@ pub(crate) async fn handle_wake_signal(runtime: &Arc<SessionRuntime>) {
             .filter(|active| active.accepting_steer && active.steer.is_some())
             .map(|active| active.turn_id.clone());
         if let Some(turn_id) = steer_turn {
-            emit_user_message_locked(&shared, &mut state, &turn_id, &input).await;
+            if !entry_backed {
+                emit_user_message_locked(&shared, &mut state, &turn_id, &input, false).await;
+            }
             if let Some(active) = state.active.as_mut()
                 && active.turn_id == turn_id
                 && let Some(steer) = active.steer.as_ref()
@@ -197,6 +218,7 @@ pub(crate) async fn handle_wake_signal(runtime: &Arc<SessionRuntime>) {
                 turn_id: Uuid::new_v4().simple().to_string(),
                 input,
                 wake: true,
+                entry_backed,
             });
             continue;
         }
@@ -205,7 +227,17 @@ pub(crate) async fn handle_wake_signal(runtime: &Arc<SessionRuntime>) {
         let cancel = active.cancel.clone();
         let index = active.index.clone();
         state.active = Some(active);
-        activate_turn_locked(runtime, &mut state, turn_id, input, cancel, index, true).await;
+        activate_turn_locked(
+            runtime,
+            &mut state,
+            turn_id,
+            input,
+            cancel,
+            index,
+            true,
+            entry_backed,
+        )
+        .await;
     }
 }
 
@@ -412,20 +444,24 @@ mod tests {
 
     use async_trait::async_trait;
     use loom_core::{AgentEndReason, LoomError, PermissionBroker};
-    use loom_session::{FileSessionStore, SessionStore};
+    use loom_session::{
+        EntryKind, FileSessionStore, SessionStore, SubagentNotificationKind,
+        subagent_notification_message,
+    };
 
-    use crate::backend::{SessionBackend, SteerSink};
+    use crate::backend::{SessionBackend, SteerSink, WakeInput};
     use crate::server::Outbound;
 
     struct WakeBackend {
+        session_id: String,
         store: Arc<dyn SessionStore>,
-        wake_inputs: Vec<AgentInput>,
+        wake_inputs: Vec<WakeInput>,
     }
 
     #[async_trait]
     impl SessionBackend for WakeBackend {
         fn session_id(&self) -> String {
-            "wake-test".to_string()
+            self.session_id.clone()
         }
 
         fn model(&self) -> Option<String> {
@@ -442,7 +478,7 @@ mod tests {
             unimplemented!("steering handle is installed by the active turn test")
         }
 
-        fn take_wake_inputs(&mut self) -> Vec<AgentInput> {
+        fn take_wake_inputs(&mut self) -> Vec<WakeInput> {
             std::mem::take(&mut self.wake_inputs)
         }
 
@@ -482,8 +518,9 @@ mod tests {
         let runtime = Arc::new(SessionRuntime {
             shared: shared.clone(),
             backend: tokio::sync::Mutex::new(Box::new(WakeBackend {
+                session_id: "wake-test".to_string(),
                 store,
-                wake_inputs: vec![AgentInput::text("wake steer")],
+                wake_inputs: vec![WakeInput::new(AgentInput::text("wake steer"))],
             })),
         });
         let steers = Arc::new(Mutex::new(Vec::new()));
@@ -511,6 +548,106 @@ mod tests {
             state.active.as_ref().expect("active turn").turn_id,
             "turn-1"
         );
+        assert!(state.follow_ups.is_empty());
+    }
+
+    #[tokio::test]
+    async fn entry_backed_wake_steer_skips_synthetic_user_message() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(dir.path()));
+        let session_id = store.create().expect("session").id;
+        let framed = subagent_notification_message(
+            SubagentNotificationKind::Completed,
+            "child-1",
+            None,
+            "done",
+        );
+        store
+            .append(
+                &session_id,
+                EntryKind::SubagentNotification {
+                    child_session_id: "child-1".to_string(),
+                    kind: SubagentNotificationKind::Completed,
+                    text: "done".to_string(),
+                    definition: None,
+                    tool_use_id: None,
+                    usage: None,
+                },
+            )
+            .expect("append notification");
+        let (outbound, mut rx) = mpsc::channel(8);
+        let shared = Arc::new(RuntimeShared::new(
+            session_id.clone(),
+            store.clone(),
+            outbound,
+            8,
+        ));
+        let runtime = Arc::new(SessionRuntime {
+            shared: shared.clone(),
+            backend: tokio::sync::Mutex::new(Box::new(WakeBackend {
+                session_id,
+                store,
+                wake_inputs: vec![WakeInput::entry_backed(AgentInput::text(framed))],
+            })),
+        });
+        let steers = Arc::new(Mutex::new(Vec::new()));
+        {
+            let mut state = shared.state.lock().await;
+            let mut active = ActiveTurnState::new("turn-1".to_string(), false);
+            active.steer = Some(Box::new(RecordingSteer(steers.clone())));
+            state.active = Some(active);
+        }
+
+        handle_wake_signal(&runtime).await;
+
+        let steered = steers.lock().unwrap().clone();
+        assert_eq!(steered.len(), 1);
+        assert!(format!("{:?}", steered[0]).contains("[subagent notification: completed]"));
+        assert!(
+            rx.try_recv().is_err(),
+            "entry-backed steer must not emit user message events"
+        );
+        let state = shared.state.lock().await;
+        assert!(
+            state.pending_user_messages.is_empty(),
+            "entry-backed steer must not add a pending synthetic message"
+        );
+    }
+
+    #[tokio::test]
+    async fn unreserved_wake_input_is_not_promoted() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(dir.path()));
+        let (outbound, mut rx) = mpsc::channel(8);
+        let shared = Arc::new(RuntimeShared::new(
+            "wake-test".to_string(),
+            store.clone(),
+            outbound,
+            8,
+        ));
+        let runtime = Arc::new(SessionRuntime {
+            shared: shared.clone(),
+            backend: tokio::sync::Mutex::new(Box::new(WakeBackend {
+                session_id: "wake-test".to_string(),
+                store,
+                wake_inputs: vec![
+                    WakeInput::new(AgentInput::text("unreserved wake")).with_reserved_slot(false),
+                ],
+            })),
+        });
+        let steers = Arc::new(Mutex::new(Vec::new()));
+        {
+            let mut state = shared.state.lock().await;
+            let mut active = ActiveTurnState::new("turn-1".to_string(), false);
+            active.steer = Some(Box::new(RecordingSteer(steers.clone())));
+            state.active = Some(active);
+        }
+
+        handle_wake_signal(&runtime).await;
+
+        assert!(steers.lock().unwrap().is_empty());
+        assert!(rx.try_recv().is_err());
+        let state = shared.state.lock().await;
         assert!(state.follow_ups.is_empty());
     }
 }

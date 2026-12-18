@@ -365,6 +365,92 @@ async fn child_events_are_forwarded_with_child_id_without_touching_parent_journa
 }
 
 #[tokio::test]
+async fn child_events_forward_user_prompts_and_steered_inputs() {
+    let dir = TempDir::new().unwrap();
+    let sessions_root = dir.path().join("sessions");
+    let hooks = Arc::new(ChildHooks::default());
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let (mut client, _handle) = spawn_child_server(sessions_root, hooks.clone(), requests);
+    client.initialize().await;
+    let _parent_id = client.call("session/create", json!({})).await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let child_id = "child-user-session";
+    hooks.emit(child_id, AgentEvent::AgentStart);
+    hooks.emit(child_id, AgentEvent::TurnStart { turn: 0 });
+    let initial = Message::user("initial prompt");
+    hooks.emit(
+        child_id,
+        AgentEvent::MessageStart {
+            message: initial.clone(),
+        },
+    );
+    hooks.emit(child_id, AgentEvent::MessageEnd { message: initial });
+    hooks.emit(child_id, AgentEvent::TurnEnd { turn: 0 });
+    hooks.emit(child_id, AgentEvent::TurnStart { turn: 1 });
+    let steered = Message::user("steered prompt");
+    hooks.emit(
+        child_id,
+        AgentEvent::MessageStart {
+            message: steered.clone(),
+        },
+    );
+    hooks.emit(child_id, AgentEvent::MessageEnd { message: steered });
+    hooks.emit(child_id, AgentEvent::TurnEnd { turn: 1 });
+    hooks.emit(
+        child_id,
+        AgentEvent::AgentEnd {
+            reason: AgentEndReason::Completed,
+        },
+    );
+
+    let seen = client
+        .events_until(|params| {
+            params.session_id == child_id && matches!(params.event, SessionEvent::AgentEnd { .. })
+        })
+        .await;
+    let child_events = child_event_stream(&seen, child_id);
+    assert_eq!(child_events.len(), 10, "{child_events:?}");
+    for (index, params) in child_events.iter().enumerate() {
+        assert_eq!(params.seq, index as u64 + 1);
+    }
+    let assert_user_pair = |start: &SessionEventParams, end: &SessionEventParams, text: &str| {
+        let start_id = match &start.event {
+            SessionEvent::MessageStart {
+                message_id,
+                role: Role::User,
+                ..
+            } => message_id.clone(),
+            other => panic!("expected user message_start, got {other:?}"),
+        };
+        match &end.event {
+            SessionEvent::MessageEnd {
+                message_id,
+                message,
+                ..
+            } => {
+                assert_eq!(message_id, &start_id);
+                assert_eq!(message.role, Role::User);
+                let actual = message
+                    .content
+                    .iter()
+                    .find_map(|block| match block {
+                        loom_core::ContentBlock::Text { text } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .expect("text block");
+                assert_eq!(actual, text);
+            }
+            other => panic!("expected user message_end, got {other:?}"),
+        }
+    };
+    assert_user_pair(&child_events[2], &child_events[3], "initial prompt");
+    assert_user_pair(&child_events[6], &child_events[7], "steered prompt");
+}
+
+#[tokio::test]
 async fn session_history_reads_store_only_session_without_creating_runtime() {
     let dir = TempDir::new().unwrap();
     let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(dir.path()));

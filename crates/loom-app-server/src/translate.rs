@@ -32,6 +32,11 @@ pub struct Translator {
     tool_starts: HashMap<String, Instant>,
     agent_end_emitted: bool,
     context_window: Option<u64>,
+    /// When false (parent sessions), backend user-message echoes are dropped
+    /// because the app-server synthesizes them for prompts and follow-ups.
+    /// Child event forwarding sets this true so child prompts and steered
+    /// inputs are visible in the child transcript.
+    include_user_messages: bool,
 }
 
 struct PendingTurnEnd {
@@ -53,7 +58,16 @@ impl Translator {
             tool_starts: HashMap::new(),
             agent_end_emitted: false,
             context_window: None,
+            include_user_messages: false,
         }
+    }
+
+    /// Translator for forwarded child/subagent sessions, which have no
+    /// app-server prompt synthesis to emit their user messages.
+    pub fn for_child(turn_id: String, index: Arc<AtomicUsize>) -> Self {
+        let mut translator = Self::new(turn_id, index);
+        translator.include_user_messages = true;
+        translator
     }
 
     pub fn with_context_window(mut self, context_window: Option<u64>) -> Self {
@@ -103,9 +117,9 @@ impl Translator {
                 }]
             }
             AgentEvent::MessageStart { message } => {
-                // User messages are synthesized by the app-server for prompts
-                // and follow-ups; backend echoes would duplicate them.
-                if message.role == Role::User {
+                // Parent user messages are synthesized by the app-server for
+                // prompts and follow-ups; backend echoes would duplicate them.
+                if message.role == Role::User && !self.include_user_messages {
                     Vec::new()
                 } else {
                     let message_id = Uuid::new_v4().simple().to_string();
@@ -125,7 +139,7 @@ impl Translator {
                 }]
             }
             AgentEvent::MessageEnd { message } => {
-                if message.role == Role::User {
+                if message.role == Role::User && !self.include_user_messages {
                     return events;
                 }
                 let message_id = self

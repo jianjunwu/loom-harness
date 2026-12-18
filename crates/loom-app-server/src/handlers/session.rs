@@ -149,7 +149,7 @@ async fn create_runtime(
             let translator = translators
                 .entry(child_session_id.clone())
                 .or_insert_with(|| {
-                    Translator::new(child_session_id.clone(), Arc::new(AtomicUsize::new(0)))
+                    Translator::for_child(child_session_id.clone(), Arc::new(AtomicUsize::new(0)))
                 });
             for protocol_event in translator.translate(&event) {
                 shared
@@ -498,6 +498,7 @@ async fn try_prompt(
             cancel,
             index,
             false,
+            false,
         )
         .await;
     } else if params.streaming_behavior == StreamingBehavior::Steer
@@ -518,7 +519,7 @@ async fn try_prompt(
         })
         .expect("session prompt result serializes");
         state.send_result(request_id.clone(), value).await;
-        emit_user_message_locked(&shared, &mut runtime_state, &turn_id, &input).await;
+        emit_user_message_locked(&shared, &mut runtime_state, &turn_id, &input, false).await;
         let active = runtime_state.active.as_mut().expect("active turn checked");
         match active.steer.as_ref() {
             Some(steer) => steer.steer(input),
@@ -530,6 +531,7 @@ async fn try_prompt(
             turn_id: turn_id.clone(),
             input,
             wake: false,
+            entry_backed: false,
         });
         let value = serde_json::to_value(SessionPromptResult {
             turn_id: Some(turn_id),

@@ -26,7 +26,7 @@ pub mod turn;
 
 pub use backend::{
     ApprovalRecorder, BackendFactory, BackendRequest, PlanState, RememberedApproval,
-    SessionBackend, SteerSink,
+    SessionBackend, SteerSink, WakeInput,
 };
 pub use extension_ui::{
     DEFAULT_EXTENSION_UI_TIMEOUT, ExtensionUiBroker, ExtensionUiHandle, ExtensionUiRequest,

@@ -10,13 +10,17 @@ use common::{
     prompt_params,
 };
 use loom_app_server::{
-    BackendFactory, BackendRequest, ServerConfig, SessionBackend, SteerSink, serve,
+    BackendFactory, BackendRequest, ServerConfig, SessionBackend, SteerSink, WakeInput, serve,
 };
 use loom_core::{
-    AgentEndReason, AgentEvent, AgentInput, CancellationToken, LoomError, PermissionBroker, Role,
+    AgentEndReason, AgentEvent, AgentInput, CancellationToken, LoomError, Message,
+    PermissionBroker, Role,
 };
 use loom_protocol::{SessionEvent, SessionEventParams};
-use loom_session::{EntryKind, FileSessionStore, SessionStore};
+use loom_session::{
+    EntryKind, FileSessionStore, SessionStore, SubagentNotificationKind,
+    subagent_notification_message,
+};
 use serde_json::json;
 use tempfile::TempDir;
 use tokio::sync::Notify;
@@ -34,7 +38,7 @@ enum Behavior {
 #[derive(Default)]
 struct WakeHooks {
     notifier: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
-    wake_inputs: Mutex<VecDeque<AgentInput>>,
+    wake_inputs: Mutex<VecDeque<WakeInput>>,
     behaviors: Mutex<VecDeque<Behavior>>,
     run_inputs: Mutex<Vec<AgentInput>>,
     wake_runs: Mutex<Vec<AgentInput>>,
@@ -51,7 +55,7 @@ impl WakeHooks {
         self.wake_inputs
             .lock()
             .unwrap()
-            .push_back(AgentInput::text(text));
+            .push_back(WakeInput::new(AgentInput::text(text)));
         self.notify();
     }
 
@@ -59,7 +63,15 @@ impl WakeHooks {
         self.wake_inputs
             .lock()
             .unwrap()
-            .push_back(AgentInput::text(text));
+            .push_back(WakeInput::new(AgentInput::text(text)));
+    }
+
+    fn queue_entry_backed(&self, text: &str) {
+        self.wake_inputs
+            .lock()
+            .unwrap()
+            .push_back(WakeInput::entry_backed(AgentInput::text(text)));
+        self.notify();
     }
 
     fn notify(&self) {
@@ -176,7 +188,7 @@ impl SessionBackend for WakeBackend {
         *self.hooks.notifier.lock().unwrap() = Some(notifier);
     }
 
-    fn take_wake_inputs(&mut self) -> Vec<AgentInput> {
+    fn take_wake_inputs(&mut self) -> Vec<WakeInput> {
         self.hooks.wake_inputs.lock().unwrap().drain(..).collect()
     }
 
@@ -219,6 +231,13 @@ impl SessionBackend for WakeBackend {
 struct WakeEnv {
     _tmp: TempDir,
     hooks: Arc<WakeHooks>,
+    root: std::path::PathBuf,
+}
+
+impl WakeEnv {
+    fn store(&self) -> FileSessionStore {
+        FileSessionStore::new(self.root.clone())
+    }
 }
 
 fn spawn_wake_server() -> (TestClient, JoinHandle<Result<(), LoomError>>, WakeEnv) {
@@ -231,8 +250,9 @@ fn spawn_wake_server() -> (TestClient, JoinHandle<Result<(), LoomError>>, WakeEn
     let (server_io, client_io) = tokio::io::duplex(64 * 1024);
     let (server_read, server_write) = tokio::io::split(server_io);
     let factory_hooks = hooks.clone();
+    let factory_root = root.clone();
     let factory: BackendFactory = Arc::new(move |request: BackendRequest| {
-        let store = Arc::new(FileSessionStore::new(root.clone()));
+        let store = Arc::new(FileSessionStore::new(factory_root.clone()));
         let session_id = match &request.session_id {
             Some(id) => {
                 store.load(id)?;
@@ -252,7 +272,11 @@ fn spawn_wake_server() -> (TestClient, JoinHandle<Result<(), LoomError>>, WakeEn
     (
         TestClient::new(client_io),
         handle,
-        WakeEnv { _tmp: tmp, hooks },
+        WakeEnv {
+            _tmp: tmp,
+            hooks,
+            root,
+        },
     )
 }
 
@@ -483,6 +507,153 @@ async fn wake_during_compaction_runs_after_compaction() {
     assert_eq!(assistant_texts(&events), vec!["after compact"]);
     assert_eq!(env.hooks.wake_runs.lock().unwrap().len(), 1);
     assert!(env.hooks.run_inputs.lock().unwrap().is_empty());
+}
+
+fn append_notification(
+    store: &FileSessionStore,
+    session_id: &str,
+    child_id: &str,
+    text: &str,
+) -> String {
+    store
+        .append(
+            session_id,
+            EntryKind::SubagentNotification {
+                child_session_id: child_id.to_string(),
+                kind: SubagentNotificationKind::Completed,
+                text: text.to_string(),
+                definition: None,
+                tool_use_id: None,
+                usage: None,
+            },
+        )
+        .expect("append notification");
+    subagent_notification_message(SubagentNotificationKind::Completed, child_id, None, text)
+}
+
+fn snapshot_messages(response: &serde_json::Value) -> Vec<serde_json::Value> {
+    response["snapshot"]["messages"]
+        .as_array()
+        .expect("snapshot messages")
+        .clone()
+}
+
+#[tokio::test]
+async fn snapshots_and_history_agree_on_ordinary_steered_and_notification_messages() {
+    let (mut client, _handle, env) = spawn_wake_server();
+    client.initialize().await;
+    let session_id = create_session(&mut client).await;
+
+    env.hooks
+        .push_behavior(Behavior::Reply("first reply".into()));
+    client
+        .call(
+            "session/prompt",
+            prompt_params(&session_id, "hello ordinary", "follow_up"),
+        )
+        .await;
+    collect_agent_ends(&mut client, 1).await;
+
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    env.hooks.push_behavior(Behavior::Gated {
+        started: started.clone(),
+        release: release.clone(),
+        reply: "long done".into(),
+    });
+    client
+        .call(
+            "session/prompt",
+            prompt_params(&session_id, "long prompt", "follow_up"),
+        )
+        .await;
+    tokio::time::timeout(Duration::from_secs(1), started.notified())
+        .await
+        .expect("prompt turn started");
+
+    let steered = client
+        .call(
+            "session/prompt",
+            prompt_params(&session_id, "steer message", "steer"),
+        )
+        .await;
+    assert_eq!(steered["queued"], true);
+    env.store()
+        .append(
+            &session_id,
+            EntryKind::Message {
+                message: Message::user("steer message"),
+            },
+        )
+        .expect("persist steered message");
+
+    release.notify_one();
+    collect_agent_ends(&mut client, 1).await;
+
+    let wake_started = Arc::new(Notify::new());
+    let wake_release = Arc::new(Notify::new());
+    env.hooks.push_behavior(Behavior::Gated {
+        started: wake_started.clone(),
+        release: wake_release.clone(),
+        reply: "wake reply".into(),
+    });
+    let framed = append_notification(&env.store(), &session_id, "child-1", "child done");
+    env.hooks.queue_entry_backed(&framed);
+    tokio::time::timeout(Duration::from_secs(1), wake_started.notified())
+        .await
+        .expect("wake turn started");
+
+    let history = client
+        .call(
+            "session/history",
+            json!({"session_id": session_id, "limit": 100}),
+        )
+        .await;
+    let loaded = client
+        .call("session/load", json!({"session_id": session_id}))
+        .await;
+    let subscribed = client
+        .call("session/subscribe", json!({"session_id": session_id}))
+        .await;
+    let history_messages = history["messages"].as_array().unwrap().clone();
+    assert_eq!(snapshot_messages(&loaded), history_messages, "{loaded:?}");
+    assert_eq!(snapshot_messages(&subscribed), history_messages);
+    let user_messages = user_texts(
+        &history_messages
+            .iter()
+            .map(|item| SessionEventParams {
+                session_id: session_id.clone(),
+                seq: 0,
+                event_id: String::new(),
+                timestamp: 0,
+                event: SessionEvent::MessageEnd {
+                    message_id: String::new(),
+                    message: serde_json::from_value(item["message"].clone()).unwrap(),
+                    context: None,
+                },
+            })
+            .collect::<Vec<_>>(),
+    );
+    assert_eq!(
+        user_messages
+            .iter()
+            .filter(|text| text.starts_with("[subagent notification:"))
+            .count(),
+        1,
+        "{user_messages:?}"
+    );
+    assert_eq!(
+        user_messages,
+        vec![
+            "hello ordinary".to_string(),
+            "long prompt".to_string(),
+            "steer message".to_string(),
+            framed.clone(),
+        ]
+    );
+
+    wake_release.notify_one();
+    collect_agent_ends(&mut client, 1).await;
 }
 
 #[tokio::test]

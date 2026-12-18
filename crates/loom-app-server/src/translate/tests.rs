@@ -587,6 +587,76 @@ mod user_message_tests {
         assert_eq!(usage, Some(sample_usage()));
         assert_eq!(stop_reason, Some(StopReason::ToolUse));
     }
+
+    #[test]
+    fn child_translator_forwards_user_prompts_and_steers() {
+        let mut translator = Translator::for_child("child-1".into(), Arc::new(AtomicUsize::new(0)));
+        translator.translate(&AgentEvent::AgentStart);
+        translator.translate(&AgentEvent::TurnStart { turn: 0 });
+        let user = Message::user("initial prompt");
+        let started = translator.translate(&AgentEvent::MessageStart {
+            message: user.clone(),
+        });
+        let end = translator.translate(&AgentEvent::MessageEnd { message: user });
+        let start_id = match started.as_slice() {
+            [
+                SessionEvent::MessageStart {
+                    message_id,
+                    role: Role::User,
+                    turn_id,
+                },
+            ] => {
+                assert_eq!(turn_id, "child-1");
+                message_id.clone()
+            }
+            other => panic!("expected user message_start, got {other:?}"),
+        };
+        let (end_id, text) = match end.as_slice() {
+            [
+                SessionEvent::MessageEnd {
+                    message_id,
+                    message,
+                    ..
+                },
+            ] => {
+                assert_eq!(message.role, Role::User);
+                let text = message
+                    .content
+                    .iter()
+                    .find_map(|block| match block {
+                        ContentBlock::Text { text } => Some(text.clone()),
+                        _ => None,
+                    })
+                    .expect("text block");
+                (message_id.clone(), text)
+            }
+            other => panic!("expected user message_end, got {other:?}"),
+        };
+        assert_eq!(start_id, end_id);
+        assert_eq!(text, "initial prompt");
+
+        let steer = Message::user("steered prompt");
+        let started = translator.translate(&AgentEvent::MessageStart {
+            message: steer.clone(),
+        });
+        let end = translator.translate(&AgentEvent::MessageEnd { message: steer });
+        let steer_start_id = match started.as_slice() {
+            [
+                SessionEvent::MessageStart {
+                    message_id,
+                    role: Role::User,
+                    ..
+                },
+            ] => message_id.clone(),
+            other => panic!("expected steered user message_start, got {other:?}"),
+        };
+        match end.as_slice() {
+            [SessionEvent::MessageEnd { message_id, .. }] => {
+                assert_eq!(message_id, &steer_start_id);
+            }
+            other => panic!("expected steered user message_end, got {other:?}"),
+        }
+    }
 }
 
 mod turn_reset_tests {

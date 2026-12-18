@@ -11,8 +11,9 @@ use loom_testing::ScriptedProvider;
 use serde_json::json;
 
 use subagent_support::{
-    all_text, assistant_calls, assistant_text, child_session_id, run, test_config, tool_call,
-    tool_result_text, workspace,
+    RoutingProvider, add_child_model_definition, all_text, assistant_calls, assistant_text,
+    child_session_id, run, test_config, tool_call, tool_result_text, wait_until, worker_definition,
+    workspace,
 };
 
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -106,6 +107,21 @@ async fn foreground_delegate_forwards_child_events_with_child_id() {
         )),
         "child message end not forwarded"
     );
+    assert!(
+        events.iter().any(|(_, event)| matches!(
+            event,
+            AgentEvent::MessageStart { message } if message.role == Role::User
+        )),
+        "child prompt message_start not forwarded"
+    );
+    assert!(
+        events.iter().any(|(_, event)| matches!(
+            event,
+            AgentEvent::MessageEnd { message }
+                if message.role == Role::User && message_text(message) == "do X"
+        )),
+        "child prompt echo not forwarded"
+    );
 }
 
 #[tokio::test]
@@ -181,6 +197,18 @@ async fn app_server_forwards_child_events_and_reads_child_history_without_runtim
         &params.event,
         SessionEvent::MessageEnd { message, .. }
             if message.role == Role::Assistant && all_text(message) == "child done"
+    )));
+    assert!(child_events.iter().any(|params| matches!(
+        &params.event,
+        SessionEvent::MessageStart {
+            role: Role::User,
+            ..
+        }
+    )));
+    assert!(child_events.iter().any(|params| matches!(
+        &params.event,
+        SessionEvent::MessageEnd { message, .. }
+            if message.role == Role::User && all_text(message) == "do X"
     )));
     assert!(child_events.iter().any(|params| matches!(
         &params.event,
@@ -262,4 +290,135 @@ async fn app_server_forwards_child_events_and_reads_child_history_without_runtim
         SessionEvent::MessageEnd { message, .. }
             if message.role == Role::Assistant && all_text(message) == "parent again"
     )));
+}
+
+#[tokio::test]
+async fn app_server_forwards_steered_child_prompt_as_user_message() {
+    let (_dir, ws) = workspace();
+    let provider = Arc::new(RoutingProvider::new());
+    provider.push(
+        "test-model",
+        tool_call(
+            "call_bg",
+            "delegate",
+            json!({"prompt": "bg task", "subagent": "worker", "run_in_background": true}),
+        ),
+    );
+    provider.push_text("test-model", "parent done");
+    provider.gate_next("child-model");
+    provider.push_text("child-model", "first answer");
+    provider.push_text("child-model", "second answer");
+    let mut config = test_config();
+    add_child_model_definition(
+        &mut config,
+        "worker",
+        "child-model",
+        worker_definition("child-model"),
+    );
+    let (mut client, _handle) = app_server_support::spawn_server(
+        &ws,
+        config,
+        Some(provider.clone() as Arc<dyn ModelProvider>),
+    );
+    client.initialize().await;
+    let session_id = app_server_support::create_session(&mut client).await;
+    client
+        .call(
+            "session/prompt",
+            app_server_support::text_prompt(&session_id, "start bg", "follow_up"),
+        )
+        .await;
+    let mut collected = tokio::time::timeout(
+        TIMEOUT,
+        client.events_until(|params| {
+            params.session_id == session_id && matches!(params.event, SessionEvent::AgentEnd { .. })
+        }),
+    )
+    .await
+    .expect("parent first turn ends");
+    let delegate_text = collected
+        .iter()
+        .find_map(|params| match &params.event {
+            SessionEvent::ToolEnd {
+                tool_name, result, ..
+            } if tool_name == "delegate" && params.session_id == session_id => {
+                Some(result_text(result))
+            }
+            _ => None,
+        })
+        .expect("delegate tool end on parent");
+    let child_id = child_session_id(&delegate_text);
+    assert!(
+        wait_until(TIMEOUT, || provider.request_count("child-model") == 1).await,
+        "child model request started"
+    );
+
+    provider.push(
+        "test-model",
+        tool_call(
+            "call_send",
+            "send_message",
+            json!({"child_session_id": child_id, "text": "steer prompt"}),
+        ),
+    );
+    provider.push_text("test-model", "parent steered done");
+    provider.push_text("test-model", "wake reply");
+    client
+        .call(
+            "session/prompt",
+            app_server_support::text_prompt(&session_id, "send steer", "follow_up"),
+        )
+        .await;
+    let second = tokio::time::timeout(
+        TIMEOUT,
+        client.events_until(|params| {
+            params.session_id == session_id && matches!(params.event, SessionEvent::AgentEnd { .. })
+        }),
+    )
+    .await
+    .expect("parent second turn ends");
+    collected.extend(second);
+
+    provider.release_gate("child-model");
+    let tail = tokio::time::timeout(
+        TIMEOUT,
+        client.events_until(|params| {
+            params.session_id == child_id && matches!(params.event, SessionEvent::AgentEnd { .. })
+        }),
+    )
+    .await
+    .expect("child events in time");
+    collected.extend(tail);
+
+    let child_events: Vec<_> = collected
+        .iter()
+        .filter(|params| params.session_id == child_id)
+        .collect();
+    let user_starts = child_events
+        .iter()
+        .filter(|params| {
+            matches!(
+                &params.event,
+                SessionEvent::MessageStart {
+                    role: Role::User,
+                    ..
+                }
+            )
+        })
+        .count();
+    let user_texts: Vec<String> = child_events
+        .iter()
+        .filter_map(|params| match &params.event {
+            SessionEvent::MessageEnd { message, .. } if message.role == Role::User => {
+                Some(all_text(message))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(user_starts, 2, "{child_events:?}");
+    assert_eq!(
+        user_texts,
+        vec!["bg task".to_string(), "steer prompt".to_string()],
+        "{child_events:?}"
+    );
 }

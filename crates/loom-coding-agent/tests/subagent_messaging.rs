@@ -1,12 +1,12 @@
 mod subagent_support;
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use loom_coding_agent::config::{Config, SubagentDefinitionConfig};
 use loom_coding_agent::session::CodingSession;
-use loom_core::{AgentEndReason, ModelProvider, Role};
+use loom_core::{AgentEndReason, AgentEvent, ModelProvider, Role};
 use loom_session::{EntryKind, SubagentNotificationKind, latest_prompt_snapshot};
 use loom_testing::ScriptedProvider;
 use serde_json::json;
@@ -136,7 +136,7 @@ async fn respond_to_coordinator_reports_to_parent_and_cannot_be_removed() {
     assert_eq!(wakes.load(Ordering::SeqCst), 1);
     let wake_inputs = session.take_wake_inputs();
     assert_eq!(wake_inputs.len(), 1);
-    let framed = subagent_support::all_text(&wake_inputs[0].to_user_message());
+    let framed = subagent_support::all_text(&wake_inputs[0].input.to_user_message());
     assert!(
         framed.starts_with("[subagent notification: message]"),
         "{framed}"
@@ -381,6 +381,11 @@ async fn send_message_cold_resumes_persisted_child_and_rejects_unowned() {
         provider2.clone() as Arc<dyn ModelProvider>,
     )
     .unwrap();
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let records = recorded.clone();
+    resumed.set_child_event_sink(Arc::new(move |id, event| {
+        records.lock().unwrap().push((id, event));
+    }));
     run(&mut resumed, "cold ping").await;
     let sent = tool_result_text(&resumed, "send_message");
     assert_eq!(sent, format!("resumed {child_id}"));
@@ -415,12 +420,22 @@ async fn send_message_cold_resumes_persisted_child_and_rejects_unowned() {
     assert_eq!(parent_child_links(&parent_entries, &child_id), 1);
     let wake_inputs = resumed.take_wake_inputs();
     assert_eq!(wake_inputs.len(), 1);
-    let framed = subagent_support::all_text(&wake_inputs[0].to_user_message());
+    let framed = subagent_support::all_text(&wake_inputs[0].input.to_user_message());
     assert!(
         framed.starts_with("[subagent notification: completed]"),
         "{framed}"
     );
     assert!(framed.contains("cold resumed answer"));
+    let recorded = recorded.lock().unwrap().clone();
+    assert!(recorded.iter().any(|(id, event)| {
+        id == &child_id
+            && matches!(
+                event,
+                AgentEvent::MessageEnd { message }
+                    if message.role == Role::User
+                        && subagent_support::all_text(message) == "cold again"
+            )
+    }));
 
     let provider3 = Arc::new(RoutingProvider::new());
     provider3.push(
@@ -528,6 +543,174 @@ async fn default_leaf_child_excludes_coordination_tools() {
     assert!(
         child_tools.contains(&"respond_to_coordinator"),
         "{child_tools:?}"
+    );
+}
+
+#[tokio::test]
+async fn nested_child_report_reaches_real_parent() {
+    let (_dir, ws) = workspace();
+    let mut config = test_config();
+    config.subagent.max_depth = Some(2);
+    config.subagents.insert(
+        "nested".to_string(),
+        definition_config("nested worker", None, None, vec![]),
+    );
+    let provider = Arc::new(RoutingProvider::new());
+    provider.push(
+        "test-model",
+        tool_call(
+            "call_parent",
+            "delegate",
+            json!({"prompt": "child task", "subagent": "nested"}),
+        ),
+    );
+    provider.push(
+        "test-model",
+        tool_call(
+            "call_grandchild",
+            "delegate",
+            json!({"prompt": "grandchild task"}),
+        ),
+    );
+    provider.push_text("test-model", "grandchild done");
+    provider.push(
+        "test-model",
+        tool_call(
+            "call_report",
+            "respond_to_coordinator",
+            json!({"summary": "done", "message": "nested report"}),
+        ),
+    );
+    provider.push_text("test-model", "child final");
+    provider.push_text("test-model", "parent done");
+
+    let mut session =
+        CodingSession::new_with_provider(&ws, config, provider.clone() as Arc<dyn ModelProvider>)
+            .unwrap();
+    run(&mut session, "root task").await;
+    let delegate_text = tool_result_text(&session, "delegate");
+    assert!(delegate_text.contains("child final"), "{delegate_text}");
+    let child_id = child_session_id(&delegate_text);
+    let root_entries = session_entries(&session);
+    let root_notifications = notification_entries(&root_entries);
+    assert!(
+        root_notifications.iter().any(|(id, kind, text, _)| {
+            *id == child_id
+                && *kind == SubagentNotificationKind::Message
+                && text.contains("nested report")
+        }),
+        "root must receive a nested child report: {root_notifications:?}"
+    );
+    let child_entries = load_entries(&session.store(), &child_id);
+    assert!(
+        notification_entries(&child_entries)
+            .iter()
+            .all(|(_, kind, _, _)| *kind != SubagentNotificationKind::Message),
+        "child must not report to its own session"
+    );
+}
+
+#[tokio::test]
+async fn cold_resume_uses_pinned_metadata_after_child_spawned_grandchild() {
+    let (_dir, ws) = workspace();
+    let mut config = test_config();
+    config.subagent.max_depth = Some(2);
+    add_child_model_definition(
+        &mut config,
+        "nested",
+        "child-model",
+        SubagentDefinitionConfig {
+            prompt: Some("OLD PINNED PROMPT".to_string()),
+            ..definition_config("nested worker", Some("child-model"), None, vec![])
+        },
+    );
+    let provider = Arc::new(RoutingProvider::new());
+    provider.push(
+        "test-model",
+        tool_call(
+            "call_parent",
+            "delegate",
+            json!({"prompt": "child task", "subagent": "nested"}),
+        ),
+    );
+    provider.push_text("test-model", "parent done");
+    provider.push(
+        "child-model",
+        tool_call(
+            "call_grandchild",
+            "delegate",
+            json!({"prompt": "grandchild task"}),
+        ),
+    );
+    provider.push_text("child-model", "grandchild done");
+    provider.push_text("child-model", "child final");
+
+    let mut session = CodingSession::new_with_provider(
+        &ws,
+        config.clone(),
+        provider.clone() as Arc<dyn ModelProvider>,
+    )
+    .unwrap();
+    let parent_id = session.session_id().to_string();
+    run(&mut session, "start").await;
+    let delegate_text = tool_result_text(&session, "delegate");
+    let child_id = child_session_id(&delegate_text);
+    drop(session);
+
+    let mut changed = config.clone();
+    changed.subagents.insert(
+        "nested".to_string(),
+        SubagentDefinitionConfig {
+            prompt: Some("NEW CONFIG PROMPT".to_string()),
+            ..definition_config("nested worker", Some("child-model"), None, vec![])
+        },
+    );
+    let provider2 = Arc::new(RoutingProvider::new());
+    provider2.push(
+        "test-model",
+        tool_call(
+            "call_send",
+            "send_message",
+            json!({"child_session_id": child_id, "text": "cold ping"}),
+        ),
+    );
+    provider2.push_text("test-model", "cold done");
+    provider2.push_text("child-model", "cold child answer");
+    let mut resumed = CodingSession::resume_with_provider(
+        &ws,
+        changed,
+        &parent_id,
+        provider2.clone() as Arc<dyn ModelProvider>,
+    )
+    .unwrap();
+    run(&mut resumed, "resume child").await;
+    let sent = tool_result_text(&resumed, "send_message");
+    assert_eq!(sent, format!("resumed {child_id}"));
+    let delivered = wait_until(TIMEOUT, || {
+        load_entries(&resumed.store(), &parent_id)
+            .iter()
+            .any(|entry| {
+                matches!(
+                    entry,
+                    EntryKind::SubagentNotification {
+                        kind: SubagentNotificationKind::Completed,
+                        text,
+                        ..
+                    } if text == "cold child answer"
+                )
+            })
+    })
+    .await;
+    assert!(delivered, "cold resume completion notification missing");
+    let requests = provider2.requests_for("child-model");
+    assert_eq!(requests.len(), 1);
+    let system = requests[0].system.as_deref().unwrap_or_default();
+    assert!(system.contains("OLD PINNED PROMPT"), "{system}");
+    assert!(!system.contains("NEW CONFIG PROMPT"), "{system}");
+    assert!(
+        tool_names(&requests[0]).contains(&"delegate"),
+        "pinned depth must keep delegation available: {:?}",
+        tool_names(&requests[0])
     );
 }
 

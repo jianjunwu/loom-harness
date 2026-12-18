@@ -39,6 +39,47 @@ pub trait SteerSink: Send + Sync {
     fn steer(&self, input: AgentInput);
 }
 
+/// A backend-originated wake input drained through
+/// [`SessionBackend::take_wake_inputs`].
+#[derive(Debug, Clone)]
+pub struct WakeInput {
+    /// The framed user input to steer, queue, or run as a wake turn.
+    pub input: AgentInput,
+    /// True when the input is already backed by a persisted session entry (a
+    /// `SubagentNotification`): snapshots and steering must not synthesize a
+    /// second user message for it.
+    pub entry_backed: bool,
+    /// True when the backend reserved an advisory wake slot for this input;
+    /// the runtime promotes only inputs carrying a reservation.
+    pub reserved_slot: bool,
+}
+
+impl WakeInput {
+    /// Non-entry-backed wake input that owns a reserved wake slot.
+    pub fn new(input: AgentInput) -> Self {
+        Self {
+            input,
+            entry_backed: false,
+            reserved_slot: true,
+        }
+    }
+
+    /// Wake input already represented by a persisted notification entry and
+    /// owning a reserved wake slot.
+    pub fn entry_backed(input: AgentInput) -> Self {
+        Self {
+            input,
+            entry_backed: true,
+            reserved_slot: true,
+        }
+    }
+
+    pub fn with_reserved_slot(mut self, reserved_slot: bool) -> Self {
+        self.reserved_slot = reserved_slot;
+        self
+    }
+}
+
 /// Parameters for constructing or resuming a backend. `session_id: None`
 /// creates a new session; `Some` resumes an existing one.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -85,7 +126,7 @@ pub trait SessionBackend: Send {
     /// inputs) that should start, steer, or follow an active turn without an
     /// incoming `session/prompt`. Called by the runtime after a wake
     /// notification.
-    fn take_wake_inputs(&mut self) -> Vec<AgentInput> {
+    fn take_wake_inputs(&mut self) -> Vec<WakeInput> {
         Vec::new()
     }
     fn steering_handle(&self) -> Box<dyn SteerSink>;
