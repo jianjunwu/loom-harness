@@ -27,6 +27,21 @@ jobs:
       - name: Tests
         run: cargo test --workspace --all-features
 
+  # Cross-platform compile and tests for the protocol client and terminal UI.
+  platform:
+    name: ${{ matrix.os }} app-client + TUI tests
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Tests
+        run: cargo test -p loom-app-client -p loom-tui --all-features
+
   # Agent Notes: path/format gate + frozen archive seals. Rules live in
   # .agents/notes/README.md; the gate checks structure and hashes, not prose.
   agent-notes:

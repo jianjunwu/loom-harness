@@ -142,9 +142,10 @@ change crosses crates.
 
 ## CI gates
 
-`.github/workflows/checks.yml` runs three jobs:
+`.github/workflows/checks.yml` runs four jobs:
 
 - `rust`: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --all-features -- -D warnings`, and `cargo test --workspace --all-features`.
+- `platform`: `cargo test -p loom-app-client -p loom-tui --all-features` on macOS and Windows.
 - `agent-notes`: `python tools/verify_agent_notes.py` — notes structure,
   required sections, relative links, and frozen archive seals.
 - `file-size`: `python tools/check_file_size.py` and the tool self-tests
@@ -250,7 +251,8 @@ contract set, configuration surface, and pitfalls are in
   frames, editor/input, markdown/tool/diff renderers, modal keys, and app
   state; coding-agent `tests/tui_frontend.rs` covers in-process connect and
   shutdown, `tests/tui_connections.rs` covers multi-workspace and remote
-  `--connect` spawn/reconnect/child cleanup, and `tests/tui_e2e.rs` drives the real binary through a
+  `--connect` spawn/reconnect/child cleanup, and `tests/tui_e2e.rs` plus
+  `tests/tui_expansion_e2e.rs` drive the real binary through a
   `portable-pty` terminal with `vt100` screen assertions and wiremock SSE
   provider responses (TUI default, `--repl` fallback, alternate-screen restore).
 - Coding-agent tests cover headless CLI/output, permission rules and ask_user,
