@@ -206,6 +206,7 @@ worktree_cleanup = "keep"
             max_depth: None,
             timeout_ms: None,
             worktree_cleanup: Some(WorktreeCleanup::Clean),
+            default_background: None,
         },
         ..Config::default()
     };
@@ -216,6 +217,7 @@ worktree_cleanup = "keep"
             max_depth: None,
             timeout_ms: None,
             worktree_cleanup: None,
+            default_background: None,
         },
         ..Config::default()
     };
@@ -229,6 +231,7 @@ worktree_cleanup = "keep"
     let override_cleanup = Config {
         subagent: SubagentSettings {
             worktree_cleanup: Some(WorktreeCleanup::CleanOnSuccess),
+            default_background: None,
             ..SubagentSettings::default()
         },
         ..Config::default()

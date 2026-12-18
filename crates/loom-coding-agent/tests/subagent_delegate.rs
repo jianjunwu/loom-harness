@@ -159,6 +159,7 @@ max_concurrent = 2
             max_depth: None,
             timeout_ms: None,
             worktree_cleanup: None,
+            default_background: None,
         }
     );
     assert_eq!(
@@ -185,6 +186,7 @@ max_concurrent = 2
             max_depth: None,
             timeout_ms: None,
             worktree_cleanup: None,
+            default_background: None,
         },
         ..Config::default()
     };
@@ -195,6 +197,7 @@ max_concurrent = 2
             max_depth: None,
             timeout_ms: None,
             worktree_cleanup: None,
+            default_background: None,
         },
         ..Config::default()
     };
@@ -207,6 +210,7 @@ max_concurrent = 2
             max_depth: None,
             timeout_ms: None,
             worktree_cleanup: None,
+            default_background: None,
         }
     );
     let reverse = overlay.merged_with(&base);
@@ -218,6 +222,7 @@ max_concurrent = 2
             max_depth: None,
             timeout_ms: None,
             worktree_cleanup: None,
+            default_background: None,
         }
     );
 }
@@ -323,7 +328,8 @@ async fn delegate_runs_fresh_child_with_restricted_tools_and_persists_session() 
             "bash",
             "glob",
             "grep",
-            "tool_search"
+            "tool_search",
+            "respond_to_coordinator"
         ]
     );
     assert!(!child_tools.contains(&"delegate".to_string()));

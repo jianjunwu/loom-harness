@@ -3,18 +3,14 @@ use loom_core::{
     CancellationToken, ErrorKind, ExecutionMode, LoomError, Tool, ToolContext, ToolResult,
     parse_tool_args,
 };
-use loom_session::EntryKind;
 use loom_subagent::{
     ChildAgentRunner, ChildRunResult, ChildRunSpec, ChildSessionHandle, ChildSessionLauncher,
-    ChildSessionMode, ChildSessionSpec, DELEGATE_TOOL_NAME, SubAgentEvent, SubagentProgress,
-    SubagentRegistry,
+    ChildSessionMode, ChildSessionSpec, DELEGATE_TOOL_NAME, SubagentProgress, SubagentRegistry,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::subagent::SubagentHost;
-
-const MAX_STATUS_TEXT_CHARS: usize = 2000;
+use crate::subagent::{SubagentHost, status_event_sink, worktree_path_for};
 
 #[derive(Debug, Deserialize)]
 struct DelegateArgs {
@@ -23,6 +19,8 @@ struct DelegateArgs {
     subagent: Option<String>,
     #[serde(default)]
     worktree: bool,
+    #[serde(default)]
+    run_in_background: Option<bool>,
 }
 
 fn delegate_description(registry: &SubagentRegistry) -> String {
@@ -44,7 +42,7 @@ fn delegate_description(registry: &SubagentRegistry) -> String {
         definitions
     };
     format!(
-        "Delegate a bounded task to a fresh subagent and return its final answer.\nAvailable subagent definitions:\n{definitions}\nWhen making multiple parallel delegations into the shared workspace without worktrees, assign disjoint write sets."
+        "Delegate a bounded task to a fresh subagent and return its final answer.\nAvailable subagent definitions:\n{definitions}\nWhen making multiple parallel delegations into the shared workspace without worktrees, assign disjoint write sets. Set run_in_background to true to return immediately with a child session id; the parent is notified when the child finishes and can follow up with send_message."
     )
 }
 
@@ -126,15 +124,6 @@ fn brief_name(prompt: &str) -> String {
     }
 }
 
-fn truncate_status_text(text: &str) -> String {
-    if text.chars().count() <= MAX_STATUS_TEXT_CHARS {
-        return text.to_string();
-    }
-    let mut truncated: String = text.chars().take(MAX_STATUS_TEXT_CHARS - 3).collect();
-    truncated.push_str("...");
-    truncated
-}
-
 #[async_trait]
 impl Tool for DelegateTool {
     fn name(&self) -> &str {
@@ -160,6 +149,10 @@ impl Tool for DelegateTool {
                 "worktree": {
                     "type": "boolean",
                     "description": "Run the subagent in an isolated git worktree at .loom/worktrees/<session>; defaults to sharing the workspace."
+                },
+                "run_in_background": {
+                    "type": "boolean",
+                    "description": "Run the subagent in the background and return immediately; the parent is notified when the child completes. Defaults to the [subagent] default_background setting."
                 }
             },
             "required": ["prompt"]
@@ -215,8 +208,7 @@ impl Tool for DelegateTool {
             .parent_session_id
             .clone()
             .unwrap_or_else(|| context.session_id.clone());
-        let status_parent_session_id = parent_session_id.clone();
-        let status_store = context.store.clone();
+        let events = status_event_sink(context.store.clone(), parent_session_id.clone());
         let spec = ChildSessionSpec::new(parent_session_id, ChildSessionMode::Fresh)
             .with_name(brief_name(&args.prompt))
             .with_definition(definition.clone())
@@ -227,43 +219,35 @@ impl Tool for DelegateTool {
                 sender.send(update);
             }
         });
-        let events = move |event: SubAgentEvent| {
-            let data = match event {
-                SubAgentEvent::Started {
-                    child_session_id, ..
-                } => json!({
-                    "record": "status",
-                    "child_session_id": child_session_id,
-                    "status": "running",
-                }),
-                SubAgentEvent::Completed {
-                    child_session_id,
-                    summary,
-                } => json!({
-                    "record": "status",
-                    "child_session_id": child_session_id,
-                    "status": "completed",
-                    "text": truncate_status_text(summary.as_deref().unwrap_or("")),
-                }),
-                SubAgentEvent::Failed {
-                    child_session_id,
-                    error,
-                } => json!({
-                    "record": "status",
-                    "child_session_id": child_session_id,
-                    "status": "failed",
-                    "error": error,
-                }),
-                SubAgentEvent::Message { .. } => return,
+        let background = args
+            .run_in_background
+            .unwrap_or(context.config.subagent.resolved_default_background());
+        if background {
+            let handle = match self
+                .host
+                .delegate_background(spec, &args.prompt, args.worktree, Some(progress))
+                .await
+            {
+                Ok(handle) => handle,
+                Err(error) => {
+                    return ToolResult::with_error(
+                        error.clone(),
+                        format!("delegation failed: {error}"),
+                    );
+                }
             };
-            let _ = status_store.append(
-                &status_parent_session_id,
-                EntryKind::Custom {
-                    namespace: Some("subagent".to_string()),
-                    data,
-                },
-            );
-        };
+            let mut parts = vec![
+                format!("subagent session: {}", handle.child_session_id),
+                "status: running (background)".to_string(),
+            ];
+            if args.worktree
+                && let Ok(path) = worktree_path_for(&context.workspace, &handle.child_session_id)
+            {
+                parts.push(format!("worktree: {}", path.display()));
+            }
+            parts.push("you will be notified when it completes".to_string());
+            return ToolResult::text(parts.join("\n"));
+        }
         let runtime = self.host.runtime();
         let launcher = DelegateLauncher {
             host: self.host.clone(),
@@ -283,7 +267,7 @@ impl Tool for DelegateTool {
                 depth,
                 ctx.cancel.clone(),
                 Some(progress),
-                Some(&events),
+                Some(events.as_ref()),
             )
             .await;
         match outcome {
@@ -299,20 +283,5 @@ impl Tool for DelegateTool {
                 ToolResult::with_error(error.clone(), format!("delegation failed: {error}"))
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn status_text_truncates_at_char_boundary() {
-        let short = "a".repeat(MAX_STATUS_TEXT_CHARS);
-        assert_eq!(truncate_status_text(&short), short);
-        let long = format!("{}é", "a".repeat(MAX_STATUS_TEXT_CHARS));
-        let truncated = truncate_status_text(&long);
-        assert_eq!(truncated.chars().count(), MAX_STATUS_TEXT_CHARS);
-        assert!(truncated.ends_with("..."));
     }
 }

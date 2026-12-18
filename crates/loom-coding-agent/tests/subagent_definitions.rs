@@ -216,6 +216,7 @@ timeout_ms = 1000
             max_depth: Some(2),
             timeout_ms: Some(500),
             worktree_cleanup: Some(WorktreeCleanup::Clean),
+            default_background: None,
         },
         ..Config::default()
     };
@@ -524,7 +525,7 @@ async fn named_definition_applies_prompt_tools_and_max_turns() {
         .iter()
         .map(|tool| tool.name.as_str())
         .collect();
-    assert_eq!(child_tools, vec!["read"]);
+    assert_eq!(child_tools, vec!["read", "respond_to_coordinator"]);
     let child_system = requests[1].system.as_deref().unwrap_or_default();
     assert!(
         child_system.contains("DEFINITION PROMPT MARKER"),
@@ -533,7 +534,7 @@ async fn named_definition_applies_prompt_tools_and_max_turns() {
     let child_id = child_session_id(&delegate.text);
     let child = session.store().load(&child_id).unwrap();
     let snapshot = latest_prompt_snapshot(&child).unwrap().expect("snapshot");
-    assert_eq!(snapshot.tools, vec!["read".to_string()]);
+    assert_eq!(snapshot.tools.join(","), "read,respond_to_coordinator");
     assert!(
         snapshot
             .sections

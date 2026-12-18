@@ -53,6 +53,7 @@ fn host_context(workspace: &Path, config: Config) -> SubagentContext {
         hooks: HookRegistry::new(),
         middlewares: Vec::new(),
         provider_resolver: None,
+        notifications: None,
     }
 }
 

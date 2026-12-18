@@ -35,7 +35,10 @@ use crate::permission::PlanModeState;
 use crate::prompt::PlanPromptHook;
 use crate::session_build::UserInputSlot;
 use crate::subagent::SubagentHost;
-use crate::tools::{AskUserTool, DelegateTool, EnterPlanModeTool, ExitPlanModeTool};
+use crate::tools::{
+    AskUserTool, DelegateTool, EnterPlanModeTool, ExitPlanModeTool, SendMessageTool,
+    StopSubagentTool,
+};
 
 pub(crate) const BUILTIN_SOURCE: &str = "builtin";
 
@@ -121,6 +124,8 @@ pub(crate) fn capability_tool_names(resources: &ResourceSet) -> Vec<String> {
         "exit_plan_mode",
         "ask_user",
         "delegate",
+        "send_message",
+        "stop_subagent",
         "tool_search",
     ]
     .into_iter()
@@ -183,6 +188,8 @@ struct DelegateExtension {
 impl Extension for DelegateExtension {
     async fn setup(&mut self, api: &mut ExtensionApi<'_>) -> Result<(), LoomError> {
         api.register_tool(Arc::new(DelegateTool::new(self.host.clone())))?;
+        api.register_tool(Arc::new(SendMessageTool::new(self.host.clone())))?;
+        api.register_tool(Arc::new(StopSubagentTool::new(self.host.clone())))?;
         Ok(())
     }
 }

@@ -34,7 +34,7 @@ use crate::session_build::{
     AgentBuild, UserInputSlot, append_initial_entries, assemble_tools, rebuild_agent,
     resolve_session_settings, tool_names_from_definitions,
 };
-use crate::subagent::{SubagentContext, SubagentHost};
+use crate::subagent::{SubagentContext, SubagentHost, SubagentNotifications};
 
 pub use crate::compaction::{ProviderSummarizer, render_transcript};
 pub use crate::prompt::{build_system_prompt, build_system_prompt_sections};
@@ -69,6 +69,7 @@ pub struct CodingSession {
     user_input_slot: UserInputSlot,
     extension_ui_slot: ExtensionUiSlot,
     subagent: SubagentHost,
+    notifications: SubagentNotifications,
     plan: PlanModeState,
     builtins: BuiltinSet,
     mcp: Arc<AsyncMutex<McpManager>>,
@@ -260,6 +261,7 @@ impl CodingSession {
             resolve_session_settings(&config, &workspace)?;
         let store: Arc<dyn SessionStore> =
             Arc::new(FileSessionStore::new(sessions_dir(&workspace)));
+        let notifications = SubagentNotifications::new(store.clone());
         let session = store.create()?;
         let session_id = session.id;
         let session_id_shared = Arc::new(Mutex::new(session_id.clone()));
@@ -319,6 +321,7 @@ impl CodingSession {
             hooks: HookRegistry::new(),
             middlewares: Vec::new(),
             provider_resolver: None,
+            notifications: Some(notifications.clone()),
         })?;
         let builtins = construct_builtins(
             &workspace,
@@ -389,6 +392,7 @@ impl CodingSession {
             user_input_slot,
             extension_ui_slot,
             subagent,
+            notifications,
             plan,
             builtins,
             mcp,
@@ -509,6 +513,7 @@ impl CodingSession {
             resolve_session_settings(&config, &workspace)?;
         let store: Arc<dyn SessionStore> =
             Arc::new(FileSessionStore::new(sessions_dir(&workspace)));
+        let notifications = SubagentNotifications::new(store.clone());
         let loaded_session = store.load(session_id)?;
         // A persisted model change is session state and wins over the
         // configured default, unless an environment override selects the
@@ -603,6 +608,7 @@ impl CodingSession {
             hooks: HookRegistry::new(),
             middlewares: Vec::new(),
             provider_resolver: None,
+            notifications: Some(notifications.clone()),
         })?;
         let builtins = construct_builtins(
             &workspace,
@@ -666,6 +672,7 @@ impl CodingSession {
             user_input_slot,
             extension_ui_slot,
             subagent,
+            notifications,
             plan,
             builtins,
             mcp,
@@ -980,5 +987,24 @@ impl CodingSession {
 
     pub fn sessions(&self) -> Result<Vec<SessionSummary>, LoomError> {
         self.store.list()
+    }
+
+    /// Install the callback invoked when a background child notification is
+    /// queued as a wake input.
+    pub fn set_wake_notifier(&self, notifier: Arc<dyn Fn() + Send + Sync>) {
+        self.notifications.set_waker(Some(notifier));
+    }
+
+    /// Drain queued background-child wake inputs in delivery order.
+    pub fn take_wake_inputs(&self) -> Vec<AgentInput> {
+        self.notifications.take_wake_inputs()
+    }
+}
+
+impl Drop for CodingSession {
+    fn drop(&mut self) {
+        // Dropping the session cancels running background children instead of
+        // detaching them with no owner.
+        self.subagent.shutdown();
     }
 }

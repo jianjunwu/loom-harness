@@ -150,6 +150,8 @@ async fn new_session_records_prompt_snapshot_and_v2_entries() {
             "exit_plan_mode",
             "ask_user",
             "delegate",
+            "send_message",
+            "stop_subagent",
             "tool_search"
         ]
     );

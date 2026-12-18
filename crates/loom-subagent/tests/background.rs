@@ -1058,3 +1058,23 @@ async fn send_input_rejects_resume_while_a_stopped_child_is_still_unwinding() {
     assert_eq!(notification.kind, ChildNotificationKind::Completed);
     assert_eq!(notification.text, "resumed");
 }
+
+#[tokio::test]
+async fn registered_resumable_child_resumes_on_send_input() {
+    let rt = runtime_with(SubagentLimits::default());
+    let runner = Arc::new(ControlledRunner::new().resume_result(Ok(completed("ok", None))));
+    let (mut rx, sink) = notification_channel();
+    let spec = fresh_spec();
+    let launch = Arc::new(IdLauncher::new());
+    rt.register_resumable_child("c1", spec, launch, runner.clone(), None, None, sink)
+        .unwrap();
+    rt.send_input("c1", "next").unwrap();
+    let note = recv_notification(&mut rx).await;
+    assert_eq!(
+        (note.kind, note.text.as_str()),
+        (ChildNotificationKind::Completed, "ok")
+    );
+    assert_eq!(note.child_session_id, "c1");
+    let calls = runner.resume_calls.lock().unwrap();
+    assert_eq!((calls.len(), calls[0].prompt.as_str()), (1, "next"));
+}

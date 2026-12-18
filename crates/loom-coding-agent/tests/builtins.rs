@@ -103,6 +103,8 @@ async fn builtin_extensions_metadata_and_mcp_command_are_exposed() {
         "exit_plan_mode",
         "ask_user",
         "delegate",
+        "send_message",
+        "stop_subagent",
     ] {
         assert!(
             tool_names.iter().any(|name| name == expected),

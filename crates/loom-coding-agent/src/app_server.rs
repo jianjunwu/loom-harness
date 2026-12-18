@@ -106,6 +106,14 @@ impl SessionBackend for CodingSessionBackend {
         self.session.set_extension_ui_broker(broker);
     }
 
+    fn set_wake_notifier(&mut self, notifier: Arc<dyn Fn() + Send + Sync>) {
+        self.session.set_wake_notifier(notifier);
+    }
+
+    fn take_wake_inputs(&mut self) -> Vec<AgentInput> {
+        self.session.take_wake_inputs()
+    }
+
     fn steering_handle(&self) -> Box<dyn SteerSink> {
         Box::new(SessionSteerSink(self.session.steering_handle()))
     }
@@ -160,6 +168,18 @@ impl SessionBackend for CodingSessionBackend {
         // stay local to this call.
         let mut forward = |event: &AgentEvent| on_event(event);
         self.session.run_turn(input, cancel, &mut forward).await
+    }
+
+    async fn run_wake_turn(
+        &mut self,
+        input: AgentInput,
+        cancel: CancellationToken,
+        on_event: &mut (dyn for<'a> FnMut(&'a AgentEvent) + Send),
+    ) -> Result<AgentEndReason, LoomError> {
+        let mut forward = |event: &AgentEvent| on_event(event);
+        self.session
+            .run_wake_turn(input, cancel, &mut forward)
+            .await
     }
 
     fn reload_extensions(&mut self) -> bool {

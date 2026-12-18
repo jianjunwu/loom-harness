@@ -1,0 +1,273 @@
+use std::sync::{Arc, Mutex as StdMutex};
+
+use loom_core::{AgentInput, LoomError};
+use loom_session::{
+    EntryKind, SessionStore, SubagentNotificationKind, subagent_notification_message,
+};
+use loom_subagent::{
+    ChildNotification, ChildNotificationKind, ChildNotificationSink, SubAgentEvent,
+    SubAgentEventSink,
+};
+use serde_json::json;
+
+use super::SubagentContext;
+
+pub(crate) const MAX_STATUS_TEXT_CHARS: usize = 2000;
+
+/// Shared handle that appends subagent notifications to a parent session log
+/// and wakes the live session runtime.
+#[derive(Clone)]
+pub struct SubagentNotifications {
+    store: Arc<dyn SessionStore>,
+    wake: Arc<StdMutex<Vec<AgentInput>>>,
+    waker: Arc<StdMutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
+    /// Session id of the live runtime that owns this wake channel. Only
+    /// notifications addressed to this session wake it; nested children whose
+    /// parent is an intermediate child session append to that session log
+    /// without waking the root runtime with an unprojected input.
+    owner: Arc<StdMutex<Option<String>>>,
+}
+
+impl SubagentNotifications {
+    pub fn new(store: Arc<dyn SessionStore>) -> Self {
+        Self {
+            store,
+            wake: Arc::new(StdMutex::new(Vec::new())),
+            waker: Arc::new(StdMutex::new(None)),
+            owner: Arc::new(StdMutex::new(None)),
+        }
+    }
+
+    /// Bind this channel to the live session id that owns the wake runtime.
+    pub(crate) fn set_owner(&self, session_id: impl Into<String>) {
+        *self.owner.lock().unwrap_or_else(|error| error.into_inner()) = Some(session_id.into());
+    }
+
+    /// Append a notification entry to `parent_session_id`, queue its framed
+    /// user-role form as a wake input, then invoke the installed waker without
+    /// holding any lock.
+    pub fn deliver(
+        &self,
+        parent_session_id: &str,
+        kind: SubagentNotificationKind,
+        child_session_id: &str,
+        definition: Option<&str>,
+        text: &str,
+    ) -> Result<(), LoomError> {
+        let definition = definition
+            .filter(|name| !name.is_empty())
+            .map(str::to_string);
+        let framed =
+            subagent_notification_message(kind, child_session_id, definition.as_deref(), text);
+        self.store.append(
+            parent_session_id,
+            EntryKind::SubagentNotification {
+                child_session_id: child_session_id.to_string(),
+                kind,
+                text: text.to_string(),
+                definition,
+                tool_use_id: None,
+                usage: None,
+            },
+        )?;
+        let is_owner = self
+            .owner
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_deref()
+            == Some(parent_session_id);
+        if !is_owner {
+            return Ok(());
+        }
+        self.wake
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(AgentInput::text(framed));
+        let waker = self
+            .waker
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        if let Some(waker) = waker {
+            waker();
+        }
+        Ok(())
+    }
+
+    /// Drain queued wake inputs in delivery order.
+    pub fn take_wake_inputs(&self) -> Vec<AgentInput> {
+        let mut guard = self.wake.lock().unwrap_or_else(|error| error.into_inner());
+        std::mem::take(&mut *guard)
+    }
+
+    /// Drop queued wake inputs; their notification entries are already in the
+    /// session log.
+    pub fn clear_wake_inputs(&self) {
+        self.wake
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clear();
+    }
+
+    pub fn set_waker(&self, waker: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self.waker.lock().unwrap_or_else(|error| error.into_inner()) = waker;
+    }
+}
+
+pub(crate) fn notifications_for_context(context: &SubagentContext) -> SubagentNotifications {
+    context
+        .notifications
+        .clone()
+        .unwrap_or_else(|| SubagentNotifications::new(context.store.clone()))
+}
+
+pub(crate) fn truncate_status_text(text: &str) -> String {
+    if text.chars().count() <= MAX_STATUS_TEXT_CHARS {
+        return text.to_string();
+    }
+    let mut truncated: String = text.chars().take(MAX_STATUS_TEXT_CHARS - 3).collect();
+    truncated.push_str("...");
+    truncated
+}
+
+/// Status record sink shared by foreground and background delegations.
+pub(crate) fn status_event_sink(
+    store: Arc<dyn SessionStore>,
+    parent_session_id: String,
+) -> SubAgentEventSink {
+    Arc::new(move |event: SubAgentEvent| {
+        let data = match event {
+            SubAgentEvent::Started {
+                child_session_id, ..
+            } => json!({
+                "record": "status",
+                "child_session_id": child_session_id,
+                "status": "running",
+            }),
+            SubAgentEvent::Completed {
+                child_session_id,
+                summary,
+            } => json!({
+                "record": "status",
+                "child_session_id": child_session_id,
+                "status": "completed",
+                "text": truncate_status_text(summary.as_deref().unwrap_or("")),
+            }),
+            SubAgentEvent::Failed {
+                child_session_id,
+                error,
+            } => json!({
+                "record": "status",
+                "child_session_id": child_session_id,
+                "status": "failed",
+                "error": error,
+            }),
+            SubAgentEvent::Message { .. } => return,
+        };
+        let _ = store.append(
+            &parent_session_id,
+            EntryKind::Custom {
+                namespace: Some("subagent".to_string()),
+                data,
+            },
+        );
+    })
+}
+
+/// Convert runtime child notifications into parent session notification
+/// entries and wake inputs.
+pub(crate) fn notification_sink(
+    notifications: SubagentNotifications,
+    parent_session_id: String,
+) -> ChildNotificationSink {
+    Arc::new(move |notification: ChildNotification| {
+        let kind = match notification.kind {
+            ChildNotificationKind::Completed => SubagentNotificationKind::Completed,
+            ChildNotificationKind::Failed => SubagentNotificationKind::Failed,
+            ChildNotificationKind::Stopped => SubagentNotificationKind::Stopped,
+            ChildNotificationKind::Message => SubagentNotificationKind::Message,
+        };
+        let text = match (notification.kind, notification.diff_summary.as_deref()) {
+            (ChildNotificationKind::Completed, Some(diff)) => {
+                format!("{}\n\n--- subagent diff ---\n{diff}", notification.text)
+            }
+            _ => notification.text.clone(),
+        };
+        let _ = notifications.deliver(
+            &parent_session_id,
+            kind,
+            &notification.child_session_id,
+            notification.definition.as_deref(),
+            &text,
+        );
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_text_truncates_at_char_boundary() {
+        let short = "a".repeat(MAX_STATUS_TEXT_CHARS);
+        assert_eq!(truncate_status_text(&short), short);
+        let long = format!("{}é", "a".repeat(MAX_STATUS_TEXT_CHARS));
+        let truncated = truncate_status_text(&long);
+        assert_eq!(truncated.chars().count(), MAX_STATUS_TEXT_CHARS);
+        assert!(truncated.ends_with("..."));
+    }
+}
+
+#[cfg(test)]
+mod ownership_tests {
+    use super::*;
+    use loom_session::FileSessionStore;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn notification_for_another_session_appends_without_waking() {
+        let dir = tempfile::tempdir().unwrap();
+        let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(dir.path()));
+        let notifications = SubagentNotifications::new(store.clone());
+        notifications.set_owner("root");
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let counter = wakes.clone();
+        notifications.set_waker(Some(Arc::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        })));
+
+        let root = store.create().unwrap().id;
+        let nested = store.create().unwrap().id;
+        notifications.set_owner(root.clone());
+        notifications
+            .deliver(
+                &nested,
+                SubagentNotificationKind::Message,
+                "child",
+                None,
+                "hi",
+            )
+            .unwrap();
+        assert_eq!(wakes.load(Ordering::SeqCst), 0);
+        assert!(notifications.take_wake_inputs().is_empty());
+        let nested_session = store.load(&nested).unwrap();
+        assert!(
+            nested_session
+                .entries
+                .iter()
+                .any(|entry| matches!(&entry.kind, EntryKind::SubagentNotification { .. }))
+        );
+
+        notifications
+            .deliver(
+                &root,
+                SubagentNotificationKind::Completed,
+                "child",
+                None,
+                "done",
+            )
+            .unwrap();
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+        assert_eq!(notifications.take_wake_inputs().len(), 1);
+    }
+}

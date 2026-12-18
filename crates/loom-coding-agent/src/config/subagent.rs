@@ -32,6 +32,10 @@ pub struct SubagentSettings {
     pub timeout_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_cleanup: Option<WorktreeCleanup>,
+    /// Default `delegate` execution mode when the tool call omits
+    /// `run_in_background`; foreground unless enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_background: Option<bool>,
 }
 
 impl SubagentSettings {
@@ -52,6 +56,10 @@ impl SubagentSettings {
         self.worktree_cleanup.unwrap_or_default()
     }
 
+    pub fn resolved_default_background(&self) -> bool {
+        self.default_background.unwrap_or(false)
+    }
+
     pub(crate) fn validate(&self) -> Result<(), LoomError> {
         if self.timeout_ms == Some(0) {
             return Err(LoomError::config("subagent timeout_ms must be at least 1"));
@@ -66,6 +74,7 @@ impl SubagentSettings {
             max_depth: overlay.max_depth.or(self.max_depth),
             timeout_ms: overlay.timeout_ms.or(self.timeout_ms),
             worktree_cleanup: overlay.worktree_cleanup.or(self.worktree_cleanup),
+            default_background: overlay.default_background.or(self.default_background),
         }
     }
 }

@@ -154,6 +154,8 @@ async fn new_with_provider_creates_session_with_prompt_snapshot_and_model_change
                     "exit_plan_mode",
                     "ask_user",
                     "delegate",
+                    "send_message",
+                    "stop_subagent",
                     "tool_search"
                 ]
                 .map(String::from)

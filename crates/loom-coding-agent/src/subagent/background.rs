@@ -1,0 +1,241 @@
+use loom_core::{ErrorKind, LoomError};
+use loom_session::{EntryKind, SubagentNotificationKind};
+use loom_subagent::{
+    BackgroundHandle, ChildSessionMode, ChildSessionSpec, ChildState, ParentChildRecord,
+    SubagentProgress,
+};
+
+use super::notifications::{notification_sink, notifications_for_context, status_event_sink};
+use super::spawn::child_metadata;
+use super::{SubagentContext, SubagentHost};
+
+/// Result of sending a message to a tracked or persisted child session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendMessageOutcome {
+    /// The running child accepted the message as steer input.
+    Sent,
+    /// The child was not running; a new run was started for its session.
+    Resumed,
+}
+
+impl SubagentHost {
+    /// Launch a background child run that returns once the child session has
+    /// been spawned. Completion/failure is delivered through the host's
+    /// notification handle and status records in the parent session.
+    pub async fn delegate_background(
+        &self,
+        spec: ChildSessionSpec,
+        prompt: &str,
+        worktree: bool,
+        progress: Option<SubagentProgress>,
+    ) -> Result<BackgroundHandle, LoomError> {
+        let context = self.context()?;
+        let definition = spec.definition.clone();
+        let depth = spec.depth;
+        let parent_session_id = spec.parent_session_id.clone();
+        let events = status_event_sink(context.store.clone(), parent_session_id.clone());
+        let notifications = notifications_for_context(&context);
+        let sink = notification_sink(notifications, parent_session_id);
+        let launcher = self.background_launcher(worktree);
+        let runner = self.background_runner(worktree);
+        self.inner
+            .runtime
+            .delegate_background(
+                launcher,
+                runner,
+                spec,
+                prompt,
+                &definition,
+                depth,
+                progress,
+                Some(events),
+                sink,
+            )
+            .await
+    }
+
+    /// Send input to a child session owned by the host's current session:
+    /// steer it when running, resume it when finished, or cold-resume a
+    /// persisted finished child that this session owns.
+    pub fn send_message(
+        &self,
+        child_session_id: &str,
+        text: &str,
+    ) -> Result<SendMessageOutcome, LoomError> {
+        let context = self.context()?;
+        self.send_message_with_context(
+            &context,
+            &context.session_id.clone(),
+            child_session_id,
+            text,
+        )
+    }
+
+    /// Like [`Self::send_message`] but attributes ownership and notifications
+    /// to `caller_session_id` (used by a child's own send_message tool).
+    pub(crate) fn send_message_from(
+        &self,
+        caller_session_id: &str,
+        child_session_id: &str,
+        text: &str,
+    ) -> Result<SendMessageOutcome, LoomError> {
+        let context = self.context()?;
+        self.send_message_with_context(&context, caller_session_id, child_session_id, text)
+    }
+
+    fn send_message_with_context(
+        &self,
+        context: &SubagentContext,
+        caller_session_id: &str,
+        child_session_id: &str,
+        text: &str,
+    ) -> Result<SendMessageOutcome, LoomError> {
+        if text.trim().is_empty() {
+            return Err(LoomError::new(
+                ErrorKind::InvalidRequest,
+                "child input must not be empty",
+            ));
+        }
+        let runtime = self.runtime();
+        if let Some(status) = runtime.child_status(child_session_id) {
+            runtime.send_input(child_session_id, text)?;
+            return Ok(if status.state == ChildState::Running {
+                SendMessageOutcome::Sent
+            } else {
+                SendMessageOutcome::Resumed
+            });
+        }
+        self.cold_resume(context, caller_session_id, child_session_id)?;
+        runtime.send_input(child_session_id, text)?;
+        Ok(SendMessageOutcome::Resumed)
+    }
+
+    fn cold_resume(
+        &self,
+        context: &SubagentContext,
+        caller_session_id: &str,
+        child_session_id: &str,
+    ) -> Result<(), LoomError> {
+        let link = find_parent_child_record(context, caller_session_id, child_session_id)?;
+        let child_session = context.store.load(child_session_id).map_err(|_| {
+            LoomError::new(
+                ErrorKind::InvalidRequest,
+                format!("unknown child session `{child_session_id}`"),
+            )
+        })?;
+        let metadata = child_metadata(&child_session);
+        let definition = match metadata
+            .as_ref()
+            .and_then(|meta| meta.definition_spec.clone())
+        {
+            Some(definition) => definition,
+            None => {
+                let name = link
+                    .definition
+                    .clone()
+                    .unwrap_or_else(|| "default".to_string());
+                self.resolve_definition(&name)?
+            }
+        };
+        let depth = metadata.as_ref().and_then(|meta| meta.depth).unwrap_or(1);
+        let worktree = metadata
+            .as_ref()
+            .is_some_and(|meta| meta.worktree || meta.worktree_path.is_some());
+        let name = link.name.clone().unwrap_or_else(|| definition.name.clone());
+        let mut spec =
+            ChildSessionSpec::new(link.parent_session_id.clone(), ChildSessionMode::Fresh)
+                .with_name(name)
+                .with_definition(definition)
+                .with_depth(depth);
+        if let Some(parent_entry_id) = link.parent_entry_id.clone() {
+            spec = spec.with_parent_entry(parent_entry_id);
+        }
+        let launcher = self.background_launcher(worktree);
+        let runner = self.background_runner(worktree);
+        let events = status_event_sink(context.store.clone(), caller_session_id.to_string());
+        let notifications = notifications_for_context(context);
+        let sink = notification_sink(notifications, caller_session_id.to_string());
+        let runtime = self.runtime();
+        match runtime.register_resumable_child(
+            child_session_id,
+            spec,
+            launcher,
+            runner,
+            None,
+            Some(events),
+            sink,
+        ) {
+            Ok(()) => {}
+            Err(error) => {
+                if runtime.child_status(child_session_id).is_none() {
+                    return Err(error);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Stop a running background child. Stopped children emit no completion
+    /// notification.
+    pub fn stop_subagent(&self, child_session_id: &str) -> Result<(), LoomError> {
+        self.runtime().stop_child(child_session_id)
+    }
+
+    /// Deliver a child-to-parent message notification and wake the immediate
+    /// parent session derived from the child's persisted metadata.
+    pub fn report_to_parent(&self, child_session_id: &str, text: &str) -> Result<(), LoomError> {
+        let context = self.context()?;
+        let metadata = context
+            .store
+            .load(child_session_id)
+            .ok()
+            .and_then(|session| child_metadata(&session));
+        let parent_session_id = metadata
+            .as_ref()
+            .and_then(|meta| meta.parent_session_id.clone())
+            .filter(|id| !id.trim().is_empty())
+            .unwrap_or_else(|| context.session_id.clone());
+        let definition = metadata
+            .as_ref()
+            .and_then(|meta| meta.definition_spec.as_ref())
+            .map(|definition| definition.name.clone());
+        let notifications = notifications_for_context(&context);
+        notifications.deliver(
+            &parent_session_id,
+            SubagentNotificationKind::Message,
+            child_session_id,
+            definition.as_deref(),
+            text,
+        )
+    }
+}
+
+fn find_parent_child_record(
+    context: &SubagentContext,
+    caller_session_id: &str,
+    child_session_id: &str,
+) -> Result<ParentChildRecord, LoomError> {
+    let parent = context.store.load(caller_session_id)?;
+    let record = parent.entries.iter().rev().find_map(|entry| {
+        let EntryKind::Custom {
+            namespace: Some(namespace),
+            data,
+        } = &entry.kind
+        else {
+            return None;
+        };
+        if namespace != "subagent" {
+            return None;
+        }
+        let record: ParentChildRecord = serde_json::from_value(data.clone()).ok()?;
+        (record.parent_session_id == caller_session_id
+            && record.child_session_id == child_session_id)
+            .then_some(record)
+    });
+    record.ok_or_else(|| {
+        LoomError::new(
+            ErrorKind::InvalidRequest,
+            format!("unknown child session `{child_session_id}`"),
+        )
+    })
+}

@@ -20,6 +20,11 @@ use crate::session_build::tool_names_from_definitions;
 
 use super::{CodingSession, ProviderSummarizer};
 
+enum TurnMode {
+    Prompt,
+    Wake,
+}
+
 impl CodingSession {
     /// Drive one user turn.
     pub async fn run_turn<F: FnMut(&AgentEvent) + ?Sized>(
@@ -29,6 +34,32 @@ impl CodingSession {
         on_event: &mut F,
     ) -> Result<AgentEndReason, LoomError> {
         let input: AgentInput = input.into();
+        self.notifications.clear_wake_inputs();
+        self.run_turn_inner(input, TurnMode::Prompt, cancel, on_event)
+            .await
+    }
+
+    /// Drive a wake turn for a background-child notification. The notification
+    /// entry is already persisted, so no user message is appended; the agent
+    /// consumes the updated projection with an empty input.
+    pub async fn run_wake_turn<F: FnMut(&AgentEvent) + ?Sized>(
+        &mut self,
+        input: AgentInput,
+        cancel: CancellationToken,
+        on_event: &mut F,
+    ) -> Result<AgentEndReason, LoomError> {
+        let _ = input;
+        self.run_turn_inner(AgentInput::default(), TurnMode::Wake, cancel, on_event)
+            .await
+    }
+
+    async fn run_turn_inner<F: FnMut(&AgentEvent) + ?Sized>(
+        &mut self,
+        input: AgentInput,
+        mode: TurnMode,
+        cancel: CancellationToken,
+        on_event: &mut F,
+    ) -> Result<AgentEndReason, LoomError> {
         // Approvals remembered by the broker while the previous turn held the
         // backend lock become in-memory rules before the next agent run.
         self.apply_pending_approval_rules();
@@ -111,18 +142,24 @@ impl CodingSession {
 
         let store = self.store.clone();
         let session_id = self.session_id.clone();
-        store.append(
-            &session_id,
-            EntryKind::Message {
-                message: input.to_user_message(),
-            },
-        )?;
+        let (agent_input, mut expect_initial_echo) = match mode {
+            TurnMode::Prompt => {
+                store.append(
+                    &session_id,
+                    EntryKind::Message {
+                        message: input.to_user_message(),
+                    },
+                )?;
+                let non_empty = !input.is_empty();
+                (input, non_empty)
+            }
+            TurnMode::Wake => (AgentInput::default(), false),
+        };
 
         let agent = self.agent.clone();
         let pending = self.pending_steering.clone();
         self.prompt_capture.reset();
-        let mut expect_initial_echo = !input.is_empty();
-        let mut stream = agent.run(context, input, cancel);
+        let mut stream = agent.run(context, agent_input, cancel);
         let mut turn_tool_results: Vec<ContentBlock> = Vec::new();
         let mut result_ids: HashSet<String> = HashSet::new();
         let mut pending_calls: Vec<(String, String)> = Vec::new();
@@ -166,7 +203,11 @@ impl CodingSession {
                                     false
                                 }
                             };
-                            if delivered {
+                            // Notification-framed wake inputs are persisted as
+                            // SubagentNotification entries before delivery, so
+                            // steering them must not duplicate a user message.
+                            if delivered && !loom_session::is_subagent_notification_message(message)
+                            {
                                 store.append(
                                     &session_id,
                                     EntryKind::Message {

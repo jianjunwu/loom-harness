@@ -327,6 +327,7 @@ fn host_context(
         hooks: HookRegistry::new(),
         middlewares: Vec::new(),
         provider_resolver: None,
+        notifications: None,
     }
 }
 

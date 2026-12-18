@@ -532,6 +532,80 @@ impl SubagentRuntime {
         })
     }
 
+    /// Register an existing finished child session so a later
+    /// [`Self::send_input`] cold-resumes it without spawning a new session.
+    ///
+    /// The entry starts in `Stopped` with no cancellation token and zeroed run
+    /// ids; the first `send_input` starts a resume run via
+    /// [`ChildAgentRunner::resume_child`]. Duplicate ids are rejected.
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_resumable_child(
+        &self,
+        child_session_id: &str,
+        spec: ChildSessionSpec,
+        launcher: Arc<dyn ChildSessionLauncher>,
+        runner: Arc<dyn ChildAgentRunner>,
+        progress: Option<SubagentProgress>,
+        events: Option<SubAgentEventSink>,
+        notification_sink: ChildNotificationSink,
+    ) -> Result<(), LoomError> {
+        if child_session_id.trim().is_empty() {
+            return Err(LoomError::new(
+                ErrorKind::InvalidRequest,
+                "child session id must not be empty",
+            ));
+        }
+        if self.inner.shutdown.load(Ordering::SeqCst) {
+            return Err(shutdown_error());
+        }
+        spec.definition.validate()?;
+        let depth = spec.depth;
+        if depth > self.inner.limits.max_depth {
+            return Err(LoomError::new(
+                ErrorKind::InvalidRequest,
+                format!(
+                    "subagent depth {depth} exceeds max_depth {}",
+                    self.inner.limits.max_depth
+                ),
+            ));
+        }
+        let max_turns = spec
+            .definition
+            .max_turns
+            .unwrap_or(self.inner.limits.max_turns)
+            .max(1);
+        let timeout_ms = spec.definition.timeout_ms;
+        let setup = BackgroundChildRun {
+            spec,
+            runner,
+            _launcher: launcher,
+            sink: notification_sink,
+            events,
+            progress,
+            max_turns,
+            timeout_ms,
+        };
+        let mut children = self.inner.lock_children();
+        if children.contains_key(child_session_id) {
+            return Err(LoomError::new(
+                ErrorKind::InvalidRequest,
+                format!("background child session `{child_session_id}` is already tracked"),
+            ));
+        }
+        children.insert(
+            child_session_id.to_string(),
+            BackgroundChild {
+                state: ChildState::Stopped,
+                run_id: 0,
+                run_seq: 0,
+                stop_requested: false,
+                cancel: None,
+                setup,
+            },
+        );
+        Ok(())
+    }
+
     /// Send input to a tracked background child.
     ///
     /// A running child receives the input through [`ChildAgentRunner::steer_child`].

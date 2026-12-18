@@ -123,6 +123,8 @@ async fn active_groups_limits_tools_until_tool_search_activates_shell() {
             "edit",
             "ask_user",
             "delegate",
+            "send_message",
+            "stop_subagent",
             "tool_search"
         ]
         .map(String::from)

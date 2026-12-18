@@ -129,6 +129,7 @@ impl CodingSession {
     }
 
     fn subagent_context(&self) -> SubagentContext {
+        self.notifications.set_owner(self.session_id.clone());
         SubagentContext {
             workspace: self.workspace.clone(),
             store: self.store.clone(),
@@ -148,6 +149,7 @@ impl CodingSession {
             hooks: self.hooks.clone(),
             middlewares: self.middlewares.clone(),
             provider_resolver: Some(self.provider_resolver()),
+            notifications: Some(self.notifications.clone()),
         }
     }
 
