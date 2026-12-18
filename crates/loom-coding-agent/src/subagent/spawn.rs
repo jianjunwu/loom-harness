@@ -82,7 +82,7 @@ impl SubagentHost {
         spec: ChildSessionSpec,
         worktree: bool,
     ) -> Result<ChildSessionHandle, LoomError> {
-        let context = self.context()?;
+        let context = self.context_for(&spec.parent_session_id)?;
         let definition_spec = serde_json::to_value(&spec.definition).map_err(|error| {
             LoomError::new(
                 ErrorKind::Internal,

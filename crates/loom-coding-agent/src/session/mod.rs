@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
@@ -59,6 +60,7 @@ pub struct CodingSession {
     provider: Arc<dyn ModelProvider>,
     provider_override: Option<Arc<dyn ModelProvider>>,
     tools: Vec<Arc<dyn Tool>>,
+    builtin_tool_names: HashSet<String>,
     resources: Arc<ResourceSet>,
     toolkit: Toolkit,
     agent: Agent,
@@ -339,6 +341,8 @@ impl CodingSession {
             notifications: Some(notifications.clone()),
             budget: budget.clone(),
             extension_definitions: extension_subagents(&extensions),
+            model_info: Some(resolved.info.clone()),
+            builtin_tool_names: HashSet::new(),
         })?;
         let builtins = construct_builtins(
             &workspace,
@@ -355,7 +359,8 @@ impl CodingSession {
             &plan,
             &budget,
         );
-        let tools = assemble_tools(&workspace, extension_tools(&builtins, &extensions), &config);
+        let (tools, builtin_tool_names) =
+            assemble_tools(&workspace, extension_tools(&builtins, &extensions), &config);
         let hooks = extension_hooks(&builtins, &extensions);
         let builtin_middlewares = builtins.middlewares();
         let extension_middlewares = extension_middlewares(&extensions);
@@ -397,6 +402,7 @@ impl CodingSession {
             provider,
             provider_override,
             tools,
+            builtin_tool_names,
             resources,
             toolkit,
             agent,
@@ -639,6 +645,8 @@ impl CodingSession {
             notifications: Some(notifications.clone()),
             budget: budget.clone(),
             extension_definitions: extension_subagents(&extensions),
+            model_info: Some(resolved.info.clone()),
+            builtin_tool_names: HashSet::new(),
         })?;
         let builtins = construct_builtins(
             &workspace,
@@ -655,7 +663,8 @@ impl CodingSession {
             &plan,
             &budget,
         );
-        let tools = assemble_tools(&workspace, extension_tools(&builtins, &extensions), &config);
+        let (tools, builtin_tool_names) =
+            assemble_tools(&workspace, extension_tools(&builtins, &extensions), &config);
         let hooks = extension_hooks(&builtins, &extensions);
         let builtin_middlewares = builtins.middlewares();
         let extension_middlewares = extension_middlewares(&extensions);
@@ -690,6 +699,7 @@ impl CodingSession {
             provider,
             provider_override,
             tools,
+            builtin_tool_names,
             resources,
             toolkit,
             agent,

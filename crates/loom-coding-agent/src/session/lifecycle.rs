@@ -153,6 +153,8 @@ impl CodingSession {
             notifications: Some(self.notifications.clone()),
             budget: self.budget.clone(),
             extension_definitions: extension_subagents(&self.extensions),
+            model_info: Some(self.resolved.info.clone()),
+            builtin_tool_names: self.builtin_tool_names.clone(),
         }
     }
 
@@ -181,7 +183,7 @@ impl CodingSession {
             plan,
             &self.budget,
         );
-        let tools = assemble_tools(
+        let (tools, builtin_tool_names) = assemble_tools(
             &self.workspace,
             extension_tools(&builtins, &self.extensions),
             &self.config,
@@ -210,6 +212,7 @@ impl CodingSession {
         });
         self.builtins = builtins;
         self.tools = tools;
+        self.builtin_tool_names = builtin_tool_names;
         self.toolkit = toolkit;
         self.agent = agent;
         self.hooks = hooks;

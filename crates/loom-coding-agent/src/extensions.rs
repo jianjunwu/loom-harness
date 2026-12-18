@@ -1,6 +1,7 @@
 //! Extension host loading bound to the session store so Lua scripts can
 //! persist custom entries and see the coding agent's capabilities.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -443,18 +444,27 @@ pub(crate) fn extension_subagents(
     Vec::new()
 }
 
+/// Merged built-in and external extension tools plus the names supplied by
+/// extension or MCP layers. Names in `non_builtin_names` are not owned by the
+/// built-in layer even when they replace a built-in tool of the same name.
+pub(crate) struct ExtensionToolSet {
+    pub(crate) tools: Vec<Arc<dyn Tool>>,
+    pub(crate) non_builtin_names: HashSet<String>,
+}
+
 /// Built-in extension tools with external extension tools merged on top.
 /// A later external registration with the same name replaces the built-in tool
 /// in place; new external tools append after built-ins.
-pub(crate) fn extension_tools(
-    builtins: &BuiltinSet,
-    extensions: &Extensions,
-) -> Vec<Arc<dyn Tool>> {
+pub(crate) fn extension_tools(builtins: &BuiltinSet, extensions: &Extensions) -> ExtensionToolSet {
     #[cfg_attr(not(feature = "scripting"), allow(unused_mut))]
     let mut tools = builtins.tools();
+    #[cfg_attr(not(feature = "scripting"), allow(unused_mut))]
+    let mut non_builtin_names: HashSet<String> =
+        builtins.mcp_tool_names().iter().cloned().collect();
     #[cfg(feature = "scripting")]
     if let Some(host) = extensions.as_ref() {
         for tool in host.current().tools() {
+            non_builtin_names.insert(tool.name().to_string());
             if let Some(slot) = tools
                 .iter_mut()
                 .find(|existing| existing.name() == tool.name())
@@ -467,7 +477,10 @@ pub(crate) fn extension_tools(
     }
     #[cfg(not(feature = "scripting"))]
     let _ = extensions;
-    tools
+    ExtensionToolSet {
+        tools,
+        non_builtin_names,
+    }
 }
 
 /// Built-in hooks first (context files, plan prompt), then external extension

@@ -2,15 +2,18 @@
 
 mod background;
 mod child;
+mod derive;
 mod notifications;
 mod spawn;
 mod worktree;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, Weak};
 
-use loom_core::{HookRegistry, LoomError, Middleware, ModelParams, ModelProvider, Toolkit};
+use loom_core::{
+    ErrorKind, HookRegistry, LoomError, Middleware, ModelParams, ModelProvider, Toolkit,
+};
 use loom_resources::ResourceSet;
 use loom_session::SessionStore;
 use loom_subagent::{
@@ -20,6 +23,9 @@ use loom_subagent::{
 use crate::config::{Config, ResolvedModel, build_catalog, build_subagent_registry};
 use crate::permission::CodingPermissionSnapshot;
 use crate::session_build::SteerHandle;
+
+use derive::derive_child_context;
+use spawn::{ChildMetadata, child_metadata};
 
 pub use background::SendMessageOutcome;
 pub(crate) use notifications::status_event_sink;
@@ -52,6 +58,12 @@ pub struct SubagentContext {
     pub budget: Option<Arc<RolloutBudget>>,
     /// Subagent definitions registered by loaded extensions.
     pub extension_definitions: Vec<SubagentDefinition>,
+    /// Resolved model capabilities when known; derivation falls back to the
+    /// catalog for manually constructed contexts.
+    pub model_info: Option<loom_providers::ModelInfo>,
+    /// Names of active tools owned by the built-in layer. Extension and MCP
+    /// tools are excluded, even when they replace a built-in tool name.
+    pub builtin_tool_names: HashSet<String>,
 }
 
 /// Spawns detached background tasks on the ambient tokio runtime.
@@ -82,9 +94,15 @@ impl TaskSpawner for TokioSpawner {
 /// host alive.
 pub(crate) struct HostInner {
     pub(crate) runtime: Arc<SubagentRuntime>,
-    pub(crate) context: StdMutex<SubagentContext>,
+    pub(crate) contexts: StdMutex<HostContexts>,
     pub(crate) registry: StdMutex<SubagentRegistry>,
     pub(crate) steers: StdMutex<HashMap<String, SteerHandle>>,
+}
+
+pub(crate) struct HostContexts {
+    pub(crate) root: SubagentContext,
+    pub(crate) derived: HashMap<String, (u64, SubagentContext)>,
+    pub(crate) next_token: u64,
 }
 
 /// Shared delegation host: owns the runtime limits and a mutable current
@@ -97,6 +115,35 @@ pub struct SubagentHost {
 
 pub(crate) fn host_from_inner(inner: Arc<HostInner>) -> SubagentHost {
     SubagentHost { inner }
+}
+
+/// Removes a child's registered context when its run ends, including on
+/// cancellation, timeout, error, or early return.
+pub(crate) struct ChildContextGuard {
+    inner: Weak<HostInner>,
+    session_id: String,
+    token: Option<u64>,
+}
+
+impl Drop for ChildContextGuard {
+    fn drop(&mut self) {
+        let Some(token) = self.token else {
+            return;
+        };
+        if let Some(inner) = self.inner.upgrade() {
+            let mut guard = inner
+                .contexts
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if guard
+                .derived
+                .get(&self.session_id)
+                .is_some_and(|(current, _)| *current == token)
+            {
+                guard.derived.remove(&self.session_id);
+            }
+        }
+    }
 }
 
 fn registry_for_context(context: &SubagentContext) -> Result<SubagentRegistry, LoomError> {
@@ -124,7 +171,11 @@ impl SubagentHost {
         Ok(Self {
             inner: Arc::new(HostInner {
                 runtime: Arc::new(runtime),
-                context: StdMutex::new(context),
+                contexts: StdMutex::new(HostContexts {
+                    root: context,
+                    derived: HashMap::new(),
+                    next_token: 0,
+                }),
                 registry: StdMutex::new(registry),
                 steers: StdMutex::new(HashMap::new()),
             }),
@@ -151,10 +202,14 @@ impl SubagentHost {
         self.registry().resolve(name)
     }
 
-    /// Clone the current parent context, or `None` if the shared slot is
+    /// Clone the current root context, or `None` if the shared slot is
     /// poisoned.
     pub fn snapshot(&self) -> Option<SubagentContext> {
-        self.inner.context.lock().ok().map(|guard| guard.clone())
+        self.inner
+            .contexts
+            .lock()
+            .ok()
+            .map(|guard| guard.root.clone())
     }
 
     pub(crate) fn context(&self) -> Result<SubagentContext, LoomError> {
@@ -164,6 +219,139 @@ impl SubagentHost {
                 "subagent context is not available",
             )
         })
+    }
+
+    /// Resolve the effective context for `session_id`: the root context,
+    /// a registered derived child context, or one derived on demand from the
+    /// root through pinned child metadata chains (cold resume/ancestors).
+    pub fn context_for(&self, session_id: &str) -> Result<SubagentContext, LoomError> {
+        let (root, cached) = {
+            let guard = self
+                .inner
+                .contexts
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if guard.root.session_id == session_id {
+                return Ok(guard.root.clone());
+            }
+            if let Some((_, context)) = guard.derived.get(session_id) {
+                return Ok(context.clone());
+            }
+            let cached: HashMap<String, SubagentContext> = guard
+                .derived
+                .iter()
+                .map(|(id, (_, context))| (id.clone(), context.clone()))
+                .collect();
+            (guard.root.clone(), cached)
+        };
+        let mut chain: Vec<(String, ChildMetadata)> = Vec::new();
+        let mut visited: HashSet<String> = HashSet::new();
+        let mut current_id = session_id.to_string();
+        let mut base = loop {
+            if current_id == root.session_id {
+                break root.clone();
+            }
+            if let Some(context) = cached.get(&current_id) {
+                break context.clone();
+            }
+            if !visited.insert(current_id.clone()) {
+                return Err(LoomError::new(
+                    ErrorKind::InvalidRequest,
+                    format!("subagent context chain cycle at session `{current_id}`"),
+                ));
+            }
+            let session = root.store.load(&current_id).map_err(|error| {
+                LoomError::new(
+                    ErrorKind::InvalidRequest,
+                    format!("cannot resolve subagent context for session `{current_id}`: {error}"),
+                )
+            })?;
+            let metadata = child_metadata(&session).ok_or_else(|| {
+                LoomError::new(
+                    ErrorKind::InvalidRequest,
+                    format!(
+                        "session `{current_id}` is not the root session and has no subagent metadata"
+                    ),
+                )
+            })?;
+            let parent_id = metadata
+                .parent_session_id
+                .clone()
+                .filter(|id| !id.trim().is_empty())
+                .ok_or_else(|| {
+                    LoomError::new(
+                        ErrorKind::InvalidRequest,
+                        format!(
+                            "child session `{current_id}` metadata is missing parent_session_id"
+                        ),
+                    )
+                })?;
+            chain.push((current_id.clone(), metadata));
+            current_id = parent_id;
+        };
+        chain.reverse();
+        for (child_id, metadata) in chain {
+            let definition = metadata.definition_spec.ok_or_else(|| {
+                LoomError::new(
+                    ErrorKind::InvalidRequest,
+                    format!("child session `{child_id}` metadata is missing pinned definition"),
+                )
+            })?;
+            let depth = metadata.depth.ok_or_else(|| {
+                LoomError::new(
+                    ErrorKind::InvalidRequest,
+                    format!("child session `{child_id}` metadata is missing depth"),
+                )
+            })?;
+            let worktree_path = if let Some(path) = metadata.worktree_path {
+                Some(path)
+            } else if metadata.worktree {
+                Some(worktree_path_for(&base.workspace, &child_id)?)
+            } else {
+                None
+            };
+            base = derive_child_context(
+                self,
+                &base,
+                &child_id,
+                &definition,
+                depth,
+                worktree_path.as_deref(),
+            )?;
+        }
+        Ok(base)
+    }
+
+    pub(crate) fn register_child_context(
+        &self,
+        session_id: &str,
+        context: SubagentContext,
+    ) -> ChildContextGuard {
+        let token = {
+            let mut guard = self
+                .inner
+                .contexts
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if session_id == guard.root.session_id {
+                return ChildContextGuard {
+                    inner: Arc::downgrade(&self.inner),
+                    session_id: session_id.to_string(),
+                    token: None,
+                };
+            }
+            let token = guard.next_token;
+            guard.next_token = guard.next_token.wrapping_add(1);
+            guard
+                .derived
+                .insert(session_id.to_string(), (token, context));
+            token
+        };
+        ChildContextGuard {
+            inner: Arc::downgrade(&self.inner),
+            session_id: session_id.to_string(),
+            token: Some(token),
+        }
     }
 
     pub fn update_context(&self, context: SubagentContext) {
@@ -177,10 +365,13 @@ impl SubagentHost {
         }
         let mut guard = self
             .inner
-            .context
+            .contexts
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        *guard = context;
+        if guard.root.session_id != context.session_id {
+            guard.derived.clear();
+        }
+        guard.root = context;
     }
 
     /// Cancel all running background children and refuse future background
@@ -210,5 +401,270 @@ impl SubagentHost {
             }
             None => Ok(false),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    use loom_core::{CancellationToken, Message, ModelEvent, PermissionMode};
+    use loom_resources::ResourceSet;
+    use loom_session::{EntryKind, FileSessionStore};
+    use loom_subagent::{ChildRunSpec, ChildSessionMode, ChildSessionSpec, SubagentDefinition};
+    use loom_testing::ScriptedProvider;
+    use serde_json::json;
+
+    use crate::config::ModelOverride;
+    use crate::permission::PlanModeState;
+    use crate::session_build::sessions_dir;
+
+    fn test_config() -> Config {
+        let mut config = Config {
+            model: Some("test-model".to_string()),
+            provider: Some("openai".to_string()),
+            ..Config::default()
+        };
+        config.models.insert(
+            "test-model".to_string(),
+            ModelOverride {
+                provider: Some("openai".to_string()),
+                context_window: None,
+                max_output_tokens: None,
+            },
+        );
+        config
+    }
+
+    fn host_for(
+        workspace: &Path,
+        provider: Arc<dyn ModelProvider>,
+    ) -> (SubagentHost, String, Arc<dyn SessionStore>) {
+        let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(sessions_dir(workspace)));
+        let root = store.create().unwrap();
+        let context = SubagentContext {
+            workspace: workspace.to_path_buf(),
+            store: store.clone(),
+            provider,
+            provider_name: "openai".to_string(),
+            model: "test-model".to_string(),
+            params: ModelParams::default(),
+            model_info: None,
+            config: test_config(),
+            session_id: root.id.clone(),
+            permission_snapshot: CodingPermissionSnapshot::new(
+                PermissionMode::new("bypass"),
+                Vec::new(),
+                PlanModeState::new(workspace, &root.id),
+            ),
+            resources: Arc::new(ResourceSet::default()),
+            toolkit: Toolkit::new(Vec::new(), Vec::new()),
+            hooks: HookRegistry::new(),
+            middlewares: Vec::new(),
+            provider_resolver: None,
+            notifications: None,
+            budget: None,
+            extension_definitions: Vec::new(),
+            builtin_tool_names: Default::default(),
+        };
+        let host = SubagentHost::new(context).unwrap();
+        (host, root.id, store)
+    }
+
+    fn derived_len(host: &SubagentHost) -> usize {
+        host.inner
+            .contexts
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .derived
+            .len()
+    }
+
+    fn custom_entry(data: serde_json::Value) -> EntryKind {
+        EntryKind::Custom {
+            namespace: Some("subagent".to_string()),
+            data,
+        }
+    }
+
+    #[test]
+    fn context_registry_guard_and_root_session_change_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let provider: Arc<dyn ModelProvider> = Arc::new(ScriptedProvider::new(vec![]));
+        let (host, root_id, _store) = host_for(&workspace, provider);
+        assert_eq!(derived_len(&host), 0);
+
+        let root = host.context().unwrap();
+        let mut child = root.clone();
+        child.session_id = "child-x".to_string();
+        let guard = host.register_child_context("child-x", child);
+        assert_eq!(derived_len(&host), 1);
+        assert_eq!(host.context_for("child-x").unwrap().session_id, "child-x");
+        drop(guard);
+        assert_eq!(derived_len(&host), 0);
+
+        assert_eq!(host.context_for(&root_id).unwrap().session_id, root_id);
+        let mut child = root.clone();
+        child.session_id = "child-y".to_string();
+        let guard = host.register_child_context("child-y", child);
+        assert_eq!(derived_len(&host), 1);
+        let mut new_root = root.clone();
+        new_root.session_id = "new-root".to_string();
+        host.update_context(new_root);
+        assert_eq!(derived_len(&host), 0);
+        assert_eq!(host.snapshot().unwrap().session_id, "new-root");
+        drop(guard);
+        assert_eq!(host.snapshot().unwrap().session_id, "new-root");
+    }
+
+    #[test]
+    fn context_for_reports_missing_metadata_definition_and_cycle_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let provider: Arc<dyn ModelProvider> = Arc::new(ScriptedProvider::new(vec![]));
+        let (host, root_id, store) = host_for(&workspace, provider);
+
+        let orphan = store.create().unwrap();
+        let error = host.context_for(&orphan.id).err().expect("orphan error");
+        assert!(
+            error.message.contains("has no subagent metadata"),
+            "{error}"
+        );
+
+        let child = store.create().unwrap();
+        store
+            .append(
+                &child.id,
+                custom_entry(json!({
+                    "record": "child_metadata",
+                    "parent_session_id": root_id,
+                    "depth": 1,
+                    "worktree": false,
+                })),
+            )
+            .unwrap();
+        let error = host.context_for(&child.id).err().expect("definition error");
+        assert!(
+            error.message.contains("missing pinned definition"),
+            "{error}"
+        );
+
+        let a = store.create().unwrap();
+        let b = store.create().unwrap();
+        store
+            .append(
+                &a.id,
+                custom_entry(json!({
+                    "parent_session_id": b.id,
+                    "depth": 1,
+                    "worktree": false,
+                })),
+            )
+            .unwrap();
+        store
+            .append(
+                &b.id,
+                custom_entry(json!({
+                    "parent_session_id": a.id,
+                    "depth": 1,
+                    "worktree": false,
+                })),
+            )
+            .unwrap();
+        let error = host.context_for(&a.id).err().expect("cycle error");
+        assert!(error.message.contains("cycle"), "{error}");
+    }
+
+    fn run_spec(child_session_id: &str, definition: &SubagentDefinition) -> ChildRunSpec {
+        ChildRunSpec {
+            child_session_id: child_session_id.to_string(),
+            definition: definition.clone(),
+            depth: 1,
+            prompt: "task".to_string(),
+            max_turns: 3,
+            timeout_ms: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_spawn_and_child_run_exits_leave_no_derived_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+
+        // Worktree creation fails in a non-git workspace before any run starts.
+        let provider: Arc<dyn ModelProvider> = Arc::new(ScriptedProvider::new(vec![]));
+        let (host, root_id, store) = host_for(&workspace, provider);
+        let definition = host.resolve_definition("default").unwrap();
+        let spawn_spec = ChildSessionSpec::new(root_id, ChildSessionMode::Fresh)
+            .with_definition(definition.clone())
+            .with_depth(1);
+        let error = host
+            .spawn_child_with_worktree(spawn_spec, true)
+            .await
+            .unwrap_err();
+        assert!(error.message.contains("failed"), "{error}");
+        assert_eq!(derived_len(&host), 0);
+        assert_eq!(store.list().unwrap().len(), 1);
+
+        for events in [
+            vec![vec![ModelEvent::Message(Message::assistant_text(
+                "child ok",
+            ))]],
+            vec![vec![ModelEvent::Error(LoomError::new(
+                ErrorKind::InvalidRequest,
+                "provider exploded",
+            ))]],
+        ] {
+            let provider: Arc<dyn ModelProvider> = Arc::new(ScriptedProvider::new(events));
+            let (host, root_id, _store) = host_for(&workspace, provider);
+            let definition = host.resolve_definition("default").unwrap();
+            let handle = host
+                .spawn_child_with_worktree(
+                    ChildSessionSpec::new(root_id, ChildSessionMode::Fresh)
+                        .with_definition(definition.clone())
+                        .with_depth(1),
+                    false,
+                )
+                .await
+                .unwrap();
+            let spec = run_spec(&handle.child_session_id, &definition);
+            let _ = host
+                .run_child_with_worktree(&spec, false, CancellationToken::new(), None)
+                .await;
+            assert_eq!(
+                derived_len(&host),
+                0,
+                "success or error exit must unregister child context"
+            );
+        }
+
+        let provider: Arc<dyn ModelProvider> = Arc::new(ScriptedProvider::new(vec![]));
+        let (host, root_id, _store) = host_for(&workspace, provider);
+        let definition = host.resolve_definition("default").unwrap();
+        let handle = host
+            .spawn_child_with_worktree(
+                ChildSessionSpec::new(root_id, ChildSessionMode::Fresh)
+                    .with_definition(definition.clone())
+                    .with_depth(1),
+                false,
+            )
+            .await
+            .unwrap();
+        let spec = run_spec(&handle.child_session_id, &definition);
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let _ = host
+            .run_child_with_worktree(&spec, false, cancel, None)
+            .await;
+        assert_eq!(
+            derived_len(&host),
+            0,
+            "cancelled exit must unregister child context"
+        );
     }
 }

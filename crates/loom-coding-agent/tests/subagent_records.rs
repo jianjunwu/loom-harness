@@ -343,6 +343,8 @@ fn host_context(
         notifications: None,
         budget: None,
         extension_definitions: Vec::new(),
+        model_info: None,
+        builtin_tool_names: Default::default(),
     }
 }
 

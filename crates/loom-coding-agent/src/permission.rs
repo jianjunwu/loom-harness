@@ -4,7 +4,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use loom_core::{PermissionDecision, PermissionMode, PermissionPolicy, PermissionRequest};
-use loom_policy::{NarrowedPolicy, PermissionRule, PolicyEngine, PolicySnapshot, escape_glob};
+use loom_policy::{
+    NarrowedPolicy, PermissionRule, PolicyEngine, PolicySnapshot, escape_glob, intersect_decisions,
+};
 
 const PLAN_WRITE_DENIED: &str =
     "plan mode is read-only; only files under .loom/plans may be modified";
@@ -256,18 +258,35 @@ impl PermissionPolicy for CodingPermissionPolicy {
 pub struct CodingPermissionSnapshot {
     base: PolicySnapshot,
     plan: PlanModeState,
+    restrictions: Vec<Arc<dyn PermissionPolicy>>,
+    mode: PermissionMode,
+}
+
+fn mode_restrictiveness(mode: &PermissionMode) -> u8 {
+    match mode.as_str() {
+        PermissionMode::BYPASS => 0,
+        PermissionMode::ACCEPT_EDITS => 1,
+        PermissionMode::DEFAULT => 2,
+        PermissionMode::DONT_ASK => 3,
+        // Unknown modes fail closed when composing effective metadata.
+        _ => 3,
+    }
 }
 
 impl CodingPermissionSnapshot {
     pub fn new(mode: PermissionMode, rules: Vec<PermissionRule>, plan: PlanModeState) -> Self {
+        let base = PolicySnapshot::new(mode, rules);
+        let mode = base.mode().clone();
         Self {
-            base: PolicySnapshot::new(mode, rules),
+            base,
             plan,
+            restrictions: Vec::new(),
+            mode,
         }
     }
 
     pub fn mode(&self) -> &PermissionMode {
-        self.base.mode()
+        &self.mode
     }
 
     /// Narrow this snapshot for a child policy. The restriction can add
@@ -275,17 +294,43 @@ impl CodingPermissionSnapshot {
     pub fn narrowed(&self, restriction: Option<Arc<dyn PermissionPolicy>>) -> NarrowedPolicy {
         NarrowedPolicy::new(Arc::new(self.clone()), restriction)
     }
+
+    /// Compose a definition's permission mode onto this already-narrowed
+    /// snapshot. The mode restriction keeps the parent's explicit rules so
+    /// user-configured allow rules survive mode narrowing, while unmatched
+    /// tools fall back to the child mode. Intersecting with the parent
+    /// snapshot still prevents widening.
+    pub fn narrowed_by_mode(&self, mode: Option<&PermissionMode>) -> Self {
+        let mut narrowed = self.clone();
+        let Some(mode) = mode else {
+            return narrowed;
+        };
+        narrowed
+            .restrictions
+            .push(Arc::new(PolicyEngine::with_rules(
+                mode.clone(),
+                self.base.rules().to_vec(),
+            )));
+        if mode_restrictiveness(mode) > mode_restrictiveness(&self.mode) {
+            narrowed.mode = mode.clone();
+        }
+        narrowed
+    }
 }
 
 impl PermissionPolicy for CodingPermissionSnapshot {
     fn evaluate(&self, request: &PermissionRequest) -> PermissionDecision {
         let base = self.base.evaluate(request);
-        apply_plan_overlay(
+        let mut decision = apply_plan_overlay(
             base,
             self.base.has_matching_rule(request),
             &self.plan,
             request,
-        )
+        );
+        for restriction in &self.restrictions {
+            decision = intersect_decisions(decision, restriction.evaluate(request));
+        }
+        decision
     }
 }
 
@@ -601,6 +646,63 @@ mod tests {
         assert_eq!(
             policy.evaluate(&request("write", json!({"path": "x"}), false)),
             PermissionDecision::allow()
+        );
+    }
+
+    #[test]
+    fn permission_snapshot_composes_definition_modes_without_widening() {
+        let plan = plan_state();
+        let rules = vec![
+            PermissionRule::new("write", PermissionDecision::allow()).with_path("allowed.txt"),
+        ];
+        let parent =
+            CodingPermissionSnapshot::new(PermissionMode::new("bypass"), rules, plan.clone());
+        let child = parent.narrowed_by_mode(Some(&PermissionMode::new("dont-ask")));
+        assert_eq!(child.mode().as_str(), PermissionMode::DONT_ASK);
+        let allowed_write = request("write", json!({"path": "allowed.txt"}), false);
+        assert_eq!(child.evaluate(&allowed_write), PermissionDecision::allow());
+        let other_write = request("write", json!({"path": "other.txt"}), false);
+        assert_eq!(
+            child.evaluate(&other_write),
+            PermissionDecision::deny("tool `write` requires approval (dont-ask mode)")
+        );
+        assert_eq!(
+            child.evaluate(&request("bash", json!({"command": "echo hi"}), false)),
+            PermissionDecision::deny("tool `bash` requires approval (dont-ask mode)")
+        );
+
+        // A less restrictive grandchild definition cannot widen the already
+        // narrowed parent snapshot, and the effective mode stays narrowed.
+        let grandchild = child.narrowed_by_mode(Some(&PermissionMode::new("bypass")));
+        assert_eq!(grandchild.mode().as_str(), PermissionMode::DONT_ASK);
+        assert_eq!(
+            grandchild.evaluate(&other_write),
+            PermissionDecision::deny("tool `write` requires approval (dont-ask mode)")
+        );
+
+        // Explicit parent ask rules still beat a bypass definition mode.
+        let ask_parent = CodingPermissionSnapshot::new(
+            PermissionMode::new("default"),
+            vec![PermissionRule::new(
+                "write",
+                PermissionDecision::ask("confirm write"),
+            )],
+            plan.clone(),
+        );
+        let elevated = ask_parent.narrowed_by_mode(Some(&PermissionMode::new("bypass")));
+        assert_eq!(
+            elevated.evaluate(&allowed_write),
+            PermissionDecision::ask("confirm write")
+        );
+        assert_eq!(elevated.mode().as_str(), PermissionMode::DEFAULT);
+
+        // The existing unrestricted `narrowed` path still blocks everything.
+        let legacy = parent.narrowed(Some(Arc::new(PolicyEngine::new(PermissionMode::new(
+            "dont-ask",
+        )))));
+        assert_eq!(
+            legacy.evaluate(&allowed_write),
+            PermissionDecision::deny("tool `write` requires approval (dont-ask mode)")
         );
     }
 

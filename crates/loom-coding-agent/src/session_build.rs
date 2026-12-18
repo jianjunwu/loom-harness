@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -15,6 +16,7 @@ use loom_subagent::RolloutBudget;
 use crate::artifacts::FileBlobStore;
 use crate::budget::BudgetMiddleware;
 use crate::config::{self, Config, ResolvedModel};
+use crate::extensions::ExtensionToolSet;
 use crate::media::MediaMiddleware;
 use crate::permission::{CodingPermissionPolicy, PlanModeState};
 use crate::prompt::system_prompt_for_with_trust;
@@ -118,11 +120,14 @@ pub(crate) fn resolve_session_settings(
     ))
 }
 
+/// Assemble final session tools and the set of names still owned by the
+/// built-in layer. Extension and MCP registrations are never reported as
+/// built-in, including when they replace a stock tool name.
 pub(crate) fn assemble_tools(
     workspace: &Path,
-    extension_tools: Vec<Arc<dyn Tool>>,
+    extension_tools: ExtensionToolSet,
     config: &Config,
-) -> Vec<Arc<dyn Tool>> {
+) -> (Vec<Arc<dyn Tool>>, HashSet<String>) {
     let mut tools = tools::base_builtin_tools_with_image_limit(
         workspace.to_path_buf(),
         config.media.resolved_read_max_image_bytes(),
@@ -130,6 +135,10 @@ pub(crate) fn assemble_tools(
     // Built-in extension and external tools arrive in merged order; overlay
     // them onto the base list so a later same-named registration replaces a
     // base tool in place and new tools append deterministically.
+    let ExtensionToolSet {
+        tools: extension_tools,
+        non_builtin_names,
+    } = extension_tools;
     for tool in extension_tools {
         if let Some(slot) = tools
             .iter_mut()
@@ -140,6 +149,11 @@ pub(crate) fn assemble_tools(
             tools.push(tool);
         }
     }
+    let builtin_tool_names: HashSet<String> = tools
+        .iter()
+        .map(|tool| tool.name().to_string())
+        .filter(|name| !non_builtin_names.contains(name))
+        .collect();
     if config.tools.default_timeout_ms.is_some() || !config.tools.timeouts.is_empty() {
         tools = tools
             .into_iter()
@@ -149,7 +163,7 @@ pub(crate) fn assemble_tools(
             })
             .collect();
     }
-    tools
+    (tools, builtin_tool_names)
 }
 
 pub(crate) fn tool_names_from_definitions(definitions: &[ToolDefinition]) -> Vec<String> {

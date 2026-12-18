@@ -197,7 +197,7 @@ impl Tool for DelegateTool {
                 );
             }
         };
-        let Some(context) = self.host.snapshot() else {
+        let Some(root) = self.host.snapshot() else {
             return ToolResult::error_kind(
                 ErrorKind::Internal,
                 "subagent host context is not available",
@@ -207,7 +207,16 @@ impl Tool for DelegateTool {
         let parent_session_id = self
             .parent_session_id
             .clone()
-            .unwrap_or_else(|| context.session_id.clone());
+            .unwrap_or_else(|| root.session_id.clone());
+        let context = match self.host.context_for(&parent_session_id) {
+            Ok(context) => context,
+            Err(error) => {
+                return ToolResult::with_error(
+                    error.clone(),
+                    format!("delegation failed: {error}"),
+                );
+            }
+        };
         let events = status_event_sink(context.store.clone(), parent_session_id.clone());
         let spec = ChildSessionSpec::new(parent_session_id, ChildSessionMode::Fresh)
             .with_name(brief_name(&args.prompt))

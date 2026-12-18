@@ -29,10 +29,10 @@ impl SubagentHost {
         worktree: bool,
         progress: Option<SubagentProgress>,
     ) -> Result<BackgroundHandle, LoomError> {
-        let context = self.context()?;
         let definition = spec.definition.clone();
         let depth = spec.depth;
         let parent_session_id = spec.parent_session_id.clone();
+        let context = self.context_for(&parent_session_id)?;
         let events = status_event_sink(context.store.clone(), parent_session_id.clone());
         let notifications = notifications_for_context(&context);
         let sink = notification_sink(notifications, parent_session_id);
@@ -79,7 +79,22 @@ impl SubagentHost {
         child_session_id: &str,
         text: &str,
     ) -> Result<SendMessageOutcome, LoomError> {
-        let context = self.context()?;
+        if text.trim().is_empty() {
+            return Err(LoomError::new(
+                ErrorKind::InvalidRequest,
+                "child input must not be empty",
+            ));
+        }
+        let root = self.context()?;
+        // Validate ownership through the shared store before resolving caller
+        // context so an unknown caller keeps the same "unknown child session"
+        // error as a caller that does not own the target.
+        find_parent_child_record(&root, caller_session_id, child_session_id)?;
+        let context = if caller_session_id == root.session_id {
+            root
+        } else {
+            self.context_for(caller_session_id)?
+        };
         self.send_message_with_context(&context, caller_session_id, child_session_id, text)
     }
 

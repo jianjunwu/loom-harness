@@ -8,6 +8,7 @@
 //! external extensions: a later tool, command, or provider registration with
 //! the same name replaces the built-in one.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -80,6 +81,7 @@ pub(crate) struct BuiltinSet {
     snapshot: Arc<ExtensionSnapshot>,
     infos: Vec<ExtensionInfo>,
     extra_groups: Vec<ToolGroup>,
+    mcp_tool_names: HashSet<String>,
 }
 
 impl BuiltinSet {
@@ -101,6 +103,10 @@ impl BuiltinSet {
 
     pub(crate) fn tools(&self) -> Vec<Arc<dyn Tool>> {
         self.snapshot.tools()
+    }
+
+    pub(crate) fn mcp_tool_names(&self) -> &HashSet<String> {
+        &self.mcp_tool_names
     }
 
     pub(crate) fn hooks(&self) -> Vec<Arc<dyn Hook>> {
@@ -323,6 +329,12 @@ async fn add_builtin(
 
 /// Build one immutable built-in snapshot from current session state.
 pub(crate) fn build_builtins(input: BuiltinInputs) -> BuiltinSet {
+    let mcp_tool_names = input
+        .mcp
+        .tools
+        .iter()
+        .map(|tool| tool.name().to_string())
+        .collect();
     let compaction_config = config::compaction_config(&input.resolved, &input.config);
     let summarizer: Arc<dyn Summarizer> = Arc::new(
         ProviderSummarizer::new(
@@ -442,5 +454,6 @@ pub(crate) fn build_builtins(input: BuiltinInputs) -> BuiltinSet {
         snapshot: Arc::new(snapshot),
         infos,
         extra_groups: input.mcp.groups,
+        mcp_tool_names,
     }
 }

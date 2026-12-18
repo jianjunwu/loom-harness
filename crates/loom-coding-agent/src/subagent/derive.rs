@@ -1,0 +1,244 @@
+//! Child context derivation from the immediate parent's effective state.
+
+use std::collections::HashSet;
+use std::path::Path;
+use std::sync::Arc;
+
+use loom_core::{LoomError, Tool, Toolkit};
+use loom_subagent::{
+    DELEGATE_TOOL_NAME, SubagentDefinition, apply_tool_filter, ensure_toolset_non_empty,
+};
+
+use crate::tools::{
+    DelegateTool, RESPOND_TO_COORDINATOR_TOOL_NAME, RespondToCoordinatorTool,
+    SEND_MESSAGE_TOOL_NAME, STOP_SUBAGENT_TOOL_NAME, SendMessageTool, StopSubagentTool,
+};
+
+use super::{SubagentContext, SubagentHost};
+
+const SUBAGENT_EXCLUDED_TOOLS: [&str; 3] = ["ask_user", "enter_plan_mode", "exit_plan_mode"];
+
+/// Derive a child's effective context from the immediate parent's context.
+/// Filtering, permission narrowing, workspace selection, and model resolution
+/// all start from the parent's already-narrowed values rather than the root.
+pub(crate) fn derive_child_context(
+    host: &SubagentHost,
+    parent: &SubagentContext,
+    child_session_id: &str,
+    definition: &SubagentDefinition,
+    depth: usize,
+    worktree_path: Option<&Path>,
+) -> Result<SubagentContext, LoomError> {
+    let max_depth = host.runtime().limits().max_depth;
+    let child_workspace = worktree_path
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| parent.workspace.clone());
+    let max_image_bytes = parent.config.media.resolved_read_max_image_bytes();
+    let parent_tools = parent.toolkit.active_tools();
+    let legacy_empty_parent = parent_tools.is_empty();
+    // Legacy hand-built test contexts do not populate origin tracking; treat
+    // an absent set as all-built-in so existing host tests keep working.
+    let is_parent_builtin = |name: &str| {
+        parent.builtin_tool_names.is_empty() || parent.builtin_tool_names.contains(name)
+    };
+    let delegate_tool: Arc<dyn Tool> = wrap_child_tool(
+        Arc::new(
+            DelegateTool::at_depth(host.clone(), depth)
+                .with_parent_session(child_session_id.to_string()),
+        ),
+        &parent.config,
+    );
+    let send_message_tool: Arc<dyn Tool> = wrap_child_tool(
+        Arc::new(
+            SendMessageTool::new(host.clone()).with_caller_session(child_session_id.to_string()),
+        ),
+        &parent.config,
+    );
+    let stop_subagent_tool: Arc<dyn Tool> = wrap_child_tool(
+        Arc::new(
+            StopSubagentTool::new(host.clone()).with_caller_session(child_session_id.to_string()),
+        ),
+        &parent.config,
+    );
+
+    let mut assembled_tools = Vec::with_capacity(parent_tools.len() + 4);
+    if legacy_empty_parent {
+        assembled_tools.push(delegate_tool.clone());
+        assembled_tools.push(send_message_tool.clone());
+        assembled_tools.push(stop_subagent_tool.clone());
+    }
+    let mut placed_coordination = HashSet::new();
+    for tool in &parent_tools {
+        let name = tool.name();
+        if name == RESPOND_TO_COORDINATOR_TOOL_NAME {
+            // Always reinjected below with the child's own session id.
+            continue;
+        }
+        if name == DELEGATE_TOOL_NAME
+            || name == SEND_MESSAGE_TOOL_NAME
+            || name == STOP_SUBAGENT_TOOL_NAME
+        {
+            if !placed_coordination.insert(name.to_string()) {
+                continue;
+            }
+            if !is_parent_builtin(name) {
+                assembled_tools.push(tool.clone());
+            } else if name == DELEGATE_TOOL_NAME {
+                assembled_tools.push(delegate_tool.clone());
+            } else if name == SEND_MESSAGE_TOOL_NAME {
+                assembled_tools.push(send_message_tool.clone());
+            } else {
+                assembled_tools.push(stop_subagent_tool.clone());
+            }
+            continue;
+        }
+        if worktree_path.is_some()
+            && is_parent_builtin(name)
+            && let Some(rebound) =
+                workspace_tool(name, &child_workspace, max_image_bytes, &parent.config)
+        {
+            assembled_tools.push(rebound);
+        } else {
+            assembled_tools.push(tool.clone());
+        }
+    }
+    let mut framework_excluded: Vec<&str> = SUBAGENT_EXCLUDED_TOOLS.to_vec();
+    if depth >= max_depth {
+        framework_excluded.extend([SEND_MESSAGE_TOOL_NAME, STOP_SUBAGENT_TOOL_NAME]);
+    }
+    let mut child_tools = apply_tool_filter(
+        assembled_tools,
+        definition,
+        depth,
+        max_depth,
+        &framework_excluded,
+    );
+    ensure_toolset_non_empty(definition, &child_tools)?;
+    // Injected after the definition filter so allowlists cannot remove the
+    // child's only way to report progress to its coordinator.
+    let respond: Arc<dyn Tool> = wrap_child_tool(
+        Arc::new(RespondToCoordinatorTool::new(
+            host.clone(),
+            child_session_id.to_string(),
+        )),
+        &parent.config,
+    );
+    child_tools.push(respond);
+
+    let child_tool_names: HashSet<String> = child_tools
+        .iter()
+        .map(|tool| tool.name().to_string())
+        .collect();
+    let builtin_tool_names: HashSet<String> = child_tool_names
+        .iter()
+        .filter(|name| name.as_str() == RESPOND_TO_COORDINATOR_TOOL_NAME || is_parent_builtin(name))
+        .cloned()
+        .collect();
+
+    let permission_snapshot = parent
+        .permission_snapshot
+        .narrowed_by_mode(definition.permission_mode.as_ref());
+
+    let catalog = crate::config::build_catalog(&parent.config);
+    let (provider, provider_name, model, params, model_info) = match definition.model.as_deref() {
+        Some(reference) => {
+            let resolved = crate::config::resolve_subagent_model(
+                &parent.config,
+                &catalog,
+                &parent.provider_name,
+                reference,
+            )?;
+            let same_target =
+                resolved.provider == parent.provider_name && resolved.model == parent.model;
+            let provider = if resolved.provider == parent.provider_name {
+                parent.provider.clone()
+            } else if let Some(resolver) = &parent.provider_resolver {
+                resolver(&resolved)?
+            } else {
+                crate::config::build_provider_with_config(&parent.config, &resolved)?
+            };
+            let (params, model_info) = if same_target {
+                (
+                    parent.params.clone(),
+                    parent
+                        .model_info
+                        .clone()
+                        .or_else(|| Some(resolved.info.clone())),
+                )
+            } else {
+                (resolved.params.clone(), Some(resolved.info.clone()))
+            };
+            (
+                provider,
+                resolved.provider,
+                resolved.model,
+                params,
+                model_info,
+            )
+        }
+        None => {
+            let model_info = parent
+                .model_info
+                .clone()
+                .or_else(|| catalog.get(&parent.model).cloned());
+            (
+                parent.provider.clone(),
+                parent.provider_name.clone(),
+                parent.model.clone(),
+                parent.params.clone(),
+                model_info,
+            )
+        }
+    };
+
+    Ok(SubagentContext {
+        workspace: child_workspace,
+        store: parent.store.clone(),
+        provider,
+        provider_name,
+        model,
+        params,
+        model_info,
+        config: parent.config.clone(),
+        session_id: child_session_id.to_string(),
+        permission_snapshot,
+        resources: parent.resources.clone(),
+        toolkit: Toolkit::new(child_tools, Vec::new()),
+        builtin_tool_names,
+        hooks: parent.hooks.clone(),
+        middlewares: parent.middlewares.clone(),
+        provider_resolver: parent.provider_resolver.clone(),
+        notifications: parent.notifications.clone(),
+        budget: parent.budget.clone(),
+        extension_definitions: parent.extension_definitions.clone(),
+    })
+}
+
+fn wrap_child_tool(tool: Arc<dyn Tool>, config: &crate::config::Config) -> Arc<dyn Tool> {
+    if config.tools.default_timeout_ms.is_some() || !config.tools.timeouts.is_empty() {
+        let timeout = config.tools.resolve_timeout(tool.name());
+        return Arc::new(crate::tools::TimeoutTool::new(tool, timeout));
+    }
+    tool
+}
+
+fn workspace_tool(
+    name: &str,
+    workspace: &Path,
+    max_image_bytes: usize,
+    config: &crate::config::Config,
+) -> Option<Arc<dyn Tool>> {
+    let tool: Arc<dyn Tool> = match name {
+        "read" => Arc::new(crate::tools::ReadTool::with_max_image_bytes(
+            workspace.to_path_buf(),
+            max_image_bytes,
+        )),
+        "write" => Arc::new(crate::tools::WriteTool::new(workspace.to_path_buf())),
+        "edit" => Arc::new(crate::tools::EditTool::new(workspace.to_path_buf())),
+        "bash" => Arc::new(crate::tools::BashTool::new(workspace.to_path_buf())),
+        "glob" => Arc::new(crate::tools::GlobTool::new(workspace.to_path_buf())),
+        "grep" => Arc::new(crate::tools::GrepTool::new(workspace.to_path_buf())),
+        _ => return None,
+    };
+    Some(wrap_child_tool(tool, config))
+}

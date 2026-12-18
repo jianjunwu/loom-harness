@@ -65,6 +65,8 @@ fn host_context_with_definitions(
         notifications: None,
         budget: None,
         extension_definitions,
+        model_info: None,
+        builtin_tool_names: Default::default(),
     }
 }
 

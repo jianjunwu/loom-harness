@@ -585,6 +585,8 @@ async fn live_send_and_stop_reject_unowned_callers_and_allow_owner() {
         notifications: None,
         budget: None,
         extension_definitions: Vec::new(),
+        model_info: None,
+        builtin_tool_names: Default::default(),
     };
     let host = SubagentHost::new(context).unwrap();
     let definition = host.resolve_definition("worker").unwrap();
