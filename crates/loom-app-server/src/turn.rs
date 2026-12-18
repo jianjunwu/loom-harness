@@ -582,10 +582,11 @@ mod tests {
             outbound,
             8,
         ));
+        let inspect = store.clone();
         let runtime = Arc::new(SessionRuntime {
             shared: shared.clone(),
             backend: tokio::sync::Mutex::new(Box::new(WakeBackend {
-                session_id,
+                session_id: session_id.clone(),
                 store,
                 wake_inputs: vec![WakeInput::entry_backed(AgentInput::text(framed))],
             })),
@@ -611,6 +612,14 @@ mod tests {
         assert!(
             state.pending_user_messages.is_empty(),
             "entry-backed steer must not add a pending synthetic message"
+        );
+        let stored = inspect.load(&session_id).expect("load session");
+        assert!(
+            stored
+                .entries
+                .iter()
+                .all(|entry| !matches!(entry.kind, EntryKind::Message { .. })),
+            "entry-backed steer must not persist a synthetic user message"
         );
     }
 

@@ -74,6 +74,14 @@ impl WakeHooks {
         self.notify();
     }
 
+    fn queue_unreserved(&self, text: &str) {
+        self.wake_inputs
+            .lock()
+            .unwrap()
+            .push_back(WakeInput::new(AgentInput::text(text)).with_reserved_slot(false));
+        self.notify();
+    }
+
     fn notify(&self) {
         let notifier = self.notifier.lock().unwrap().clone();
         if let Some(notifier) = notifier {
@@ -676,6 +684,31 @@ async fn unsubscribed_runtime_does_not_start_wake_turns() {
     assert!(env.hooks.wake_runs.lock().unwrap().is_empty());
     assert!(env.hooks.run_inputs.lock().unwrap().is_empty());
     assert_no_pending_events(&mut client, &session_id).await;
+}
+
+#[tokio::test]
+async fn unreserved_wake_input_is_not_promoted() {
+    let (mut client, _handle, env) = spawn_wake_server();
+    client.initialize().await;
+    let session_id = create_session(&mut client).await;
+
+    env.hooks
+        .queue_unreserved("[subagent notification: completed] unreserved");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(env.hooks.wake_runs.lock().unwrap().is_empty());
+    assert_no_pending_events(&mut client, &session_id).await;
+
+    env.hooks
+        .push_behavior(Behavior::Reply("reserved reply".into()));
+    env.hooks
+        .queue_wake("[subagent notification: completed] reserved");
+    let events = collect_agent_ends(&mut client, 1).await;
+    assert_eq!(
+        user_texts(&events),
+        vec!["[subagent notification: completed] reserved"]
+    );
+    assert_eq!(assistant_texts(&events), vec!["reserved reply"]);
+    assert_eq!(env.hooks.wake_runs.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]

@@ -163,6 +163,9 @@ pub(crate) fn project_entry(entry: &SessionEntry) -> Option<Message> {
 /// Render a subagent notification entry as the fixed user-role framing seen by
 /// the model. The header prefix intentionally differs from compaction/branch
 /// summary markers so synthetic-summary handling does not treat it as one.
+/// A blank line always separates the trimmed header lines from the verbatim
+/// body so body text that starts with `child:` or `definition:` stays
+/// unambiguous.
 pub fn subagent_notification_message(
     kind: SubagentNotificationKind,
     child_session_id: &str,
@@ -170,15 +173,15 @@ pub fn subagent_notification_message(
     text: &str,
 ) -> String {
     let mut lines = vec![format!("[subagent notification: {}]", kind.as_str())];
+    let child_session_id = child_session_id.trim();
     if !child_session_id.is_empty() {
         lines.push(format!("child: {child_session_id}"));
     }
-    if let Some(definition) = definition.filter(|name| !name.is_empty()) {
+    if let Some(definition) = definition.map(str::trim).filter(|name| !name.is_empty()) {
         lines.push(format!("definition: {definition}"));
     }
-    if !text.is_empty() {
-        lines.push(text.to_string());
-    }
+    lines.push(String::new());
+    lines.push(text.to_string());
     lines.join("\n")
 }
 

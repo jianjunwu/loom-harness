@@ -119,7 +119,7 @@ fn subagent_notification_projects_as_user_message_in_path_order() {
     );
     assert_eq!(
         expected,
-        "[subagent notification: completed]\nchild: child-1\ndefinition: reviewer\nok"
+        "[subagent notification: completed]\nchild: child-1\ndefinition: reviewer\n\nok"
     );
     assert_eq!(
         session.project().unwrap(),
@@ -236,6 +236,33 @@ fn existing_v2_entry_projection_is_unaffected() {
     assert_eq!(
         session.project().unwrap(),
         vec![Message::user("[branch summary]\ndid work")]
+    );
+}
+
+#[test]
+fn canonical_frame_separates_headers_from_body_and_trims_header_values() {
+    let framed = subagent_notification_message(
+        SubagentNotificationKind::Completed,
+        "  child 1  ",
+        Some("  reviewer bot  "),
+        "definition: body line\n\nchild: body line",
+    );
+    assert_eq!(
+        framed,
+        "[subagent notification: completed]\nchild: child 1\ndefinition: reviewer bot\n\ndefinition: body line\n\nchild: body line"
+    );
+    assert_eq!(
+        subagent_notification_message(
+            SubagentNotificationKind::Message,
+            "   ",
+            Some("  "),
+            "plain body"
+        ),
+        "[subagent notification: message]\n\nplain body"
+    );
+    assert_eq!(
+        subagent_notification_message(SubagentNotificationKind::Stopped, "c", None, ""),
+        "[subagent notification: stopped]\nchild: c\n\n"
     );
 }
 

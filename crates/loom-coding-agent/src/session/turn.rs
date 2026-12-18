@@ -207,14 +207,19 @@ impl CodingSession {
                             // Notification-framed wake inputs are persisted as
                             // SubagentNotification entries before delivery, so
                             // steering them must not duplicate a user message.
-                            if delivered && !loom_session::is_subagent_notification_message(message)
-                            {
-                                store.append(
-                                    &session_id,
-                                    EntryKind::Message {
-                                        message: message.clone(),
-                                    },
-                                )?;
+                            // Steering them into an active turn is not a wake
+                            // turn either, so return their reserved wake slot.
+                            if delivered {
+                                if loom_session::is_subagent_notification_message(message) {
+                                    self.notifications.release_steered(message);
+                                } else {
+                                    store.append(
+                                        &session_id,
+                                        EntryKind::Message {
+                                            message: message.clone(),
+                                        },
+                                    )?;
+                                }
                             }
                         }
                     } else {

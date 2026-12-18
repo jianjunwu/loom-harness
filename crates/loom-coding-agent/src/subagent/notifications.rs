@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use loom_app_server::WakeInput;
-use loom_core::{AgentEvent, AgentInput, LoomError};
+use loom_core::{AgentEvent, AgentInput, LoomError, Message};
 use loom_session::{
     EntryKind, SessionStore, SubagentNotificationKind, subagent_notification_message,
 };
@@ -135,6 +135,28 @@ impl SubagentNotifications {
         if reserved.is_none() {
             self.note_wake_turn();
         }
+    }
+
+    /// Release the advisory wake reservation for a notification-framed input
+    /// that was steered into an active turn and delivered to the model.
+    /// Steered inputs are not wake turns: they must not permanently consume
+    /// the consecutive wake-turn cap, and their exact reservation must be
+    /// removed so a later wake turn with identical text cannot claim it.
+    pub(crate) fn release_steered(&self, message: &Message) {
+        let mut queue = self.wake.lock().unwrap_or_else(|error| error.into_inner());
+        let Some(index) = queue
+            .reserved
+            .iter()
+            .position(|pending| pending.to_user_message() == *message)
+        else {
+            return;
+        };
+        queue.reserved.remove(index);
+        let _ = self.consecutive_wake_turns.fetch_update(
+            Ordering::AcqRel,
+            Ordering::Acquire,
+            |count| Some(count.saturating_sub(1)),
+        );
     }
 
     fn wake_cap_reached(&self) -> bool {
@@ -393,5 +415,200 @@ mod ownership_tests {
             .unwrap();
         assert_eq!(wakes.load(Ordering::SeqCst), 1);
         assert_eq!(notifications.take_wake_inputs().len(), 1);
+    }
+
+    #[test]
+    fn steered_notification_releases_reservation_and_counter() {
+        let dir = tempfile::tempdir().unwrap();
+        let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(dir.path()));
+        let root = store.create().unwrap().id;
+        let notifications = SubagentNotifications::new(store);
+        notifications.set_owner(root.clone());
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let counter = wakes.clone();
+        notifications.set_waker(Some(Arc::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        })));
+
+        notifications
+            .deliver(
+                &root,
+                SubagentNotificationKind::Completed,
+                "child-1",
+                None,
+                "one",
+            )
+            .unwrap();
+        notifications
+            .deliver(
+                &root,
+                SubagentNotificationKind::Completed,
+                "child-2",
+                None,
+                "two",
+            )
+            .unwrap();
+        assert_eq!(notifications.consecutive_wake_turns(), 2);
+        let inputs = notifications.take_wake_inputs();
+        assert_eq!(inputs.len(), 2);
+
+        notifications.release_steered(&inputs[0].input.to_user_message());
+        assert_eq!(notifications.consecutive_wake_turns(), 1);
+        assert_eq!(
+            notifications
+                .wake
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .reserved
+                .len(),
+            1
+        );
+        notifications.release_steered(&inputs[1].input.to_user_message());
+        assert_eq!(notifications.consecutive_wake_turns(), 0);
+        assert!(
+            notifications
+                .wake
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .reserved
+                .is_empty()
+        );
+        notifications.release_steered(&loom_core::Message::user("unrelated"));
+        assert_eq!(notifications.consecutive_wake_turns(), 0);
+
+        notifications
+            .deliver(
+                &root,
+                SubagentNotificationKind::Completed,
+                "child-3",
+                None,
+                "three",
+            )
+            .unwrap();
+        assert_eq!(notifications.consecutive_wake_turns(), 1);
+        assert_eq!(wakes.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn identical_reservations_release_one_slot_at_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(dir.path()));
+        let root = store.create().unwrap().id;
+        let notifications = SubagentNotifications::new(store);
+        notifications.set_owner(root.clone());
+        for _ in 0..2 {
+            notifications
+                .deliver(
+                    &root,
+                    SubagentNotificationKind::Completed,
+                    "child-1",
+                    None,
+                    "same",
+                )
+                .unwrap();
+        }
+        assert_eq!(notifications.consecutive_wake_turns(), 2);
+        let inputs = notifications.take_wake_inputs();
+        assert_eq!(inputs.len(), 2);
+        let message = inputs[0].input.to_user_message();
+        notifications.release_steered(&message);
+        assert_eq!(notifications.consecutive_wake_turns(), 1);
+        assert_eq!(
+            notifications
+                .wake
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .reserved
+                .len(),
+            1
+        );
+
+        notifications.begin_wake_turn(&inputs[1].input);
+        assert_eq!(
+            notifications.consecutive_wake_turns(),
+            1,
+            "a wake turn claims one remaining identical reservation without double counting"
+        );
+        assert!(
+            notifications
+                .wake
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .reserved
+                .is_empty()
+        );
+        notifications.begin_wake_turn(&inputs[1].input);
+        assert_eq!(
+            notifications.consecutive_wake_turns(),
+            2,
+            "a wake turn without a reservation is counted as a new consecutive wake turn"
+        );
+    }
+
+    #[test]
+    fn reset_wake_turns_clears_counter_and_reservations() {
+        let dir = tempfile::tempdir().unwrap();
+        let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(dir.path()));
+        let root = store.create().unwrap().id;
+        let notifications = SubagentNotifications::new(store);
+        notifications.set_owner(root.clone());
+        notifications
+            .deliver(
+                &root,
+                SubagentNotificationKind::Completed,
+                "child-1",
+                None,
+                "one",
+            )
+            .unwrap();
+        assert_eq!(notifications.take_wake_inputs().len(), 1);
+        notifications.reset_wake_turns();
+        assert_eq!(notifications.consecutive_wake_turns(), 0);
+        assert!(
+            notifications
+                .wake
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .reserved
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn deliver_queues_canonical_notification_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(dir.path()));
+        let root = store.create().unwrap().id;
+        let notifications = SubagentNotifications::new(store.clone());
+        notifications.set_owner(root.clone());
+        notifications
+            .deliver(
+                &root,
+                SubagentNotificationKind::Completed,
+                " child-1 ",
+                Some(" reviewer "),
+                "definition: body\nchild: body",
+            )
+            .unwrap();
+        let inputs = notifications.take_wake_inputs();
+        assert_eq!(inputs.len(), 1);
+        let expected = subagent_notification_message(
+            SubagentNotificationKind::Completed,
+            " child-1 ",
+            Some(" reviewer "),
+            "definition: body\nchild: body",
+        );
+        assert_eq!(
+            expected,
+            "[subagent notification: completed]\nchild: child-1\ndefinition: reviewer\n\ndefinition: body\nchild: body"
+        );
+        assert_eq!(
+            inputs[0].input.to_user_message(),
+            loom_core::Message::user(&expected)
+        );
+        assert_eq!(
+            store.load(&root).unwrap().project().unwrap(),
+            vec![loom_core::Message::user(&expected)]
+        );
     }
 }
