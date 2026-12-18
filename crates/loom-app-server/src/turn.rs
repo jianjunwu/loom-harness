@@ -7,8 +7,8 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::runtime::{
-    ActiveTurnState, PauseRequest, PendingUserMessage, RuntimeShared, RuntimeState, SessionRuntime,
-    apply_context_info, projected_store_messages, reconcile_pending_user_messages,
+    ActiveTurnState, PauseRequest, PendingUserMessage, QueuedTurn, RuntimeShared, RuntimeState,
+    SessionRuntime, apply_context_info, projected_store_messages, reconcile_pending_user_messages,
 };
 use crate::translate::Translator;
 
@@ -73,9 +73,10 @@ fn spawn_turn_task(
     cancel: CancellationToken,
     index: Arc<AtomicUsize>,
     pause_rx: mpsc::UnboundedReceiver<PauseRequest>,
+    wake: bool,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(run_turn_task(
-        runtime, turn_id, input, cancel, index, pause_rx,
+        runtime, turn_id, input, cancel, index, pause_rx, wake,
     ))
 }
 
@@ -91,6 +92,7 @@ pub async fn activate_turn_locked(
     input: AgentInput,
     cancel: CancellationToken,
     index: Arc<AtomicUsize>,
+    wake: bool,
 ) {
     let shared = runtime.shared.clone();
     if shared.is_deleted() {
@@ -105,6 +107,7 @@ pub async fn activate_turn_locked(
         cancel,
         index,
         pause_rx,
+        wake,
     );
     if let Some(active) = state.active.as_mut()
         && active.turn_id == turn_id
@@ -116,6 +119,96 @@ pub async fn activate_turn_locked(
     }
 }
 
+/// Installs and activates the next queued follow-up turn while the caller
+/// holds the runtime state lock. Returns `false` when the queue is empty.
+pub(crate) async fn promote_follow_up_locked(
+    runtime: &Arc<SessionRuntime>,
+    state: &mut RuntimeState,
+) -> bool {
+    let Some(queued) = state.follow_ups.pop_front() else {
+        return false;
+    };
+    let active = ActiveTurnState::new(queued.turn_id.clone(), queued.wake);
+    let next_cancel = active.cancel.clone();
+    let next_index = active.index.clone();
+    state.active = Some(active);
+    activate_turn_locked(
+        runtime,
+        state,
+        queued.turn_id,
+        queued.input,
+        next_cancel,
+        next_index,
+        queued.wake,
+    )
+    .await;
+    true
+}
+
+/// Handles a backend wake notification: drains backend-originated wake
+/// inputs and steers, queues, or starts a turn for each in order.
+pub(crate) async fn handle_wake_signal(runtime: &Arc<SessionRuntime>) {
+    let shared = runtime.shared.clone();
+    if shared.is_closed() {
+        return;
+    }
+    // Backend lock first: turn tasks and prompt paths acquire backend then
+    // state, and state must never be held while waiting on the backend.
+    let inputs = {
+        let mut backend = runtime.backend.lock().await;
+        if shared.is_closed() {
+            return;
+        }
+        backend.take_wake_inputs()
+    };
+    if inputs.is_empty() {
+        return;
+    }
+    let mut state = shared.state.lock().await;
+    if shared.is_closed() {
+        return;
+    }
+    for input in inputs {
+        if state.compacting {
+            state.follow_ups.push_back(QueuedTurn {
+                turn_id: Uuid::new_v4().simple().to_string(),
+                input,
+                wake: true,
+            });
+            continue;
+        }
+        let steer_turn = state
+            .active
+            .as_ref()
+            .filter(|active| active.accepting_steer && active.steer.is_some())
+            .map(|active| active.turn_id.clone());
+        if let Some(turn_id) = steer_turn {
+            emit_user_message_locked(&shared, &mut state, &turn_id, &input).await;
+            if let Some(active) = state.active.as_mut()
+                && active.turn_id == turn_id
+                && let Some(steer) = active.steer.as_ref()
+            {
+                steer.steer(input);
+            }
+            continue;
+        }
+        if state.active.is_some() {
+            state.follow_ups.push_back(QueuedTurn {
+                turn_id: Uuid::new_v4().simple().to_string(),
+                input,
+                wake: true,
+            });
+            continue;
+        }
+        let turn_id = Uuid::new_v4().simple().to_string();
+        let active = ActiveTurnState::new(turn_id.clone(), true);
+        let cancel = active.cancel.clone();
+        let index = active.index.clone();
+        state.active = Some(active);
+        activate_turn_locked(runtime, &mut state, turn_id, input, cancel, index, true).await;
+    }
+}
+
 async fn run_turn_task(
     runtime: Arc<SessionRuntime>,
     turn_id: String,
@@ -123,6 +216,7 @@ async fn run_turn_task(
     cancel: CancellationToken,
     index: Arc<AtomicUsize>,
     mut pause_rx: mpsc::UnboundedReceiver<PauseRequest>,
+    wake: bool,
 ) {
     let shared = runtime.shared.clone();
     // Deletion marks the runtime deleting only after the accepted turn was
@@ -172,7 +266,13 @@ async fn run_turn_task(
         let mut on_event = |event: &AgentEvent| {
             let _ = tx.send(event.clone());
         };
-        let run_fut = backend.run_turn(input, cancel, &mut on_event);
+        let run_fut = async {
+            if wake {
+                backend.run_wake_turn(input, cancel, &mut on_event).await
+            } else {
+                backend.run_turn(input, cancel, &mut on_event).await
+            }
+        };
         tokio::pin!(run_fut);
         let mut pause_open = true;
         loop {
@@ -278,24 +378,8 @@ async fn run_turn_task(
             .active
             .as_ref()
             .is_some_and(|active| active.turn_id == turn_id);
-        if is_current {
-            if let Some(queued) = state.follow_ups.pop_front() {
-                let active = ActiveTurnState::new(queued.turn_id.clone());
-                let next_cancel = active.cancel.clone();
-                let next_index = active.index.clone();
-                state.active = Some(active);
-                activate_turn_locked(
-                    &runtime,
-                    &mut state,
-                    queued.turn_id,
-                    queued.input,
-                    next_cancel,
-                    next_index,
-                )
-                .await;
-            } else {
-                state.active = None;
-            }
+        if is_current && !promote_follow_up_locked(&runtime, &mut state).await {
+            state.active = None;
         }
     }
 }
@@ -318,5 +402,115 @@ async fn emit_translated(
     }
     for protocol_event in translator.translate(event) {
         shared.emit(protocol_event).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    use async_trait::async_trait;
+    use loom_core::{AgentEndReason, LoomError, PermissionBroker};
+    use loom_session::{FileSessionStore, SessionStore};
+
+    use crate::backend::{SessionBackend, SteerSink};
+    use crate::server::Outbound;
+
+    struct WakeBackend {
+        store: Arc<dyn SessionStore>,
+        wake_inputs: Vec<AgentInput>,
+    }
+
+    #[async_trait]
+    impl SessionBackend for WakeBackend {
+        fn session_id(&self) -> String {
+            "wake-test".to_string()
+        }
+
+        fn model(&self) -> Option<String> {
+            None
+        }
+
+        fn store(&self) -> Arc<dyn SessionStore> {
+            self.store.clone()
+        }
+
+        fn set_permission_broker(&mut self, _broker: Option<Arc<dyn PermissionBroker>>) {}
+
+        fn steering_handle(&self) -> Box<dyn SteerSink> {
+            unimplemented!("steering handle is installed by the active turn test")
+        }
+
+        fn take_wake_inputs(&mut self) -> Vec<AgentInput> {
+            std::mem::take(&mut self.wake_inputs)
+        }
+
+        async fn run_turn(
+            &mut self,
+            _input: AgentInput,
+            _cancel: CancellationToken,
+            _on_event: &mut (dyn for<'a> FnMut(&'a AgentEvent) + Send),
+        ) -> Result<AgentEndReason, LoomError> {
+            unreachable!("this test only exercises steering an active turn")
+        }
+
+        async fn compact(&mut self) -> Result<bool, LoomError> {
+            Ok(false)
+        }
+    }
+
+    struct RecordingSteer(Arc<Mutex<Vec<AgentInput>>>);
+
+    impl SteerSink for RecordingSteer {
+        fn steer(&self, input: AgentInput) {
+            self.0.lock().unwrap().push(input);
+        }
+    }
+
+    #[tokio::test]
+    async fn active_steerable_turn_receives_wake_input_as_steer() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(dir.path()));
+        let (outbound, mut rx) = mpsc::channel(8);
+        let shared = Arc::new(RuntimeShared::new(
+            "wake-test".to_string(),
+            store.clone(),
+            outbound,
+            8,
+        ));
+        let runtime = Arc::new(SessionRuntime {
+            shared: shared.clone(),
+            backend: tokio::sync::Mutex::new(Box::new(WakeBackend {
+                store,
+                wake_inputs: vec![AgentInput::text("wake steer")],
+            })),
+        });
+        let steers = Arc::new(Mutex::new(Vec::new()));
+        {
+            let mut state = shared.state.lock().await;
+            let mut active = ActiveTurnState::new("turn-1".to_string(), false);
+            active.steer = Some(Box::new(RecordingSteer(steers.clone())));
+            state.active = Some(active);
+        }
+
+        handle_wake_signal(&runtime).await;
+
+        let steered = steers.lock().unwrap().clone();
+        assert_eq!(steered.len(), 1);
+        assert!(format!("{:?}", steered[0]).contains("wake steer"));
+        let mut serialized = Vec::new();
+        while let Ok(Outbound::Notification(notification)) = rx.try_recv() {
+            serialized.push(serde_json::to_string(&notification).unwrap());
+        }
+        assert_eq!(serialized.len(), 2);
+        assert!(serialized[0].contains("message_start"));
+        assert!(serialized[1].contains("wake steer"));
+        let state = shared.state.lock().await;
+        assert_eq!(
+            state.active.as_ref().expect("active turn").turn_id,
+            "turn-1"
+        );
+        assert!(state.follow_ups.is_empty());
     }
 }

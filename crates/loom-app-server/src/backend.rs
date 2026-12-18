@@ -67,6 +67,20 @@ pub trait SessionBackend: Send {
     /// Installs the broker for extension custom UI documents. Backends without
     /// extension UI can ignore it.
     fn set_extension_ui_broker(&mut self, _broker: Option<Arc<dyn ExtensionUiBroker>>) {}
+
+    /// Installs the callback a backend invokes whenever it has queued wake
+    /// inputs ready for [`Self::take_wake_inputs`]. The callback may be called
+    /// from any thread or task and must not block or hold locks the runtime
+    /// needs; backends without background wake work can ignore it.
+    fn set_wake_notifier(&mut self, _notifier: Arc<dyn Fn() + Send + Sync>) {}
+
+    /// Drains backend-originated wake inputs (framed user-role notification
+    /// inputs) that should start, steer, or follow an active turn without an
+    /// incoming `session/prompt`. Called by the runtime after a wake
+    /// notification.
+    fn take_wake_inputs(&mut self) -> Vec<AgentInput> {
+        Vec::new()
+    }
     fn steering_handle(&self) -> Box<dyn SteerSink>;
 
     // The explicit `for<'a>` binder is required: `async_trait` hoists elided
@@ -78,6 +92,19 @@ pub trait SessionBackend: Send {
         cancel: CancellationToken,
         on_event: &mut (dyn for<'a> FnMut(&'a AgentEvent) + Send),
     ) -> Result<AgentEndReason, LoomError>;
+
+    /// Runs a turn initiated by a backend wake input rather than an external
+    /// prompt. Backends override this when persistence or projection of the
+    /// wake input differs from a prompt; the default falls back to
+    /// [`Self::run_turn`].
+    async fn run_wake_turn(
+        &mut self,
+        input: AgentInput,
+        cancel: CancellationToken,
+        on_event: &mut (dyn for<'a> FnMut(&'a AgentEvent) + Send),
+    ) -> Result<AgentEndReason, LoomError> {
+        self.run_turn(input, cancel, on_event).await
+    }
 
     async fn compact(&mut self) -> Result<bool, LoomError>;
 

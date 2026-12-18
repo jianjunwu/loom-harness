@@ -101,10 +101,30 @@ async fn create_runtime(
     backend.set_extension_ui_broker(Some(Arc::new(ProtocolExtensionUiBroker::new(
         state.extension_ui.clone(),
     ))));
-    Ok(Arc::new(SessionRuntime {
+    let runtime = Arc::new(SessionRuntime {
         shared,
         backend: AsyncMutex::new(backend),
-    }))
+    });
+    let (wake_tx, mut wake_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    {
+        let mut backend = runtime.backend.lock().await;
+        backend.set_wake_notifier(Arc::new(move || {
+            let _ = wake_tx.send(());
+        }));
+    }
+    // The listener holds only a weak runtime handle: the notifier sender lives
+    // inside the backend inside the runtime, so dropping the runtime closes the
+    // channel and ends this task.
+    let weak = Arc::downgrade(&runtime);
+    tokio::spawn(async move {
+        while wake_rx.recv().await.is_some() {
+            let Some(runtime) = weak.upgrade() else {
+                break;
+            };
+            crate::turn::handle_wake_signal(&runtime).await;
+        }
+    });
+    Ok(runtime)
 }
 
 /// Returns the registered runtime for `session_id`, loading it through the
@@ -426,7 +446,7 @@ async fn try_prompt(
     }
     if runtime_state.active.is_none() {
         let turn_id = Uuid::new_v4().simple().to_string();
-        let active = ActiveTurnState::new(turn_id.clone());
+        let active = ActiveTurnState::new(turn_id.clone(), false);
         let cancel = active.cancel.clone();
         let index = active.index.clone();
         runtime_state.active = Some(active);
@@ -436,7 +456,16 @@ async fn try_prompt(
         })
         .expect("session prompt result serializes");
         state.send_result(request_id.clone(), value).await;
-        activate_turn_locked(&runtime, &mut runtime_state, turn_id, input, cancel, index).await;
+        activate_turn_locked(
+            &runtime,
+            &mut runtime_state,
+            turn_id,
+            input,
+            cancel,
+            index,
+            false,
+        )
+        .await;
     } else if params.streaming_behavior == StreamingBehavior::Steer
         && runtime_state
             .active
@@ -466,6 +495,7 @@ async fn try_prompt(
         runtime_state.follow_ups.push_back(QueuedTurn {
             turn_id: turn_id.clone(),
             input,
+            wake: false,
         });
         let value = serde_json::to_value(SessionPromptResult {
             turn_id: Some(turn_id),
@@ -591,7 +621,18 @@ pub(super) async fn compact(
         }
     }
     .await;
-    shared.state.lock().await.compacting = false;
+    {
+        let mut runtime_state = shared.state.lock().await;
+        runtime_state.compacting = false;
+        // Wake inputs arriving during compaction were queued as follow-ups;
+        // start the first one now that the backend is idle again.
+        if !shared.is_closed()
+            && runtime_state.active.is_none()
+            && !runtime_state.follow_ups.is_empty()
+        {
+            crate::turn::promote_follow_up_locked(&runtime, &mut runtime_state).await;
+        }
+    }
     let status = outcome?;
     to_value(SessionCompactResult { status })
 }

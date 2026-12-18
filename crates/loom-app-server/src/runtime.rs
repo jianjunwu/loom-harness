@@ -250,6 +250,10 @@ impl Drop for TurnPauseGuard {
 
 pub struct ActiveTurnState {
     pub turn_id: String,
+    /// True when this turn was started by a backend wake input rather than an
+    /// external prompt; the turn task calls `run_wake_turn` instead of
+    /// `run_turn`.
+    pub wake: bool,
     pub cancel: CancellationToken,
     pub index: Arc<AtomicUsize>,
     pub steer: Option<Box<dyn SteerSink>>,
@@ -265,9 +269,10 @@ pub struct ActiveTurnState {
 }
 
 impl ActiveTurnState {
-    pub fn new(turn_id: String) -> Self {
+    pub fn new(turn_id: String, wake: bool) -> Self {
         Self {
             turn_id,
+            wake,
             cancel: CancellationToken::new(),
             index: Arc::new(AtomicUsize::new(0)),
             steer: None,
@@ -282,6 +287,9 @@ impl ActiveTurnState {
 pub struct QueuedTurn {
     pub turn_id: String,
     pub input: AgentInput,
+    /// Preserved across follow-up promotion so a wake turn queued behind an
+    /// active or compacting session still runs through `run_wake_turn`.
+    pub wake: bool,
 }
 
 pub struct SessionRuntime {
@@ -525,6 +533,15 @@ impl RuntimeShared {
 
     pub fn is_unsubscribed(&self) -> bool {
         self.unsubscribed.load(Ordering::SeqCst)
+    }
+
+    /// True when the runtime no longer accepts new work: deleted, deleting,
+    /// detached from the connection, or its connection is shutting down.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.is_deleted()
+            || self.is_deleting()
+            || self.is_unsubscribed()
+            || self.outbound_close.is_cancelled()
     }
 
     /// Stops durable journal writes for a deleted or unsubscribed session so
