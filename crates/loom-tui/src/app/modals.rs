@@ -1,6 +1,8 @@
 //! Modal dialog state and the modal stack.
 
-use loom_app_client::{ModelSummary, PendingInteraction, SessionListEntry};
+use std::collections::BTreeSet;
+
+use loom_app_client::{ModelSummary, PendingInteraction, SessionListEntry, SessionTreeResult};
 use loom_core::InteractionKind;
 
 use crate::editor::Composer;
@@ -134,6 +136,17 @@ pub enum Modal {
         choices: Vec<ForkChoice>,
         /// Index into `choices`.
         selected: usize,
+    },
+    /// Session entry-tree picker for switching leaves and forking branches.
+    TreePicker {
+        /// Tree loaded from `session/tree`; `None` while loading.
+        tree: Option<SessionTreeResult>,
+        /// Index into the visible rows produced by `flatten_tree`.
+        selected: usize,
+        /// Ids of nodes whose children are hidden.
+        collapsed: BTreeSet<String>,
+        /// Load error shown in the dialog while leaving it open.
+        error: Option<String>,
     },
     /// Read-only plan viewer.
     PlanView {

@@ -257,13 +257,18 @@ impl AppState {
                 Vec::new()
             }
             RpcOutcome::Fork(Ok(_)) => {
-                self.modals
-                    .retain(|modal| !matches!(modal, Modal::ForkPicker { .. }));
+                self.modals.retain(|modal| {
+                    !matches!(modal, Modal::ForkPicker { .. } | Modal::TreePicker { .. })
+                });
                 vec![Effect::ReloadTranscript]
             }
             RpcOutcome::Fork(Err(error)) => {
                 self.report_error("fork", &error);
                 Vec::new()
+            }
+            RpcOutcome::Tree { session_id, result } => self.apply_tree_outcome(session_id, result),
+            RpcOutcome::SwitchLeaf { session_id, result } => {
+                self.apply_switch_leaf_outcome(session_id, result)
             }
             RpcOutcome::Deleted { session_id, result } => match result {
                 Ok(_) => {
@@ -488,7 +493,7 @@ impl AppState {
         self.models = models;
     }
 
-    fn report_error(&mut self, context: &str, error: &ClientError) {
+    pub(crate) fn report_error(&mut self, context: &str, error: &ClientError) {
         let message = format!("{context}: {error}");
         self.transcript.push_error(message.clone());
         if error.is_disconnected() {

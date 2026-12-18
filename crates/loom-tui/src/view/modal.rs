@@ -14,6 +14,7 @@ use super::chrome::{box_inner, framed_box};
 use super::composer::composer_window;
 use super::format::sanitize_inline;
 use super::pickers;
+use super::tree;
 
 const MAX_MODAL_WIDTH: u16 = 80;
 const MAX_BODY_LINES: usize = 12;
@@ -189,6 +190,18 @@ fn build_modal(modal: &Modal, width: usize, body_cap: usize, theme: &Theme) -> M
         Modal::ForkPicker { choices, selected } => {
             pickers::fork_picker_view(choices, *selected, picker_area)
         }
+        Modal::TreePicker {
+            tree,
+            selected,
+            collapsed,
+            error,
+        } => tree::tree_picker_view(
+            tree.as_ref(),
+            *selected,
+            collapsed,
+            error.as_deref(),
+            picker_area,
+        ),
         Modal::PlanView { contents, scroll } => {
             plan_view(contents.as_deref(), *scroll, width, body_cap, theme)
         }

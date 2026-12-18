@@ -452,7 +452,7 @@ fn server_commands_are_dispatched_case_insensitively() {
         }]
     );
     // Server overrides merge in place, keeping the builtin count plus deploy.
-    assert_eq!(state.commands.len(), 18);
+    assert_eq!(state.commands.len(), 19);
     assert_eq!(
         state
             .commands

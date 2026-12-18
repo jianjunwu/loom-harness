@@ -11,7 +11,7 @@ use loom_app_client::{
     AttachmentCommitResult, AttachmentRef, ClientError, CommandInfo, CommandRunResult,
     ExtensionListResult, ExtensionReloadResult, InteractionResolution, InteractionResolveResult,
     ModelListResult, ModelSummary, SessionDeleteResult, SessionForkResult, SessionListResult,
-    SessionLoadResult, SessionPromptResult, Snapshot,
+    SessionLoadResult, SessionPromptResult, SessionSwitchLeafResult, SessionTreeResult, Snapshot,
 };
 use loom_protocol::{PromptContent, StreamingBehavior};
 
@@ -121,6 +121,17 @@ pub enum Effect {
     /// Fork the current session at an entry (or the current leaf). Report
     /// [`RpcOutcome::Fork`].
     Fork(Option<String>),
+    /// Load the session entry tree via `session/tree`. Report
+    /// [`RpcOutcome::Tree`].
+    LoadTree,
+    /// Switch the active leaf via `session/switch_leaf`. Report
+    /// [`RpcOutcome::SwitchLeaf`].
+    SwitchLeaf {
+        /// Target entry id.
+        entry_id: String,
+        /// Whether to append a branch summary for the abandoned branch.
+        summarize: bool,
+    },
     /// Rename a session via `session/set_name`. Report as a
     /// [`RpcOutcome::Mutation`] labeled `"rename"`.
     Rename {
@@ -209,6 +220,20 @@ pub enum RpcOutcome {
     },
     /// Result of [`Effect::Fork`].
     Fork(Result<SessionForkResult, ClientError>),
+    /// Result of [`Effect::LoadTree`].
+    Tree {
+        /// Session whose tree was requested when the effect was queued.
+        session_id: String,
+        /// Success or transport/RPC failure.
+        result: Result<SessionTreeResult, ClientError>,
+    },
+    /// Result of [`Effect::SwitchLeaf`].
+    SwitchLeaf {
+        /// Session whose leaf was switched when the effect was queued.
+        session_id: String,
+        /// Success or transport/RPC failure.
+        result: Result<SessionSwitchLeafResult, ClientError>,
+    },
     /// Result of [`Effect::DeleteSession`].
     Deleted {
         /// Session that was deleted.

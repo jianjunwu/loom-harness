@@ -96,6 +96,19 @@ pub(crate) async fn execute_effect(
         Effect::Fork(from) => {
             RpcOutcome::Fork(client.session_fork(session_id, from.as_deref()).await)
         }
+        Effect::LoadTree => RpcOutcome::Tree {
+            session_id: session_id.to_string(),
+            result: client.session_tree(session_id).await,
+        },
+        Effect::SwitchLeaf {
+            entry_id,
+            summarize,
+        } => RpcOutcome::SwitchLeaf {
+            session_id: session_id.to_string(),
+            result: client
+                .session_switch_leaf(session_id, &entry_id, summarize)
+                .await,
+        },
         Effect::DeleteSession(target) => RpcOutcome::Deleted {
             session_id: target.clone(),
             result: client.session_delete(&target).await,

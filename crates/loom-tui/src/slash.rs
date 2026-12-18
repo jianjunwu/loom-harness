@@ -56,6 +56,7 @@ pub fn builtin_commands() -> Vec<SlashCommand> {
         SlashCommand::builtin("sessions", "List, resume, rename, or delete sessions"),
         SlashCommand::builtin("rename", "Rename the current session"),
         SlashCommand::builtin("fork", "Fork the session at an entry"),
+        SlashCommand::builtin("tree", "Browse the session tree and switch branches"),
         SlashCommand::builtin("compact", "Compact the conversation context"),
         SlashCommand::builtin("mode", "Show or set the permission mode"),
         SlashCommand::builtin("display", "Show or switch the terminal display mode"),

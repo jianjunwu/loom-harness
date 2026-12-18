@@ -404,6 +404,12 @@ fn fork_ok_removes_fork_picker_and_reloads() {
         }],
         selected: 0,
     });
+    state.modals.push(Modal::TreePicker {
+        tree: None,
+        selected: 0,
+        collapsed: Default::default(),
+        error: None,
+    });
     let effects = state.apply_rpc(RpcOutcome::Fork(Ok(SessionForkResult {
         session_id: "forked".to_string(),
         leaf: None,
@@ -415,7 +421,7 @@ fn fork_ok_removes_fork_picker_and_reloads() {
         state
             .modals
             .iter()
-            .all(|m| !matches!(m, Modal::ForkPicker { .. }))
+            .all(|m| !matches!(m, Modal::ForkPicker { .. } | Modal::TreePicker { .. }))
     );
 }
 

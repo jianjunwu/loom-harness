@@ -1,5 +1,6 @@
 //! Prompt submission and slash-command dispatch.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use loom_protocol::{PromptContent, StreamingBehavior};
@@ -206,6 +207,22 @@ impl AppState {
                     Vec::new()
                 } else {
                     vec![Effect::Fork(Some(arguments.to_string()))]
+                }
+            }
+            // `/tree` uses the entry-tree picker; `/fork` keeps its fork-point
+            // picker for choosing a fork target from snapshot user messages.
+            "tree" => {
+                if arguments.trim().is_empty() {
+                    self.modals.push(Modal::TreePicker {
+                        tree: None,
+                        selected: 0,
+                        collapsed: BTreeSet::new(),
+                        error: None,
+                    });
+                    vec![Effect::LoadTree]
+                } else {
+                    self.transcript.push_error("usage: /tree".to_string());
+                    Vec::new()
                 }
             }
             "compact" => vec![Effect::Compact],

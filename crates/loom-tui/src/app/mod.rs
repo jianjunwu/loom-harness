@@ -18,6 +18,8 @@
 //! | `Cancel` / `Compact` | `session/cancel` / `session/compact` | `RpcOutcome::Mutation` |
 //! | `SetModel` / `SetThinking` / `SetPermissionMode` / `SetPlan` / `Rename` | matching `session/*` mutation | `RpcOutcome::Mutation` |
 //! | `Fork` | `session/fork` | `RpcOutcome::Fork` |
+//! | `LoadTree` | `session/tree` | `RpcOutcome::Tree` |
+//! | `SwitchLeaf` | `session/switch_leaf` | `RpcOutcome::SwitchLeaf` |
 //! | `DeleteSession` | `session/delete` | `RpcOutcome::Deleted` |
 //! | `LoadSessions` | `session/list` | `RpcOutcome::Sessions` |
 //! | `LoadModels` | `model/list` | `RpcOutcome::Models` |
@@ -33,6 +35,7 @@ mod effects;
 mod modal_keys;
 mod modals;
 mod state;
+mod tree;
 mod update;
 
 pub use commands::INIT_PROMPT;
@@ -44,3 +47,4 @@ pub use modals::{
     filter_models, filter_sessions, modal_for_interaction,
 };
 pub use state::{AppState, COMPOSER_CHROME_WIDTH, DEFAULT_VIEWPORT_HEIGHT, DEFAULT_VIEWPORT_WIDTH};
+pub(crate) use tree::{TreeRow, flatten_tree};

@@ -3,7 +3,8 @@ mod app_support;
 use app_support::*;
 use crossterm::event::KeyCode;
 use loom_app_client::{
-    InteractionKind, PendingInteraction, SessionEvent, SessionListEntry, SessionUsageSummary,
+    InteractionKind, PendingInteraction, SessionEvent, SessionListEntry, SessionTreeNode,
+    SessionTreeResult, SessionUsageSummary,
 };
 use loom_core::{ContentBlock, Message};
 use loom_tui::app::modal_for_interaction;
@@ -438,6 +439,132 @@ fn picker_modals_snapshot() {
     insta::assert_snapshot!("fork_picker", text);
 }
 
+fn session_tree_result() -> SessionTreeResult {
+    fn node(
+        id: &str,
+        parent: Option<&str>,
+        kind: &str,
+        role: Option<&str>,
+        label: &str,
+        on_path: bool,
+    ) -> SessionTreeNode {
+        SessionTreeNode {
+            id: id.to_string(),
+            parent_id: parent.map(str::to_string),
+            kind: kind.to_string(),
+            role: role.map(str::to_string),
+            label: Some(label.to_string()),
+            summary: None,
+            on_path,
+        }
+    }
+    SessionTreeResult {
+        session_id: "session-1".to_string(),
+        leaf: Some("a2".to_string()),
+        active_path: vec!["u1".to_string(), "u2".to_string(), "a2".to_string()],
+        nodes: vec![
+            node("u1", None, "message", Some("user"), "first prompt", true),
+            node(
+                "a1",
+                Some("u1"),
+                "message",
+                Some("assistant"),
+                "first answer",
+                false,
+            ),
+            node(
+                "s1",
+                Some("a1"),
+                "branch_summary",
+                None,
+                "abandoned branch",
+                false,
+            ),
+            node(
+                "u2",
+                Some("u1"),
+                "message",
+                Some("user"),
+                "second prompt",
+                true,
+            ),
+            node(
+                "a2",
+                Some("u2"),
+                "message",
+                Some("assistant"),
+                "second answer",
+                true,
+            ),
+        ],
+    }
+}
+
+#[test]
+fn tree_picker_renders_indented_active_tree() {
+    let mut state = with_modal(Modal::TreePicker {
+        tree: Some(session_tree_result()),
+        selected: 4,
+        collapsed: Default::default(),
+        error: None,
+    });
+    let text = render_snapshot(&mut state, 80, 18);
+    assert!(text.contains("Session tree"));
+    assert!(text.contains("▾ [user] first prompt *"));
+    assert!(text.contains("├─▾ [assistant] first answer"));
+    assert!(text.contains("│ └─  [branch_summary] abandoned branch"));
+    assert!(text.contains("└─▾ [user] second prompt *"));
+    assert!(text.contains("  └─  [assistant] second answer * (leaf)"));
+    assert!(text.contains("Enter switch · s switch+summary · f fork · ←/→ fold · Esc close"));
+    let first = text.find("first prompt").unwrap();
+    let abandoned = text.find("abandoned branch").unwrap();
+    let second = text.find("second prompt").unwrap();
+    let leaf = text.find("second answer").unwrap();
+    assert!(first < abandoned && abandoned < second && second < leaf);
+
+    let mut loading = with_modal(Modal::TreePicker {
+        tree: None,
+        selected: 0,
+        collapsed: Default::default(),
+        error: None,
+    });
+    assert!(render_snapshot(&mut loading, 80, 10).contains("loading..."));
+
+    let mut failed = with_modal(Modal::TreePicker {
+        tree: None,
+        selected: 0,
+        collapsed: Default::default(),
+        error: Some("load tree: rpc error (-32000): boom".to_string()),
+    });
+    let error_text = render_snapshot(&mut failed, 80, 10);
+    assert!(error_text.contains("Session tree"));
+    assert!(error_text.contains("load tree: rpc error (-32000): boom"));
+}
+
+#[test]
+fn tree_picker_collapse_and_expand_update_rendered_rows() {
+    let mut state = with_modal(Modal::TreePicker {
+        tree: Some(session_tree_result()),
+        selected: 4,
+        collapsed: Default::default(),
+        error: None,
+    });
+    press(&mut state, key(KeyCode::Home));
+    press(&mut state, key(KeyCode::Left));
+    let collapsed = render_snapshot(&mut state, 80, 18);
+    assert!(collapsed.contains("▸ [user] first prompt *"));
+    assert!(!collapsed.contains("first answer"));
+    assert!(!collapsed.contains("second prompt"));
+    assert!(!collapsed.contains("second answer"));
+
+    press(&mut state, key(KeyCode::Right));
+    let expanded = render_snapshot(&mut state, 80, 18);
+    assert!(expanded.contains("▾ [user] first prompt *"));
+    assert!(expanded.contains("first answer"));
+    assert!(expanded.contains("second prompt"));
+    assert!(expanded.contains("second answer"));
+}
+
 #[test]
 fn plan_and_info_modals_snapshot() {
     let mut plan_lines: Vec<String> = (1..=30)
@@ -603,6 +730,24 @@ fn tiny_terminals_never_panic_for_any_modal() {
                 label: "current leaf".to_string(),
             }],
             selected: 0,
+        },
+        Modal::TreePicker {
+            tree: None,
+            selected: 0,
+            collapsed: Default::default(),
+            error: None,
+        },
+        Modal::TreePicker {
+            tree: Some(session_tree_result()),
+            selected: 4,
+            collapsed: Default::default(),
+            error: None,
+        },
+        Modal::TreePicker {
+            tree: Some(session_tree_result()),
+            selected: 0,
+            collapsed: Default::default(),
+            error: Some("load tree: rpc error (-32000): boom".to_string()),
         },
         Modal::PlanView {
             contents: Some("line one\nline two".to_string()),

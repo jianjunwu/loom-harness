@@ -47,7 +47,7 @@ fn ctrl_alt(key: KeyStroke) -> bool {
     ctrl(key) || alt(key)
 }
 
-fn plain_char(key: KeyStroke) -> Option<char> {
+pub(crate) fn plain_char(key: KeyStroke) -> Option<char> {
     if ctrl_alt(key) {
         return None;
     }
@@ -57,7 +57,7 @@ fn plain_char(key: KeyStroke) -> Option<char> {
     }
 }
 
-fn move_selection(selected: usize, delta: isize, len: usize) -> usize {
+pub(crate) fn move_selection(selected: usize, delta: isize, len: usize) -> usize {
     if len == 0 {
         return 0;
     }
@@ -133,6 +133,12 @@ impl Modal {
                 modes, selected, ..
             } => permission_mode_key(modes, selected, action),
             Self::ForkPicker { choices, selected } => fork_picker_key(choices, selected, action),
+            Self::TreePicker {
+                tree,
+                selected,
+                collapsed,
+                ..
+            } => super::tree::tree_picker_key(tree.as_ref(), selected, collapsed, key, action),
             Self::PlanView { contents, scroll } => {
                 let lines = filter_line_count(contents.as_deref());
                 scroll_view_key(lines, scroll, action)

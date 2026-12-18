@@ -15,8 +15,8 @@ fn builtin_commands_are_unique_ordered_and_described() {
     assert_eq!(
         names(&commands),
         [
-            "model", "new", "sessions", "rename", "fork", "compact", "mode", "display", "plan",
-            "thinking", "cost", "init", "attach", "mcp", "ext", "help", "quit",
+            "model", "new", "sessions", "rename", "fork", "tree", "compact", "mode", "display",
+            "plan", "thinking", "cost", "init", "attach", "mcp", "ext", "help", "quit",
         ]
     );
     let mut sorted = names(&commands);

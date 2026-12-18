@@ -652,7 +652,13 @@ frontends.
   (`files_search`/`files_search_cancel`), interaction resolution, extension UI
   typed events and `extension_ui_resolve`, and attachment upload; callers must
   subscribe with the snapshot cursor before consuming
-  live events. Tests use `loom_tui` snapshot/`TestBackend`-style frame checks
+  live events. The `/tree` builtin opens the session entry-tree picker over
+  `session/tree` and `session/switch_leaf`: Enter switches the leaf without a
+  summary, `s` switches with a branch summary, and `f` forks at the selected
+  entry; load and switch errors keep the picker open with the error reported,
+  stale session results are ignored, and a successful switch or fork closes
+  the picker and reloads the transcript. `/fork` keeps its fork-point picker.
+  Tests use `loom_tui` snapshot/`TestBackend`-style frame checks
   for rendering and a `portable-pty` + `vt100` + wiremock end-to-end test in
   `loom-coding-agent` (redirected streams also exercise the line REPL
   fallback) with temp HOME/config/workspace and per-command env so the parent

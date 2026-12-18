@@ -1,6 +1,11 @@
 use std::path::Path;
+use std::time::Duration;
 
-use loom_app_client::{ClientConfig, ClientError, connect_stream};
+use loom_app_client::{AppClient, ClientConfig, ClientError, EventStream, connect_stream};
+use loom_protocol::{parse_frame_bytes, read_frame, write_frame};
+use serde_json::{Value, json};
+use tokio::io::{BufReader, DuplexStream, ReadHalf, WriteHalf};
+use tokio::time::timeout;
 
 use super::effects::{execute_effect, mime_for_path};
 use super::{RunOptions, model_override_needed};
@@ -116,5 +121,152 @@ async fn attach_file_read_failure_reports_transport_error_without_server_call() 
             }
         }
         other => panic!("expected attachment outcome, got {other:?}"),
+    }
+}
+
+struct Peer {
+    reader: BufReader<ReadHalf<DuplexStream>>,
+    writer: WriteHalf<DuplexStream>,
+}
+
+impl Peer {
+    fn new(stream: DuplexStream) -> Self {
+        let (reader, writer) = tokio::io::split(stream);
+        Self {
+            reader: BufReader::new(reader),
+            writer,
+        }
+    }
+
+    async fn read_line(&mut self) -> Option<Value> {
+        let frame = read_frame(&mut self.reader, 4 * 1024 * 1024)
+            .await
+            .expect("frame read")?;
+        let line = parse_frame_bytes(&frame).expect("utf8 frame");
+        Some(serde_json::from_str(line).expect("json frame"))
+    }
+
+    async fn send(&mut self, value: &Value) {
+        let line = serde_json::to_string(value).expect("serialize frame");
+        write_frame(&mut self.writer, &line)
+            .await
+            .expect("write frame");
+    }
+}
+
+async fn connect_pair() -> (AppClient, EventStream, Peer) {
+    let (client_io, peer_io) = tokio::io::duplex(1024 * 1024);
+    let (client, events) = connect_stream(client_io, ClientConfig::new("test-client", "0.4.0"))
+        .await
+        .expect("connect");
+    (client, events, Peer::new(peer_io))
+}
+
+#[tokio::test]
+async fn load_tree_effect_calls_session_tree() {
+    let (client, _events, mut peer) = connect_pair().await;
+    let task = tokio::spawn({
+        let client = client.clone();
+        async move { execute_effect(Effect::LoadTree, &client, "s1").await }
+    });
+    let request = peer.read_line().await.expect("session/tree request");
+    assert_eq!(request["method"], "session/tree");
+    assert_eq!(request["params"], json!({"session_id": "s1"}));
+    peer.send(&json!({
+        "jsonrpc": "2.0",
+        "id": request["id"],
+        "result": {
+            "session_id": "s1",
+            "leaf": "a1",
+            "active_path": ["u1", "a1"],
+            "nodes": [
+                {
+                    "id": "u1",
+                    "kind": "message",
+                    "role": "user",
+                    "label": "hello",
+                    "on_path": true
+                },
+                {
+                    "id": "a1",
+                    "parent_id": "u1",
+                    "kind": "message",
+                    "role": "assistant",
+                    "label": "hi",
+                    "on_path": true
+                }
+            ]
+        }
+    }))
+    .await;
+    let outcome = timeout(Duration::from_secs(5), task)
+        .await
+        .expect("timeout")
+        .expect("join");
+    match outcome {
+        RpcOutcome::Tree {
+            session_id,
+            result: Ok(tree),
+        } => {
+            assert_eq!(session_id, "s1");
+            assert_eq!(tree.session_id, "s1");
+            assert_eq!(tree.leaf.as_deref(), Some("a1"));
+            assert_eq!(tree.active_path, ["u1".to_string(), "a1".to_string()]);
+            assert_eq!(tree.nodes.len(), 2);
+            assert_eq!(tree.nodes[1].parent_id.as_deref(), Some("u1"));
+            assert!(tree.nodes[0].on_path);
+        }
+        other => panic!("unexpected outcome: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn switch_leaf_effect_passes_summary_flag_and_decodes_result() {
+    let (client, _events, mut peer) = connect_pair().await;
+    let task = tokio::spawn({
+        let client = client.clone();
+        async move {
+            execute_effect(
+                Effect::SwitchLeaf {
+                    entry_id: "u2".to_string(),
+                    summarize: true,
+                },
+                &client,
+                "s1",
+            )
+            .await
+        }
+    });
+    let request = peer.read_line().await.expect("session/switch_leaf request");
+    assert_eq!(request["method"], "session/switch_leaf");
+    assert_eq!(
+        request["params"],
+        json!({"session_id": "s1", "entry_id": "u2", "summarize": true})
+    );
+    peer.send(&json!({
+        "jsonrpc": "2.0",
+        "id": request["id"],
+        "result": {
+            "session_id": "s1",
+            "leaf": "u2",
+            "summary": "branch summary"
+        }
+    }))
+    .await;
+    let outcome = timeout(Duration::from_secs(5), task)
+        .await
+        .expect("timeout")
+        .expect("join");
+    match outcome {
+        RpcOutcome::SwitchLeaf {
+            session_id,
+            result: Ok(switched),
+        } => {
+            assert_eq!(session_id, "s1");
+            assert_eq!(switched.session_id, "s1");
+            assert_eq!(switched.leaf.as_deref(), Some("u2"));
+            assert_eq!(switched.summary.as_deref(), Some("branch summary"));
+        }
+        other => panic!("unexpected outcome: {other:?}"),
     }
 }

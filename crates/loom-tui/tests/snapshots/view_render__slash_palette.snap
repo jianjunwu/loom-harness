@@ -15,8 +15,8 @@ expression: text
     │ › /sessions  List, resume, rename, or delete sessions                │
     │   /rename  Rename the current session                                │
     │   /fork  Fork the session at an entry                                │
+    │   /tree  Browse the session tree and switch branches                 │
     │   /compact  Compact the conversation context                         │
-    │   /mode  Show or set the permission mode                             │
     └──────────────────────────────────────────────────────────────────────┘
 ┌──────────────────────────────────────────────────────────────────────────────┐
 │ /                                                                            │
