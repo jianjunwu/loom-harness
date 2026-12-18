@@ -27,7 +27,7 @@ pub fn apply_tool_filter(
         .into_iter()
         .filter(|tool| {
             let name = tool.name();
-            if framework_excluded.iter().any(|excluded| *excluded == name) {
+            if framework_excluded.contains(&name) {
                 return false;
             }
             if depth >= max_depth && name == DELEGATE_TOOL_NAME {

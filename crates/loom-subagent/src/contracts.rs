@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -167,4 +169,57 @@ impl SubAgentEvent {
 #[async_trait]
 pub trait ChildSessionLauncher: Send + Sync {
     async fn spawn_child(&self, spec: ChildSessionSpec) -> Result<ChildSessionHandle, LoomError>;
+}
+
+/// Category of a background child notification delivered to a parent host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChildNotificationKind {
+    Completed,
+    Failed,
+    Stopped,
+    Message,
+}
+
+/// Parent-facing summary of a background child run's terminal state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct ChildNotification {
+    pub child_session_id: String,
+    pub kind: ChildNotificationKind,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub definition: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_summary: Option<String>,
+}
+
+/// Sink the host installs to receive background child notifications.
+pub type ChildNotificationSink = Arc<dyn Fn(ChildNotification) + Send + Sync>;
+
+/// Lifecycle state of a background child session tracked by the runtime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChildState {
+    Running,
+    Completed,
+    Failed,
+    Stopped,
+}
+
+/// Status snapshot for a background child session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct ChildStatus {
+    pub child_session_id: String,
+    pub state: ChildState,
+}
+
+/// Host-provided detached task execution.
+///
+/// The framework stays executor-agnostic; hosts hand over a spawner (for
+/// example a tokio runtime spawner) that drives the supplied `Send + 'static`
+/// future independently of the caller.
+pub trait TaskSpawner: Send + Sync {
+    fn spawn(&self, future: futures::future::BoxFuture<'static, ()>);
 }
