@@ -334,7 +334,7 @@ pub(crate) fn notification_sink(
             ChildNotificationKind::Message => SubagentNotificationKind::Message,
         };
         let text = match (notification.kind, notification.diff_summary.as_deref()) {
-            (ChildNotificationKind::Completed, Some(diff)) => {
+            (ChildNotificationKind::Completed | ChildNotificationKind::Failed, Some(diff)) => {
                 format!("{}\n\n--- subagent diff ---\n{diff}", notification.text)
             }
             _ => notification.text.clone(),
@@ -610,5 +610,35 @@ mod ownership_tests {
             store.load(&root).unwrap().project().unwrap(),
             vec![loom_core::Message::user(&expected)]
         );
+    }
+
+    #[test]
+    fn failed_notification_includes_finalizer_diff_summary() {
+        let dir = tempfile::tempdir().unwrap();
+        let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(dir.path()));
+        let root = store.create().unwrap().id;
+        let sink = notification_sink(
+            SubagentNotifications::new(store.clone()),
+            root.clone(),
+        );
+        sink(ChildNotification {
+            child_session_id: "child-1".to_string(),
+            kind: ChildNotificationKind::Failed,
+            text: "child failed".to_string(),
+            definition: None,
+            diff_summary: Some("new.txt | 1 +".to_string()),
+        });
+        let session = store.load(&root).unwrap();
+        let text = session
+            .entries
+            .iter()
+            .find_map(|entry| match &entry.kind {
+                EntryKind::SubagentNotification { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .expect("failed notification entry");
+        assert!(text.contains("child failed"), "{text}");
+        assert!(text.contains("--- subagent diff ---"), "{text}");
+        assert!(text.contains("new.txt | 1 +"), "{text}");
     }
 }

@@ -17,6 +17,24 @@ pub enum WorktreeCleanup {
     Clean,
 }
 
+/// What to do with a delegated child's session record after its run.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChildSessionCleanup {
+    /// Keep the child session inspectable (default).
+    #[default]
+    Keep,
+    /// Delete the child session after a failed or timed-out child run.
+    DeleteOnFailure,
+}
+
+impl ChildSessionCleanup {
+    /// Whether a failed or timed-out child session record is deleted.
+    pub fn deletes_on_failure(self) -> bool {
+        matches!(self, Self::DeleteOnFailure)
+    }
+}
+
 /// `[subagent]`: bounds for delegated child agents.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SubagentSettings {
@@ -32,6 +50,9 @@ pub struct SubagentSettings {
     pub timeout_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_cleanup: Option<WorktreeCleanup>,
+    /// Whether failed or timed-out child session records are deleted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_session_cleanup: Option<ChildSessionCleanup>,
     /// Default `delegate` execution mode when the tool call omits
     /// `run_in_background`; foreground unless enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -143,6 +164,10 @@ impl SubagentSettings {
         self.worktree_cleanup.unwrap_or_default()
     }
 
+    pub fn resolved_child_session_cleanup(&self) -> ChildSessionCleanup {
+        self.child_session_cleanup.unwrap_or_default()
+    }
+
     pub fn resolved_default_background(&self) -> bool {
         self.default_background.unwrap_or(false)
     }
@@ -195,6 +220,7 @@ impl SubagentSettings {
             max_depth: overlay.max_depth.or(self.max_depth),
             timeout_ms: overlay.timeout_ms.or(self.timeout_ms),
             worktree_cleanup: overlay.worktree_cleanup.or(self.worktree_cleanup),
+            child_session_cleanup: overlay.child_session_cleanup.or(self.child_session_cleanup),
             default_background: overlay.default_background.or(self.default_background),
             budget: match (&self.budget, &overlay.budget) {
                 (Some(base), Some(overlay)) => Some(base.merged_with(overlay)),

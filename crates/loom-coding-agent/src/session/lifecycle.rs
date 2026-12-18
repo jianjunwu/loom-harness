@@ -35,10 +35,7 @@ impl CodingSession {
     /// the error is swallowed for compatibility; use
     /// [`Self::try_reload_extensions`] when the caller must surface it.
     pub fn reload_extensions(&mut self) -> bool {
-        match self.try_reload_extensions() {
-            Ok(reloaded) => reloaded,
-            Err(_) => false,
-        }
+        self.try_reload_extensions().unwrap_or(false)
     }
 
     /// Reload extensions, returning a validation error for invalid extension

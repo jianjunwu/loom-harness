@@ -198,6 +198,26 @@ pub(crate) fn worktree_diff_summary(worktree: &Path) -> Result<String, LoomError
     }
 }
 
+pub(crate) fn format_worktree_diff(worktree: &Path, diff: &str) -> String {
+    if diff.is_empty() {
+        format!("worktree: {}", worktree.display())
+    } else {
+        format!("worktree: {}\n{diff}", worktree.display())
+    }
+}
+
+pub(crate) fn combine_warning_diff(
+    warning: Option<String>,
+    diff: Option<String>,
+) -> Option<String> {
+    match (warning, diff) {
+        (Some(warning), Some(diff)) => Some(format!("{warning}\n{diff}")),
+        (Some(warning), None) => Some(warning),
+        (None, Some(diff)) => Some(diff),
+        (None, None) => None,
+    }
+}
+
 pub(crate) fn truncate_diff_summary(trimmed: &str) -> String {
     if trimmed.len() <= WORKTREE_DIFF_LIMIT {
         return trimmed.to_string();
@@ -221,7 +241,7 @@ pub(crate) fn cleanup_warning(
         WorktreeCleanup::CleanOnSuccess => success,
         WorktreeCleanup::Clean => true,
     };
-    if !remove {
+    if !remove || !path.exists() {
         return None;
     }
     remove_worktree(workspace, path)
@@ -272,5 +292,20 @@ mod tests {
     #[test]
     fn truncate_diff_summary_keeps_short_summary() {
         assert_eq!(truncate_diff_summary("a.txt | 1 +"), "a.txt | 1 +");
+    }
+
+    #[test]
+    fn cleanup_warning_skips_already_removed_worktree() {
+        let workspace = Path::new("/nonexistent/loom-workspace");
+        let worktree = PathBuf::from("/nonexistent/loom-worktree");
+        assert_eq!(
+            cleanup_warning(
+                WorktreeCleanup::Clean,
+                true,
+                workspace,
+                Some(worktree.as_path()),
+            ),
+            None
+        );
     }
 }

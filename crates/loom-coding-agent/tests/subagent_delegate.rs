@@ -159,6 +159,7 @@ max_concurrent = 2
             max_depth: None,
             timeout_ms: None,
             worktree_cleanup: None,
+            child_session_cleanup: None,
             default_background: None,
             budget: None,
         }
@@ -188,6 +189,7 @@ max_concurrent = 2
             max_depth: None,
             timeout_ms: None,
             worktree_cleanup: None,
+            child_session_cleanup: None,
             default_background: None,
             budget: None,
         },
@@ -201,6 +203,7 @@ max_concurrent = 2
             max_depth: None,
             timeout_ms: None,
             worktree_cleanup: None,
+            child_session_cleanup: None,
             default_background: None,
             budget: None,
         },
@@ -215,6 +218,7 @@ max_concurrent = 2
             max_depth: None,
             timeout_ms: None,
             worktree_cleanup: None,
+            child_session_cleanup: None,
             default_background: None,
             budget: None,
         }
@@ -228,6 +232,7 @@ max_concurrent = 2
             max_depth: None,
             timeout_ms: None,
             worktree_cleanup: None,
+            child_session_cleanup: None,
             default_background: None,
             budget: None,
         }

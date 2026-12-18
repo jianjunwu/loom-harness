@@ -13,8 +13,8 @@ use loom_session::{
     record_prompt_snapshot, record_usage,
 };
 use loom_subagent::{
-    ChildAgentRunner, ChildRunResult, ChildRunSpec, ChildSessionHandle, ChildSessionLauncher,
-    ChildSessionSpec, SubagentProgress,
+    ChildAgentRunner, ChildFinalizeContext, ChildRunEndKind, ChildRunResult, ChildRunSpec,
+    ChildSessionHandle, ChildSessionLauncher, ChildSessionSpec, SubagentProgress,
 };
 use serde_json::json;
 
@@ -25,7 +25,8 @@ use super::derive::{child_runtime_middlewares, derive_child_context};
 use super::notifications::notifications_for_context;
 use super::spawn::child_metadata;
 use super::worktree::{
-    apply_cleanup_warning, cleanup_warning, worktree_diff_summary, worktree_path_for,
+    apply_cleanup_warning, cleanup_warning, combine_warning_diff, format_worktree_diff,
+    worktree_diff_summary, worktree_path_for,
 };
 use super::{HostInner, SubagentContext, SubagentHost, host_from_inner};
 
@@ -36,6 +37,12 @@ const SUBAGENT_PROMPT_LEAF: &str =
 enum WorktreeChoice {
     Flag(bool),
     FromChildMetadata,
+}
+
+#[derive(Clone, Copy)]
+enum ChildFinalization {
+    Inline,
+    Deferred,
 }
 
 struct RawChildRun {
@@ -141,7 +148,7 @@ impl ChildAgentRunner for HostChildRunner {
         progress: Option<SubagentProgress>,
     ) -> Result<ChildRunResult, LoomError> {
         upgrade_host(&self.inner)?
-            .run_child_with_worktree(&spec, self.worktree, cancel, progress)
+            .run_child_with_worktree_deferred(&spec, self.worktree, cancel, progress)
             .await
     }
 
@@ -152,12 +159,18 @@ impl ChildAgentRunner for HostChildRunner {
         progress: Option<SubagentProgress>,
     ) -> Result<ChildRunResult, LoomError> {
         upgrade_host(&self.inner)?
-            .resume_child_with_worktree(&spec, cancel, progress)
+            .resume_child_with_worktree_deferred(&spec, cancel, progress)
             .await
     }
 
     fn steer_child(&self, child_session_id: &str, input: &str) -> Result<bool, LoomError> {
         upgrade_host(&self.inner)?.steer_child(child_session_id, input)
+    }
+
+    fn finalize_child(&self, context: ChildFinalizeContext<'_>) -> Option<String> {
+        upgrade_host(&self.inner)
+            .ok()
+            .and_then(|host| host.finalize_child_run(context))
     }
 }
 
@@ -231,6 +244,25 @@ impl SubagentHost {
             cancel,
             progress,
             false,
+            ChildFinalization::Inline,
+        )
+        .await
+    }
+
+    pub(crate) async fn run_child_with_worktree_deferred(
+        &self,
+        spec: &ChildRunSpec,
+        worktree: bool,
+        cancel: CancellationToken,
+        progress: Option<SubagentProgress>,
+    ) -> Result<ChildRunResult, LoomError> {
+        self.run_child_attempt(
+            spec,
+            WorktreeChoice::Flag(worktree),
+            cancel,
+            progress,
+            false,
+            ChildFinalization::Deferred,
         )
         .await
     }
@@ -249,8 +281,77 @@ impl SubagentHost {
             cancel,
             progress,
             true,
+            ChildFinalization::Inline,
         )
         .await
+    }
+
+    pub(crate) async fn resume_child_with_worktree_deferred(
+        &self,
+        spec: &ChildRunSpec,
+        cancel: CancellationToken,
+        progress: Option<SubagentProgress>,
+    ) -> Result<ChildRunResult, LoomError> {
+        self.run_child_attempt(
+            spec,
+            WorktreeChoice::FromChildMetadata,
+            cancel,
+            progress,
+            true,
+            ChildFinalization::Deferred,
+        )
+        .await
+    }
+
+    /// Finalize host-owned resources for one runtime child run. The runtime
+    /// invokes this exactly once on every exit path; diff computation happens
+    /// before cleanup removes the worktree.
+    pub(crate) fn finalize_child_run(&self, context: ChildFinalizeContext<'_>) -> Option<String> {
+        let root = self.context().ok()?;
+        let session = root.store.load(context.child_session_id).ok()?;
+        let metadata = child_metadata(&session)?;
+        let parent_id = metadata
+            .parent_session_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())?;
+        let parent_context = self.context_for(parent_id).ok()?;
+        let worktree_path = match metadata.worktree_path.clone() {
+            Some(path) => Some(path),
+            None if metadata.worktree => {
+                worktree_path_for(&parent_context.workspace, context.child_session_id).ok()
+            }
+            None => None,
+        };
+        let diff = worktree_path
+            .as_deref()
+            .filter(|path| path.is_dir())
+            .map(|path| match worktree_diff_summary(path) {
+                Ok(diff) => format_worktree_diff(path, &diff),
+                Err(error) => format!("warning: {error}"),
+            });
+        let success = matches!(context.kind, ChildRunEndKind::Completed);
+        let warning = cleanup_warning(
+            parent_context.config.subagent.resolved_worktree_cleanup(),
+            success,
+            &parent_context.workspace,
+            worktree_path.as_deref(),
+        );
+        let summary = combine_warning_diff(warning, diff);
+        if parent_context
+            .config
+            .subagent
+            .resolved_child_session_cleanup()
+            .deletes_on_failure()
+            && matches!(
+                context.kind,
+                ChildRunEndKind::Failed | ChildRunEndKind::TimedOut
+            )
+        {
+            // Parent logs are append-only, so a deleted failed child leaves
+            // its parent-side ParentChildRecord in place.
+            let _ = parent_context.store.delete(context.child_session_id);
+        }
+        summary
     }
 
     async fn run_child_attempt(
@@ -260,6 +361,7 @@ impl SubagentHost {
         cancel: CancellationToken,
         progress: Option<SubagentProgress>,
         resume: bool,
+        finalization: ChildFinalization,
     ) -> Result<ChildRunResult, LoomError> {
         let root = self.context()?;
         let child_session_id = spec.child_session_id.as_str();
@@ -287,13 +389,17 @@ impl SubagentHost {
         let parent_context = self.context_for(&parent_session_id)?;
         let worktree_path =
             resolve_worktree(&parent_context, &metadata, child_session_id, &worktree)?;
-        // The guard covers every exit from here, including a dropped future
-        // when the runtime times out or cancels the child run.
-        let finalizer = WorktreeFinalizer::new(
-            parent_context.workspace.clone(),
-            worktree_path.clone(),
-            parent_context.config.subagent.resolved_worktree_cleanup(),
-        );
+        // Direct callers keep the RAII guard; runtime runners defer cleanup to
+        // the host finalizer so timeout, cancellation, and dropped futures
+        // clean up exactly once through the contract.
+        let finalizer = match finalization {
+            ChildFinalization::Inline => Some(WorktreeFinalizer::new(
+                parent_context.workspace.clone(),
+                worktree_path.clone(),
+                parent_context.config.subagent.resolved_worktree_cleanup(),
+            )),
+            ChildFinalization::Deferred => None,
+        };
         let outcome = self
             .run_child_body(
                 spec,
@@ -311,10 +417,14 @@ impl SubagentHost {
                 outcome.last_assistant_text,
                 outcome.end_reason,
                 outcome.stream_error,
+                matches!(finalization, ChildFinalization::Inline),
             ),
             Err(error) => Err(error),
         };
-        finalizer.finalize(result)
+        match finalizer {
+            Some(finalizer) => finalizer.finalize(result),
+            None => result,
+        }
     }
 
     async fn run_child_body(
@@ -448,138 +558,145 @@ impl SubagentHost {
         let mut stream_error: Option<LoomError> = None;
         let mut expect_initial_echo = !prompt.is_empty();
         while let Some(event) = stream.next().await {
-            notifications.emit_child_event(child_session_id, &event);
-            match &event {
-                AgentEvent::MessageEnd { message } => {
-                    if message.role == Role::User {
-                        // The host persists the initial prompt itself; later
-                        // user messages are materialized steer input and stay
-                        // only when actually delivered.
-                        if expect_initial_echo {
-                            expect_initial_echo = false;
-                        } else {
-                            let delivered = {
-                                let mut queue = pending_steering
-                                    .lock()
-                                    .unwrap_or_else(|error| error.into_inner());
-                                if queue
-                                    .first()
-                                    .is_some_and(|steer| steer.to_user_message() == *message)
+            let step: Result<(), LoomError> = (|| {
+                match &event {
+                    AgentEvent::MessageEnd { message } => {
+                        if message.role == Role::User {
+                            // The host persists the initial prompt itself; later
+                            // user messages are materialized steer input and stay
+                            // only when actually delivered.
+                            if expect_initial_echo {
+                                expect_initial_echo = false;
+                            } else {
+                                let delivered = {
+                                    let mut queue = pending_steering
+                                        .lock()
+                                        .unwrap_or_else(|error| error.into_inner());
+                                    if queue
+                                        .first()
+                                        .is_some_and(|steer| steer.to_user_message() == *message)
+                                    {
+                                        queue.remove(0);
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                };
+                                if delivered
+                                    && !loom_session::is_subagent_notification_message(message)
                                 {
-                                    queue.remove(0);
-                                    true
-                                } else {
-                                    false
+                                    store.append(
+                                        child_session_id,
+                                        EntryKind::Message {
+                                            message: message.clone(),
+                                        },
+                                    )?;
                                 }
-                            };
-                            if delivered && !loom_session::is_subagent_notification_message(message)
-                            {
-                                store.append(
+                            }
+                        } else {
+                            if message.role == Role::Assistant {
+                                let text = assistant_text(message);
+                                if !text.is_empty() {
+                                    last_assistant_text = text;
+                                }
+                                for block in &message.content {
+                                    if let ContentBlock::ToolCall { id, name, .. } = block {
+                                        pending_calls.push((id.clone(), name.clone()));
+                                    }
+                                }
+                            }
+                            if message.role == Role::Tool {
+                                let mut delivered = Vec::new();
+                                for block in &message.content {
+                                    if let ContentBlock::ToolResult { tool_call_id, .. } = block {
+                                        result_ids.insert(tool_call_id.clone());
+                                        delivered.push(tool_call_id.clone());
+                                    }
+                                }
+                                if !delivered.is_empty() {
+                                    tool_results.retain(|block| match block {
+                                        ContentBlock::ToolResult { tool_call_id, .. } => {
+                                            !delivered.contains(tool_call_id)
+                                        }
+                                        _ => true,
+                                    });
+                                }
+                            }
+                            store.append(
+                                child_session_id,
+                                EntryKind::Message {
+                                    message: message.clone(),
+                                },
+                            )?;
+                            if let Some(usage) = message.usage {
+                                record_usage(
+                                    store.as_ref(),
                                     child_session_id,
-                                    EntryKind::Message {
-                                        message: message.clone(),
-                                    },
+                                    &usage,
+                                    Some(child_model.as_str()),
                                 )?;
                             }
                         }
-                    } else {
-                        if message.role == Role::Assistant {
-                            let text = assistant_text(message);
-                            if !text.is_empty() {
-                                last_assistant_text = text;
-                            }
-                            for block in &message.content {
-                                if let ContentBlock::ToolCall { id, name, .. } = block {
-                                    pending_calls.push((id.clone(), name.clone()));
-                                }
-                            }
+                    }
+                    AgentEvent::ToolExecutionUpdate {
+                        tool_name, update, ..
+                    } => {
+                        if let Some(progress) = &progress {
+                            progress(json!({
+                                "kind": "subagent_tool_update",
+                                "tool": tool_name,
+                                "update": update,
+                            }));
                         }
-                        if message.role == Role::Tool {
-                            let mut delivered = Vec::new();
-                            for block in &message.content {
-                                if let ContentBlock::ToolResult { tool_call_id, .. } = block {
-                                    result_ids.insert(tool_call_id.clone());
-                                    delivered.push(tool_call_id.clone());
-                                }
-                            }
-                            if !delivered.is_empty() {
-                                tool_results.retain(|block| match block {
-                                    ContentBlock::ToolResult { tool_call_id, .. } => {
-                                        !delivered.contains(tool_call_id)
-                                    }
-                                    _ => true,
-                                });
-                            }
+                    }
+                    AgentEvent::ToolExecutionEnd {
+                        tool_call_id,
+                        tool_name,
+                        result,
+                        is_error,
+                    } => {
+                        if let Some(progress) = &progress {
+                            progress(json!({
+                                "kind": "subagent_tool_end",
+                                "tool": tool_name,
+                                "is_error": is_error,
+                            }));
                         }
-                        store.append(
-                            child_session_id,
-                            EntryKind::Message {
-                                message: message.clone(),
-                            },
-                        )?;
-                        if let Some(usage) = message.usage {
-                            record_usage(
-                                store.as_ref(),
+                        if result_ids.insert(tool_call_id.clone()) {
+                            tool_results.push(ContentBlock::tool_result(
+                                tool_call_id.clone(),
+                                Some(tool_name.clone()),
+                                result.content.clone(),
+                                *is_error,
+                            ));
+                        }
+                    }
+                    AgentEvent::TurnEnd { .. } => {
+                        if !tool_results.is_empty() {
+                            let blocks = std::mem::take(&mut tool_results);
+                            store.append(
                                 child_session_id,
-                                &usage,
-                                Some(child_model.as_str()),
+                                EntryKind::Message {
+                                    message: Message::tool_results(blocks),
+                                },
                             )?;
                         }
+                        pending_calls.retain(|(id, _)| !result_ids.contains(id));
                     }
-                }
-                AgentEvent::ToolExecutionUpdate {
-                    tool_name, update, ..
-                } => {
-                    if let Some(progress) = &progress {
-                        progress(json!({
-                            "kind": "subagent_tool_update",
-                            "tool": tool_name,
-                            "update": update,
-                        }));
+                    AgentEvent::AgentEnd { reason } => {
+                        end_reason = Some(reason.clone());
                     }
-                }
-                AgentEvent::ToolExecutionEnd {
-                    tool_call_id,
-                    tool_name,
-                    result,
-                    is_error,
-                } => {
-                    if let Some(progress) = &progress {
-                        progress(json!({
-                            "kind": "subagent_tool_end",
-                            "tool": tool_name,
-                            "is_error": is_error,
-                        }));
+                    AgentEvent::Error { error } if stream_error.is_none() => {
+                        stream_error = Some(error.clone());
                     }
-                    if result_ids.insert(tool_call_id.clone()) {
-                        tool_results.push(ContentBlock::tool_result(
-                            tool_call_id.clone(),
-                            Some(tool_name.clone()),
-                            result.content.clone(),
-                            *is_error,
-                        ));
-                    }
+                    _ => {}
                 }
-                AgentEvent::TurnEnd { .. } => {
-                    if !tool_results.is_empty() {
-                        let blocks = std::mem::take(&mut tool_results);
-                        store.append(
-                            child_session_id,
-                            EntryKind::Message {
-                                message: Message::tool_results(blocks),
-                            },
-                        )?;
-                    }
-                    pending_calls.retain(|(id, _)| !result_ids.contains(id));
-                }
-                AgentEvent::AgentEnd { reason } => {
-                    end_reason = Some(reason.clone());
-                }
-                AgentEvent::Error { error } if stream_error.is_none() => {
-                    stream_error = Some(error.clone());
-                }
-                _ => {}
+                Ok(())
+            })();
+            if step.is_ok() {
+                notifications.emit_child_event(child_session_id, &event);
             }
+            step?;
         }
         // The loop no longer consumes steering input; release the handle
         // before tail persistence so concurrent send_message observes the
@@ -672,6 +789,7 @@ fn child_run_result(
     last_assistant_text: String,
     end_reason: Option<AgentEndReason>,
     stream_error: Option<LoomError>,
+    include_diff: bool,
 ) -> Result<ChildRunResult, LoomError> {
     if let Some(error) = stream_error {
         return Err(error);
@@ -679,14 +797,10 @@ fn child_run_result(
     match end_reason {
         Some(AgentEndReason::Completed) => {
             let diff_summary = match worktree_path {
-                Some(path) => worktree_diff_summary(path).map(|diff| {
-                    Some(if diff.is_empty() {
-                        format!("worktree: {}", path.display())
-                    } else {
-                        format!("worktree: {}\n{diff}", path.display())
-                    })
-                }),
-                None => Ok(None),
+                Some(path) if include_diff => {
+                    worktree_diff_summary(path).map(|diff| Some(format_worktree_diff(path, &diff)))
+                }
+                _ => Ok(None),
             };
             diff_summary.map(|diff_summary| ChildRunResult {
                 final_text: last_assistant_text,

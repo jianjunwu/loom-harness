@@ -4,8 +4,9 @@ use loom_core::{
     parse_tool_args,
 };
 use loom_subagent::{
-    ChildAgentRunner, ChildRunResult, ChildRunSpec, ChildSessionHandle, ChildSessionLauncher,
-    ChildSessionMode, ChildSessionSpec, DELEGATE_TOOL_NAME, SubagentProgress, SubagentRegistry,
+    ChildAgentRunner, ChildFinalizeContext, ChildRunResult, ChildRunSpec, ChildSessionHandle,
+    ChildSessionLauncher, ChildSessionMode, ChildSessionSpec, DELEGATE_TOOL_NAME, SubagentProgress,
+    SubagentRegistry,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -115,8 +116,12 @@ impl ChildAgentRunner for DelegateRunner {
         progress: Option<SubagentProgress>,
     ) -> Result<ChildRunResult, LoomError> {
         self.host
-            .run_child_with_worktree(&spec, self.worktree, cancel, progress)
+            .run_child_with_worktree_deferred(&spec, self.worktree, cancel, progress)
             .await
+    }
+
+    fn finalize_child(&self, context: ChildFinalizeContext<'_>) -> Option<String> {
+        self.host.finalize_child_run(context)
     }
 }
 
@@ -315,7 +320,9 @@ mod tests {
     use loom_core::{HookRegistry, ModelParams, ModelProvider, PermissionMode, Toolkit};
     use loom_resources::ResourceSet;
     use loom_session::{FileSessionStore, SessionStore};
-    use loom_subagent::ChildSessionMode;
+    use loom_subagent::{
+        ChildAgentRunner, ChildFinalizeContext, ChildRunEndKind, ChildRunResult, ChildSessionMode,
+    };
     use loom_testing::ScriptedProvider;
 
     fn test_config() -> crate::config::Config {
@@ -412,5 +419,95 @@ mod tests {
         assert!(!git_command(&workspace, &["worktree", "list", "--porcelain"]).contains(&child_id));
         assert!(store.load(&child_id).is_err());
         assert_eq!(store.list().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn delegate_runner_finalizer_reports_failed_worktree_diff_and_cleans_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("repo");
+        std::fs::create_dir_all(&workspace).unwrap();
+        git_command(&workspace, &["init", "-q"]);
+        git_command(&workspace, &["config", "user.email", "test@example.com"]);
+        git_command(&workspace, &["config", "user.name", "Test User"]);
+        std::fs::write(workspace.join("README.txt"), "seed").unwrap();
+        git_command(&workspace, &["add", "README.txt"]);
+        git_command(&workspace, &["commit", "-q", "-m", "init"]);
+
+        let store: Arc<dyn SessionStore> =
+            Arc::new(FileSessionStore::new(sessions_dir(&workspace)));
+        let root = store.create().unwrap();
+        let provider: Arc<dyn ModelProvider> = Arc::new(ScriptedProvider::new(vec![]));
+        let mut config: crate::config::Config =
+            toml::from_str("[subagent]\nworktree_cleanup = \"clean\"\n").unwrap();
+        config.model = Some("test-model".to_string());
+        config.provider = Some("openai".to_string());
+        config.models.insert(
+            "test-model".to_string(),
+            ModelOverride {
+                provider: Some("openai".to_string()),
+                context_window: None,
+                max_output_tokens: None,
+            },
+        );
+        let context = SubagentContext {
+            workspace: workspace.clone(),
+            store: store.clone(),
+            provider,
+            provider_name: "openai".to_string(),
+            model: "test-model".to_string(),
+            params: ModelParams::default(),
+            config,
+            session_id: root.id.clone(),
+            permission_snapshot: CodingPermissionSnapshot::new(
+                PermissionMode::new("bypass"),
+                Vec::new(),
+                PlanModeState::new(&workspace, &root.id),
+            ),
+            resources: Arc::new(ResourceSet::default()),
+            toolkit: Toolkit::new(Vec::new(), Vec::new()),
+            hooks: HookRegistry::new(),
+            middlewares: Vec::new(),
+            context_hook: None,
+            provider_resolver: None,
+            notifications: None,
+            budget: None,
+            extension_definitions: Vec::new(),
+            model_info: None,
+            builtin_tool_names: Default::default(),
+        };
+        let host = SubagentHost::new(context).unwrap();
+        let definition = host.resolve_definition("default").unwrap();
+        let spec = ChildSessionSpec::new(root.id, ChildSessionMode::Fresh)
+            .with_definition(definition.clone())
+            .with_depth(1);
+        let launcher = DelegateLauncher {
+            host: host.clone(),
+            worktree: true,
+        };
+        let handle = launcher.spawn_child(spec).await.unwrap();
+        let child_id = handle.child_session_id;
+        let worktree = workspace.join(".loom").join("worktrees").join(&child_id);
+        std::fs::write(worktree.join("new.txt"), "changed").unwrap();
+
+        let runner = DelegateRunner {
+            host,
+            worktree: true,
+        };
+        let result = ChildRunResult::default();
+        let summary = runner
+            .finalize_child(ChildFinalizeContext {
+                child_session_id: &child_id,
+                definition: &definition,
+                depth: 1,
+                kind: ChildRunEndKind::TimedOut,
+                result: Some(&result),
+            })
+            .expect("failed worktree diff summary");
+        assert!(summary.contains("new.txt"), "{summary}");
+        assert!(!worktree.exists(), "{}", worktree.display());
+        assert!(
+            store.load(&child_id).is_ok(),
+            "default keep policy preserves the failed child session"
+        );
     }
 }
