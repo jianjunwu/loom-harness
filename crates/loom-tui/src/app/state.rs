@@ -15,6 +15,7 @@ use crate::notify::{
     AppNotification, FocusState, NotificationContext, NotificationPolicy, NotificationSettings,
     NotificationTrigger,
 };
+use crate::search::TranscriptSearch;
 use crate::slash::{SlashCommand, SlashPalette, builtin_commands, merge_commands};
 use crate::term::TerminalMode;
 use crate::transcript::{RenderOptions, Transcript};
@@ -24,6 +25,7 @@ use crate::width::{sanitize_text, truncate_with_ellipsis};
 use super::effects::{Activity, AttachmentChip, Effect, ForkChoice};
 use super::extension_ui::PendingExtensionUi;
 use super::modals::{ModalStack, modal_for_interaction};
+use super::search::SearchResume;
 
 /// Default terminal width before the first resize event.
 pub const DEFAULT_VIEWPORT_WIDTH: usize = 80;
@@ -59,6 +61,14 @@ pub struct AppState {
     pub palette: SlashPalette,
     /// `@` workspace file-search popup state.
     pub file_search: FileSearchState,
+    /// Fullscreen transcript search state.
+    pub search: TranscriptSearch,
+    /// Cursor for the next older persisted history page, or `None` when no
+    /// older history exists.
+    pub history_cursor: Option<String>,
+    /// Whether an older history page is currently loading.
+    pub history_loading: bool,
+    pub(crate) search_resume: Option<SearchResume>,
     /// Open modal dialogs; the last entry is the topmost.
     pub modals: ModalStack,
     /// Pending tool approvals and user-input questions.
@@ -133,6 +143,10 @@ impl AppState {
             composer: Composer::new(),
             palette,
             file_search: FileSearchState::new(),
+            search: TranscriptSearch::new(),
+            history_cursor: snapshot.history_cursor.clone(),
+            history_loading: false,
+            search_resume: None,
             modals: ModalStack::new(),
             pending: PendingInteractions::from_snapshot(snapshot),
             pending_extension_ui: BTreeMap::new(),
@@ -166,6 +180,16 @@ impl AppState {
         };
         state.ensure_pending_modals();
         state
+    }
+
+    /// Whether an older history page is in flight.
+    pub fn is_history_loading(&self) -> bool {
+        self.history_loading
+    }
+
+    /// Whether all older persisted history has been loaded.
+    pub fn history_complete(&self) -> bool {
+        self.history_cursor.is_none() && !self.history_loading
     }
 
     /// Merge server commands with built-ins and refresh the palette registry.

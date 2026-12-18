@@ -328,6 +328,7 @@ impl Transcript {
 
         let mut total = 0usize;
         let mut nonempty_cells = 0usize;
+        let mut target_row: Option<usize> = None;
         for cell in &self.cells {
             let len = cell.cached_lines().len();
             if len == 0 {
@@ -336,10 +337,34 @@ impl Transcript {
             if nonempty_cells > 0 {
                 total += 1;
             }
+            let cell_start = total;
             total += len;
+            if let Some(target) = self.pending_scroll
+                && cell.id() == target.cell_id
+            {
+                let row = cell_start + target.line_index.min(len - 1);
+                target_row = Some(if target.before {
+                    row.saturating_sub(1)
+                } else {
+                    row
+                });
+            }
             nonempty_cells += 1;
         }
 
+        if let Some(target) = self.pending_scroll.take()
+            && let Some(row) = target_row
+        {
+            self.follow = false;
+            let height = height.max(1);
+            let max_top = total.saturating_sub(height);
+            let desired = if target.center {
+                row.saturating_sub(height.saturating_sub(1) / 2)
+            } else {
+                row
+            };
+            self.top = desired.min(max_top);
+        }
         let max_top = total.saturating_sub(height);
         let start = if self.follow {
             max_top
@@ -358,6 +383,7 @@ impl Transcript {
         };
 
         let mut out = Vec::new();
+        self.top_anchor = None;
         if end <= start {
             return out;
         }
@@ -407,6 +433,13 @@ impl Transcript {
             cursor = cell_end;
             previous_finalized = finalized;
         }
+        self.top_anchor = out.first().and_then(|first| match first.cell_id {
+            Some(id) => Some((id, first.line_index.unwrap_or(0), false)),
+            None => out.iter().find_map(|row| {
+                row.cell_id
+                    .map(|id| (id, row.line_index.unwrap_or(0), true))
+            }),
+        });
         out
     }
 

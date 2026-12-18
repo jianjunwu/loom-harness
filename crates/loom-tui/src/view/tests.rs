@@ -469,3 +469,46 @@ fn char_offset(line: &str, needle: &str) -> u16 {
     let byte = line.find(needle).expect("needle in line");
     line[..byte].chars().count() as u16
 }
+
+#[test]
+fn inline_live_renders_search_footer_and_cursor_when_active() {
+    use super::inline::compose_inline_live;
+
+    let theme = Theme::dark();
+    let mut state = test_state();
+    state.search.open();
+    state.search.push_str("needle");
+    let live = compose_inline_live(&mut state, 0, false, 80, 24, &theme);
+    let lines: Vec<String> = (0..live.height)
+        .map(|y| {
+            (0..80)
+                .map(|x| live.buffer[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect();
+    let text = lines.join("\n");
+    assert!(text.contains("find: needle"), "{text}");
+    assert!(text.contains("[0/0]"), "{text}");
+    let cursor = live.cursor.expect("search cursor");
+    assert!(
+        lines[cursor.y as usize].contains("find: needle"),
+        "cursor row: {:?}",
+        lines[cursor.y as usize]
+    );
+    assert_eq!(cursor.x, "find: needle".len() as u16);
+
+    for (width, height) in [(12, 4), (4, 2), (0, 0)] {
+        let _ = compose_inline_live(&mut state, 0, false, width, height, &theme);
+    }
+    state.search.reset();
+    let live = compose_inline_live(&mut state, 0, false, 80, 24, &theme);
+    let normal: String = (0..live.height)
+        .map(|y| {
+            (0..80)
+                .map(|x| live.buffer[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!normal.contains("find: needle"), "{normal}");
+}

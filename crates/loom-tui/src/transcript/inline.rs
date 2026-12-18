@@ -102,6 +102,7 @@ impl Transcript {
 
         let mut total = 0usize;
         let mut any = has_previous_content;
+        let mut target_row: Option<usize> = None;
         for cell in &self.cells[start..] {
             let lines = cell.cached_lines();
             if lines.is_empty() {
@@ -110,10 +111,34 @@ impl Transcript {
             if any {
                 total += 1;
             }
+            let cell_start = total;
             total += lines.len();
+            if let Some(target) = self.pending_scroll
+                && cell.id() == target.cell_id
+            {
+                let row = cell_start + target.line_index.min(lines.len() - 1);
+                target_row = Some(if target.before {
+                    row.saturating_sub(1)
+                } else {
+                    row
+                });
+            }
             any = true;
         }
 
+        if let Some(target) = self.pending_scroll.take()
+            && let Some(row) = target_row
+        {
+            self.follow = false;
+            let height = height.max(1);
+            let max_top = total.saturating_sub(height);
+            let desired = if target.center {
+                row.saturating_sub(height.saturating_sub(1) / 2)
+            } else {
+                row
+            };
+            self.top = desired.min(max_top);
+        }
         let max_top = total.saturating_sub(height);
         let top = if self.follow {
             max_top

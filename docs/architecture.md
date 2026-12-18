@@ -55,10 +55,10 @@ crates/                Cargo workspace members (crates/*, edition 2024, resolver
   loom-app-client/     App-server protocol client: typed methods, event stream, extension UI events/resolve, session cursor,
                        pending interactions, attachment upload (client.rs, events.rs, cursor.rs, interactions.rs, error.rs)
   loom-tui/            Coding-agent terminal frontend: terminal engine/drawing, input and keymap, theme, width/wrapping,
-                       editor/composer, markdown and syntax highlighting, diff and tool renderers, transcript cells,
-                       view/footer/modals, app state/effects/modal keys, async runner (lib.rs, term.rs, input.rs, theme.rs,
-                       frame.rs, width.rs, editor.rs, markdown.rs, highlight.rs, diff.rs, tool.rs, slash.rs, app/, view/,
-                       transcript/, run/)
+                       editor/composer, markdown and syntax highlighting, diff and tool renderers, transcript cells and
+                       search, lazy history backfill, view/footer/modals, app state/effects/modal keys, async runner
+                       (lib.rs, term.rs, input.rs, theme.rs, frame.rs, width.rs, editor.rs, markdown.rs, highlight.rs,
+                       diff.rs, tool.rs, slash.rs, search.rs, app/, view/, transcript/, run/)
   loom-providers/      Anthropic/OpenAI Chat/OpenAI Responses adapters (single-attempt classified errors, SSE, debug spans),
                        auth/OAuth refresh, catalog refresh, token counters, media matrix/capability gating, Retry-After parsing, pricing
   loom-session/        JSONL schema v2 store (create/load/list/append/fork/delete) + migration, projection, compaction v2,
@@ -712,6 +712,30 @@ frontends.
   entry; load and switch errors keep the picker open with the error reported,
   stale session results are ignored, and a successful switch or fork closes
   the picker and reloads the transcript. `/fork` keeps its fork-point picker.
+  Fullscreen transcript search maps `Ctrl+F` (`Action::FindInTranscript`)
+  globally; inline mode rejects it with a status hint directing the user to
+  terminal search, and modal/palette/file-palette keys keep precedence.
+  While active, `Context::Search` captures all ordinary typing, Backspace,
+  Enter/next (`FindNext`), Shift+Enter or BackTab/previous (`FindPrevious`),
+  and Esc/close without leaking input to the composer; both actions are
+  configurable and reported by `/keymap`. Search is literal (no regex),
+  smart-case (case-sensitive only when the query contains uppercase),
+  covers every cell's persisted content including thinking and collapsed tool
+  output, and stores width-independent character ranges over cell text. The
+  search bar replaces the footer with the query, current/total match position,
+  history loading, or exhausted no-match state; visible matches are subtly
+  underlined and the current match is emphasized, while hidden matches in
+  collapsed tool cells or thinking mark the visible cell. Navigating selects
+  an ordered match and scrolls its rendered row into view (leaving follow
+  mode), wrapping only among loaded matches. When no loaded match exists and
+  `Snapshot.history_cursor` is set, the app emits `Effect::LoadHistory
+  { before_entry_id }`, which calls `AppClient::session_history` and returns
+  `RpcOutcome::History`; pages are prepended chronologically without
+  renumbering live streaming cells, cross-boundary tool results merge into the
+  existing tool cell, the tool index rebuilds, history matches recompute, and
+  the viewport anchor stays stable. Loading is deduplicated, non-advancing
+  cursors mark history complete, stale results from session switches/reloads
+  or wrong cursors are ignored, and search state clears on switch/reload.
   `@` workspace file search opens a popup over the transcript in both
   fullscreen and inline live regions for a token at the composer cursor (`@` at
   the start or after whitespace, non-whitespace query up to the cursor). Query
@@ -792,8 +816,9 @@ secrets come from env vars (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or
 enabling composer-local Vim editing; `vim_escape`: optional two-character
 Insert-mode Escape sequence such as `"jj"`, validated after trimming as exactly
 two non-control, non-whitespace characters; `[ui.keymap.<context>.<action>]`
-with contexts `global`, `composer`, `transcript`, `modal`, `palette`, `vim`
-and stable `Action` ids (`submit`, `help`, `toggle_tools`, `modal_cancel`,
+with contexts `global`, `composer`, `transcript`, `search`, `modal`, `palette`,
+`vim` and stable `Action` ids (`submit`, `help`, `toggle_tools`,
+`find_in_transcript`, `find_next`, `find_previous`, `modal_cancel`,
 etc., as printed by `/keymap`); each value is one key string, an array of key
 strings, or `[]` to disable that action in the context and leave unbind
 tombstones on its default keys; modifiers `ctrl`/`shift`/`alt`/`super` and

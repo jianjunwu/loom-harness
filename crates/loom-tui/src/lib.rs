@@ -25,6 +25,7 @@ pub mod keymap_config;
 pub mod markdown;
 pub mod notify;
 pub mod run;
+pub mod search;
 pub mod slash;
 pub mod term;
 pub mod theme;
@@ -72,6 +73,7 @@ pub use notify::{
     NotificationSettings, NotificationTrigger, ResolvedNotifications, resolve_notifications,
 };
 pub use run::{RunOptions, mime_for_path, run_tui};
+pub use search::{MAX_SEARCH_QUERY_BYTES, SearchMatch, TranscriptSearch};
 pub use slash::{
     SlashCommand, SlashInvocation, SlashPalette, builtin_commands, merge_commands, parse_slash,
 };

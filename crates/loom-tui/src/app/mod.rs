@@ -14,6 +14,7 @@
 //! | `OpenSession` | `session/create` or `session/load` + `session/subscribe`, then `command/list`, `model/list` | `RpcOutcome::Opened` |
 //! | `ReloadTranscript` | `session/load` for the current session | `RpcOutcome::Reloaded` |
 //! | `RefreshSnapshot` | `session/load` for the current session | `RpcOutcome::Refreshed` |
+//! | `LoadHistory` | `session/history` for the current session before `before_entry_id` | `RpcOutcome::History` |
 //! | `Prompt` | `session/prompt` | `RpcOutcome::Prompt` |
 //! | `Cancel` / `Compact` | `session/cancel` / `session/compact` | `RpcOutcome::Mutation` |
 //! | `SetModel` / `SetThinking` / `SetPermissionMode` / `SetPlan` / `Rename` | matching `session/*` mutation | `RpcOutcome::Mutation` |
@@ -39,6 +40,7 @@ mod extension_ui;
 mod extension_ui_keys;
 mod modal_keys;
 mod modals;
+mod search;
 mod state;
 mod tree;
 mod update;

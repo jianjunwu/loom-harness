@@ -146,7 +146,8 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
         let width = layout.transcript.width as usize;
         let height = layout.transcript.height as usize;
         let options = state.render_options();
-        let rows = state.transcript.render_rows(width, height, theme, options);
+        let mut rows = state.transcript.render_rows(width, height, theme, options);
+        super::search::highlight_rows(&mut rows, state, theme);
         TranscriptScene {
             area: layout.transcript,
             rows,
@@ -200,8 +201,15 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
         SceneRegion { area: rect, lines }
     });
 
+    let mut footer_cursor = None;
     let footer = layout.footer.map(|rect| {
-        let line = footer_line(state, rect.width as usize, theme);
+        let width = rect.width as usize;
+        let line = footer_line(state, width, theme);
+        if state.search.is_active()
+            && let Some(col) = super::search::search_footer_cursor(state, width)
+        {
+            footer_cursor = Some(Position::new(rect.x + col as u16, rect.y));
+        }
         SceneRegion {
             area: rect,
             lines: vec![line],
@@ -244,6 +252,8 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
     }
     let cursor = if modal_open {
         modal_cursor
+    } else if state.search.is_active() {
+        footer_cursor
     } else {
         composer_cursor
     };

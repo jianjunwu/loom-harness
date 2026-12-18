@@ -74,6 +74,12 @@ pub enum Action {
     ModalTop,
     /// Jump a modal view to the bottom.
     ModalBottom,
+    /// Open fullscreen transcript search.
+    FindInTranscript,
+    /// Select the next search match.
+    FindNext,
+    /// Select the previous search match.
+    FindPrevious,
 }
 
 impl Action {
@@ -112,6 +118,9 @@ impl Action {
         Self::ModalPageDown,
         Self::ModalTop,
         Self::ModalBottom,
+        Self::FindInTranscript,
+        Self::FindNext,
+        Self::FindPrevious,
     ];
 
     /// Stable string id used by future keybinding configuration.
@@ -150,6 +159,9 @@ impl Action {
             Self::ModalPageDown => "modal_page_down",
             Self::ModalTop => "modal_top",
             Self::ModalBottom => "modal_bottom",
+            Self::FindInTranscript => "find_in_transcript",
+            Self::FindNext => "find_next",
+            Self::FindPrevious => "find_previous",
         }
     }
 

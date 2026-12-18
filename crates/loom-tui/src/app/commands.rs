@@ -389,6 +389,7 @@ fn help_text(commands: &[SlashCommand]) -> String {
   Ctrl+Z         Undo input; suspend when input is empty\n\
   Ctrl+O         Toggle expanded tool output\n\
   Ctrl+T         Toggle thinking blocks\n\
+  Ctrl+F         Search transcript (fullscreen)\n\
   F1 / Ctrl+?    Show help\n\
   PgUp / PgDn    Scroll transcript\n\
   Up / Down      History when input is empty; cursor rows otherwise\n\

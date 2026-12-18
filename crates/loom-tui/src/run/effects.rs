@@ -50,6 +50,13 @@ pub(crate) async fn execute_effect(
         Effect::OpenSession { target } => RpcOutcome::Opened(open_session(client, &target).await),
         Effect::ReloadTranscript => RpcOutcome::Reloaded(client.session_load(session_id).await),
         Effect::RefreshSnapshot => RpcOutcome::Refreshed(client.session_load(session_id).await),
+        Effect::LoadHistory { before_entry_id } => RpcOutcome::History {
+            session_id: session_id.to_string(),
+            result: client
+                .session_history(session_id, before_entry_id.as_deref(), None)
+                .await,
+            before_entry_id,
+        },
         Effect::Prompt { content, behavior } => {
             RpcOutcome::Prompt(client.session_prompt(session_id, content, behavior).await)
         }

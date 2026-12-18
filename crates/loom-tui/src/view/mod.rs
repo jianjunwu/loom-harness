@@ -16,6 +16,7 @@ mod modal;
 mod palette;
 mod pickers;
 mod scene;
+mod search;
 mod tree;
 
 #[cfg(test)]

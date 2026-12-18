@@ -54,10 +54,11 @@ impl AppState {
     }
 
     fn dispatch_key(&mut self, key: KeyStroke) -> DispatchOutcome {
-        let handlers: [fn(&mut AppState, KeyStroke) -> DispatchOutcome; 4] = [
+        let handlers: [fn(&mut AppState, KeyStroke) -> DispatchOutcome; 5] = [
             Self::dispatch_modal_key,
             Self::dispatch_palette_key,
             Self::dispatch_file_palette_key,
+            Self::dispatch_search_key,
             Self::dispatch_main_key,
         ];
         for handler in handlers {
@@ -166,6 +167,43 @@ impl AppState {
         let effects = self.file_search.reset();
         self.sync_palette();
         effects
+    }
+
+    fn dispatch_search_key(&mut self, key: KeyStroke) -> DispatchOutcome {
+        if !self.search.is_active() {
+            return DispatchOutcome::Declined;
+        }
+        let action = self
+            .keymap
+            .resolve(&[Context::Search, Context::Global], key);
+        match action {
+            Some(Action::FindNext) => DispatchOutcome::Handled(self.search_next()),
+            Some(Action::FindPrevious) => DispatchOutcome::Handled(self.search_previous()),
+            Some(Action::Cancel | Action::ClearOrQuit | Action::FindInTranscript) => {
+                if matches!(action, Some(Action::Cancel | Action::ClearOrQuit)) {
+                    self.close_search();
+                }
+                DispatchOutcome::Handled(Vec::new())
+            }
+            Some(action) => DispatchOutcome::Handled(self.perform_action(action, key)),
+            None => {
+                if plain_escape(key) {
+                    self.close_search();
+                    return DispatchOutcome::Handled(Vec::new());
+                }
+                if key.code == KeyCode::Backspace && !key.modifiers.contains(KeyModifiers::ALT) {
+                    return DispatchOutcome::Handled(self.search_backspace());
+                }
+                if let KeyCode::Char(ch) = key.code
+                    && !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                {
+                    return DispatchOutcome::Handled(self.search_push_char(ch));
+                }
+                DispatchOutcome::Handled(Vec::new())
+            }
+        }
     }
 
     fn lookup_action(&self, key: KeyStroke) -> Option<Action> {
@@ -290,6 +328,7 @@ impl AppState {
 
     fn perform_action(&mut self, action: Action, key: KeyStroke) -> Vec<Effect> {
         match action {
+            Action::FindInTranscript => self.open_search(),
             Action::Quit => {
                 self.quit = true;
                 vec![Effect::Quit]

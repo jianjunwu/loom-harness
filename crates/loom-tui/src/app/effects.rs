@@ -12,8 +12,9 @@ use loom_app_client::{
     AttachmentCommitResult, AttachmentRef, ClientError, CommandInfo, CommandRunResult,
     ExtensionListResult, ExtensionReloadResult, ExtensionUiAction, ExtensionUiResolveResult,
     FileSearchCancelResult, FileSearchResult, InteractionResolution, InteractionResolveResult,
-    ModelListResult, ModelSummary, SessionDeleteResult, SessionForkResult, SessionListResult,
-    SessionLoadResult, SessionPromptResult, SessionSwitchLeafResult, SessionTreeResult, Snapshot,
+    ModelListResult, ModelSummary, SessionDeleteResult, SessionForkResult, SessionHistoryResult,
+    SessionListResult, SessionLoadResult, SessionPromptResult, SessionSwitchLeafResult,
+    SessionTreeResult, Snapshot,
 };
 use loom_protocol::{PromptContent, StreamingBehavior};
 use serde_json::Value as JsonValue;
@@ -96,6 +97,13 @@ pub enum Effect {
     /// Load the current session and refresh metadata, usage, context, and fork
     /// choices while keeping the transcript. Report [`RpcOutcome::Refreshed`].
     RefreshSnapshot,
+    /// Fetch one older page of persisted messages via `session/history`,
+    /// before the given entry id (or the oldest loaded entry). Report
+    /// [`RpcOutcome::History`].
+    LoadHistory {
+        /// Cursor of the oldest loaded persisted entry id to page before.
+        before_entry_id: Option<String>,
+    },
     /// Send a prompt to the current session. Report [`RpcOutcome::Prompt`].
     Prompt {
         /// Ordered text and attachment blocks.
@@ -241,6 +249,15 @@ pub enum RpcOutcome {
     Reloaded(Result<SessionLoadResult, ClientError>),
     /// Result of [`Effect::RefreshSnapshot`].
     Refreshed(Result<SessionLoadResult, ClientError>),
+    /// Result of [`Effect::LoadHistory`].
+    History {
+        /// Session whose older page was requested when the effect was queued.
+        session_id: String,
+        /// Cursor that was requested.
+        before_entry_id: Option<String>,
+        /// Older messages in chronological order and the next older cursor.
+        result: Result<SessionHistoryResult, ClientError>,
+    },
     /// Result of [`Effect::Prompt`].
     Prompt(Result<SessionPromptResult, ClientError>),
     /// Result of [`Effect::LoadSessions`].

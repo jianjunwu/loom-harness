@@ -548,10 +548,11 @@ fn validate_conflicts(bindings: &[(KeyBinding, Option<String>)]) -> Result<(), K
     Ok(())
 }
 
-const REPORT_CONTEXT_ORDER: [Context; 6] = [
+const REPORT_CONTEXT_ORDER: [Context; 7] = [
     Context::Global,
     Context::Composer,
     Context::Transcript,
+    Context::Search,
     Context::Modal,
     Context::Palette,
     Context::Vim,

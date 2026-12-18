@@ -6,6 +6,7 @@
 //! [`RenderOptions`]; the viewport renderer clones only the visible window.
 
 mod cell;
+mod history;
 mod inline;
 mod render;
 mod view;
@@ -54,6 +55,16 @@ struct Viewport {
     total: usize,
 }
 
+/// Requested viewport adjustment resolved on the next render once cell rows
+/// are known for the current width and render options.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ScrollTarget {
+    pub(super) cell_id: CellId,
+    pub(super) line_index: usize,
+    pub(super) center: bool,
+    pub(super) before: bool,
+}
+
 /// Ordered transcript cells plus streaming and viewport scroll state.
 ///
 /// The transcript starts in follow-tail mode. Scrolling up leaves follow mode;
@@ -71,6 +82,8 @@ pub struct Transcript {
     unseen_output: bool,
     viewport: Viewport,
     generation: u64,
+    pub(super) pending_scroll: Option<ScrollTarget>,
+    top_anchor: Option<(CellId, usize, bool)>,
 }
 
 impl Transcript {
@@ -86,6 +99,8 @@ impl Transcript {
             unseen_output: false,
             viewport: Viewport::default(),
             generation: 0,
+            pending_scroll: None,
+            top_anchor: None,
         }
     }
 
@@ -111,6 +126,8 @@ impl Transcript {
         self.top = 0;
         self.unseen_output = false;
         self.viewport.total = 0;
+        self.pending_scroll = None;
+        self.top_anchor = None;
         self.generation = self.generation.wrapping_add(1);
         for entry in &snapshot.messages {
             self.push_snapshot_message(&entry.message);
@@ -716,6 +733,26 @@ impl Transcript {
         self.follow = true;
         self.top = self.viewport.total.saturating_sub(self.viewport.height);
         self.unseen_output = false;
+    }
+
+    /// Scroll so `cell_id` is visible on the next render, leaving follow mode.
+    pub fn scroll_to_cell(&mut self, cell_id: CellId) {
+        self.scroll_to_cell_line(cell_id, 0);
+    }
+
+    /// Scroll so a cell row is visible on the next render, leaving follow mode.
+    ///
+    /// `line_index` is a hint within the cell and is clamped to the rendered
+    /// row count, so a collapsed tool cell still scrolls to its header row.
+    /// The target is centered in the viewport.
+    pub fn scroll_to_cell_line(&mut self, cell_id: CellId, line_index: usize) {
+        self.follow = false;
+        self.pending_scroll = Some(ScrollTarget {
+            cell_id,
+            line_index,
+            center: true,
+            before: false,
+        });
     }
 
     /// Whether the viewport is following the tail.

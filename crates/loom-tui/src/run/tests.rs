@@ -546,3 +546,55 @@ async fn extension_ui_resolve_effect_uses_explicit_session_id_and_values() {
         other => panic!("unexpected outcome: {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn load_history_effect_calls_session_history_with_cursor() {
+    let (client, _events, mut peer) = connect_pair().await;
+    let task = tokio::spawn({
+        let client = client.clone();
+        async move {
+            execute_effect(
+                Effect::LoadHistory {
+                    before_entry_id: Some("e2".to_string()),
+                },
+                &client,
+                "s1",
+            )
+            .await
+        }
+    });
+    let request = peer.read_line().await.expect("session/history request");
+    assert_eq!(request["method"], "session/history");
+    assert_eq!(
+        request["params"],
+        json!({"session_id": "s1", "before_entry_id": "e2"})
+    );
+    peer.send(&json!({
+        "jsonrpc": "2.0",
+        "id": request["id"],
+        "result": {
+            "session_id": "s1",
+            "messages": [],
+            "next_cursor": "e1"
+        }
+    }))
+    .await;
+    let outcome = timeout(Duration::from_secs(5), task)
+        .await
+        .expect("timeout")
+        .expect("join");
+    match outcome {
+        RpcOutcome::History {
+            session_id,
+            before_entry_id,
+            result: Ok(page),
+        } => {
+            assert_eq!(session_id, "s1");
+            assert_eq!(before_entry_id.as_deref(), Some("e2"));
+            assert_eq!(page.session_id, "s1");
+            assert!(page.messages.is_empty());
+            assert_eq!(page.next_cursor.as_deref(), Some("e1"));
+        }
+        other => panic!("unexpected outcome: {other:?}"),
+    }
+}

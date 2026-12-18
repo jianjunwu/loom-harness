@@ -62,7 +62,12 @@ impl AppState {
             }
         }
         let event = &params.event;
-        self.transcript.apply_event(event);
+        let transcript_changed = self.transcript.apply_event(event);
+        let mut search_effects = if transcript_changed && self.search.is_active() {
+            self.search_refresh_preserving()
+        } else {
+            Vec::new()
+        };
         match event {
             SessionEvent::AgentStart => {
                 self.running = true;
@@ -79,7 +84,8 @@ impl AppState {
                     reason: reason.clone(),
                 };
                 self.queue_notification_trigger(&trigger);
-                return vec![Effect::RefreshSnapshot];
+                search_effects.push(Effect::RefreshSnapshot);
+                return search_effects;
             }
             SessionEvent::StateChanged { info } => {
                 self.info = info.clone();
@@ -143,7 +149,9 @@ impl AppState {
                     kind: interaction.kind.clone(),
                 };
                 self.queue_notification_trigger(&trigger);
-                return self.file_search.reset();
+                let mut effects = search_effects;
+                effects.extend(self.file_search.reset());
+                return effects;
             }
             SessionEvent::InteractionResolved { interaction_id, .. } => {
                 self.pending.apply(event);
@@ -155,7 +163,7 @@ impl AppState {
             }
             _ => {}
         }
-        Vec::new()
+        search_effects
     }
 
     /// Apply one event from the app client's event stream.
@@ -226,6 +234,11 @@ impl AppState {
                 self.report_error("refresh snapshot", &error);
                 Vec::new()
             }
+            RpcOutcome::History {
+                session_id,
+                before_entry_id,
+                result,
+            } => self.apply_history_outcome(&session_id, before_entry_id, result),
             RpcOutcome::Prompt(Ok(_)) => Vec::new(),
             RpcOutcome::Prompt(Err(error)) => {
                 self.report_error("prompt", &error);
@@ -423,6 +436,9 @@ impl AppState {
             modal.handle_paste(text);
             return Vec::new();
         }
+        if self.search.is_active() {
+            return self.search_push_str(text);
+        }
         self.vim.prepare_paste(self.composer.editor_mut());
         self.composer.insert_str(text);
         self.vim.note_paste(self.composer.editor_mut(), text);
@@ -445,6 +461,10 @@ impl AppState {
         self.usage = snapshot.usage.clone();
         self.context = snapshot.info.context.clone();
         self.cursor = Some(SessionCursor::from_snapshot(snapshot));
+        self.history_cursor = snapshot.history_cursor.clone();
+        self.history_loading = false;
+        self.search.reset();
+        self.search_resume = None;
         self.pending = PendingInteractions::from_snapshot(snapshot);
         self.fork_choices = fork_choices_from_snapshot(snapshot);
         self.running = snapshot.status == SessionStatus::Running;
@@ -478,6 +498,10 @@ impl AppState {
         self.usage = snapshot.usage.clone();
         self.context = snapshot.info.context.clone();
         self.cursor = Some(SessionCursor::from_snapshot(snapshot));
+        self.history_cursor = snapshot.history_cursor.clone();
+        self.history_loading = false;
+        self.search.reset();
+        self.search_resume = None;
         self.pending = PendingInteractions::from_snapshot(snapshot);
         self.fork_choices = fork_choices_from_snapshot(snapshot);
         self.running = snapshot.status == SessionStatus::Running;

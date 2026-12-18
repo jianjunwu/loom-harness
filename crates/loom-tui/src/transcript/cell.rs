@@ -193,6 +193,10 @@ impl Cell {
         self.finalized = finalized;
     }
 
+    pub(crate) fn set_id(&mut self, id: CellId) {
+        self.id = id;
+    }
+
     pub(crate) fn invalidate(&mut self) {
         self.cache = None;
         self.revision = self.revision.wrapping_add(1);

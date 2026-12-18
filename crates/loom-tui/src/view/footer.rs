@@ -14,6 +14,9 @@ use super::format::{
 
 /// Build the footer line for the current state, fitting exactly `width` cells.
 pub(crate) fn footer_line(state: &AppState, width: usize, theme: &Theme) -> Line<'static> {
+    if state.search.is_active() {
+        return super::search::search_footer_line(state, width, theme);
+    }
     let left = footer_left_spans(state, theme);
     let right = footer_right_spans(state, theme);
     Line::from(compose_footer(left, right, width))

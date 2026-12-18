@@ -453,3 +453,75 @@ fn settings_serialize_raw_contexts_for_config_round_trip() {
     let map: BTreeMap<String, BTreeMap<String, KeymapValue>> = BTreeMap::new();
     assert_eq!(KeymapSettings { contexts: map }, empty);
 }
+
+#[test]
+fn transcript_search_action_and_context_are_configurable_and_reported() {
+    let default = default_keymap();
+    assert_eq!(
+        default.resolve(
+            &[Context::Global],
+            stroke(KeyCode::Char('f'), KeyModifiers::CONTROL)
+        ),
+        Some(Action::FindInTranscript)
+    );
+    assert_eq!(
+        default.resolve(
+            &[Context::Search, Context::Global],
+            stroke(KeyCode::Enter, KeyModifiers::NONE)
+        ),
+        Some(Action::FindNext)
+    );
+    assert_eq!(
+        default.resolve(
+            &[Context::Search, Context::Global],
+            stroke(KeyCode::Enter, KeyModifiers::SHIFT)
+        ),
+        Some(Action::FindPrevious)
+    );
+    let report = keymap_report(&default);
+    assert!(report.contains("[search]"), "{report}");
+    assert!(
+        report
+            .lines()
+            .any(|line| line.contains("find_next:") && line.contains("Enter")),
+        "{report}"
+    );
+    assert!(
+        report
+            .lines()
+            .any(|line| line.contains("find_previous:") && line.contains("Shift+Enter")),
+        "{report}"
+    );
+    assert!(report.contains("find_in_transcript: Ctrl+F"), "{report}");
+
+    let resolved = settings(serde_json::json!({
+        "global": {"find_in_transcript": "f3"},
+        "search": {"find_next": "f4", "find_previous": "f5"},
+    }))
+    .resolve()
+    .expect("search bindings resolve");
+    assert_eq!(
+        resolved.resolve(
+            &[Context::Global],
+            stroke(KeyCode::F(3), KeyModifiers::NONE)
+        ),
+        Some(Action::FindInTranscript)
+    );
+    assert_eq!(
+        resolved.resolve(
+            &[Context::Search],
+            stroke(KeyCode::F(4), KeyModifiers::NONE)
+        ),
+        Some(Action::FindNext)
+    );
+    assert_eq!(
+        resolved.resolve(
+            &[Context::Search],
+            stroke(KeyCode::F(5), KeyModifiers::NONE)
+        ),
+        Some(Action::FindPrevious)
+    );
+    let custom = keymap_report(&resolved);
+    assert!(custom.contains("find_in_transcript: F3"), "{custom}");
+    assert!(custom.contains("find_next: F4"), "{custom}");
+}

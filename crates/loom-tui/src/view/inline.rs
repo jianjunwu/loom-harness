@@ -106,7 +106,7 @@ pub(crate) fn compose_inline_live(
 
     let area = Rect::new(0, 0, width, live_height);
     let layout = compute_layout(area, has_attachments, composer_lines);
-    let rows = if layout.transcript.height > 0 {
+    let mut rows = if layout.transcript.height > 0 {
         state.transcript.render_live_rows(
             committed_cells,
             has_previous_content,
@@ -118,6 +118,7 @@ pub(crate) fn compose_inline_live(
     } else {
         Vec::new()
     };
+    super::search::highlight_rows(&mut rows, state, theme);
 
     let mut buffer = Buffer::empty(area);
     Block::default().style(theme.base).render(area, &mut buffer);
@@ -167,8 +168,15 @@ pub(crate) fn compose_inline_live(
             .style(theme.base)
             .render(rect, &mut buffer);
     }
+    let mut footer_cursor = None;
     if let Some(rect) = layout.footer {
-        let line = footer_line(state, rect.width as usize, theme);
+        let width = rect.width as usize;
+        let line = footer_line(state, width, theme);
+        if state.search.is_active()
+            && let Some(col) = super::search::search_footer_cursor(state, width)
+        {
+            footer_cursor = Some(Position::new(rect.x + col as u16, rect.y));
+        }
         Paragraph::new(vec![line])
             .style(theme.base)
             .render(rect, &mut buffer);
@@ -200,6 +208,8 @@ pub(crate) fn compose_inline_live(
     }
     let cursor = if modal_open {
         modal_cursor
+    } else if state.search.is_active() {
+        footer_cursor
     } else {
         composer_cursor
     };

@@ -33,15 +33,18 @@ pub enum Context {
     Modal,
     /// Slash-command palette bindings.
     Palette,
+    /// Fullscreen transcript search capture bindings.
+    Search,
     /// Vim modal keymap overrides (motions and operators are not configurable).
     Vim,
 }
 
 impl Context {
     /// Contexts from highest to lowest precedence.
-    pub const RESOLUTION_ORDER: [Context; 6] = [
+    pub const RESOLUTION_ORDER: [Context; 7] = [
         Context::Modal,
         Context::Palette,
+        Context::Search,
         Context::Vim,
         Context::Composer,
         Context::Transcript,
@@ -56,6 +59,7 @@ impl Context {
             Self::Transcript => "transcript",
             Self::Modal => "modal",
             Self::Palette => "palette",
+            Self::Search => "search",
             Self::Vim => "vim",
         }
     }
@@ -446,6 +450,37 @@ pub fn default_bindings() -> Vec<KeyBinding> {
             Context::Global,
             KeyStroke::new(KeyCode::F(1), none),
             Action::Help,
+        ),
+        KeyBinding::action(
+            Context::Global,
+            KeyStroke::new(KeyCode::Char('f'), ctrl),
+            Action::FindInTranscript,
+        ),
+        // Search capture bindings.
+        KeyBinding::action(
+            Context::Search,
+            KeyStroke::new(KeyCode::Enter, none),
+            Action::FindNext,
+        ),
+        KeyBinding::action(
+            Context::Search,
+            KeyStroke::new(KeyCode::Enter, KeyModifiers::SHIFT),
+            Action::FindPrevious,
+        ),
+        KeyBinding::action(
+            Context::Search,
+            KeyStroke::new(KeyCode::BackTab, none),
+            Action::FindPrevious,
+        ),
+        KeyBinding::action(
+            Context::Search,
+            KeyStroke::new(KeyCode::Up, none),
+            Action::FindPrevious,
+        ),
+        KeyBinding::action(
+            Context::Search,
+            KeyStroke::new(KeyCode::Down, none),
+            Action::FindNext,
         ),
         // Composer bindings.
         KeyBinding::action(
