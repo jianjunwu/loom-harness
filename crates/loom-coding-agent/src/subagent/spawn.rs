@@ -5,7 +5,7 @@ use loom_session::{EntryKind, Session};
 use loom_subagent::{ChildSessionHandle, ChildSessionSpec, ParentChildRecord, SubagentDefinition};
 use serde_json::{Value, json};
 
-use super::worktree::{create_worktree, remove_worktree};
+use super::worktree::{create_worktree, remove_worktree, worktree_path_for};
 use super::{SubagentContext, SubagentHost};
 
 /// Fields pinned in a child session's `Custom("subagent")` metadata entry at
@@ -75,6 +75,33 @@ fn cleanup_spawned_child(context: &SubagentContext, child_id: &str, worktree_pat
 }
 
 impl SubagentHost {
+    /// Best-effort rollback for a child the runtime spawned but refused to
+    /// admit (duplicate id or shutdown race); safe to call more than once.
+    pub(crate) fn abort_spawned_child(&self, child_session_id: &str, worktree: bool) {
+        let Ok(root) = self.context() else {
+            return;
+        };
+        let metadata = root
+            .store
+            .load(child_session_id)
+            .ok()
+            .and_then(|session| child_metadata(&session));
+        let parent_context = metadata
+            .as_ref()
+            .and_then(|metadata| metadata.parent_session_id.as_deref())
+            .and_then(|parent_id| self.context_for(parent_id).ok())
+            .unwrap_or(root);
+        let worktree_path = match metadata.as_ref() {
+            Some(metadata) if metadata.worktree_path.is_some() => metadata.worktree_path.clone(),
+            Some(metadata) if metadata.worktree || worktree => {
+                worktree_path_for(&parent_context.workspace, child_session_id).ok()
+            }
+            _ if worktree => worktree_path_for(&parent_context.workspace, child_session_id).ok(),
+            _ => None,
+        };
+        cleanup_spawned_child(&parent_context, child_session_id, worktree_path.as_deref());
+    }
+
     /// Create a persisted child session; `worktree` is recorded in the
     /// coding-agent's subagent session metadata entry.
     pub async fn spawn_child_with_worktree(

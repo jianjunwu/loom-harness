@@ -93,6 +93,12 @@ impl ChildSessionLauncher for DelegateLauncher {
             .spawn_child_with_worktree(spec, self.worktree)
             .await
     }
+
+    async fn abort_child(&self, child_session_id: &str) -> Result<(), LoomError> {
+        self.host
+            .abort_spawned_child(child_session_id, self.worktree);
+        Ok(())
+    }
 }
 
 struct DelegateRunner {
@@ -292,5 +298,119 @@ impl Tool for DelegateTool {
                 ToolResult::with_error(error.clone(), format!("delegation failed: {error}"))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+    use std::process::Command;
+    use std::sync::Arc;
+
+    use crate::config::ModelOverride;
+    use crate::permission::PlanModeState;
+    use crate::session::sessions_dir;
+    use crate::{CodingPermissionSnapshot, SubagentContext};
+    use loom_core::{HookRegistry, ModelParams, ModelProvider, PermissionMode, Toolkit};
+    use loom_resources::ResourceSet;
+    use loom_session::{FileSessionStore, SessionStore};
+    use loom_subagent::ChildSessionMode;
+    use loom_testing::ScriptedProvider;
+
+    fn test_config() -> crate::config::Config {
+        let mut config = crate::config::Config {
+            model: Some("test-model".to_string()),
+            provider: Some("openai".to_string()),
+            ..crate::config::Config::default()
+        };
+        config.models.insert(
+            "test-model".to_string(),
+            ModelOverride {
+                provider: Some("openai".to_string()),
+                context_window: None,
+                max_output_tokens: None,
+            },
+        );
+        config
+    }
+
+    fn git_command(workspace: &Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(workspace)
+            .args(args)
+            .output()
+            .expect("git runs");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    #[tokio::test]
+    async fn delegate_launcher_abort_removes_worktree_and_child_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("repo");
+        std::fs::create_dir_all(&workspace).unwrap();
+        git_command(&workspace, &["init", "-q"]);
+        git_command(&workspace, &["config", "user.email", "test@example.com"]);
+        git_command(&workspace, &["config", "user.name", "Test User"]);
+        std::fs::write(workspace.join("README.txt"), "seed").unwrap();
+        git_command(&workspace, &["add", "README.txt"]);
+        git_command(&workspace, &["commit", "-q", "-m", "init"]);
+
+        let store: Arc<dyn SessionStore> =
+            Arc::new(FileSessionStore::new(sessions_dir(&workspace)));
+        let root = store.create().unwrap();
+        let provider: Arc<dyn ModelProvider> = Arc::new(ScriptedProvider::new(vec![]));
+        let context = SubagentContext {
+            workspace: workspace.clone(),
+            store: store.clone(),
+            provider,
+            provider_name: "openai".to_string(),
+            model: "test-model".to_string(),
+            params: ModelParams::default(),
+            config: test_config(),
+            session_id: root.id.clone(),
+            permission_snapshot: CodingPermissionSnapshot::new(
+                PermissionMode::new("bypass"),
+                Vec::new(),
+                PlanModeState::new(&workspace, &root.id),
+            ),
+            resources: Arc::new(ResourceSet::default()),
+            toolkit: Toolkit::new(Vec::new(), Vec::new()),
+            hooks: HookRegistry::new(),
+            middlewares: Vec::new(),
+            context_hook: None,
+            provider_resolver: None,
+            notifications: None,
+            budget: None,
+            extension_definitions: Vec::new(),
+            model_info: None,
+            builtin_tool_names: Default::default(),
+        };
+        let host = SubagentHost::new(context).unwrap();
+        let definition = host.resolve_definition("default").unwrap();
+        let spec = ChildSessionSpec::new(root.id, ChildSessionMode::Fresh)
+            .with_definition(definition)
+            .with_depth(1);
+        let launcher = DelegateLauncher {
+            host,
+            worktree: true,
+        };
+        let handle = launcher.spawn_child(spec).await.unwrap();
+        let child_id = handle.child_session_id;
+        let worktree = workspace.join(".loom").join("worktrees").join(&child_id);
+        assert!(worktree.is_dir(), "{}", worktree.display());
+        assert!(store.load(&child_id).is_ok());
+
+        launcher.abort_child(&child_id).await.unwrap();
+        assert!(!worktree.exists(), "{}", worktree.display());
+        assert!(!git_command(&workspace, &["worktree", "list", "--porcelain"]).contains(&child_id));
+        assert!(store.load(&child_id).is_err());
+        assert_eq!(store.list().unwrap().len(), 1);
     }
 }

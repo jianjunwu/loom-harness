@@ -18,6 +18,7 @@ use loom_subagent::{
 };
 use serde_json::json;
 
+use crate::config::WorktreeCleanup;
 use crate::session_build::{SteerHandle, tool_names_from_definitions};
 
 use super::derive::{child_runtime_middlewares, derive_child_context};
@@ -35,6 +36,63 @@ const SUBAGENT_PROMPT_LEAF: &str =
 enum WorktreeChoice {
     Flag(bool),
     FromChildMetadata,
+}
+
+struct RawChildRun {
+    last_assistant_text: String,
+    end_reason: Option<AgentEndReason>,
+    stream_error: Option<LoomError>,
+}
+
+/// Applies the worktree cleanup policy exactly once: explicit finalization
+/// consumes the guard, while Drop handles a run future dropped on timeout or
+/// cancellation before it could finalize.
+struct WorktreeFinalizer {
+    workspace: PathBuf,
+    worktree_path: Option<PathBuf>,
+    cleanup: WorktreeCleanup,
+    active: bool,
+}
+
+impl WorktreeFinalizer {
+    fn new(workspace: PathBuf, worktree_path: Option<PathBuf>, cleanup: WorktreeCleanup) -> Self {
+        Self {
+            workspace,
+            worktree_path,
+            cleanup,
+            active: true,
+        }
+    }
+
+    fn finalize(
+        mut self,
+        result: Result<ChildRunResult, LoomError>,
+    ) -> Result<ChildRunResult, LoomError> {
+        self.active = false;
+        let success = result.is_ok();
+        let warning = cleanup_warning(
+            self.cleanup,
+            success,
+            &self.workspace,
+            self.worktree_path.as_deref(),
+        );
+        apply_cleanup_warning(result, warning)
+    }
+}
+
+impl Drop for WorktreeFinalizer {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        // The run produced no result: apply the failure cleanup policy.
+        let _ = cleanup_warning(
+            self.cleanup,
+            false,
+            &self.workspace,
+            self.worktree_path.as_deref(),
+        );
+    }
 }
 
 fn upgrade_host(inner: &Weak<HostInner>) -> Result<SubagentHost, LoomError> {
@@ -57,6 +115,13 @@ impl ChildSessionLauncher for HostChildLauncher {
         upgrade_host(&self.inner)?
             .spawn_child_with_worktree(spec, self.worktree)
             .await
+    }
+
+    async fn abort_child(&self, child_session_id: &str) -> Result<(), LoomError> {
+        if let Ok(host) = upgrade_host(&self.inner) {
+            host.abort_spawned_child(child_session_id, self.worktree);
+        }
+        Ok(())
     }
 }
 
@@ -176,9 +241,6 @@ impl SubagentHost {
     ) -> Result<ChildRunResult, LoomError> {
         let root = self.context()?;
         let child_session_id = spec.child_session_id.as_str();
-        let prompt = spec.prompt.as_str();
-        let max_turns = spec.max_turns;
-        let definition = &spec.definition;
         let metadata = {
             let session = root.store.load(child_session_id)?;
             child_metadata(&session).ok_or_else(|| {
@@ -203,16 +265,58 @@ impl SubagentHost {
         let parent_context = self.context_for(&parent_session_id)?;
         let worktree_path =
             resolve_worktree(&parent_context, &metadata, child_session_id, &worktree)?;
+        // The guard covers every exit from here, including a dropped future
+        // when the runtime times out or cancels the child run.
+        let finalizer = WorktreeFinalizer::new(
+            parent_context.workspace.clone(),
+            worktree_path.clone(),
+            parent_context.config.subagent.resolved_worktree_cleanup(),
+        );
+        let outcome = self
+            .run_child_body(
+                spec,
+                resume,
+                &parent_context,
+                worktree_path.as_deref(),
+                cancel,
+                progress,
+            )
+            .await;
+        let result = match outcome {
+            Ok(outcome) => child_run_result(
+                worktree_path.as_deref(),
+                spec.max_turns,
+                outcome.last_assistant_text,
+                outcome.end_reason,
+                outcome.stream_error,
+            ),
+            Err(error) => Err(error),
+        };
+        finalizer.finalize(result)
+    }
+
+    async fn run_child_body(
+        &self,
+        spec: &ChildRunSpec,
+        resume: bool,
+        parent_context: &SubagentContext,
+        worktree_path: Option<&Path>,
+        cancel: CancellationToken,
+        progress: Option<SubagentProgress>,
+    ) -> Result<RawChildRun, LoomError> {
+        let child_session_id = spec.child_session_id.as_str();
+        let prompt = spec.prompt.as_str();
+        let max_turns = spec.max_turns;
+        let definition = &spec.definition;
         let context = derive_child_context(
             self,
-            &parent_context,
+            parent_context,
             child_session_id,
             definition,
             spec.depth,
-            worktree_path.as_deref(),
+            worktree_path,
         )?;
         let _context_guard = self.register_child_context(child_session_id, context.clone());
-        let parent_workspace = parent_context.workspace.clone();
         let child_workspace = context.workspace.clone();
         let child_tools = context.toolkit.active_tools();
         let definitions: Vec<ToolDefinition> = child_tools
@@ -495,15 +599,11 @@ impl SubagentHost {
                 },
             )?;
         }
-        finish_child_run(
-            &context,
-            &parent_workspace,
-            worktree_path.as_deref(),
-            max_turns,
+        Ok(RawChildRun {
             last_assistant_text,
             end_reason,
             stream_error,
-        )
+        })
     }
 }
 
@@ -543,9 +643,7 @@ fn resolve_worktree(
     Ok(path)
 }
 
-fn finish_child_run(
-    context: &SubagentContext,
-    cleanup_workspace: &Path,
+fn child_run_result(
     worktree_path: Option<&Path>,
     max_turns: usize,
     last_assistant_text: String,
@@ -553,11 +651,9 @@ fn finish_child_run(
     stream_error: Option<LoomError>,
 ) -> Result<ChildRunResult, LoomError> {
     if let Some(error) = stream_error {
-        let cleanup = context.config.subagent.resolved_worktree_cleanup();
-        let warning = cleanup_warning(cleanup, false, cleanup_workspace, worktree_path);
-        return apply_cleanup_warning(Err(error), warning);
+        return Err(error);
     }
-    let result = match end_reason {
+    match end_reason {
         Some(AgentEndReason::Completed) => {
             let diff_summary = match worktree_path {
                 Some(path) => worktree_diff_summary(path).map(|diff| {
@@ -587,11 +683,7 @@ fn finish_child_run(
             ErrorKind::ToolError,
             "subagent stream ended without agent_end",
         )),
-    };
-    let cleanup = context.config.subagent.resolved_worktree_cleanup();
-    let success = result.is_ok();
-    let warning = cleanup_warning(cleanup, success, cleanup_workspace, worktree_path);
-    apply_cleanup_warning(result, warning)
+    }
 }
 
 fn assistant_text(message: &Message) -> String {

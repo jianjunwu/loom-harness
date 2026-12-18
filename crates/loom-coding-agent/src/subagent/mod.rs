@@ -430,6 +430,7 @@ impl SubagentHost {
 mod tests {
     use super::*;
     use std::path::Path;
+    use std::process::Command;
 
     use loom_core::{CancellationToken, Message, ModelEvent, PermissionMode};
     use loom_resources::ResourceSet;
@@ -689,5 +690,60 @@ mod tests {
             0,
             "cancelled exit must unregister child context"
         );
+    }
+
+    fn git_command(workspace: &Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(workspace)
+            .args(args)
+            .output()
+            .expect("git runs");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    fn git_repo_workspace() -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("repo");
+        std::fs::create_dir_all(&workspace).unwrap();
+        git_command(&workspace, &["init", "-q"]);
+        git_command(&workspace, &["config", "user.email", "test@example.com"]);
+        git_command(&workspace, &["config", "user.name", "Test User"]);
+        std::fs::write(workspace.join("README.txt"), "seed").unwrap();
+        git_command(&workspace, &["add", "README.txt"]);
+        git_command(&workspace, &["commit", "-q", "-m", "init"]);
+        (dir, workspace)
+    }
+
+    #[tokio::test]
+    async fn background_launcher_abort_removes_worktree_and_child_session() {
+        let (_dir, workspace) = git_repo_workspace();
+        let provider: Arc<dyn ModelProvider> = Arc::new(ScriptedProvider::new(vec![]));
+        let (host, root_id, store) = host_for(&workspace, provider);
+        let definition = host.resolve_definition("default").unwrap();
+        let spec = ChildSessionSpec::new(root_id, ChildSessionMode::Fresh)
+            .with_definition(definition)
+            .with_depth(1);
+        let launcher = host.background_launcher(true);
+        let handle = launcher.spawn_child(spec).await.unwrap();
+        let child_id = handle.child_session_id;
+        let worktree = workspace.join(".loom").join("worktrees").join(&child_id);
+        assert!(worktree.is_dir(), "{}", worktree.display());
+        assert!(git_command(&workspace, &["worktree", "list", "--porcelain"]).contains(&child_id));
+        assert!(store.load(&child_id).is_ok());
+
+        launcher.abort_child(&child_id).await.unwrap();
+        assert!(!worktree.exists(), "{}", worktree.display());
+        assert!(!git_command(&workspace, &["worktree", "list", "--porcelain"]).contains(&child_id));
+        assert!(store.load(&child_id).is_err());
+        assert_eq!(store.list().unwrap().len(), 1);
+
+        // Aborting an already-cleaned child is a no-op.
+        launcher.abort_child(&child_id).await.unwrap();
     }
 }
