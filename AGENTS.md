@@ -189,6 +189,9 @@ contract set, configuration surface, and pitfalls are in
 - Hooks run in registration order; middleware is an onion chain (first added is outermost). Transform hooks and middleware errors fail closed; notification/lifecycle errors are recorded on the extension and swallowed.
 - Permission and user input fail closed: an unresolved `Ask`, a broker failure, or a missing broker denies/errors. Permission rules, `permission_mode`, `trust_project`, `[ui]` (`theme`), and `[packages].registry` come only from the user config layer; the coding-agent default `permission_mode` is `bypass` when omitted.
 - The JSONL session log is the source of truth; v2 projection is System-free; compaction uses inclusive `first_kept_entry_id` (legacy `replaces_up_to` is exclusive). Microcompaction is request-only and never persisted.
+- Subagents never exceed their parent: children derive their policy from the parent's effective permission snapshot through `loom-policy` narrowing (`ask` stays `ask`, plan mode propagates), inherit the parent's active tools, middleware stack, and hooks, drop interactive/recursive tools by default, and always inject a non-removable `respond_to_coordinator`; definitions come from `[subagents.<name>]` with built-in < extension < config precedence and project-layer `trust_project` gating.
+- Subagent notifications are schema v2 `SubagentNotification` entries projected to synthetic user messages; one session-layer path appends the entry then steers, queues, or wakes the parent; `ParentChildRecord` and status records live in `Custom("subagent")`; child events forward with the child session id without a second runtime, and child history is read-only.
+- Shared rollout budget (`[subagent.budget]`) is one session-lifetime `RolloutBudget` across parent and descendants: weighted tokens (provider units take precedence), compaction charged, request-only reminders, non-retryable post-response exhaustion, no sibling cancellation, and no spawn blocking.
 - Extension generations are immutable: a callback or registration holding a stale generation fails with `stale extension generation`; missing capability requirements fail closed at load.
 - Package trust and consent fail closed: project packages under `.loom/packages` require `trust_project`; installs/updates that add capabilities need exact consent; package management never edits permission rules.
 - Coding-agent built-in capabilities live in a built-in extension layer (`builtin:*`); later same-name Lua/package registrations replace built-ins deterministically; hooks and middlewares keep built-in order ahead of Lua.
@@ -237,7 +240,7 @@ contract set, configuration surface, and pitfalls are in
 - Capability crates: `loom-artifacts/tests/output_budget.rs`;
   `loom-compaction/tests/{compaction_middleware,compaction_events}.rs`;
   `loom-structured/tests/structured_output.rs`;
-  `loom-subagent/tests/subagent_runtime.rs`;
+  `loom-subagent/tests/{subagent_runtime,definitions,tool_filter,background,parent_child,budget}.rs`;
   `loom-ext/tests/{capabilities,host,manifest,registry}.rs`;
   `loom-packages/tests/{consent,git,local,lockfile,registry}.rs`;
   `loom-script/tests/*` and `loom-providers/tests/*` are one file per surface

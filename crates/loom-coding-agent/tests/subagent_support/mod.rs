@@ -289,10 +289,10 @@ pub async fn wait_for_notification(
     assert!(found, "notification {kind:?} was not delivered");
     load_entries(store, parent_session_id)
         .into_iter()
-        .filter(
+        .rev()
+        .find(
             |entry| matches!(entry, EntryKind::SubagentNotification { kind: k, .. } if *k == kind),
         )
-        .last()
         .unwrap()
 }
 

@@ -251,18 +251,53 @@ frontends.
   validation retries accept a `final_answer` call or parseable assistant text
   (raw JSON, fenced `json`, or first `{` to last `}`).
 - Subagent delegation lives in `loom-subagent`: `SubagentRuntime` bounds
-  concurrency (`SubagentLimits` default 4 concurrent, 20 max turns, cancel-aware
-  semaphore) around `ChildSessionLauncher` + `ChildAgentRunner`; contract types
-  (`ChildSessionMode::{Fresh,Fork}`, `ChildSessionSpec`, `AgentMailbox`,
-  `SubAgentEvent`) live in `loom-subagent::contracts`. Launcher and runner
-  invocations are panic-guarded (`catch_unwind` turns a panic into an internal
-  error, emits a failed event for runner panics, and releases the concurrency
-  permit), and cancellation is checked before spawning a child. The coding-agent
-  `delegate` tool creates a fresh persisted child session with only
-  read/write/edit/bash/glob/grep, no middleware or toolkit groups, bypass mode
-  plus the parent's user permission rules; optional `worktree: true` runs in a
-  detached git worktree at `.loom/worktrees/<child_session_id>` and appends a
-  4 KiB-capped `git diff --stat` summary; children cannot delegate further.
+  concurrency (`SubagentLimits` default 4 concurrent, 20 max turns,
+  `max_depth` default 1, cancel-aware semaphore) around
+  `ChildSessionLauncher` + `ChildAgentRunner`; foreground and background
+  children share the semaphore permit until terminal state. Contract types
+  (`ChildSessionMode::Fresh`, `ChildSessionSpec`, `ChildDefinition`-driven
+  `SubagentDefinition`/`SubagentRegistry`, `ChildControl`-style
+  `send_input`/`stop_child`/`child_status`, `ChildNotification`,
+  `SubAgentEvent`, `ParentChildRecord`) live in `loom-subagent`. Launcher and
+  runner invocations are panic-guarded, and cancellation is checked before
+  spawning a child. `ChildSessionMode::Fork`, `AgentMailbox`, and
+  `AgentMessage` were removed; fork context copying is not implemented.
+  Definitions (`SubagentDefinition`: description, appended prompt, model with
+  explicit `provider/model` resolution, `tools`/`disallowed_tools`, narrowing
+  `permission_mode`, `max_turns`, per-run `timeout_ms`) resolve host-driven:
+  structural validation and explicit-provider model resolution fail closed at
+  config load, bare model provider ownership and dynamic tool names resolve at
+  session/spawn time, registry precedence is built-in < extension < config, and
+  definitions are pinned into child `Custom("subagent")` metadata for cold
+  resume. `SubagentRuntime` also carries the optional shared `RolloutBudget`
+  (`limit_tokens`, `enforce_limit`, reminder thresholds, sampling/prefill
+  weights): provider-supplied units override weighted cost per call
+  (`output * sampling_weight + input * prefill_weight` with loom's
+  cache-exclusive `input_tokens`), usage accumulates monotonically across the
+  session tree and compaction, exhaustion returns a non-retryable error after
+  the response is recorded, and siblings/spawn are not cancelled or blocked.
+  The coding-agent `delegate` tool selects a definition (default `default`),
+  can run foreground or background, and builds children from the parent's
+  active tools, middleware stack (media, retry, compaction, budget,
+  output-budget, extensions), and hooks, removing `ask_user`/plan tools and
+  `delegate`/`send_message`/`stop_subagent` at `max_depth`, then always
+  injecting `respond_to_coordinator`. Child policy is the parent's effective
+  coding permission snapshot narrowed by `loom-policy` (`ask` stays `ask`, plan
+  mode propagates, `BYPASS` never widens an ask). Optional `worktree: true`
+  creates a detached git worktree at `.loom/worktrees/<child_session_id>`
+  before child metadata, computes the diff through a temporary index (the real
+  index is untouched), and applies `[subagent] worktree_cleanup`
+  (`keep` default, `clean_on_success`, `clean`). Background children run in a
+  process-lifetime registry, emit `SubagentNotification` entries (schema v2,
+  projected as synthetic user messages) that queue session wake inputs steered
+  or promoted as wake turns by the app-server, support `send_message` (steer
+  running between turns, resume finished, cold-resume persisted children via
+  pinned metadata) and silent `stop_subagent`, and are cancelled when the
+  parent session unloads. Shared `RolloutBudget` reminders are request-only
+  user messages recomputed per request; advisory mode caps consecutive
+  notification wake turns at 8. Nested-child notifications append to the
+  immediate parent session log without waking the root runtime, and foreground
+  child reports reach a busy parent only at its next turn boundary.
 - Runtime extensions are defined by `loom-ext`: `manifest.toml` with `name`,
   `version`, optional `api_version` range, `entry` (default `main.lua`),
   `requires`, `sha256`, `description`, `skills`, `prompts`;
@@ -905,7 +940,7 @@ secrets come from env vars (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or
 `top_p`, `stop`, `tool_choice`, `extra`), `thinking`, `prompt_cache`,
 `[models.<id>]`, `[providers.<name>]`, `[permissions]` (user layer only),
 `[retry]`, `[tools]` (`default_timeout_ms`, per-tool `timeouts`,
-`active_groups`), `[media]`, `[subagent]`, `[compaction]`, `[packages]`
+`active_groups`), `[media]`, `[subagent]` (`max_concurrent`, `max_turns`, `max_depth`, `timeout_ms`, `default_background`, `worktree_cleanup`), `[subagent.budget]` (`enabled`, `enforce_limit`, `limit_tokens`, `reminder_at_remaining_tokens`, `sampling_token_weight`, `prefill_token_weight`), `[subagents.<name>]` (definition fields, project layer `trust_project`-gated), `[compaction]`, `[packages]`
 (`registry`, user layer only), `[ui]` (`theme`: `auto`, `dark`, `light`;
 `mode`: `fullscreen`, `inline`, `auto`; `[ui.notifications]` `mode`: `auto`,
 `off`; `condition`: `unfocused`, `always`; `method`: `auto`, `osc777`, `osc9`,
@@ -1064,14 +1099,18 @@ servers use `mcp.json` (user `<config_dir>/mcp.json` plus trusted project
   denied on load/subscribe/resume with reason
   `"session resumed after interruption"`. `interaction/resolve` searches loaded
   runtimes only.
-- Child agents inherit the parent's user permission rules under `bypass` mode,
-  use only read/write/edit/bash/glob/grep with no compaction/media/retry
-  middleware or toolkit groups, cannot delegate further, and share the
-  workspace unless `worktree: true` creates `.loom/worktrees/<child_session_id>`
-  (kept on disk after the run). The worktree diff stages with `git add -A`
-  (staging failures surface a warning) and reports `git diff --stat HEAD`
-  byte-capped at 4 KiB on a char boundary; child cancel, max-turns, and errors
-  surface as tool errors.
+- Child agents inherit the parent's effective permission snapshot via
+  `loom-policy` narrowing (`ask` stays `ask`, plan mode blocks mutations),
+  active tools, middleware stack, and hooks; `delegate`, `send_message`, and
+  `stop_subagent` are removed at `max_depth` (default 1), `ask_user` and plan
+  tools are always removed, and `respond_to_coordinator` is always injected.
+  Children share the workspace unless `worktree: true` creates
+  `.loom/worktrees/<child_session_id>` before metadata; the diff summary uses a
+  temporary index (staging failures surface a warning) and reports
+  `git diff --stat HEAD` byte-capped at 4 KiB on a char boundary.
+  `[subagent] worktree_cleanup` defaults to `keep`. Child cancel, max-turns,
+  timeout, budget exhaustion, and errors surface as tool errors or background
+  notifications.
 - Durable journal is opt-in on `ServerConfig` (`with_journal_dir`; the reference
   CLI enables it under `.loom/sessions/journal`): `<session>.jsonl`
   plus `<session>.epoch`; malformed journal lines are treated as a truncated

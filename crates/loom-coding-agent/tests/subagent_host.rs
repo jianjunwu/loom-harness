@@ -165,7 +165,7 @@ async fn run_timeout_case(global_ms: Option<u64>, definition_ms: Option<u64>) ->
     .unwrap();
     assert_eq!(reason, AgentEndReason::Completed);
     let messages = session.project().unwrap();
-    let result = messages
+    messages
         .iter()
         .filter(|message| message.role == Role::Tool)
         .flat_map(|message| &message.content)
@@ -181,8 +181,7 @@ async fn run_timeout_case(global_ms: Option<u64>, definition_ms: Option<u64>) ->
             }
             _ => None,
         })
-        .expect("delegate tool result");
-    result
+        .expect("delegate tool result")
 }
 
 fn assistant_text_of(content: &[ContentBlock]) -> String {
