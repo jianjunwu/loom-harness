@@ -294,8 +294,11 @@ frontends.
   `.loom/worktrees/<child_session_id>` before child metadata, computes the
   diff through a temporary index (the real index is untouched), and applies
   `[subagent] worktree_cleanup` (`keep` default, `clean_on_success`, `clean`)
-  on every exit path including timeout/abandoned runs; aborted launches roll
-  back the spawned child session and worktree. Background children run in a
+  on every exit path including timeout/abandoned runs through the runtime
+  `ChildAgentRunner::finalize_child` callback, which also computes failure and
+  timeout diff summaries and deletes failed or timed-out child sessions when
+  `[subagent] child_session_cleanup` is `delete_on_failure` (default `keep`);
+  aborted launches roll back the spawned child session and worktree. Background children run in a
   process-lifetime registry, emit `SubagentNotification` entries (schema v2,
   projected as synthetic user messages) that queue entry-backed session wake
   inputs steered or promoted as wake turns by the app-server, support
@@ -949,7 +952,7 @@ secrets come from env vars (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or
 `top_p`, `stop`, `tool_choice`, `extra`), `thinking`, `prompt_cache`,
 `[models.<id>]`, `[providers.<name>]`, `[permissions]` (user layer only),
 `[retry]`, `[tools]` (`default_timeout_ms`, per-tool `timeouts`,
-`active_groups`), `[media]`, `[subagent]` (`max_concurrent`, `max_turns`, `max_depth`, `timeout_ms`, `default_background`, `worktree_cleanup`; project layer `trust_project`-gated), `[subagent.budget]` (`enabled`, `enforce_limit`, `limit_tokens`, `reminder_at_remaining_tokens`, `sampling_token_weight`, `prefill_token_weight`), `[subagents.<name>]` (definition fields, project layer `trust_project`-gated), `[compaction]`, `[packages]`
+`active_groups`), `[media]`, `[subagent]` (`max_concurrent`, `max_turns`, `max_depth`, `timeout_ms`, `default_background`, `worktree_cleanup`, `child_session_cleanup`; project layer `trust_project`-gated), `[subagent.budget]` (`enabled`, `enforce_limit`, `limit_tokens`, `reminder_at_remaining_tokens`, `sampling_token_weight`, `prefill_token_weight`), `[subagents.<name>]` (definition fields, project layer `trust_project`-gated), `[compaction]`, `[packages]`
 (`registry`, user layer only), `[ui]` (`theme`: `auto`, `dark`, `light`;
 `mode`: `fullscreen`, `inline`, `auto`; `[ui.notifications]` `mode`: `auto`,
 `off`; `condition`: `unfocused`, `always`; `method`: `auto`, `osc777`, `osc9`,
@@ -1117,9 +1120,13 @@ servers use `mcp.json` (user `<config_dir>/mcp.json` plus trusted project
   `.loom/worktrees/<child_session_id>` before metadata; the diff summary uses a
   temporary index (staging failures surface a warning) and reports
   `git diff --stat HEAD` byte-capped at 4 KiB on a char boundary.
-  `[subagent] worktree_cleanup` defaults to `keep`. Child cancel, max-turns,
+  `[subagent] worktree_cleanup` defaults to `keep`, and
+  `[subagent] child_session_cleanup` defaults to `keep` (`delete_on_failure`
+  removes failed or timed-out child sessions only, not completed, stopped, or
+  cancelled ones). Child cancel, max-turns,
   timeout, budget exhaustion, and errors surface as tool errors or background
-  notifications.
+  notifications; failure and timeout notifications include any worktree diff
+  summary.
 - Durable journal is opt-in on `ServerConfig` (`with_journal_dir`; the reference
   CLI enables it under `.loom/sessions/journal`): `<session>.jsonl`
   plus `<session>.epoch`; malformed journal lines are treated as a truncated

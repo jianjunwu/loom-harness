@@ -65,11 +65,22 @@ foreground `delegate*` and background `delegate_background` through a host
 semaphore permit until terminal state, enforce `max_depth` before acquiring a
 permit, apply definition `max_turns`, and race per-run `timeout_ms` against the
 run (timeout cancels the child token, emits a failed event, returns a
-`ToolTimeout` error). Background children live in a process-lifetime registry
-with `send_input` (steer running via `ChildAgentRunner::steer_child`, resume
-finished via `resume_child`, including cold resume registered from persisted
-child metadata after `ParentChildRecord` ownership check), silent
-`stop_child`, `child_status`, and `shutdown`/drop cancellation. Coding-agent
+`ToolTimeout` error). Every run invokes the host `ChildAgentRunner::finalize_child`
+callback exactly once on completion, failure, timeout, cancellation, and
+abandoned/dropped futures before permit release and terminal notification;
+returning a diff summary fills an absent success diff or supplies a failure
+notification diff. Background children live in a process-lifetime registry
+with `send_input`/`send_input_with_outcome` (steer running via
+`ChildAgentRunner::steer_child`, resume finished via `resume_child`, including
+cold resume registered from persisted child metadata after `ParentChildRecord`
+ownership check; a `steer_child` returning `false` rechecks state under the
+lock and either resumes immediately or queues one FIFO pending resume that
+starts after the active run publishes its terminal state, so input is never
+dropped and no second run writes the same child concurrently), silent
+`stop_child`, `child_status`, and `shutdown`/drop cancellation. Terminal state,
+terminal event, and notification publication are serialized under the children
+lock so shutdown racing completion cannot emit `Completed` without its
+notification; sink panics are caught. Coding-agent
 tools `send_message` and `stop_subagent` are available to root and non-leaf
 agents and removed at `max_depth` alongside `delegate`;
 `respond_to_coordinator {summary, message}` is injected after definition tool
@@ -97,7 +108,12 @@ kind, text, definition?, tool_use_id?, usage? }` with `kind` in
 message framed `[subagent notification: <kind>]\nchild: <id>\n...`, and
 `is_subagent_notification_message` is the shared prefix predicate. Parent
 sessions get a `ParentChildRecord` `Custom("subagent")` entry at spawn;
-status records share the namespace with `{"record":"status",...}`. Delivery is
+status records share the namespace with `{"record":"status",...}`. The canonical frame
+puts the `[subagent notification: <kind>]` line first, optional trimmed
+`child:` and `definition:` lines next (header values may contain interior
+whitespace), then a blank line and the verbatim body; the TUI parser also reads
+legacy frames without the blank line while keeping header-like body lines
+intact. Delivery is
 one path in `SubagentNotifications::deliver`: append the notification entry to
 the parent session, then only when the parent is the live runtime owner session
 reserve an advisory wake slot under the queue lock and queue the framed
@@ -105,6 +121,8 @@ reserve an advisory wake slot under the queue lock and queue the framed
 app-server installs a wake notifier on backends; its runtime listener drains
 `take_wake_inputs`, promotes only slot-reserved inputs, and steers an active
 steerable turn or queues/starts a wake turn (`SessionBackend::run_wake_turn`).
+An entry-backed input steered into an active turn releases its reservation and
+decrements the consecutive wake-turn count because it is not a wake turn.
 Entry-backed wake inputs reconcile pending snapshot messages against persisted
 `SubagentNotification` entries and skip synthetic user messages when steering;
 snapshots contain each notification at most once. The coding-agent wake turn
@@ -115,12 +133,16 @@ the runtime holds the backend lock for a whole turn, notifications arriving
 during an active turn are promoted as a follow-up wake turn after the turn
 ends rather than injected mid-turn. Nested-child notifications append to the
 intermediate parent child session log without waking the root runtime. Child
-events are translated per child session and forwarded as `session/event`
-notifications with the child session id on a separate seq counter, without
-registering a child runtime or journaling. `session/history` reads the store
-directly via `resolve_store_for` and never creates a runtime.
-`SessionListEntry` gains optional `parent_session_id` derived from child
-metadata (ignoring parent-side records), without changing `PROTOCOL_VERSION`.
+events are persisted to the child session before being forwarded, translated
+per child session, and emitted as `session/event` notifications with the child
+session id on a per-child seq counter, without registering a child runtime or
+journaling. `session/history` reads the store directly via `resolve_store_for`
+and never creates a runtime; its additive `SessionHistoryResult.child_event_cursor`
+reports the connection's per-child forwarded-event watermark so the side panel
+can seed its cursor and drop replayed events already covered by history.
+`SessionListEntry` gains optional `parent_session_id` derived from the earliest
+pinned child-metadata entry (discriminator absent or `"child_metadata"`,
+excluding entries carrying `child_session_id`), without changing `PROTOCOL_VERSION`.
 `stop_subagent` cancels silently with no notification entry; status event
 sinks may still record a failed status.
 
@@ -158,8 +180,13 @@ session and worktree on metadata or parent-record failure and launcher
 summaries use a temporary `GIT_INDEX_FILE` under the worktree git dir (real
 index untouched) and fall back to `git diff --stat HEAD` with a warning on
 staging failure; `[subagent] worktree_cleanup` is `keep` (default),
-`clean_on_success`, or `clean`, applied through a finalizer on every exit path
-including timeout and dropped/abandoned runs. Extension/MCP tools reused inside
+`clean_on_success`, or `clean`, applied through `ChildAgentRunner::finalize_child`
+on every exit path including timeout and dropped/abandoned runs, with failure
+and timeout diff summaries attached to failure notifications; the finalizer
+runs before cleanup removes the worktree. `[subagent] child_session_cleanup`
+is `keep` (default) or `delete_on_failure`, deleting the child session on
+`Failed` and `TimedOut` exits only (append-only parent records remain).
+Extension/MCP tools reused inside
 a child worktree remain bound to the parent workspace; built-in workspace tools
 are rebound by recorded tool origin. `loom-tui` renders `ToolUpdate::Progress` as a bounded transient
 progress block, renders subagent notification frames as dedicated transcript
@@ -167,9 +194,10 @@ cells in snapshots and live events, and adds a per-tab read-only child side
 panel (`Alt+O` default, remappable; `Esc` or toggle closes; scroll actions
 target the panel while open; horizontal split only at width >= 80 with the side
 at 2/5 clamped 24..60). Opening loads history through read-only
-`session/history`; unmatched child-session events route to the matching ready
-panel on the same connection; closing emits no unsubscribe and never touches
-the parent subscription.
+`session/history` and seeds the panel event cursor from
+`child_event_cursor` before replaying buffered events; unmatched child-session
+events route to the matching ready panel on the same connection; closing emits
+no unsubscribe and never touches the parent subscription.
 
 ## Alternatives considered
 
@@ -234,9 +262,9 @@ ambient).
 ## Verification
 
 Covered by `crates/loom-policy/tests/narrowing.rs`;
-`crates/loom-subagent/tests/{definitions,tool_filter,subagent_runtime,parent_child,background,budget}.rs`;
+`crates/loom-subagent/tests/{definitions,tool_filter,subagent_runtime,parent_child,background,budget,lifecycle_races,limits_and_timeout,runtime_hardening,runtime_publication,send_input_false_steer}.rs`;
 `crates/loom-session/tests/subagent_notification.rs`;
-`crates/loom-protocol/tests/{session_list_entry,wire}.rs`;
+`crates/loom-protocol/tests/{session_list_entry,session_history_wire,wire}.rs`;
 `crates/loom-app-server/tests/{wake,child_events,session_parent}.rs`;
-`crates/loom-coding-agent/tests/{subagent_definitions,subagent_delegate,subagent_parallel,subagent_worktree,subagent_host,subagent_records,subagent_background,subagent_messaging,subagent_budget,subagent_child_events}.rs`;
-and `crates/loom-tui/tests/{transcript_events,transcript_subagent,app_subagent_panel,view_subagent_panel,keymap_subagent}.rs`.
+`crates/loom-coding-agent/tests/{subagent_definitions,subagent_delegate,subagent_parallel,subagent_worktree,subagent_finalization,subagent_host,subagent_records,subagent_background,subagent_send_outcomes,subagent_messaging,subagent_budget,subagent_child_events,subagent_bindings,subagent_context_derivation,subagent_extension_definitions}.rs`;
+and `crates/loom-tui/tests/{transcript_events,transcript_subagent,app_subagent_panel,view_subagent_panel,keymap_subagent,app_selection}.rs`.
