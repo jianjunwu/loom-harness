@@ -78,6 +78,8 @@ pub struct Config {
 pub struct UiSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub theme: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
 }
 
 /// `[packages]`: package registry locator from the user config layer only.
@@ -497,6 +499,20 @@ pub fn resolved_ui_theme(config: &Config) -> Result<Option<String>, LoomError> {
     match normalized.as_str() {
         "dark" | "light" | "auto" => Ok(Some(normalized)),
         _ => Err(LoomError::config(format!("unknown ui theme: {normalized}"))),
+    }
+}
+
+/// Effective terminal UI display mode. Absent or `auto` lets the terminal
+/// capability profile choose; explicit fullscreen or inline values win.
+pub fn resolved_ui_mode(config: &Config) -> Result<Option<String>, LoomError> {
+    let Some(value) = &config.ui.mode else {
+        return Ok(None);
+    };
+    let normalized = value.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "fullscreen" | "inline" => Ok(Some(normalized)),
+        "auto" => Ok(None),
+        _ => Err(LoomError::config(format!("unknown ui mode: {normalized}"))),
     }
 }
 

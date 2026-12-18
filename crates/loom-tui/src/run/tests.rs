@@ -5,6 +5,7 @@ use loom_app_client::{ClientConfig, ClientError, connect_stream};
 use super::effects::{execute_effect, mime_for_path};
 use super::{RunOptions, model_override_needed};
 use crate::app::{Effect, RpcOutcome, SessionTarget};
+use crate::term::TerminalMode;
 use crate::theme::ThemeMode;
 
 #[test]
@@ -24,12 +25,15 @@ fn run_options_defaults_and_builders() {
     assert_eq!(options.workspace, "/work");
     assert_eq!(options.theme_mode, ThemeMode::Auto);
     assert_eq!(options.model_override, None);
+    assert_eq!(options.terminal_mode, None);
 
     let options = options
         .with_theme_mode(ThemeMode::Light)
-        .with_model_override("claude-opus");
+        .with_model_override("claude-opus")
+        .with_terminal_mode(TerminalMode::Inline);
     assert_eq!(options.theme_mode, ThemeMode::Light);
     assert_eq!(options.model_override.as_deref(), Some("claude-opus"));
+    assert_eq!(options.terminal_mode, Some(TerminalMode::Inline));
 }
 
 #[test]

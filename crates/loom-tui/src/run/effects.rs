@@ -120,7 +120,7 @@ pub(crate) async fn execute_effect(
             RpcOutcome::ExtensionsReloaded(client.extension_reload(session_id).await)
         }
         Effect::AttachFile { path } => attach_file(client, session_id, path).await,
-        Effect::Suspend | Effect::Quit => RpcOutcome::Error {
+        Effect::SetTerminalMode(_) | Effect::Suspend | Effect::Quit => RpcOutcome::Error {
             context: "effect",
             error: ClientError::Protocol(
                 "lifecycle effect must be handled by the runner".to_string(),

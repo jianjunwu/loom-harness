@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use loom_app_client::{AppClient, ClientConfig, EventStream};
 use loom_core::{ErrorKind, LoomError};
-use loom_tui::{RunOptions, SessionTarget, ThemeMode, TuiError};
+use loom_tui::{RunOptions, SessionTarget, TerminalMode, ThemeMode, TuiError};
 use tokio::task::JoinHandle;
 
 use crate::config::{self, Config};
@@ -79,6 +79,9 @@ pub async fn run_tui_frontend(
         Some(theme) => ThemeMode::parse(&theme).unwrap_or(ThemeMode::Auto),
         None => ThemeMode::Auto,
     };
+    let terminal_mode = config::resolved_ui_mode(&config)?
+        .as_deref()
+        .and_then(TerminalMode::parse);
     let (client, events, mut server) = connect_in_process(workspace.clone(), config).await?;
     let start = match resume {
         Some(session_id) => SessionTarget::Resume(session_id),
@@ -88,6 +91,9 @@ pub async fn run_tui_frontend(
         RunOptions::new(workspace.display().to_string(), start).with_theme_mode(theme_mode);
     if let Some(model) = model_override {
         options = options.with_model_override(model);
+    }
+    if let Some(mode) = terminal_mode {
+        options = options.with_terminal_mode(mode);
     }
     let tui_result = loom_tui::run_tui(client, events, options).await;
 
@@ -142,6 +148,7 @@ mod tests {
             output_format: OutputFormat::Text,
             model: None,
             permission_mode: None,
+            ui_mode: None,
             session: None,
         }
     }

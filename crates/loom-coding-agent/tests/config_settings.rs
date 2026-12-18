@@ -3,7 +3,7 @@ use std::time::Duration;
 use loom_coding_agent::config::{
     Config, DEFAULT_MAX_CONTEXT_IMAGES, DEFAULT_READ_MAX_IMAGE_BYTES, MediaSettings,
     PermissionRuleConfig, PermissionsSettings, RetrySettings, ToolsSettings, permission_rules,
-    resolved_ui_theme, validate_tool_groups,
+    resolved_ui_mode, resolved_ui_theme, validate_tool_groups,
 };
 use loom_core::{ErrorKind, PermissionDecision};
 use loom_policy::PermissionRule;
@@ -376,6 +376,44 @@ fn ui_theme_comes_from_user_layer_and_validates_names() {
         error.message.contains("unknown ui theme: solarized"),
         "{error}"
     );
+}
+
+#[test]
+fn ui_mode_comes_from_user_layer_and_validates_names() {
+    let default = Config::default();
+    assert_eq!(default.ui.mode, None);
+    assert_eq!(resolved_ui_mode(&default).unwrap(), None);
+
+    let dir = tempfile::tempdir().unwrap();
+    let user_path = dir.path().join("user.toml");
+    let project_path = dir.path().join("project.toml");
+    std::fs::write(&user_path, "[ui]\nmode = \"inline\"\n").unwrap();
+    std::fs::write(&project_path, "[ui]\nmode = \"fullscreen\"\n").unwrap();
+
+    let config = Config::load_paths(Some(&project_path), Some(&user_path)).unwrap();
+    assert_eq!(config.ui.mode.as_deref(), Some("inline"));
+    assert_eq!(
+        resolved_ui_mode(&config).unwrap().as_deref(),
+        Some("inline")
+    );
+
+    let project_only = Config::load_paths(Some(&project_path), None).unwrap();
+    assert_eq!(project_only.ui.mode, None);
+    assert_eq!(resolved_ui_mode(&project_only).unwrap(), None);
+
+    for raw in ["fullscreen", "  INLINE ", "auto", "\tAuto\n"] {
+        let parsed: Config =
+            toml::from_str(&format!("[ui]\nmode = \"{}\"\n", raw.escape_debug())).unwrap();
+        let expected = match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => None,
+            other => Some(other.to_string()),
+        };
+        assert_eq!(resolved_ui_mode(&parsed).unwrap(), expected, "raw={raw:?}");
+    }
+    let invalid: Config = toml::from_str("[ui]\nmode = \"split\"\n").unwrap();
+    let error = resolved_ui_mode(&invalid).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Config);
+    assert!(error.message.contains("unknown ui mode: split"), "{error}");
 }
 
 #[test]

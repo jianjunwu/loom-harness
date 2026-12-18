@@ -417,7 +417,7 @@ frontends.
   closed when no recorder is available or persistence fails, and retains the
   resulting `RememberedApproval` matcher so matching permission requests in the
   same runtime auto-allow before creating a pending interaction. `trust_project`,
-  `permission_mode`, `[ui]` (`theme`), and `[packages].registry` are
+  `permission_mode`, `[ui]` (`theme`, `mode`), and `[packages].registry` are
   user-layer only.
 - User input is a fail-closed broker seam: core defines `UserInputBroker`,
   `PendingInteraction::user_input`, and `request_user_input_with_options`;
@@ -601,8 +601,16 @@ frontends.
 - Frontends: the `loom` binary opens the `loom-tui` terminal UI by default only
   when stdin and stdout are both terminals and none of `--repl`, `--app-server`,
   `--print`, `--help`, or `--version` is set; `--repl` or redirected streams
-  fall back to the line REPL, and `--resume`, `--model`, and
-  `--permission-mode` apply to both interactive paths. `loom-tui` talks to the
+  fall back to the line REPL, and `--resume`, `--model`,
+  `--permission-mode`, and `--ui-mode` apply to both interactive paths. The
+  display mode follows `CapabilityProfile::preferred_mode`: known-good local
+  terminals default to fullscreen, while SSH, multiplexers, unknown, and
+  limited terminals default to inline; user-layer `[ui] mode` and `--ui-mode`
+  (`fullscreen`/`inline`/`auto`) override detection. Inline mode leaves the
+  normal screen intact, commits finalized transcript rows once to native
+  scrollback, and redraws only a bounded live region for streaming content,
+  composer, footer, palette, and modals; `/display` switches between inline
+  and fullscreen when no dialog is open and no turn is active. `loom-tui` talks to the
   coding-agent runtime only through `loom-app-client` over the app-server
   protocol (in-process duplex in `loom`) and never depends on
   `loom-coding-agent`; `loom-protocol` stays wire-only with no client runtime,
@@ -611,10 +619,11 @@ frontends.
   `ExtensionUiUpdate`, and `ExtensionUiClose` variants with unknown methods
   falling back to `ClientEvent::Notification`, and clients opt in with
   `ClientConfig::with_extension_ui(true)` and answer through
-  `AppClient::extension_ui_resolve`. The TUI
-  enters the alternate screen with raw mode and bracketed paste, restores the
-  terminal on normal exit, error, or panic hook, and resolves `[ui] theme`
-  before entering the terminal.
+  `AppClient::extension_ui_resolve`. The TUI enables raw mode and bracketed
+  paste in both display modes, enters the alternate screen only in fullscreen
+  mode, restores the terminal (and leaves the alternate screen only when
+  active) on normal exit, error, or panic hook, and resolves `[ui] theme` and
+  `[ui] mode` before entering the terminal.
 - TUI layering and `loom-app-client` contract: `loom-tui` separates terminal
   engine/drawing (`term`, `frame`, `width`, `input`, `theme`), renderers
   (`markdown`, `highlight`, `diff`, `tool`, `slash`, `view`, `transcript`),
@@ -690,7 +699,8 @@ secrets come from env vars (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or
 `[retry]`, `[tools]` (`default_timeout_ms`, per-tool `timeouts`,
 `active_groups`), `[media]`, `[subagent]`, `[compaction]`, `[packages]`
 (`registry`, user layer only), `[ui]` (`theme`: `auto`, `dark`, `light`;
-user layer only, project `[ui]` is ignored), `permission_mode` (user layer only),
+`mode`: `fullscreen`, `inline`, `auto`; user layer only, project `[ui]` is
+ignored), `permission_mode` (user layer only),
 `trust_project` (user layer only), `max_turns`, `output_budget_chars`. MCP
 servers use `mcp.json` (user `<config_dir>/mcp.json` plus trusted project
 `.loom/mcp.json`); instruction files are `AGENTS.md`, `SYSTEM.md`,
@@ -734,8 +744,8 @@ servers use `mcp.json` (user `<config_dir>/mcp.json` plus trusted project
   `permission_mode` is `bypass` when omitted. The dangerous-command heuristic
   is advisory only, not a security boundary, and escalates allow/read-only
   rules to Ask/Deny (explicit deny wins; bypass skips it). `trust_project`,
-  `permission_mode`, `[ui]` (`theme`), and `[packages].registry` come only from
-  the user config layer, never project config.
+  `permission_mode`, `[ui]` (`theme`, `mode`), and `[packages].registry` come
+  only from the user config layer, never project config.
 - Context-window usage is `Usage::prompt_tokens()` (input plus cache
   read/creation; the OpenAI adapter normalizes its inclusive `prompt_tokens`
   to exclusive input); `latest_usage` resets at compaction and `migrate_entry`
@@ -808,8 +818,8 @@ servers use `mcp.json` (user `<config_dir>/mcp.json` plus trusted project
   fail the gate.
 - Permission rules come only from the user config layer; project
   `.loom/config.toml` cannot define `permissions`, `permission_mode`,
-  `[ui]` (`theme`), `trust_project`, or `[packages].registry` (merge preserves
-  the user layer).
+  `[ui]` (`theme`, `mode`), `trust_project`, or `[packages].registry` (merge
+  preserves the user layer).
   Always-allow rules from the REPL escape glob metacharacters in `command`
   (bash) and `path` arguments and are written to the user config after the
   turn; they auto-allow matching calls in the same turn. The app-server
@@ -904,10 +914,15 @@ servers use `mcp.json` (user `<config_dir>/mcp.json` plus trusted project
   preferred over a server error. `loom` enters the TUI only when stdin and
   stdout are both TTYs and `--repl`/`--app-server`/`--print`/help/version are
   absent, so redirected or piped streams keep the line REPL.
-- TUI theme resolution happens before terminal startup from user config `[ui]
-  .theme` (`auto` probes the terminal if needed); project `[ui]` is ignored.
-  Tests pin `theme = "dark"` so no OSC 11 probe is emitted. The terminal
-  session emits alternate-screen enter/leave (`\x1b[?1049h`/`\x1b[?1049l`) and
-  restores raw mode on drop/panic; Ctrl+D quits the composer, Enter submits.
+- TUI theme and display-mode resolution happens before terminal startup from
+  user config `[ui]` (`theme = "auto"` probes the terminal if needed; `mode`
+  is `fullscreen`, `inline`, or `auto`); project `[ui]` is ignored. Tests pin
+  `theme = "dark"` so no OSC 11 probe is emitted, clear terminal identity env,
+  and pass `--ui-mode` where fullscreen coverage is required because xterm
+  defaults to inline. The terminal session enters/leaves the alternate screen
+  (`\x1b[?1049h`/`\x1b[?1049l`) only in fullscreen mode, enables bracketed
+  paste in both modes, and restores raw mode, cursor, and paste state on
+  drop/panic; inline reloads start a new scrollback segment without erasing
+  committed history. Ctrl+D quits the composer, Enter submits.
   `session/list` ordering, events, and pending interactions come from the
   protocol; the TUI must not reconstruct session state from local guesses.

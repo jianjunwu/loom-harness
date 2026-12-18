@@ -58,6 +58,7 @@ pub fn builtin_commands() -> Vec<SlashCommand> {
         SlashCommand::builtin("fork", "Fork the session at an entry"),
         SlashCommand::builtin("compact", "Compact the conversation context"),
         SlashCommand::builtin("mode", "Show or set the permission mode"),
+        SlashCommand::builtin("display", "Show or switch the terminal display mode"),
         SlashCommand::builtin("plan", "Show the current plan"),
         SlashCommand::builtin("thinking", "Show or set the thinking level"),
         SlashCommand::builtin("cost", "Show token usage and estimated cost"),

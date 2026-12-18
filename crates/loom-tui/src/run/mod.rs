@@ -21,9 +21,8 @@ use crate::app::{AppState, Effect, OpenedSession, RpcOutcome, SessionTarget};
 use crate::error::TuiError;
 use crate::frame::FrameCoalescer;
 use crate::input::convert_event;
-use crate::term::TerminalSession;
+use crate::term::{CapabilityProfile, TerminalMode, TerminalSession};
 use crate::theme::{Theme, ThemeMode, resolve_theme};
-use crate::view::render_frame;
 
 pub use effects::mime_for_path;
 use effects::{execute_effect, open_session};
@@ -44,6 +43,9 @@ pub struct RunOptions {
     /// Model to apply to the initial session when it differs from the
     /// snapshot's reported model.
     pub model_override: Option<String>,
+    /// Explicit terminal display mode; `None` selects from the capability
+    /// profile.
+    pub terminal_mode: Option<TerminalMode>,
 }
 
 impl RunOptions {
@@ -54,6 +56,7 @@ impl RunOptions {
             theme_mode: ThemeMode::Auto,
             start,
             model_override: None,
+            terminal_mode: None,
         }
     }
 
@@ -66,6 +69,12 @@ impl RunOptions {
     /// Set the model override applied to the initial session.
     pub fn with_model_override(mut self, model: impl Into<String>) -> Self {
         self.model_override = Some(model.into());
+        self
+    }
+
+    /// Set an explicit terminal display mode, overriding capability detection.
+    pub fn with_terminal_mode(mut self, mode: TerminalMode) -> Self {
+        self.terminal_mode = Some(mode);
         self
     }
 }
@@ -115,7 +124,9 @@ pub async fn run_tui(
         client.session_set_model(&session_id, model).await?;
     }
 
-    let mut session = TerminalSession::enter()?;
+    let mode = CapabilityProfile::detect().preferred_mode(options.terminal_mode);
+    let mut session = TerminalSession::enter_with_mode(mode)?;
+    state.terminal_mode = session.mode();
     let (width, height) = session.size()?;
     state.set_viewport(width as usize, height as usize);
     let mut term_events = TermEventStream::new();
@@ -320,7 +331,7 @@ async fn event_loop_inner(
         }
 
         if coalescer.take_due(start.elapsed()) {
-            session.draw(|frame| render_frame(frame, state, theme))?;
+            session.draw_state(state, theme)?;
         }
         if disconnected {
             break Err(TuiError::Client(ClientError::Disconnected));
@@ -353,6 +364,28 @@ fn dispatch_effects(
     for effect in effects {
         match effect {
             Effect::Quit => state.quit = true,
+            Effect::SetTerminalMode(mode) => {
+                if !state.modals.is_empty()
+                    || state.running
+                    || state.transcript.has_unfinalized_cells()
+                {
+                    state.status_hint = Some(
+                        "cannot switch display mode during a dialog or active turn".to_string(),
+                    );
+                    coalescer.request_immediate(start.elapsed());
+                    continue;
+                }
+                match session.set_mode(mode) {
+                    Ok(()) => {
+                        state.terminal_mode = session.mode();
+                        state.status_hint = None;
+                    }
+                    Err(error) => {
+                        state.status_hint = Some(format!("failed to switch display mode: {error}"));
+                    }
+                }
+                coalescer.request_immediate(start.elapsed());
+            }
             Effect::Suspend => {
                 session.suspend()?;
                 let (width, height) = session.size()?;

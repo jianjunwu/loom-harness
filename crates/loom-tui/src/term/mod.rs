@@ -1,6 +1,7 @@
 //! Terminal lifecycle management built on ratatui and crossterm.
 
 mod capability;
+mod inline;
 mod output;
 
 pub use capability::{
@@ -13,26 +14,43 @@ pub use output::{
 };
 
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Once};
+use std::sync::Once;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use crossterm::cursor;
 use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
 use crossterm::execute;
+use crossterm::style::ResetColor;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use ratatui::backend::CrosstermBackend;
 
+use crate::app::AppState;
 use crate::error::TuiError;
+use crate::theme::Theme;
+use crate::view::render_frame;
+
+use inline::InlineRenderer;
 
 /// Begin synchronized output sequence (DEC mode 2026).
 pub const SYNC_BEGIN: &[u8] = b"\x1b[?2026h";
 /// End synchronized output sequence (DEC mode 2026).
 pub const SYNC_END: &[u8] = b"\x1b[?2026l";
 
+const ACTIVE_INACTIVE: u8 = 0;
+const ACTIVE_FULLSCREEN: u8 = 1;
+const ACTIVE_INLINE: u8 = 2;
+
 static PANIC_HOOK: Once = Once::new();
-static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
+static TERMINAL_ACTIVE: AtomicU8 = AtomicU8::new(ACTIVE_INACTIVE);
+
+fn active_code(mode: TerminalMode) -> u8 {
+    match mode {
+        TerminalMode::Fullscreen => ACTIVE_FULLSCREEN,
+        TerminalMode::Inline => ACTIVE_INLINE,
+    }
+}
 
 /// Run `draw` between synchronized-output markers on `writer`.
 ///
@@ -63,7 +81,7 @@ pub fn synchronized_frame<W: Write, E>(
     result
 }
 
-/// Tracks whether the alternate screen and raw mode are currently enabled.
+/// Tracks whether the terminal session (raw mode and screen mode) is active.
 #[derive(Debug, Default)]
 struct ActiveFlag {
     active: bool,
@@ -87,7 +105,7 @@ impl ActiveFlag {
     }
 }
 
-fn restore_terminal_io() -> std::io::Result<()> {
+fn restore_terminal_io(leave_alternate_screen: bool) -> std::io::Result<()> {
     let mut stdout = std::io::stdout();
     let mut first_error: Option<std::io::Error> = None;
     let mut record = |result: std::io::Result<()>| {
@@ -98,9 +116,11 @@ fn restore_terminal_io() -> std::io::Result<()> {
         }
     };
     record(execute!(stdout, DisableBracketedPaste));
-    record(execute!(stdout, LeaveAlternateScreen));
+    if leave_alternate_screen {
+        record(execute!(stdout, LeaveAlternateScreen));
+    }
     record(disable_raw_mode());
-    record(execute!(stdout, cursor::Show));
+    record(execute!(stdout, ResetColor, cursor::Show));
     record(stdout.flush());
     match first_error {
         Some(error) => Err(error),
@@ -112,8 +132,9 @@ fn install_panic_hook() {
     PANIC_HOOK.call_once(|| {
         let previous = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            if TERMINAL_ACTIVE.swap(false, Ordering::SeqCst) {
-                let _ = restore_terminal_io();
+            let active = TERMINAL_ACTIVE.swap(ACTIVE_INACTIVE, Ordering::SeqCst);
+            if active != ACTIVE_INACTIVE {
+                let _ = restore_terminal_io(active == ACTIVE_FULLSCREEN);
             }
             previous(info);
         }));
@@ -124,7 +145,7 @@ fn install_panic_hook() {
 /// serialized output arbiter.
 #[derive(Clone, Default)]
 struct CaptureWriter {
-    buffer: Arc<Mutex<Vec<u8>>>,
+    buffer: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
 }
 
 impl CaptureWriter {
@@ -151,11 +172,13 @@ impl Write for CaptureWriter {
     }
 }
 
-/// An entered full-screen terminal session.
+/// An entered terminal session.
 ///
-/// Enables raw mode, the alternate screen, and bracketed paste without mouse
-/// capture. Dropping the session restores the terminal best-effort. Panics
-/// restore the terminal through a chained panic hook installed once.
+/// Enables raw mode and bracketed paste without mouse capture. Fullscreen mode
+/// also enters the alternate screen; inline mode keeps the normal screen so
+/// committed transcript rows remain in native scrollback. Dropping the session
+/// restores the terminal best-effort. Panics restore the terminal through a
+/// chained panic hook installed once.
 ///
 /// Frames and control writes share [`TerminalOutput`], so they cannot
 /// interleave; every session method that emits takes `&mut self`.
@@ -164,34 +187,61 @@ pub struct TerminalSession {
     capture: CaptureWriter,
     output: TerminalOutput<std::io::Stdout>,
     state: ActiveFlag,
+    mode: TerminalMode,
+    inline: InlineRenderer,
+    width: u16,
+    height: u16,
 }
 
 impl TerminalSession {
-    /// Enter raw mode, alternate screen, and bracketed paste.
+    /// Enter the preferred terminal mode for the detected capability profile.
     pub fn enter() -> Result<Self, TuiError> {
+        let profile = CapabilityProfile::detect();
+        Self::enter_with_mode(profile.preferred_mode(None))
+    }
+
+    /// Enter raw mode, bracketed paste, and the alternate screen for fullscreen
+    /// mode or the normal screen for inline mode.
+    pub fn enter_with_mode(mode: TerminalMode) -> Result<Self, TuiError> {
         let _span = tracing::debug_span!("tui.enter").entered();
         install_panic_hook();
         enable_raw_mode()?;
         let mut stdout = std::io::stdout();
-        if let Err(error) = execute!(stdout, EnterAlternateScreen, EnableBracketedPaste) {
-            let _ = disable_raw_mode();
+        let entered = match mode {
+            TerminalMode::Fullscreen => {
+                execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)
+            }
+            TerminalMode::Inline => execute!(stdout, EnableBracketedPaste),
+        };
+        if let Err(error) = entered {
+            let _ = restore_terminal_io(mode == TerminalMode::Fullscreen);
             return Err(error.into());
         }
         let capture = CaptureWriter::default();
-        let backend = CrosstermBackend::new(capture.clone());
-        let terminal = match ratatui::Terminal::new(backend) {
+        let terminal = match new_terminal(&capture) {
             Ok(terminal) => terminal,
             Err(error) => {
-                let _ = restore_terminal_io();
+                let _ = restore_terminal_io(mode == TerminalMode::Fullscreen);
+                return Err(error);
+            }
+        };
+        let size = match terminal.size() {
+            Ok(size) => size,
+            Err(error) => {
+                let _ = restore_terminal_io(mode == TerminalMode::Fullscreen);
                 return Err(error.into());
             }
         };
-        TERMINAL_ACTIVE.store(true, Ordering::SeqCst);
+        TERMINAL_ACTIVE.store(active_code(mode), Ordering::SeqCst);
         Ok(Self {
             terminal,
             capture,
             output: TerminalOutput::new(std::io::stdout(), CapabilityProfile::detect()),
             state: ActiveFlag { active: true },
+            mode,
+            inline: InlineRenderer::default(),
+            width: size.width,
+            height: size.height,
         })
     }
 
@@ -208,6 +258,76 @@ impl TerminalSession {
         }
         let output = &mut self.output;
         output.frame(|writer| writer.write_all(&bytes).map_err(TuiError::from))
+    }
+
+    /// Draw the application state in the current terminal mode.
+    pub fn draw_state(&mut self, state: &mut AppState, theme: &Theme) -> Result<(), TuiError> {
+        match self.mode {
+            TerminalMode::Fullscreen => self.draw(|frame| render_frame(frame, state, theme)),
+            TerminalMode::Inline => {
+                let (width, height) = self.size()?;
+                self.width = width;
+                self.height = height;
+                let bytes = self.inline.build_frame(state, width, height, theme);
+                if bytes.is_empty() {
+                    return Ok(());
+                }
+                let output = &mut self.output;
+                output.frame(|writer| writer.write_all(&bytes).map_err(TuiError::from))
+            }
+        }
+    }
+
+    /// Current terminal mode.
+    pub fn mode(&self) -> TerminalMode {
+        self.mode
+    }
+
+    /// Switch between fullscreen and inline modes while keeping the session
+    /// active and preserving the application state owned by the caller.
+    ///
+    /// Fullscreen-to-inline leaves the alternate screen and resets the inline
+    /// anchor so the next inline frame commits finalized transcript rows to
+    /// native scrollback once. Inline-to-fullscreen clears the live region
+    /// first, enters the alternate screen, and starts a fresh fullscreen frame
+    /// buffer. On failure the original mode remains active.
+    pub fn set_mode(&mut self, mode: TerminalMode) -> Result<(), TuiError> {
+        if !self.state.is_active() {
+            return Err(TuiError::terminal("terminal session is not active"));
+        }
+        if self.mode == mode {
+            return Ok(());
+        }
+        let _span = tracing::debug_span!("tui.set_mode").entered();
+        match (self.mode, mode) {
+            (TerminalMode::Fullscreen, TerminalMode::Inline) => {
+                self.emit_bytes(b"\x1b[?1049l\x1b[?25h\x1b[0m")?;
+                self.mode = TerminalMode::Inline;
+                TERMINAL_ACTIVE.store(active_code(TerminalMode::Inline), Ordering::SeqCst);
+                self.inline.reset_anchor();
+                Ok(())
+            }
+            (TerminalMode::Inline, TerminalMode::Fullscreen) => {
+                let fresh = new_terminal(&self.capture)?;
+                let mut bytes = self.inline.leave_normal_screen();
+                bytes.extend_from_slice(b"\x1b[?1049h\x1b[2J\x1b[H");
+                if let Err(error) = self.emit_bytes(&bytes) {
+                    let _ = self.emit_bytes(b"\x1b[?1049l\x1b[?25h");
+                    self.inline.reset_anchor();
+                    return Err(error);
+                }
+                self.terminal = fresh;
+                self.mode = TerminalMode::Fullscreen;
+                TERMINAL_ACTIVE.store(active_code(TerminalMode::Fullscreen), Ordering::SeqCst);
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn emit_bytes(&mut self, bytes: &[u8]) -> Result<(), TuiError> {
+        let output = &mut self.output;
+        output.frame(|writer| writer.write_all(bytes).map_err(TuiError::from))
     }
 
     /// Capability profile used for frame synchronization and control gating.
@@ -256,24 +376,35 @@ impl TerminalSession {
         Ok((size.width, size.height))
     }
 
-    /// Leave the alternate screen and raw mode.
+    /// Leave the active screen mode and raw mode.
     ///
-    /// Idempotent: restoring an already-restored session is a no-op.
+    /// Only fullscreen mode leaves the alternate screen; inline restore leaves
+    /// native scrollback intact. Idempotent: restoring an already-restored
+    /// session is a no-op.
     pub fn restore(&mut self) -> Result<(), TuiError> {
         if !self.state.is_active() {
             return Ok(());
         }
         let _span = tracing::debug_span!("tui.restore").entered();
-        restore_terminal_io()?;
+        if self.mode == TerminalMode::Inline {
+            // Clear only the live region; committed transcript rows stay in
+            // native scrollback.
+            let bytes = self.inline.leave_normal_screen();
+            if !bytes.is_empty() {
+                let _ = self.emit_bytes(&bytes);
+            }
+        }
+        restore_terminal_io(self.mode == TerminalMode::Fullscreen)?;
         self.state.deactivate();
-        TERMINAL_ACTIVE.store(false, Ordering::SeqCst);
+        TERMINAL_ACTIVE.store(ACTIVE_INACTIVE, Ordering::SeqCst);
         Ok(())
     }
 
-    /// Re-enter the alternate screen and raw mode after a restore.
+    /// Re-enter raw mode and the active screen mode after a restore.
     ///
-    /// Idempotent: re-entering an active session is a no-op. Clears the
-    /// ratatui terminal so stale cells from before the handoff are redrawn.
+    /// Idempotent: re-entering an active session is a no-op. Fullscreen resets
+    /// the ratatui buffer so stale cells from before the handoff are redrawn;
+    /// inline starts a new segment without clearing scrollback.
     pub fn reenter(&mut self) -> Result<(), TuiError> {
         if self.state.is_active() {
             return Ok(());
@@ -281,37 +412,43 @@ impl TerminalSession {
         let _span = tracing::debug_span!("tui.reenter").entered();
         enable_raw_mode()?;
         let mut stdout = std::io::stdout();
-        if let Err(error) = execute!(stdout, EnterAlternateScreen, EnableBracketedPaste) {
-            let _ = disable_raw_mode();
-            return Err(error.into());
-        }
-        if let Err(error) = self.terminal.clear() {
-            let _ = self.capture.take();
-            let _ = restore_terminal_io();
-            return Err(error.into());
-        }
-        let clear_bytes = match self.capture.take() {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                let _ = restore_terminal_io();
-                return Err(error.into());
+        let entered = match self.mode {
+            TerminalMode::Fullscreen => {
+                execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)
             }
+            TerminalMode::Inline => execute!(stdout, EnableBracketedPaste),
         };
-        if let Err(error) = self
-            .output
-            .frame(|writer| writer.write_all(&clear_bytes).map_err(TuiError::from))
-        {
-            let _ = restore_terminal_io();
-            return Err(error);
+        if let Err(error) = entered {
+            let _ = restore_terminal_io(self.mode == TerminalMode::Fullscreen);
+            return Err(error.into());
+        }
+        match self.mode {
+            TerminalMode::Fullscreen => {
+                let fresh = match new_terminal(&self.capture) {
+                    Ok(terminal) => terminal,
+                    Err(error) => {
+                        let _ = restore_terminal_io(true);
+                        return Err(error);
+                    }
+                };
+                if let Err(error) = self.emit_bytes(b"\x1b[2J\x1b[H") {
+                    let _ = restore_terminal_io(true);
+                    return Err(error);
+                }
+                self.terminal = fresh;
+            }
+            TerminalMode::Inline => {
+                self.inline.reset_anchor();
+            }
         }
         self.state.activate();
-        TERMINAL_ACTIVE.store(true, Ordering::SeqCst);
+        TERMINAL_ACTIVE.store(active_code(self.mode), Ordering::SeqCst);
         Ok(())
     }
 
     /// Suspend the process with `SIGTSTP`, restoring the terminal first.
     ///
-    /// After the process resumes, the terminal is re-entered.
+    /// After the process resumes, the terminal is re-entered in the same mode.
     #[cfg(unix)]
     pub fn suspend(&mut self) -> Result<(), TuiError> {
         let _span = tracing::debug_span!("tui.suspend").entered();
@@ -333,6 +470,12 @@ impl TerminalSession {
     pub fn suspend(&mut self) -> Result<(), TuiError> {
         Ok(())
     }
+}
+
+fn new_terminal(
+    capture: &CaptureWriter,
+) -> Result<ratatui::Terminal<CrosstermBackend<CaptureWriter>>, TuiError> {
+    ratatui::Terminal::new(CrosstermBackend::new(capture.clone())).map_err(TuiError::from)
 }
 
 impl Drop for TerminalSession {

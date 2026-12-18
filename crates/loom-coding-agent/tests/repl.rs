@@ -75,6 +75,7 @@ fn cli_args_empty() {
             output_format: OutputFormat::Text,
             model: None,
             permission_mode: None,
+            ui_mode: None,
             session: None,
         }
     );

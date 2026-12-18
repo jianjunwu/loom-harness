@@ -9,6 +9,7 @@ use loom_core::{ContentBlock, Message, Role};
 use crate::editor::Composer;
 use crate::keymap::KeyMap;
 use crate::slash::{SlashCommand, SlashPalette, builtin_commands, merge_commands};
+use crate::term::TerminalMode;
 use crate::transcript::{RenderOptions, Transcript};
 use crate::width::{sanitize_text, truncate_with_ellipsis};
 
@@ -81,6 +82,8 @@ pub struct AppState {
     pub viewport_width: usize,
     /// Viewport height in rows.
     pub viewport_height: usize,
+    /// Active terminal display mode.
+    pub terminal_mode: TerminalMode,
     /// Last contiguous event cursor for the current session log epoch.
     pub(crate) cursor: Option<SessionCursor>,
 }
@@ -127,6 +130,7 @@ impl AppState {
             fork_choices: fork_choices_from_snapshot(snapshot),
             viewport_width: DEFAULT_VIEWPORT_WIDTH,
             viewport_height: DEFAULT_VIEWPORT_HEIGHT,
+            terminal_mode: TerminalMode::Fullscreen,
             cursor: Some(SessionCursor::from_snapshot(snapshot)),
         };
         state.ensure_pending_modals();

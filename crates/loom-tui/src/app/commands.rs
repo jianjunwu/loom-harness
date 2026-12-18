@@ -6,6 +6,7 @@ use loom_protocol::{PromptContent, StreamingBehavior};
 
 use crate::editor::Composer;
 use crate::slash::{SlashCommand, parse_slash};
+use crate::term::TerminalMode;
 
 use super::effects::{Effect, ForkChoice, SessionTarget};
 use super::modals::{Modal, PickerMode, THINKING_LEVELS};
@@ -137,6 +138,25 @@ impl AppState {
                     selected,
                 });
                 Vec::new()
+            }
+            "display" => {
+                let trimmed = arguments.trim();
+                let requested = if trimmed.is_empty() {
+                    Some(match self.terminal_mode {
+                        TerminalMode::Fullscreen => TerminalMode::Inline,
+                        TerminalMode::Inline => TerminalMode::Fullscreen,
+                    })
+                } else {
+                    TerminalMode::parse(trimmed)
+                };
+                match requested {
+                    Some(mode) => vec![Effect::SetTerminalMode(mode)],
+                    None => {
+                        self.transcript
+                            .push_error("usage: /display [fullscreen|inline]".to_string());
+                        Vec::new()
+                    }
+                }
             }
             "plan" => match arguments.to_ascii_lowercase().as_str() {
                 "" => {

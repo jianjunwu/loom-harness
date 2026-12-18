@@ -1,0 +1,195 @@
+//! Inline-mode live region composition.
+//!
+//! The inline renderer keeps only uncommitted rows plus the bottom chrome in a
+//! bounded live region; finalized rows are emitted to native scrollback by the
+//! terminal session. This module composes that live region into a ratatui
+//! buffer, reusing the same regions and overlays as the fullscreen scene.
+
+use ratatui::buffer::Buffer;
+use ratatui::layout::{Position, Rect};
+use ratatui::text::Line;
+use ratatui::widgets::{Block, Clear, Paragraph, Widget};
+
+use crate::app::AppState;
+use crate::theme::Theme;
+
+use super::chrome::box_inner;
+use super::composer::{attachments_line, composer_window, compute_layout};
+use super::footer::footer_line;
+use super::modal::compose_modal;
+use super::palette::compose_palette;
+
+/// Maximum height reserved for modal dialogs in the inline live region.
+const MODAL_LIVE_MIN_HEIGHT: u16 = 16;
+/// Maximum visible palette rows when reserving live transcript space.
+const PALETTE_MAX_VISIBLE_ROWS: usize = 7;
+
+/// Composed live region ready for ANSI serialization.
+pub(crate) struct InlineLive {
+    pub buffer: Buffer,
+    pub height: u16,
+    /// Cursor position relative to the live layer, or `None` when hidden.
+    pub cursor: Option<Position>,
+}
+
+/// Compose the bounded inline live region for `state`.
+///
+/// `committed_cells` is the number of leading cells already emitted to native
+/// scrollback and `has_previous_content` says whether any committed cell drew
+/// rows (so a separator precedes the first live cell). The region is bounded
+/// by `max_height` (the terminal height) and grows to fit live content, modal
+/// dialogs, or the command palette as needed.
+pub(crate) fn compose_inline_live(
+    state: &mut AppState,
+    committed_cells: usize,
+    has_previous_content: bool,
+    width: u16,
+    max_height: u16,
+    theme: &Theme,
+) -> InlineLive {
+    state.set_viewport(width as usize, max_height as usize);
+    if width == 0 || max_height == 0 {
+        return InlineLive {
+            buffer: Buffer::empty(Rect::new(0, 0, width, max_height)),
+            height: 0,
+            cursor: None,
+        };
+    }
+
+    let composer_render = state.composer.render(state.composer_width(), theme);
+    let composer_lines = composer_render.lines.len();
+    let has_attachments = !state.attachments.is_empty();
+    let options = state.render_options();
+    let total = state.transcript.remaining_total_rows(
+        committed_cells,
+        has_previous_content,
+        width as usize,
+        theme,
+        options,
+    );
+    let modal_open = !state.modals.is_empty();
+    let palette_active = !modal_open && !state.palette.matches().is_empty();
+    let palette_height = if palette_active {
+        (state.palette.matches().len().min(PALETTE_MAX_VISIBLE_ROWS) + 2) as u16
+    } else {
+        0
+    };
+
+    let mut live_height = max_height;
+    for _ in 0..4 {
+        let area = Rect::new(0, 0, width, live_height);
+        let layout = compute_layout(area, has_attachments, composer_lines);
+        let chrome = live_height.saturating_sub(layout.transcript.height);
+        let mut wanted_transcript = total.min(max_height as usize) as u16;
+        if palette_active {
+            wanted_transcript = wanted_transcript.max(palette_height);
+        }
+        let wanted_transcript = wanted_transcript.min(max_height);
+        let mut desired = chrome.saturating_add(wanted_transcript);
+        if modal_open {
+            desired = desired.max(MODAL_LIVE_MIN_HEIGHT.min(max_height));
+        }
+        let desired = desired.clamp(1, max_height);
+        if desired == live_height {
+            break;
+        }
+        live_height = desired;
+    }
+
+    let area = Rect::new(0, 0, width, live_height);
+    let layout = compute_layout(area, has_attachments, composer_lines);
+    let rows = if layout.transcript.height > 0 {
+        state.transcript.render_live_rows(
+            committed_cells,
+            has_previous_content,
+            layout.transcript.width as usize,
+            layout.transcript.height as usize,
+            theme,
+            options,
+        )
+    } else {
+        Vec::new()
+    };
+
+    let mut buffer = Buffer::empty(area);
+    Block::default().style(theme.base).render(area, &mut buffer);
+    if !rows.is_empty() {
+        let lines: Vec<Line<'static>> = rows.into_iter().map(|row| row.line).collect();
+        Paragraph::new(lines)
+            .style(theme.base)
+            .render(layout.transcript, &mut buffer);
+    }
+    if let Some(rect) = layout.attachments {
+        let names: Vec<String> = state
+            .attachments
+            .iter()
+            .map(|chip| chip.name.clone())
+            .collect();
+        let line = attachments_line(&names, rect.width as usize, theme);
+        Paragraph::new(vec![line])
+            .style(theme.base)
+            .render(rect, &mut buffer);
+    }
+    let mut composer_cursor = None;
+    if let Some(rect) = layout.composer {
+        let inner = box_inner(rect);
+        let mut inner_lines = Vec::new();
+        if inner.width > 0 && inner.height > 0 {
+            let cursor_row = composer_render.cursor_row as usize;
+            let (offset, rows) = composer_window(
+                composer_render.lines.len(),
+                cursor_row,
+                inner.height as usize,
+            );
+            if rows > 0 && offset < composer_render.lines.len() {
+                let end = (offset + rows).min(composer_render.lines.len());
+                inner_lines = composer_render.lines[offset..end].to_vec();
+            }
+            if !modal_open && cursor_row >= offset && cursor_row < offset + rows {
+                let col = (composer_render.cursor_col as usize)
+                    .min(inner.width.saturating_sub(1) as usize);
+                composer_cursor = Some(Position::new(
+                    inner.x + col as u16,
+                    inner.y + (cursor_row - offset) as u16,
+                ));
+            }
+        }
+        let lines = super::chrome::framed_box(rect, None, theme.border, &inner_lines);
+        Paragraph::new(lines)
+            .style(theme.base)
+            .render(rect, &mut buffer);
+    }
+    if let Some(rect) = layout.footer {
+        let line = footer_line(state, rect.width as usize, theme);
+        Paragraph::new(vec![line])
+            .style(theme.base)
+            .render(rect, &mut buffer);
+    }
+    let mut modal_cursor = None;
+    if palette_active && let Some(palette) = compose_palette(area, layout.transcript, state, theme)
+    {
+        Clear.render(palette.area, &mut buffer);
+        Paragraph::new(palette.lines)
+            .style(theme.base)
+            .render(palette.area, &mut buffer);
+    }
+    if let Some(modal) = state.modals.top()
+        && let Some(modal_scene) = compose_modal(area, modal, theme)
+    {
+        modal_cursor = modal_scene.cursor;
+        Clear.render(modal_scene.area, &mut buffer);
+        Paragraph::new(modal_scene.lines)
+            .style(theme.base)
+            .render(modal_scene.area, &mut buffer);
+    }
+    let cursor = if modal_open {
+        modal_cursor
+    } else {
+        composer_cursor
+    };
+    InlineLive {
+        buffer,
+        height: live_height,
+        cursor,
+    }
+}

@@ -139,6 +139,35 @@ fn mode_with_and_without_argument() {
 }
 
 #[test]
+fn display_switches_and_validates_mode() {
+    use loom_tui::TerminalMode;
+    let mut state = new_state();
+    assert_eq!(
+        run_slash(&mut state, "/display"),
+        vec![Effect::SetTerminalMode(TerminalMode::Inline)]
+    );
+    state.terminal_mode = TerminalMode::Inline;
+    assert_eq!(
+        run_slash(&mut state, "/display"),
+        vec![Effect::SetTerminalMode(TerminalMode::Fullscreen)]
+    );
+    assert_eq!(
+        run_slash(&mut state, "/display inline"),
+        vec![Effect::SetTerminalMode(TerminalMode::Inline)]
+    );
+    assert_eq!(
+        run_slash(&mut state, "/DISPLAY fullscreen"),
+        vec![Effect::SetTerminalMode(TerminalMode::Fullscreen)]
+    );
+    assert!(run_slash(&mut state, "/display bogus").is_empty());
+    assert!(
+        render(&mut state).contains("usage: /display [fullscreen|inline]"),
+        "{}",
+        render(&mut state)
+    );
+}
+
+#[test]
 fn plan_view_and_toggle() {
     let mut state = new_state();
     state.info.plan.contents = Some("1. do the thing".to_string());
@@ -383,6 +412,7 @@ fn help_lists_commands_including_server_commands() {
         Some(Modal::Info { title, body, .. }) => {
             assert_eq!(title, "Help");
             assert!(body.contains("/model"), "{body}");
+            assert!(body.contains("/display"), "{body}");
             assert!(body.contains("/deploy"), "{body}");
             assert!(body.contains("Deploy the app"), "{body}");
         }
@@ -422,7 +452,7 @@ fn server_commands_are_dispatched_case_insensitively() {
         }]
     );
     // Server overrides merge in place, keeping the builtin count plus deploy.
-    assert_eq!(state.commands.len(), 17);
+    assert_eq!(state.commands.len(), 18);
     assert_eq!(
         state
             .commands

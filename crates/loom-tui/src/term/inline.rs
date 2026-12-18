@@ -1,0 +1,645 @@
+//! Deterministic inline-scrollback renderer.
+//!
+//! The renderer keeps a bounded live region in place below native scrollback.
+//! Finalized transcript rows are serialized once and emitted with newlines so
+//! they become permanent scrollback; the live region is cleared and repainted
+//! relative to a tracked home position. The terminal cursor is parked either
+//! at the scene cursor or hidden at the live-region home so the next frame can
+//! return home without cursor-position queries.
+
+use ratatui::buffer::Buffer;
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::Line;
+
+use crate::app::AppState;
+use crate::theme::Theme;
+use crate::view::inline::compose_inline_live;
+use crate::width::display_width;
+
+#[derive(Debug, Default)]
+pub(crate) struct InlineRenderer {
+    committed_cells: usize,
+    committed_content: bool,
+    generation: Option<u64>,
+    anchor_known: bool,
+    live_height: u16,
+    /// Cursor position relative to the live-region home (row, column).
+    cursor_row: u16,
+    cursor_col: u16,
+    size: Option<(u16, u16)>,
+}
+
+impl InlineRenderer {
+    /// Forget the physical cursor anchor; the next frame starts a new segment
+    /// at the current cursor line without moving up or clearing history.
+    pub(crate) fn reset_anchor(&mut self) {
+        self.anchor_known = false;
+        self.live_height = 0;
+        self.cursor_row = 0;
+        self.cursor_col = 0;
+        self.size = None;
+    }
+
+    /// Bytes that clear the live region and park the cursor at its home row.
+    ///
+    /// Used when leaving inline mode for the alternate screen so the normal
+    /// screen is left with only committed history above the cursor.
+    pub(crate) fn leave_normal_screen(&mut self) -> Vec<u8> {
+        let mut out = Vec::new();
+        if self.anchor_known && self.live_height > 0 {
+            out.extend_from_slice(b"\r\x1b[0m");
+            if self.cursor_row > 0 {
+                out.extend_from_slice(format!("\x1b[{}A", self.cursor_row).as_bytes());
+            }
+            out.extend_from_slice(b"\r\x1b[J\x1b[0m\x1b[?25h");
+        }
+        self.reset_anchor();
+        out
+    }
+
+    /// Build the bytes for one inline frame, updating internal anchor state.
+    pub(crate) fn build_frame(
+        &mut self,
+        state: &mut AppState,
+        width: u16,
+        height: u16,
+        theme: &Theme,
+    ) -> Vec<u8> {
+        state.set_viewport(width as usize, height as usize);
+        if width == 0 || height == 0 {
+            return Vec::new();
+        }
+
+        let generation = state.transcript.generation();
+        if self.generation != Some(generation) {
+            self.generation = Some(generation);
+            self.committed_cells = 0;
+            self.committed_content = false;
+        }
+        let options = state.render_options();
+        let (committed, next_cell, content) = state.transcript.commit_finalized_lines(
+            self.committed_cells,
+            self.committed_content,
+            width as usize,
+            theme,
+            options,
+        );
+        self.committed_cells = next_cell;
+        self.committed_content = content;
+
+        let live = compose_inline_live(
+            state,
+            self.committed_cells,
+            self.committed_content,
+            width,
+            height,
+            theme,
+        );
+        let live_height = live.height;
+        if live_height == 0 {
+            return Vec::new();
+        }
+
+        let mut out = Vec::with_capacity(1024);
+        let previous_size = self.size;
+        let size_changed = previous_size != Some((width, height));
+        let rows_shrunk = previous_size.is_some_and(|(_, old_height)| height < old_height);
+        let safe_relative = if rows_shrunk {
+            // Home row is at most old_height - live_height, so a parked cursor
+            // cannot exceed this bound. If the new height is greater, the
+            // resize could not have clamped the cursor onto committed history.
+            let max_cursor_row = previous_size
+                .map(|(_, old_height)| {
+                    old_height
+                        .saturating_sub(self.live_height)
+                        .saturating_add(self.cursor_row)
+                })
+                .unwrap_or(0);
+            height > max_cursor_row
+        } else {
+            true
+        };
+
+        if !self.anchor_known {
+            out.extend_from_slice(b"\r\x1b[0m");
+            self.anchor_known = true;
+            self.live_height = 0;
+            self.cursor_row = 0;
+            self.cursor_col = 0;
+        } else if size_changed && rows_shrunk && !safe_relative {
+            // A clipped cursor may have been clamped onto the last committed
+            // row. Move to a fresh line first; scrolling preserves that row in
+            // scrollback instead of erasing it.
+            out.extend_from_slice(b"\r\n\x1b[0m\r\x1b[J");
+        } else {
+            out.extend_from_slice(b"\r\x1b[0m");
+            if self.cursor_row > 0 {
+                out.extend_from_slice(format!("\x1b[{}A", self.cursor_row).as_bytes());
+            }
+            out.extend_from_slice(b"\x1b[J");
+        }
+
+        for line in committed {
+            write_styled_line(&mut out, &line, theme);
+            out.extend_from_slice(b"\x1b[0m\r\n");
+        }
+
+        let live_width = live.buffer.area.width;
+        for y in 0..live_height {
+            out.extend_from_slice(b"\x1b[0m");
+            write_buffer_row(&mut out, &live.buffer, y, live_width);
+            if y + 1 < live_height {
+                out.extend_from_slice(b"\x1b[0m\r\n");
+            }
+        }
+
+        out.extend_from_slice(b"\r");
+        let cursor = live
+            .cursor
+            .filter(|pos| pos.x < width && pos.y < live_height);
+        match cursor {
+            Some(pos) => {
+                let up = live_height.saturating_sub(1).saturating_sub(pos.y);
+                if up > 0 {
+                    out.extend_from_slice(format!("\x1b[{up}A").as_bytes());
+                }
+                if pos.x > 0 {
+                    out.extend_from_slice(format!("\x1b[{}C", pos.x).as_bytes());
+                }
+                out.extend_from_slice(b"\x1b[?25h");
+                self.cursor_row = pos.y;
+                self.cursor_col = pos.x;
+            }
+            None => {
+                let up = live_height.saturating_sub(1);
+                if up > 0 {
+                    out.extend_from_slice(format!("\x1b[{up}A").as_bytes());
+                }
+                out.extend_from_slice(b"\x1b[?25l");
+                self.cursor_row = 0;
+                self.cursor_col = 0;
+            }
+        }
+        self.live_height = live_height;
+        self.size = Some((width, height));
+        out
+    }
+}
+
+type StyleKey = (Color, Color, Modifier);
+
+fn write_style(out: &mut Vec<u8>, key: StyleKey) {
+    let (fg, bg, modifier) = key;
+    out.extend_from_slice(b"\x1b[0m");
+    let mut codes: Vec<String> = Vec::new();
+    if modifier.contains(Modifier::BOLD) {
+        codes.push("1".to_string());
+    }
+    if modifier.contains(Modifier::DIM) {
+        codes.push("2".to_string());
+    }
+    if modifier.contains(Modifier::ITALIC) {
+        codes.push("3".to_string());
+    }
+    if modifier.contains(Modifier::UNDERLINED) {
+        codes.push("4".to_string());
+    }
+    if modifier.contains(Modifier::SLOW_BLINK) {
+        codes.push("5".to_string());
+    }
+    if modifier.contains(Modifier::RAPID_BLINK) {
+        codes.push("6".to_string());
+    }
+    if modifier.contains(Modifier::REVERSED) {
+        codes.push("7".to_string());
+    }
+    if modifier.contains(Modifier::HIDDEN) {
+        codes.push("8".to_string());
+    }
+    if modifier.contains(Modifier::CROSSED_OUT) {
+        codes.push("9".to_string());
+    }
+    push_color_codes(&mut codes, fg, true);
+    push_color_codes(&mut codes, bg, false);
+    if !codes.is_empty() {
+        out.extend_from_slice(b"\x1b[");
+        out.extend_from_slice(codes.join(";").as_bytes());
+        out.push(b'm');
+    }
+}
+
+fn push_color_codes(codes: &mut Vec<String>, color: Color, foreground: bool) {
+    let push_basic = |codes: &mut Vec<String>, code: u16| {
+        codes.push(if foreground { code } else { code + 10 }.to_string());
+    };
+    match color {
+        Color::Reset => {}
+        Color::Black => push_basic(codes, 30),
+        Color::Red => push_basic(codes, 31),
+        Color::Green => push_basic(codes, 32),
+        Color::Yellow => push_basic(codes, 33),
+        Color::Blue => push_basic(codes, 34),
+        Color::Magenta => push_basic(codes, 35),
+        Color::Cyan => push_basic(codes, 36),
+        Color::Gray => push_basic(codes, 37),
+        Color::DarkGray => push_basic(codes, 90),
+        Color::LightRed => push_basic(codes, 91),
+        Color::LightGreen => push_basic(codes, 92),
+        Color::LightYellow => push_basic(codes, 93),
+        Color::LightBlue => push_basic(codes, 94),
+        Color::LightMagenta => push_basic(codes, 95),
+        Color::LightCyan => push_basic(codes, 96),
+        Color::White => push_basic(codes, 97),
+        Color::Indexed(index) => {
+            if foreground {
+                codes.push(format!("38;5;{index}"));
+            } else {
+                codes.push(format!("48;5;{index}"));
+            }
+        }
+        Color::Rgb(r, g, b) => {
+            if foreground {
+                codes.push(format!("38;2;{r};{g};{b}"));
+            } else {
+                codes.push(format!("48;2;{r};{g};{b}"));
+            }
+        }
+    }
+}
+
+fn write_styled_line(out: &mut Vec<u8>, line: &Line<'_>, theme: &Theme) {
+    let line_style = theme.base.patch(line.style);
+    let mut last: Option<StyleKey> = None;
+    for span in &line.spans {
+        let style = line_style.patch(span.style);
+        let key = resolved_key(style);
+        if last != Some(key) {
+            write_style(out, key);
+            last = Some(key);
+        }
+        for ch in span.content.chars() {
+            if ch.is_control() {
+                out.push(b' ');
+            } else {
+                let mut buffer = [0_u8; 4];
+                out.extend_from_slice(ch.encode_utf8(&mut buffer).as_bytes());
+            }
+        }
+    }
+    if last.is_some() {
+        out.extend_from_slice(b"\x1b[0m");
+    }
+}
+
+fn resolved_key(style: Style) -> StyleKey {
+    let fg = style.fg.unwrap_or(Color::Reset);
+    let bg = style.bg.unwrap_or(Color::Reset);
+    let modifier = style.add_modifier.difference(style.sub_modifier);
+    (fg, bg, modifier)
+}
+
+fn write_buffer_row(out: &mut Vec<u8>, buffer: &Buffer, y: u16, width: u16) {
+    let mut x = 0u16;
+    let mut last: Option<StyleKey> = None;
+    while x < width {
+        let cell = &buffer[(x, y)];
+        let raw_symbol = cell.symbol();
+        let symbol = if raw_symbol.is_empty() || raw_symbol.chars().any(char::is_control) {
+            " "
+        } else {
+            raw_symbol
+        };
+        let symbol_width = display_width(symbol).max(1) as u16;
+        if x.saturating_add(symbol_width) > width {
+            break;
+        }
+        let key = (cell.fg, cell.bg, cell.modifier);
+        if last != Some(key) {
+            write_style(out, key);
+            last = Some(key);
+        }
+        out.extend_from_slice(symbol.as_bytes());
+        x = x.saturating_add(symbol_width);
+    }
+    if last.is_some() {
+        out.extend_from_slice(b"\x1b[0m");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use loom_app_client::{SessionInfo, SessionStatus, Snapshot, SnapshotMessage};
+    use loom_core::{ContentBlock, Message, Role, ToolResult};
+    use loom_protocol::{MessageDelta, SessionEvent};
+    use serde_json::json;
+    use vt100::Parser;
+
+    use crate::app::{AppState, Modal};
+    use crate::transcript::{RenderOptions, Transcript};
+
+    fn snapshot(messages: Vec<Message>) -> Snapshot {
+        Snapshot {
+            session_id: "session".to_string(),
+            log_epoch: 1,
+            seq: 1,
+            status: SessionStatus::Idle,
+            active_turn: None,
+            info: SessionInfo::default(),
+            messages: messages
+                .into_iter()
+                .map(|message| SnapshotMessage {
+                    entry_id: None,
+                    message,
+                })
+                .collect(),
+            history_cursor: None,
+            pending_interactions: Vec::new(),
+            usage: None,
+        }
+    }
+
+    fn state_from(messages: Vec<Message>) -> AppState {
+        AppState::from_snapshot(&snapshot(messages), "/work".to_string())
+    }
+
+    fn frame(renderer: &mut InlineRenderer, state: &mut AppState, w: u16, h: u16) -> String {
+        let bytes = renderer.build_frame(state, w, h, &Theme::dark());
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    fn line_text(line: &Line<'_>) -> String {
+        line.spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect()
+    }
+
+    fn streaming_delta(index: usize, delta: &str) -> SessionEvent {
+        SessionEvent::MessageDelta {
+            message_id: "a1".to_string(),
+            delta: MessageDelta::TextDelta {
+                index,
+                delta: delta.to_string(),
+            },
+        }
+    }
+
+    #[test]
+    fn startup_replay_commits_finalized_history_once() {
+        let mut state = state_from(vec![
+            Message::user("STARTUP_PROMPT"),
+            Message::assistant_text("STARTUP_ANSWER"),
+        ]);
+        let mut renderer = InlineRenderer::default();
+
+        let first = frame(&mut renderer, &mut state, 80, 24);
+        assert!(first.contains("STARTUP_PROMPT"), "{first}");
+        assert!(first.contains("STARTUP_ANSWER"), "{first}");
+        assert_eq!(renderer.committed_cells, 2);
+        assert!(renderer.committed_content);
+        assert!(renderer.live_height <= 24);
+
+        let second = frame(&mut renderer, &mut state, 80, 24);
+        assert!(!second.contains("STARTUP_PROMPT"), "{second}");
+        assert!(!second.contains("STARTUP_ANSWER"), "{second}");
+        assert_eq!(renderer.committed_cells, 2);
+        assert!(
+            second.contains("\x1b[J"),
+            "live region redraw clears in place"
+        );
+    }
+
+    #[test]
+    fn streaming_rows_stay_live_until_finalized_then_commit_once() {
+        let mut state = state_from(Vec::new());
+        let mut renderer = InlineRenderer::default();
+        state.transcript.apply_event(&SessionEvent::MessageStart {
+            message_id: "a1".to_string(),
+            role: Role::Assistant,
+            turn_id: "turn-1".to_string(),
+        });
+        state
+            .transcript
+            .apply_event(&streaming_delta(0, "STREAM_OLD"));
+
+        let mut parser = Parser::new(24, 80, 100);
+        let live = frame(&mut renderer, &mut state, 80, 24);
+        assert!(live.contains("STREAM_OLD"), "{live}");
+        assert_eq!(renderer.committed_cells, 0);
+        parser.process(live.as_bytes());
+        assert!(parser.screen().contents().contains("STREAM_OLD"));
+
+        state.transcript.apply_event(&SessionEvent::MessageEnd {
+            message_id: "a1".to_string(),
+            message: Message::assistant_text("FINAL_ANSWER"),
+            context: None,
+        });
+        let committed = frame(&mut renderer, &mut state, 80, 24);
+        assert!(committed.contains("FINAL_ANSWER"), "{committed}");
+        assert_eq!(renderer.committed_cells, 1);
+        parser.process(committed.as_bytes());
+        let screen = parser.screen().contents();
+        assert!(screen.contains("FINAL_ANSWER"), "{screen}");
+        assert!(!screen.contains("STREAM_OLD"), "{screen}");
+
+        let idle = frame(&mut renderer, &mut state, 80, 24);
+        assert!(!idle.contains("FINAL_ANSWER"), "{idle}");
+        assert_eq!(renderer.committed_cells, 1);
+    }
+
+    #[test]
+    fn commit_boundary_stops_at_unfinalized_cell_and_resumes() {
+        let mut transcript = Transcript::from_snapshot(&snapshot(vec![
+            Message::user("COMMITTED_USER"),
+            Message::assistant(vec![ContentBlock::tool_call(
+                "call-1",
+                "bash",
+                json!({"command": "echo hi"}),
+            )]),
+        ]));
+        let theme = Theme::dark();
+        let options = RenderOptions::default();
+        let (rows, next, content) =
+            transcript.commit_finalized_lines(0, false, 80, &theme, options);
+        let text: Vec<String> = rows.iter().map(line_text).collect();
+        assert!(text.iter().any(|line| line.contains("COMMITTED_USER")));
+        assert!(!text.iter().any(|line| line.contains("bash")));
+        // The finalized user cell and empty finalized assistant cell are
+        // consumed; the running tool cell stops the commit.
+        assert_eq!(next, 2);
+        assert!(content);
+
+        let (again, next_again, _) =
+            transcript.commit_finalized_lines(next, content, 80, &theme, options);
+        assert!(again.is_empty());
+        assert_eq!(next_again, next);
+
+        transcript.apply_event(&SessionEvent::ToolEnd {
+            tool_call_id: "call-1".to_string(),
+            tool_name: "bash".to_string(),
+            result: ToolResult::text("DONE_OUTPUT"),
+            is_error: false,
+            error: None,
+            duration_ms: Some(5),
+            truncated: None,
+        });
+        let (rows, next, _) = transcript.commit_finalized_lines(next, content, 80, &theme, options);
+        assert_eq!(next, 3);
+        assert!(!rows.is_empty());
+        assert!(
+            rows[0].spans.is_empty(),
+            "separator is inserted before the resumed cell"
+        );
+        let text: Vec<String> = rows.iter().map(line_text).collect();
+        assert!(
+            text.iter().any(|line| line.contains("DONE_OUTPUT")),
+            "{text:?}"
+        );
+    }
+
+    #[test]
+    fn resize_redraws_live_region_without_rewriting_committed_history() {
+        let mut state = state_from(vec![Message::user("RESIZE_HISTORY")]);
+        let mut renderer = InlineRenderer::default();
+        let mut parser = Parser::new(12, 80, 100);
+        let first = frame(&mut renderer, &mut state, 80, 12);
+        parser.process(first.as_bytes());
+        assert!(parser.screen().contents().contains("RESIZE_HISTORY"));
+        assert_eq!(renderer.committed_cells, 1);
+
+        parser.set_size(8, 60);
+        let resized = frame(&mut renderer, &mut state, 60, 8);
+        assert!(!resized.contains("RESIZE_HISTORY"), "{resized}");
+        assert_eq!(renderer.committed_cells, 1);
+        assert!(renderer.live_height <= 8);
+        parser.process(resized.as_bytes());
+        assert!(parser.screen().contents().contains("RESIZE_HISTORY"));
+        assert!(parser.screen().contents().contains("session"));
+
+        parser.set_size(10, 100);
+        let widened = frame(&mut renderer, &mut state, 100, 10);
+        assert!(!widened.contains("RESIZE_HISTORY"), "{widened}");
+        assert_eq!(renderer.committed_cells, 1);
+        assert!(renderer.live_height <= 10);
+    }
+
+    #[test]
+    fn modal_and_palette_render_inside_bounded_live_region() {
+        let mut state = state_from(vec![Message::user("COMMITTED")]);
+        let mut renderer = InlineRenderer::default();
+        let initial = frame(&mut renderer, &mut state, 60, 20);
+        assert!(initial.contains("COMMITTED"));
+        assert_eq!(renderer.committed_cells, 1);
+
+        state.modals.push(Modal::Info {
+            title: "InlineModalTitle".to_string(),
+            body: "InlineModalBody".to_string(),
+            scroll: 0,
+        });
+        let modal = frame(&mut renderer, &mut state, 60, 20);
+        assert_eq!(renderer.committed_cells, 1);
+        assert!(renderer.live_height <= 20);
+        assert!(modal.contains("InlineModalTitle"), "{modal}");
+        assert!(modal.contains("InlineModalBody"), "{modal}");
+        assert!(
+            modal.contains("\x1b[?25l"),
+            "composer cursor is suppressed while a modal is open"
+        );
+        assert!(!modal.contains("COMMITTED"), "history is not recommitted");
+
+        state.modals.clear();
+        state.composer.set_text("/dis");
+        state.sync_palette();
+        let palette = frame(&mut renderer, &mut state, 60, 20);
+        assert_eq!(renderer.committed_cells, 1);
+        assert!(renderer.live_height <= 20);
+        assert!(palette.contains("Commands"), "{palette}");
+        assert!(palette.contains("/display"), "{palette}");
+        assert!(!palette.contains("COMMITTED"));
+    }
+
+    #[test]
+    fn snapshot_replacement_starts_new_segment_without_erasing_history() {
+        let mut state = state_from(vec![Message::user("OLD_HISTORY")]);
+        let mut renderer = InlineRenderer::default();
+        let mut parser = Parser::new(20, 80, 100);
+        let first = frame(&mut renderer, &mut state, 80, 20);
+        assert!(first.contains("OLD_HISTORY"));
+        assert_eq!(renderer.committed_cells, 1);
+        parser.process(first.as_bytes());
+
+        state
+            .transcript
+            .replace_snapshot(&snapshot(vec![Message::user("NEW_HISTORY")]));
+        let next = frame(&mut renderer, &mut state, 80, 20);
+        assert_eq!(renderer.committed_cells, 1);
+        assert!(next.contains("NEW_HISTORY"), "{next}");
+        assert!(!next.contains("OLD_HISTORY"), "{next}");
+        assert!(!next.contains("\x1b[2J"), "history is never cleared");
+        parser.process(next.as_bytes());
+        let screen = parser.screen().contents();
+        assert!(screen.contains("OLD_HISTORY"), "{screen}");
+        assert!(screen.contains("NEW_HISTORY"), "{screen}");
+    }
+
+    #[test]
+    fn tiny_terminals_and_long_live_content_degrade_safely() {
+        let mut state = state_from(vec![Message::user("SMALL")]);
+        let mut renderer = InlineRenderer::default();
+        assert!(
+            renderer
+                .build_frame(&mut state, 0, 0, &Theme::dark())
+                .is_empty()
+        );
+        assert!(
+            renderer
+                .build_frame(&mut state, 80, 0, &Theme::dark())
+                .is_empty()
+        );
+        assert!(
+            renderer
+                .build_frame(&mut state, 0, 24, &Theme::dark())
+                .is_empty()
+        );
+        let one = renderer.build_frame(&mut state, 1, 1, &Theme::dark());
+        assert!(!one.is_empty());
+        assert!(renderer.live_height <= 1);
+
+        let long = "LIVE_LINE\n".repeat(200);
+        let mut state = state_from(Vec::new());
+        let mut renderer = InlineRenderer::default();
+        state.transcript.apply_event(&SessionEvent::MessageStart {
+            message_id: "a1".to_string(),
+            role: Role::Assistant,
+            turn_id: "turn-1".to_string(),
+        });
+        state.transcript.apply_event(&streaming_delta(0, &long));
+        let output = frame(&mut renderer, &mut state, 40, 10);
+        assert!(renderer.live_height <= 10);
+        assert!(renderer.live_height > 0);
+        assert_eq!(renderer.committed_cells, 0);
+        assert!(output.len() < long.len() * 8, "live output stays bounded");
+        assert!(
+            !output.contains("LIVE_LINE\nLIVE_LINE\nLIVE_LINE"),
+            "bounded rows"
+        );
+    }
+
+    #[test]
+    fn ansi_serializer_emits_theme_styles_for_vt100() {
+        let mut state = state_from(vec![Message::user("STYLED")]);
+        let mut renderer = InlineRenderer::default();
+        let output = renderer.build_frame(&mut state, 80, 24, &Theme::dark());
+        let mut parser = Parser::new(24, 80, 100);
+        parser.process(&output);
+        let screen = parser.screen();
+        assert!(screen.contents().contains("STYLED"));
+        let cells: Vec<_> = screen.cell(0, 0).into_iter().collect();
+        assert!(!cells.is_empty());
+        assert!(
+            !matches!(cells[0].fgcolor(), vt100::Color::Default),
+            "user marker should carry a resolved foreground color"
+        );
+    }
+}

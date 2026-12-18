@@ -9,6 +9,7 @@ mod chrome;
 mod composer;
 mod footer;
 mod format;
+pub(crate) mod inline;
 mod modal;
 mod palette;
 mod pickers;

@@ -6,6 +6,7 @@
 //! [`RenderOptions`]; the viewport renderer clones only the visible window.
 
 mod cell;
+mod inline;
 mod render;
 mod view;
 
@@ -69,6 +70,7 @@ pub struct Transcript {
     top: usize,
     unseen_output: bool,
     viewport: Viewport,
+    generation: u64,
 }
 
 impl Transcript {
@@ -83,6 +85,7 @@ impl Transcript {
             top: 0,
             unseen_output: false,
             viewport: Viewport::default(),
+            generation: 0,
         }
     }
 
@@ -108,9 +111,21 @@ impl Transcript {
         self.top = 0;
         self.unseen_output = false;
         self.viewport.total = 0;
+        self.generation = self.generation.wrapping_add(1);
         for entry in &snapshot.messages {
             self.push_snapshot_message(&entry.message);
         }
+    }
+
+    /// Monotonic counter incremented whenever the transcript is replaced from
+    /// a snapshot; inline rendering starts a new scrollback segment on change.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Whether any cell is still streaming or running.
+    pub fn has_unfinalized_cells(&self) -> bool {
+        self.cells.iter().any(|cell| !cell.is_finalized())
     }
 
     /// Ordered cells currently in the transcript.

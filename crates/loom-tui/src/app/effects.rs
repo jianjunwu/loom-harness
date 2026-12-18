@@ -15,6 +15,8 @@ use loom_app_client::{
 };
 use loom_protocol::{PromptContent, StreamingBehavior};
 
+use crate::term::TerminalMode;
+
 /// Current activity displayed by the spinner and status line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Activity {
@@ -161,6 +163,8 @@ pub enum Effect {
         /// Path to the file to attach.
         path: PathBuf,
     },
+    /// Switch the terminal UI between fullscreen and inline display modes.
+    SetTerminalMode(TerminalMode),
     /// Suspend the terminal UI and hand control back to the shell.
     Suspend,
     /// Quit the application.

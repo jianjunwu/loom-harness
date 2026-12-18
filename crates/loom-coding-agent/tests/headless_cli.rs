@@ -25,6 +25,7 @@ fn print_flag_forms_and_defaults() {
     assert_eq!(default.output_format, OutputFormat::Text);
     assert!(default.model.is_none());
     assert!(default.permission_mode.is_none());
+    assert!(default.ui_mode.is_none());
     assert!(default.session.is_none());
     assert!(!default.help);
     assert!(!default.version);
@@ -140,6 +141,27 @@ fn model_and_permission_mode_usage_errors() {
 }
 
 #[test]
+fn ui_mode_forms_and_usage_errors() {
+    for mode in ["fullscreen", "inline", "auto"] {
+        let spaced = parse(&["--ui-mode", mode]).unwrap();
+        assert_eq!(spaced.ui_mode.as_deref(), Some(mode));
+        let equals = parse(&[&format!("--ui-mode={mode}")]).unwrap();
+        assert_eq!(equals.ui_mode.as_deref(), Some(mode));
+    }
+    let normalized = parse(&["--ui-mode", " INLINE "]).unwrap();
+    assert_eq!(normalized.ui_mode.as_deref(), Some("inline"));
+
+    let invalid = parse(&["--ui-mode", "split"]).unwrap_err();
+    assert_usage_error(&invalid, &["ui mode", "split"]);
+    let invalid_eq = parse(&["--ui-mode=split"]).unwrap_err();
+    assert_usage_error(&invalid_eq, &["ui mode", "split"]);
+    let missing = parse(&["--ui-mode"]).unwrap_err();
+    assert_usage_error(&missing, &["--ui-mode"]);
+    let empty = parse(&["--ui-mode="]).unwrap_err();
+    assert_usage_error(&empty, &["--ui-mode"]);
+}
+
+#[test]
 fn session_flag_forms_and_usage_errors() {
     let session = parse(&["--print", "hi", "--session", "sess-1"]).unwrap();
     assert_eq!(session.session.as_deref(), Some("sess-1"));
@@ -179,6 +201,7 @@ fn usage_documents_headless_mode() {
         "--session <id>",
         "--model <id>",
         "--permission-mode <mode>",
+        "--ui-mode <mode>",
         "HEADLESS:",
         "fail closed",
         "approval",

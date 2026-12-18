@@ -1,0 +1,185 @@
+//! Inline-scrollback transcript helpers: finalized-prefix extraction and live
+//! tail rendering for the dynamic region below native scrollback.
+
+use ratatui::text::Line;
+
+use crate::theme::Theme;
+
+use super::{RenderOptions, Transcript, TranscriptRow, Viewport};
+
+impl Transcript {
+    /// Consume the finalized prefix starting at `from_cell`.
+    ///
+    /// Returns the committed lines, the next uncommitted cell index, and
+    /// whether any committed content exists (including earlier segments when
+    /// `had_content` is true). Empty finalized cells are consumed without
+    /// emitting rows. Rendering stops at the first unfinalized cell so live
+    /// content can never be committed ahead of an earlier live cell.
+    pub fn commit_finalized_lines(
+        &mut self,
+        from_cell: usize,
+        had_content: bool,
+        width: usize,
+        theme: &Theme,
+        options: RenderOptions,
+    ) -> (Vec<Line<'static>>, usize, bool) {
+        let width = width.max(1);
+        let len = self.cells.len();
+        let mut next = from_cell.min(len);
+        let mut rows = Vec::new();
+        let mut content = had_content;
+        while next < len {
+            if !self.cells[next].is_finalized() {
+                break;
+            }
+            self.cells[next].ensure_lines(width, theme, options);
+            let lines = self.cells[next].cached_lines();
+            if !lines.is_empty() {
+                if content {
+                    rows.push(Line::default());
+                }
+                rows.extend(lines.iter().cloned());
+                content = true;
+            }
+            next += 1;
+        }
+        (rows, next, content)
+    }
+
+    /// Total rows of the uncommitted suffix starting at `from_cell`.
+    ///
+    /// A leading separator row counts when earlier committed content exists
+    /// and the suffix has any nonempty cell. Ensures cached lines at `width`.
+    pub fn remaining_total_rows(
+        &mut self,
+        from_cell: usize,
+        has_previous_content: bool,
+        width: usize,
+        theme: &Theme,
+        options: RenderOptions,
+    ) -> usize {
+        let width = width.max(1);
+        let len = self.cells.len();
+        let start = from_cell.min(len);
+        let mut total = 0usize;
+        let mut any = has_previous_content;
+        for cell in &mut self.cells[start..] {
+            cell.ensure_lines(width, theme, options);
+            let len = cell.cached_lines().len();
+            if len == 0 {
+                continue;
+            }
+            if any {
+                total += 1;
+            }
+            total += len;
+            any = true;
+        }
+        total
+    }
+
+    /// Render the uncommitted suffix viewport rows.
+    ///
+    /// The suffix is treated as a document of its own: follow/top scroll state
+    /// and the stored viewport apply to the remaining rows. A blank separator
+    /// row is included before the first nonempty suffix cell when committed
+    /// content precedes it; that separator is never finalized.
+    pub fn render_live_rows(
+        &mut self,
+        from_cell: usize,
+        has_previous_content: bool,
+        width: usize,
+        height: usize,
+        theme: &Theme,
+        options: RenderOptions,
+    ) -> Vec<TranscriptRow> {
+        let width = width.max(1);
+        let len = self.cells.len();
+        let start = from_cell.min(len);
+        for cell in &mut self.cells[start..] {
+            cell.ensure_lines(width, theme, options);
+        }
+
+        let mut total = 0usize;
+        let mut any = has_previous_content;
+        for cell in &self.cells[start..] {
+            let lines = cell.cached_lines();
+            if lines.is_empty() {
+                continue;
+            }
+            if any {
+                total += 1;
+            }
+            total += lines.len();
+            any = true;
+        }
+
+        let max_top = total.saturating_sub(height);
+        let top = if self.follow {
+            max_top
+        } else {
+            self.top.min(max_top)
+        };
+        self.top = top;
+        if self.follow {
+            self.unseen_output = false;
+        }
+        let end = top.saturating_add(height).min(total);
+        self.viewport = Viewport {
+            width,
+            height,
+            total,
+        };
+        let mut out = Vec::new();
+        if end <= top {
+            return out;
+        }
+        let mut cursor = 0usize;
+        let mut any = has_previous_content;
+        let mut previous_finalized = false;
+        for cell in &self.cells[start..] {
+            let lines = cell.cached_lines();
+            if lines.is_empty() {
+                continue;
+            }
+            let finalized = cell.is_finalized();
+            let cell_id = cell.id();
+            if any {
+                if cursor >= top && cursor < end {
+                    out.push(TranscriptRow {
+                        line: Line::default(),
+                        cell_id: None,
+                        line_index: None,
+                        document_row: cursor,
+                        finalized: previous_finalized && finalized,
+                    });
+                }
+                cursor += 1;
+            }
+            any = true;
+            let cell_start = cursor;
+            let cell_end = cell_start + lines.len();
+            let from = top.max(cell_start);
+            let to = end.min(cell_end);
+            if from < to {
+                for (index, line) in lines
+                    .iter()
+                    .enumerate()
+                    .take(to - cell_start)
+                    .skip(from - cell_start)
+                {
+                    out.push(TranscriptRow {
+                        line: line.clone(),
+                        cell_id: Some(cell_id),
+                        line_index: Some(index),
+                        document_row: cell_start + index,
+                        finalized,
+                    });
+                }
+            }
+            cursor = cell_end;
+            previous_finalized = finalized;
+        }
+        out
+    }
+}

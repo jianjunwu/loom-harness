@@ -111,6 +111,13 @@ pub async fn run(args: Vec<String>) -> i32 {
     if let Some(mode) = &parsed.permission_mode {
         config.permission_mode = Some(mode.clone());
     }
+    if let Some(mode) = &parsed.ui_mode {
+        config.ui.mode = if mode == "auto" {
+            None
+        } else {
+            Some(mode.clone())
+        };
+    }
     if tui::should_use_tui(
         &parsed,
         std::io::stdin().is_terminal(),
