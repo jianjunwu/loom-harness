@@ -184,6 +184,110 @@ pub(crate) async fn execute_effect(
     }
 }
 
+/// Report an effect that failed before reaching the wire, such as one
+/// attempted while its connection is disconnected or resubscribing.
+///
+/// The outcome mirrors [`execute_effect`] so pending-switch counters and
+/// per-effect handlers observe the same variant they would after a real call.
+pub(crate) fn failure_outcome(effect: Effect, session_id: &str, error: ClientError) -> RpcOutcome {
+    match effect {
+        Effect::OpenSession { .. } => RpcOutcome::Opened(Err(error)),
+        Effect::ReloadTranscript => RpcOutcome::Reloaded(Err(error)),
+        Effect::RefreshSnapshot => RpcOutcome::Refreshed(Err(error)),
+        Effect::LoadHistory { before_entry_id } => RpcOutcome::History {
+            session_id: session_id.to_string(),
+            before_entry_id,
+            result: Err(error),
+        },
+        Effect::Prompt { .. } => RpcOutcome::Prompt(Err(error)),
+        Effect::Cancel => RpcOutcome::Mutation {
+            label: "cancel",
+            result: Err(error),
+        },
+        Effect::Compact => RpcOutcome::Mutation {
+            label: "compact",
+            result: Err(error),
+        },
+        Effect::SetModel(_) => RpcOutcome::Mutation {
+            label: "set model",
+            result: Err(error),
+        },
+        Effect::SetThinking(_) => RpcOutcome::Mutation {
+            label: "set thinking",
+            result: Err(error),
+        },
+        Effect::SetPermissionMode(_) => RpcOutcome::Mutation {
+            label: "set permission mode",
+            result: Err(error),
+        },
+        Effect::SetPlan(_) => RpcOutcome::Mutation {
+            label: "set plan",
+            result: Err(error),
+        },
+        Effect::Rename { .. } => RpcOutcome::Mutation {
+            label: "rename",
+            result: Err(error),
+        },
+        Effect::Fork(_) => RpcOutcome::Fork(Err(error)),
+        Effect::LoadTree => RpcOutcome::Tree {
+            session_id: session_id.to_string(),
+            result: Err(error),
+        },
+        Effect::SwitchLeaf { .. } => RpcOutcome::SwitchLeaf {
+            session_id: session_id.to_string(),
+            result: Err(error),
+        },
+        Effect::DeleteSession(session_id) => RpcOutcome::Deleted {
+            session_id,
+            result: Err(error),
+        },
+        Effect::LoadSessions => RpcOutcome::Sessions(Err(error)),
+        Effect::LoadModels => RpcOutcome::Models(Err(error)),
+        Effect::ResolveInteraction { interaction_id, .. } => RpcOutcome::Resolved {
+            interaction_id,
+            result: Err(error),
+        },
+        Effect::ExtensionUiResolve {
+            session_id,
+            request_id,
+            ..
+        } => RpcOutcome::ExtensionUiResolved {
+            session_id,
+            request_id,
+            result: Err(error),
+        },
+        Effect::RunCommand { name, .. } => RpcOutcome::CommandRun {
+            name,
+            result: Err(error),
+        },
+        Effect::ListExtensions => RpcOutcome::Extensions(Err(error)),
+        Effect::ReloadExtensions => RpcOutcome::ExtensionsReloaded(Err(error)),
+        Effect::AttachFile { path } => RpcOutcome::Attachment {
+            name: attachment_name(&path),
+            result: Err(error),
+        },
+        Effect::FileSearch { search_id, query } => RpcOutcome::FileSearch {
+            search_id,
+            query,
+            result: Err(error),
+        },
+        Effect::FileSearchCancel { search_id } => RpcOutcome::FileSearchCancelled {
+            search_id,
+            result: Err(error),
+        },
+        Effect::OpenSessionInNewTab { .. }
+        | Effect::CloseTab { .. }
+        | Effect::SetTerminalMode(_)
+        | Effect::CopySelection(_)
+        | Effect::OpenExternalEditor
+        | Effect::Suspend
+        | Effect::Quit => RpcOutcome::Error {
+            context: "effect",
+            error,
+        },
+    }
+}
+
 async fn attach_file(client: &AppClient, session_id: &str, path: PathBuf) -> RpcOutcome {
     let name = attachment_name(&path);
     let mime = mime_for_path(&path);

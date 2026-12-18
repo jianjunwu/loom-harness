@@ -1,12 +1,15 @@
 //! Event loop for the multi-tab shell runner.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossterm::event::EventStream as TermEventStream;
 use futures::StreamExt;
-use loom_app_client::{AppClient, ClientError, ClientEvent, EventStream as ClientEventStream};
-use tokio::sync::mpsc;
+use loom_app_client::{
+    AppClient, ClientError, ClientEvent, EventStream as ClientEventStream, SessionSubscribeResult,
+};
+use tokio::sync::{RwLock, mpsc};
 use tokio::task::JoinSet;
 use tokio::time::{MissedTickBehavior, interval_at, sleep_until};
 
@@ -19,7 +22,7 @@ use crate::mouse::MouseSettings;
 use crate::term::{TerminalMode, TerminalSession};
 use crate::theme::Theme;
 
-use super::effects::{execute_effect, open_session};
+use super::effects::{execute_effect, failure_outcome, open_session};
 use super::shell::{
     Shell, ShellEventResult, Tab, TabEffects, UnsubscribeOutcome, UnsubscribeTask,
     build_state_from_opened, execute_unsubscribe,
@@ -40,23 +43,42 @@ struct OutcomeEnvelope {
     outcome: RpcOutcome,
 }
 
-enum ShellOutcome {
+/// Fresh client and event stream delivered by a reconnect task.
+pub(crate) struct ReconnectedOutcome {
+    pub connection_id: String,
+    pub client: AppClient,
+    pub events: ClientEventStream,
+}
+
+/// Result of one resubscribe task.
+pub(crate) struct ResubscribeOutcome {
+    pub connection_id: String,
+    pub tab_id: u64,
+    pub session_id: String,
+    pub generation: u64,
+    pub result: Result<SessionSubscribeResult, ClientError>,
+}
+
+pub(crate) enum ShellOutcome {
     OpenTab {
         origin_tab_id: u64,
         connection_id: String,
         result: Result<OpenedSession, ClientError>,
     },
     Unsubscribe(UnsubscribeOutcome),
+    Reconnected(ReconnectedOutcome),
+    Resubscribed(Box<ResubscribeOutcome>),
 }
 
 async fn effect_worker(
-    clients: HashMap<String, AppClient>,
+    clients: Arc<RwLock<HashMap<String, AppClient>>>,
     mut rx: mpsc::UnboundedReceiver<EffectRequest>,
     tx: mpsc::UnboundedSender<OutcomeEnvelope>,
 ) {
     while let Some(request) = rx.recv().await {
-        let outcome = match clients.get(&request.connection_id) {
-            Some(client) => execute_effect(request.effect, client, &request.session_id).await,
+        let client = clients.read().await.get(&request.connection_id).cloned();
+        let outcome = match client {
+            Some(client) => execute_effect(request.effect, &client, &request.session_id).await,
             None => RpcOutcome::Error {
                 context: "effect",
                 error: ClientError::Protocol(format!(
@@ -77,7 +99,7 @@ async fn effect_worker(
     }
 }
 
-async fn forward_connection_events(
+pub(super) async fn forward_connection_events(
     connection_id: String,
     stream: &mut ClientEventStream,
     tx: mpsc::UnboundedSender<(String, ClientEvent)>,
@@ -122,12 +144,14 @@ pub(crate) async fn run_shell_loop(
     let (shell_tx, shell_rx) = mpsc::unbounded_channel::<ShellOutcome>();
     let (event_tx, event_rx) = mpsc::unbounded_channel::<(String, ClientEvent)>();
 
-    let clients: HashMap<String, AppClient> = shell
-        .connections
-        .iter()
-        .map(|connection| (connection.id.clone(), connection.client.clone()))
-        .collect();
-    let mut worker = tokio::spawn(effect_worker(clients, effect_rx, rpc_tx.clone()));
+    let clients: Arc<RwLock<HashMap<String, AppClient>>> = Arc::new(RwLock::new(
+        shell
+            .connections
+            .iter()
+            .map(|connection| (connection.id.clone(), connection.client.clone()))
+            .collect(),
+    ));
+    let mut worker = tokio::spawn(effect_worker(clients.clone(), effect_rx, rpc_tx.clone()));
 
     let mut forwarders = JoinSet::new();
     for (connection_id, mut stream) in streams {
@@ -136,7 +160,6 @@ pub(crate) async fn run_shell_loop(
             forward_connection_events(connection_id, &mut stream, tx).await;
         });
     }
-    drop(event_tx);
 
     let mut term_events = TermEventStream::new();
     let mut runner = Runner {
@@ -147,13 +170,18 @@ pub(crate) async fn run_shell_loop(
         mouse_settings,
         effect_tx,
         rpc_rx,
-        search_rpc_tx: rpc_tx,
+        outcome_tx: rpc_tx,
         shell_tx,
         shell_rx,
+        event_tx,
         event_rx,
         events_open: true,
         term_events: &mut term_events,
+        clients,
+        forwarders,
         search_tasks: JoinSet::new(),
+        reconnect_tasks: JoinSet::new(),
+        subscribe_tasks: JoinSet::new(),
         coalescer: FrameCoalescer::new(FRAME_INTERVAL),
         start: Instant::now(),
         pending_opens: 0,
@@ -164,10 +192,10 @@ pub(crate) async fn run_shell_loop(
     runner.coalescer.request_immediate(Duration::ZERO);
     let result = runner.run().await;
 
-    runner.search_tasks.abort_all();
-    while runner.search_tasks.join_next().await.is_some() {}
-    forwarders.abort_all();
-    while forwarders.join_next().await.is_some() {}
+    abort_tasks(&mut runner.search_tasks).await;
+    abort_tasks(&mut runner.subscribe_tasks).await;
+    abort_tasks(&mut runner.reconnect_tasks).await;
+    abort_tasks(&mut runner.forwarders).await;
     drop(runner);
 
     if tokio::time::timeout(WORKER_SHUTDOWN_TIMEOUT, &mut worker)
@@ -180,27 +208,37 @@ pub(crate) async fn run_shell_loop(
     result
 }
 
-struct Runner<'a> {
+async fn abort_tasks(tasks: &mut JoinSet<()>) {
+    tasks.abort_all();
+    while tasks.join_next().await.is_some() {}
+}
+
+pub(super) struct Runner<'a> {
     session: &'a mut TerminalSession,
     theme: &'a Theme,
-    shell: Shell,
+    pub(super) shell: Shell,
     options: RunOptions,
     mouse_settings: MouseSettings,
     effect_tx: mpsc::UnboundedSender<EffectRequest>,
     rpc_rx: mpsc::UnboundedReceiver<OutcomeEnvelope>,
-    search_rpc_tx: mpsc::UnboundedSender<OutcomeEnvelope>,
-    shell_tx: mpsc::UnboundedSender<ShellOutcome>,
+    outcome_tx: mpsc::UnboundedSender<OutcomeEnvelope>,
+    pub(super) shell_tx: mpsc::UnboundedSender<ShellOutcome>,
     shell_rx: mpsc::UnboundedReceiver<ShellOutcome>,
+    pub(super) event_tx: mpsc::UnboundedSender<(String, ClientEvent)>,
     event_rx: mpsc::UnboundedReceiver<(String, ClientEvent)>,
     events_open: bool,
     term_events: &'a mut TermEventStream,
+    pub(super) clients: Arc<RwLock<HashMap<String, AppClient>>>,
+    pub(super) forwarders: JoinSet<()>,
     search_tasks: JoinSet<()>,
-    coalescer: FrameCoalescer,
-    start: Instant,
+    pub(super) reconnect_tasks: JoinSet<()>,
+    pub(super) subscribe_tasks: JoinSet<()>,
+    pub(super) coalescer: FrameCoalescer,
+    pub(super) start: Instant,
     pending_opens: usize,
     pending_unsubscribes: usize,
     quit_requested: bool,
-    disconnected: bool,
+    pub(super) disconnected: bool,
 }
 
 impl Runner<'_> {
@@ -227,7 +265,7 @@ impl Runner<'_> {
                 }
                 event = self.event_rx.recv(), if self.events_open => {
                     match event {
-                        Some((connection_id, event)) => self.handle_connection_event(connection_id, event)?,
+                        Some((connection_id, event)) => self.handle_connection_event(connection_id, event).await?,
                         None => self.events_open = false,
                     }
                 }
@@ -239,7 +277,7 @@ impl Runner<'_> {
                 }
                 outcome = self.shell_rx.recv() => {
                     match outcome {
-                        Some(outcome) => self.handle_shell_outcome(outcome)?,
+                        Some(outcome) => self.handle_shell_outcome(outcome).await?,
                         None => break Err(TuiError::terminal("shell task channel stopped")),
                     }
                 }
@@ -332,7 +370,7 @@ impl Runner<'_> {
                     origin_tab_id,
                     connection_id,
                     SessionTarget::New { model: None },
-                );
+                )?;
             }
             Some(Action::CloseTab) => self.handle_close_action()?,
             Some(Action::NextTab) => {
@@ -402,15 +440,20 @@ impl Runner<'_> {
         origin_tab_id: u64,
         connection_id: String,
         target: SessionTarget,
-    ) {
+    ) -> Result<(), TuiError> {
         if let SessionTarget::Resume(session_id) = &target {
             self.shell.drop_watcher(&connection_id, session_id);
             if self.shell.focus_session(&connection_id, session_id) {
                 self.coalescer.request_immediate(self.start.elapsed());
-                return;
+                return Ok(());
             }
         }
+        if let Some(error) = self.shell.connection_effect_error(&connection_id) {
+            self.report_open_tab_error(origin_tab_id, error)?;
+            return Ok(());
+        }
         self.spawn_open_tab(origin_tab_id, connection_id, target);
+        Ok(())
     }
 
     fn spawn_open_tab(&mut self, origin_tab_id: u64, connection_id: String, target: SessionTarget) {
@@ -433,7 +476,15 @@ impl Runner<'_> {
     }
 
     fn spawn_unsubscribe(&mut self, task: UnsubscribeTask) {
-        let client = self.shell.connection_client(&task.connection_id);
+        let client = if self
+            .shell
+            .connection_effect_error(&task.connection_id)
+            .is_none()
+        {
+            self.shell.connection_client(&task.connection_id)
+        } else {
+            None
+        };
         let tx = self.shell_tx.clone();
         self.pending_unsubscribes += 1;
         tokio::spawn(async move {
@@ -442,24 +493,10 @@ impl Runner<'_> {
         });
     }
 
-    fn handle_connection_event(
+    pub(super) fn apply_shell_event_result(
         &mut self,
-        connection_id: String,
-        event: ClientEvent,
+        routed: ShellEventResult,
     ) -> Result<(), TuiError> {
-        let immediate = matches!(event, ClientEvent::Disconnected(_));
-        let routed = self.shell.handle_connection_event(&connection_id, event);
-        self.apply_shell_event_result(routed)?;
-        if immediate {
-            // Connections owned by this process are not reconnected; their
-            // loss is fatal so the terminal is restored and the error reported.
-            self.disconnected = true;
-            self.coalescer.request_immediate(self.start.elapsed());
-        }
-        Ok(())
-    }
-
-    fn apply_shell_event_result(&mut self, routed: ShellEventResult) -> Result<(), TuiError> {
         for batch in routed.effects {
             self.dispatch_effects(batch.tab_id, batch.effects)?;
         }
@@ -507,7 +544,7 @@ impl Runner<'_> {
         Ok(())
     }
 
-    fn handle_shell_outcome(&mut self, outcome: ShellOutcome) -> Result<(), TuiError> {
+    async fn handle_shell_outcome(&mut self, outcome: ShellOutcome) -> Result<(), TuiError> {
         match outcome {
             ShellOutcome::OpenTab {
                 origin_tab_id,
@@ -527,6 +564,8 @@ impl Runner<'_> {
                 self.shell.apply_unsubscribe_outcome(outcome, keep_watching);
                 self.coalescer.request(self.start.elapsed());
             }
+            ShellOutcome::Reconnected(outcome) => self.handle_reconnected(outcome).await?,
+            ShellOutcome::Resubscribed(outcome) => self.handle_resubscribed(*outcome)?,
         }
         Ok(())
     }
@@ -571,6 +610,7 @@ impl Runner<'_> {
             state,
             unread: false,
             disconnected,
+            resubscribing: false,
             pending_switches: 0,
             buffered_events: VecDeque::new(),
             copy_requests: VecDeque::new(),
@@ -630,7 +670,11 @@ impl Runner<'_> {
         Ok(())
     }
 
-    fn dispatch_effects(&mut self, tab_id: u64, effects: Vec<Effect>) -> Result<(), TuiError> {
+    pub(super) fn dispatch_effects(
+        &mut self,
+        tab_id: u64,
+        effects: Vec<Effect>,
+    ) -> Result<(), TuiError> {
         for effect in effects {
             let Some(index) = self.shell.tab_index_by_id(tab_id) else {
                 continue;
@@ -641,7 +685,7 @@ impl Runner<'_> {
                 }
                 Effect::OpenSessionInNewTab { target } => {
                     let connection_id = self.shell.tabs[index].connection_id.clone();
-                    self.request_open_in_new_tab(tab_id, connection_id, target);
+                    self.request_open_in_new_tab(tab_id, connection_id, target)?;
                 }
                 Effect::CloseTab { choice } => {
                     self.close_tab(tab_id, Some(choice))?;
@@ -690,7 +734,15 @@ impl Runner<'_> {
                 }
                 Effect::FileSearch { .. } | Effect::FileSearchCancel { .. } => {
                     let connection_id = self.shell.tabs[index].connection_id.clone();
-                    self.spawn_search_effect(tab_id, &connection_id, effect);
+                    let session_id = self.shell.tabs[index].state.session_id.clone();
+                    if let Some(error) = self.shell.tab_effect_error(tab_id, &connection_id) {
+                        let outcome = failure_outcome(effect, &session_id, error);
+                        self.outcome_tx
+                            .send(OutcomeEnvelope { tab_id, outcome })
+                            .map_err(|_| TuiError::terminal("effect worker stopped"))?;
+                    } else {
+                        self.spawn_search_effect(tab_id, &connection_id, effect);
+                    }
                 }
                 Effect::CopySelection(text) => {
                     self.shell.tabs[index].copy_requests.push_back(text);
@@ -793,6 +845,13 @@ impl Runner<'_> {
         session_id: String,
         effect: Effect,
     ) -> Result<(), TuiError> {
+        if let Some(error) = self.shell.tab_effect_error(tab_id, &connection_id) {
+            let outcome = failure_outcome(effect, &session_id, error);
+            return self
+                .outcome_tx
+                .send(OutcomeEnvelope { tab_id, outcome })
+                .map_err(|_| TuiError::terminal("effect worker stopped"));
+        }
         self.effect_tx
             .send(EffectRequest {
                 tab_id,
@@ -806,7 +865,7 @@ impl Runner<'_> {
     fn spawn_search_effect(&mut self, tab_id: u64, connection_id: &str, effect: Effect) {
         let connection_id = connection_id.to_string();
         let client = self.shell.connection_client(&connection_id);
-        let tx = self.search_rpc_tx.clone();
+        let tx = self.outcome_tx.clone();
         match effect {
             Effect::FileSearch { search_id, query } => {
                 self.search_tasks.spawn(async move {

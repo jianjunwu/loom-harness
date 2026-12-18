@@ -86,6 +86,7 @@ fn tab(id: u64, connection_id: &str, session_id: &str, name: Option<&str>) -> Ta
         state,
         unread: false,
         disconnected: false,
+        resubscribing: false,
         pending_switches: 0,
         buffered_events: VecDeque::new(),
         copy_requests: VecDeque::new(),
@@ -99,6 +100,12 @@ fn runtime(id: &str, label: &str, client: AppClient) -> ConnectionRuntime {
         workspace: format!("/work/{id}"),
         client,
         connected: true,
+        reconnect: None,
+        reconnect_backoff: super::reconnect::ReconnectBackoff::default(),
+        reconnecting: false,
+        resubscribing: false,
+        pending_resubscribes: 0,
+        generation: 0,
     }
 }
 

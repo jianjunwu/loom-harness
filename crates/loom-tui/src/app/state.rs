@@ -359,6 +359,21 @@ impl AppState {
         }
     }
 
+    /// Record that the tab's connection was lost and is being reconnected.
+    ///
+    /// Unlike [`AppState::handle_client_event`] with
+    /// `ClientEvent::Disconnected`, this keeps the transcript intact and only
+    /// surfaces a reconnect hint; reconnectable connections recover their
+    /// session by resubscribing.
+    pub fn mark_connection_lost(&mut self, _detail: Option<String>) {
+        self.status_hint = Some("connection lost; reconnecting...".to_string());
+    }
+
+    /// Clear the reconnect hint after a successful resubscribe.
+    pub fn mark_reconnected(&mut self) {
+        self.status_hint = Some("reconnected".to_string());
+    }
+
     /// Replace notification settings and update the trigger/dedupe policy.
     pub fn set_notification_settings(&mut self, settings: NotificationSettings) {
         self.notification_settings = settings;

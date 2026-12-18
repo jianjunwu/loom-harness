@@ -491,7 +491,7 @@ impl AppState {
         effects
     }
 
-    fn apply_reloaded(&mut self, snapshot: &Snapshot) -> Vec<Effect> {
+    pub(crate) fn apply_reloaded(&mut self, snapshot: &Snapshot) -> Vec<Effect> {
         let outgoing_session = self.session_id.clone();
         let effects = self.cancel_pending_extension_ui(&outgoing_session);
         self.session_id = snapshot.session_id.clone();

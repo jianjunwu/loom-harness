@@ -2,6 +2,7 @@
 //! watchers for sessions that are still busy when their tab closes.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
 
 use loom_app_client::{
     AppClient, ClientError, ClientEvent, ExtensionUiShowParams, SessionEvent, SessionEventParams,
@@ -12,6 +13,7 @@ use crate::app::{AppState, Effect, OpenedSession, TabBarState, TabSummary};
 use crate::mouse::MouseSettings;
 use crate::notify::NotificationSettings;
 
+use super::reconnect::{ReconnectBackoff, Reconnector};
 use super::{RunOptions, apply_run_options};
 
 /// One live app-server connection owned by the shell.
@@ -21,6 +23,12 @@ pub(crate) struct ConnectionRuntime {
     pub workspace: String,
     pub client: AppClient,
     pub connected: bool,
+    pub reconnect: Option<Arc<dyn Reconnector>>,
+    pub reconnect_backoff: ReconnectBackoff,
+    pub reconnecting: bool,
+    pub resubscribing: bool,
+    pub pending_resubscribes: usize,
+    pub generation: u64,
 }
 
 /// One open tab with an independent application state.
@@ -30,6 +38,7 @@ pub(crate) struct Tab {
     pub state: AppState,
     pub unread: bool,
     pub disconnected: bool,
+    pub resubscribing: bool,
     pub pending_switches: usize,
     pub buffered_events: VecDeque<SessionEventParams>,
     pub copy_requests: VecDeque<String>,
@@ -371,7 +380,7 @@ impl Shell {
     ) {
         if let Some(index) = self.tab_for_session(connection_id, &params.session_id) {
             let tab = &mut self.tabs[index];
-            if tab.pending_switches > 0 {
+            if tab.pending_switches > 0 || tab.resubscribing {
                 tab.buffered_events.push_back(params);
                 return;
             }
@@ -488,6 +497,10 @@ impl Shell {
         {
             Some(connection) if connection.connected => {
                 connection.connected = false;
+                connection.reconnecting = false;
+                connection.resubscribing = false;
+                connection.pending_resubscribes = 0;
+                connection.generation = connection.generation.wrapping_add(1);
                 true
             }
             Some(_) => false,
@@ -496,6 +509,9 @@ impl Shell {
         if !newly_disconnected {
             return;
         }
+        let reconnectable = self
+            .connection(connection_id)
+            .is_some_and(|connection| connection.reconnect.is_some());
         let watcher_keys: Vec<(String, String)> = self
             .detach_watchers
             .keys()
@@ -515,13 +531,19 @@ impl Shell {
         for index in indices {
             let tab = &mut self.tabs[index];
             tab.disconnected = true;
+            tab.resubscribing = false;
+            tab.buffered_events.clear();
             if index != self.active {
                 tab.unread = true;
             }
-            let effects = tab
-                .state
-                .handle_client_event(ClientEvent::Disconnected(detail.clone()));
-            push_tab_effects(result, tab.id, effects);
+            if reconnectable {
+                tab.state.mark_connection_lost(detail.clone());
+            } else {
+                let effects = tab
+                    .state
+                    .handle_client_event(ClientEvent::Disconnected(detail.clone()));
+                push_tab_effects(result, tab.id, effects);
+            }
         }
         result.changed = true;
     }

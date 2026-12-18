@@ -1,9 +1,12 @@
 //! Async runner wiring [`AppState`], the app client, and the terminal session.
 
 mod effects;
+mod reconnect;
 mod shell;
 mod shell_loop;
 
+#[cfg(test)]
+mod reconnect_tests;
 #[cfg(test)]
 mod shell_tests;
 #[cfg(test)]
@@ -11,6 +14,7 @@ mod tests;
 
 use std::collections::VecDeque;
 use std::io::IsTerminal;
+use std::sync::Arc;
 use std::time::Duration;
 
 use loom_app_client::{AppClient, EventStream as ClientEventStream};
@@ -35,6 +39,7 @@ use crate::vim::VimSettings;
 
 pub use effects::mime_for_path;
 use effects::open_session;
+pub use reconnect::{ReconnectBackoff, ReconnectFuture, Reconnector};
 
 use shell::{ConnectionRuntime, Shell, Tab, build_state_from_opened};
 use shell_loop::run_shell_loop;
@@ -148,6 +153,11 @@ pub struct Connection {
     /// Model applied to the initial session when it differs from the
     /// snapshot's reported model.
     pub model_override: Option<String>,
+    /// Optional reconnect factory. When set, a lost connection keeps its tabs
+    /// and retries instead of ending the TUI.
+    pub reconnect: Option<Arc<dyn Reconnector>>,
+    /// Delay schedule between reconnect attempts.
+    pub reconnect_backoff: ReconnectBackoff,
 }
 
 impl Connection {
@@ -169,7 +179,21 @@ impl Connection {
             events,
             start,
             model_override,
+            reconnect: None,
+            reconnect_backoff: ReconnectBackoff::default(),
         }
+    }
+
+    /// Attach a reconnect factory so disconnects are retried instead of fatal.
+    pub fn with_reconnector(mut self, reconnector: Arc<dyn Reconnector>) -> Self {
+        self.reconnect = Some(reconnector);
+        self
+    }
+
+    /// Override the reconnect attempt backoff schedule.
+    pub fn with_reconnect_backoff(mut self, backoff: ReconnectBackoff) -> Self {
+        self.reconnect_backoff = backoff;
+        self
     }
 }
 
@@ -262,6 +286,8 @@ pub async fn run_tui_shell(
             events,
             start,
             model_override,
+            reconnect,
+            reconnect_backoff,
         } = connection;
         client.initialize().await?;
         let opened = open_session(&client, &start).await?;
@@ -285,6 +311,12 @@ pub async fn run_tui_shell(
             workspace,
             client,
             connected: true,
+            reconnect,
+            reconnect_backoff,
+            reconnecting: false,
+            resubscribing: false,
+            pending_resubscribes: 0,
+            generation: 0,
         });
         streams.push((id.clone(), events));
         tabs.push(Tab {
@@ -293,6 +325,7 @@ pub async fn run_tui_shell(
             state,
             unread: false,
             disconnected: false,
+            resubscribing: false,
             pending_switches: 0,
             buffered_events: VecDeque::new(),
             copy_requests: VecDeque::new(),

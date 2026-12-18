@@ -751,6 +751,24 @@ frontends.
   ends (reopening the session drops the watcher). A connection owned by the
   process disconnecting is fatal (`TuiError::Client(Disconnected)`) so the
   terminal is restored and the error reported.
+- Remote connection reconnect: `Connection::with_reconnector` attaches a
+  `Reconnector` factory and `ReconnectBackoff` (default initial 500 ms, max
+  10 s) for duplex-stream connections. A lost reconnectable connection keeps
+  its tabs, shows `(disconnected)` and a reconnect hint, drops detach
+  watchers, and retries `reconnect` plus `initialize` with exponential backoff
+  in abortable tasks; quitting cancels retries. On success the fresh client
+  replaces the old one for the shell and effect worker and each tab on the
+  connection resubscribes with its stored cursor via `session/subscribe`:
+  `replayed` applies buffered replay events to the existing transcript,
+  while a cursor gap applies the returned snapshot (rebuilding pending
+  interactions/modals and preserving the composer) before buffered live
+  events. Events are buffered per tab while that tab is resubscribing; a
+  finished tab resumes live events immediately even if sibling tabs are still
+  resubscribing. Effects for a disconnected or resubscribing tab fail
+  immediately with a protocol error instead of queueing, prompts in flight
+  are never auto-resent, and `session_not_found`/`invalid_params` during
+  resubscribe report an error and leave the tab marked disconnected; transport
+  failures restart the reconnect loop. Reconnect itself emits no notification.
 - TUI layering and `loom-app-client` contract: `loom-tui` separates terminal
   engine/drawing (`term`, `frame`, `width`, `input`, `theme`), renderers
   (`markdown`, `highlight`, `diff`, `tool`, `slash`, `view`, `transcript`),
