@@ -1,10 +1,9 @@
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
+use std::sync::{Arc, Mutex as StdMutex};
 
 use loom_core::{
-    AgentEvent, AgentInput, CompactionOutcome, CompactionTrigger, ContentBlock, ErrorKind,
-    MediaSource,
+    AgentInput, CompactionOutcome, CompactionTrigger, ContentBlock, ErrorKind, MediaSource,
 };
 use loom_protocol::error_codes;
 use loom_protocol::jsonrpc::{Notification, Request, RequestId, RpcError};
@@ -27,7 +26,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use uuid::Uuid;
 
 use super::{parse_params, parse_params_or_default, to_value};
-use crate::backend::{BackendRequest, SessionBackend};
+use crate::backend::{BackendRequest, ChildEventSerializer, SessionBackend};
 use crate::broker::{ProtocolPermissionBroker, try_resolve_interaction};
 use crate::error::{internal_error, map_loom_error, map_session_error};
 use crate::extension_ui::ProtocolExtensionUiBroker;
@@ -88,8 +87,10 @@ async fn create_runtime(
             state.config.journal_dir.as_deref(),
             usage,
         )?
+        .with_child_event_seqs(state.child_event_seqs.clone())
         .with_outbound_cancel(state.outbound_close_token()),
     );
+    let sink_shared = shared.clone();
     {
         let mut runtime_state = shared.state.lock().await;
         runtime_state.commands = Some(commands);
@@ -110,14 +111,38 @@ async fn create_runtime(
         backend: AsyncMutex::new(backend),
     });
     let (wake_tx, mut wake_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
-    let (child_tx, mut child_rx) = tokio::sync::mpsc::unbounded_channel::<(String, AgentEvent)>();
+    let (child_tx, mut child_rx) = tokio::sync::mpsc::unbounded_channel::<SessionEventParams>();
+    let translators = Arc::new(StdMutex::new(HashMap::<String, Translator>::new()));
     {
         let mut backend = runtime.backend.lock().await;
         backend.set_wake_notifier(Arc::new(move || {
             let _ = wake_tx.send(());
         }));
+        backend.set_child_event_serializer(Arc::new(ConnectionChildEventSerializer {
+            lock: state.child_event_sync.clone(),
+        }));
+        let sink_translators = Arc::clone(&translators);
+        let sink_tx = child_tx.clone();
         backend.set_child_event_sink(Arc::new(move |child_session_id, event| {
-            let _ = child_tx.send((child_session_id, event));
+            // Translation and sequence assignment run synchronously inside the
+            // backend's serializer critical section so a history snapshot and
+            // the forwarded cursor are consistent with persisted messages.
+            let translated = {
+                let mut map = sink_translators
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                let translator = map.entry(child_session_id.clone()).or_insert_with(|| {
+                    Translator::for_child(child_session_id.clone(), Arc::new(AtomicUsize::new(0)))
+                });
+                translator.translate(&event)
+            };
+            for protocol_event in translated {
+                if let Some(params) =
+                    sink_shared.prepare_child_event(&child_session_id, protocol_event)
+                {
+                    let _ = sink_tx.send(params);
+                }
+            }
         }));
     }
     // The listener holds only a weak runtime handle: the notifier sender lives
@@ -136,29 +161,27 @@ async fn create_runtime(
     // without registering a runtime or touching the parent's journal.
     let child_weak = Arc::downgrade(&runtime);
     tokio::spawn(async move {
-        let mut translators: HashMap<String, Translator> = HashMap::new();
-        while let Some((child_session_id, event)) = child_rx.recv().await {
+        while let Some(params) = child_rx.recv().await {
             let Some(runtime) = child_weak.upgrade() else {
                 break;
             };
             let shared = runtime.shared.clone();
             drop(runtime);
-            if shared.is_closed() {
-                continue;
-            }
-            let translator = translators
-                .entry(child_session_id.clone())
-                .or_insert_with(|| {
-                    Translator::for_child(child_session_id.clone(), Arc::new(AtomicUsize::new(0)))
-                });
-            for protocol_event in translator.translate(&event) {
-                shared
-                    .emit_child_event(&child_session_id, protocol_event)
-                    .await;
-            }
+            shared.send_child_event(params).await;
         }
     });
     Ok(runtime)
+}
+
+struct ConnectionChildEventSerializer {
+    lock: Arc<StdMutex<()>>,
+}
+
+impl ChildEventSerializer for ConnectionChildEventSerializer {
+    fn serialize(&self, run: &mut dyn FnMut()) {
+        let _guard = self.lock.lock().unwrap_or_else(|error| error.into_inner());
+        run();
+    }
 }
 
 /// Returns the registered runtime for `session_id`, loading it through the

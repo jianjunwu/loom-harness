@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
-use loom_app_server::WakeInput;
+use loom_app_server::{ChildEventSerializer, WakeInput};
 use loom_core::{AgentEvent, AgentInput, LoomError, Message};
 use loom_session::{
     EntryKind, SessionStore, SubagentNotificationKind, subagent_notification_message,
@@ -51,6 +51,9 @@ pub struct SubagentNotifications {
     /// Sink receiving `(child_session_id, event)` for live child runs; hosts
     /// such as the app-server install it to stream child transcripts.
     child_event_sink: Arc<StdMutex<Option<ChildEventSink>>>,
+    /// Optional host serializer that runs child message persistence and event
+    /// emission atomically with `session/history` snapshots.
+    child_event_serializer: Arc<StdMutex<Option<Arc<dyn ChildEventSerializer>>>>,
 }
 
 impl SubagentNotifications {
@@ -63,6 +66,7 @@ impl SubagentNotifications {
             wake_turn_limit: Arc::new(StdMutex::new(None)),
             consecutive_wake_turns: Arc::new(AtomicU32::new(0)),
             child_event_sink: Arc::new(StdMutex::new(None)),
+            child_event_serializer: Arc::new(StdMutex::new(None)),
         }
     }
 
@@ -73,6 +77,41 @@ impl SubagentNotifications {
             .child_event_sink
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = Some(sink);
+    }
+
+    /// Install the host serializer that runs child message persistence plus
+    /// event emission under the server's child-event lock.
+    pub fn set_child_event_serializer(&self, serializer: Arc<dyn ChildEventSerializer>) {
+        *self
+            .child_event_serializer
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(serializer);
+    }
+
+    /// Run one child event's persistence and forwarding critical section under
+    /// the installed serializer, so history snapshots and forwarded-event
+    /// cursors stay consistent with persisted child messages.
+    pub fn serialize_child_event<T>(&self, run: impl FnOnce() -> T) -> T {
+        let serializer = self
+            .child_event_serializer
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        match serializer {
+            Some(serializer) => {
+                let mut run = Some(run);
+                let mut result: Option<T> = None;
+                serializer.serialize(&mut || {
+                    if result.is_none()
+                        && let Some(run) = run.take()
+                    {
+                        result = Some(run());
+                    }
+                });
+                result.expect("child event serializer must invoke the callback")
+            }
+            None => run(),
+        }
     }
 
     /// Forward one child run event to the installed sink without holding the

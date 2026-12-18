@@ -138,6 +138,12 @@ pub struct ConnectionState {
     /// Client extension-UI capability and pending request registry shared by
     /// all runtimes on this connection.
     pub extension_ui: Arc<ExtensionUiShared>,
+    /// Per-child forwarded-event sequence watermarks shared by all runtimes on
+    /// this connection.
+    pub(crate) child_event_seqs: Arc<std::sync::Mutex<HashMap<String, u64>>>,
+    /// Serializes child-event persistence/forwarding with `session/history`
+    /// snapshots so messages and forwarded-event cursors are observed together.
+    pub(crate) child_event_sync: Arc<std::sync::Mutex<()>>,
     initialized: AtomicBool,
     /// Cancelled when the connection stops reading so queued outbound sends
     /// release any runtime state locks they hold, letting shutdown cancel and
@@ -167,6 +173,8 @@ impl ConnectionState {
             searches: std::sync::Mutex::new(HashMap::new()),
             next_search_id: AtomicU64::new(0),
             extension_ui,
+            child_event_seqs: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            child_event_sync: Arc::new(std::sync::Mutex::new(())),
             initialized: AtomicBool::new(false),
             outbound_close,
         }

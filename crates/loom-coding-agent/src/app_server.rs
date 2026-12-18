@@ -3,8 +3,8 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use loom_app_server::{
-    ApprovalRecorder, BackendFactory, BackendRequest, ExtensionUiBroker, PlanState,
-    RememberedApproval, SessionBackend, SteerSink, WakeInput,
+    ApprovalRecorder, BackendFactory, BackendRequest, ChildEventSerializer, ExtensionUiBroker,
+    PlanState, RememberedApproval, SessionBackend, SteerSink, WakeInput,
 };
 use loom_core::{
     AgentEndReason, AgentEvent, AgentInput, CancellationToken, ErrorKind, InteractionKind,
@@ -112,6 +112,10 @@ impl SessionBackend for CodingSessionBackend {
 
     fn set_child_event_sink(&mut self, sink: Arc<dyn Fn(String, AgentEvent) + Send + Sync>) {
         self.session.set_child_event_sink(sink);
+    }
+
+    fn set_child_event_serializer(&mut self, serializer: Arc<dyn ChildEventSerializer>) {
+        self.session.set_child_event_serializer(serializer);
     }
 
     fn take_wake_inputs(&mut self) -> Vec<WakeInput> {

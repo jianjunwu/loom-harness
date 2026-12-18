@@ -134,8 +134,13 @@ during an active turn are promoted as a follow-up wake turn after the turn
 ends rather than injected mid-turn. Nested-child notifications append to the
 intermediate parent child session log without waking the root runtime. Child
 events are persisted to the child session before being forwarded, translated
-per child session, and emitted as `session/event` notifications with the child
-session id on a per-child seq counter, without registering a child runtime or
+per child session synchronously in the child-event sink, and assigned a
+per-child seq; the connection's child-event serializer wraps each persistence
+plus forwarding critical section (`SessionBackend::set_child_event_serializer`)
+and `session/history` holds the same lock while loading the store and reading
+the cursor, so a history snapshot observes a child message and its forwarded
+cursor together or not at all. Forwarded events emit as `session/event`
+notifications with the child session id without registering a child runtime or
 journaling. `session/history` reads the store directly via `resolve_store_for`
 and never creates a runtime; its additive `SessionHistoryResult.child_event_cursor`
 reports the connection's per-child forwarded-event watermark so the side panel

@@ -109,11 +109,16 @@ carries the discriminator. `report_to_parent`, warm resume, cold resume, and
   appended without queueing wake inputs and the app-server promotes only
   slot-reserved inputs.
 - Child events are persisted to the child session before forwarding and use a
-  per-child forwarded-event sequence. `SessionHistoryResult` carries an
-  additive `child_event_cursor` watermark; the TUI seeds the side panel cursor
-  from it before replaying buffered events and ignores events at or below the
-  applied cursor. Child `Role::User` messages are translated on forwarding;
-  suppression stays on the parent echo path that needs it.
+  per-child forwarded-event sequence. A connection-level child-event
+  serializer (`SessionBackend::set_child_event_serializer`) wraps each child
+  message persistence plus synchronous translation/forwarding, and
+  `session/history` holds the same lock while loading the store and reading
+  the cursor, so a history snapshot observes a child message and its forwarded
+  cursor together or not at all. `SessionHistoryResult` carries an additive
+  `child_event_cursor` watermark; the TUI seeds the side panel cursor from it
+  before replaying buffered events and ignores events at or below the applied
+  cursor. Child `Role::User` messages are translated on forwarding; suppression
+  stays on the parent echo path that needs it.
 
 ### Runtime lifecycle
 

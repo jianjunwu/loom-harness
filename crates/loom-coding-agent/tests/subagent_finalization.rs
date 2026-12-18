@@ -303,6 +303,18 @@ fn event_name(event: &loom_core::AgentEvent) -> &'static str {
     }
 }
 
+struct LoggingChildEventSerializer {
+    log: Arc<Mutex<Vec<String>>>,
+}
+
+impl loom_app_server::ChildEventSerializer for LoggingChildEventSerializer {
+    fn serialize(&self, run: &mut dyn FnMut()) {
+        self.log.lock().unwrap().push("serialize:start".to_string());
+        run();
+        self.log.lock().unwrap().push("serialize:end".to_string());
+    }
+}
+
 #[tokio::test]
 async fn child_events_are_forwarded_after_persistence_exactly_once() {
     let dir = tempdir().unwrap();
@@ -316,6 +328,8 @@ async fn child_events_are_forwarded_after_persistence_exactly_once() {
     });
     let parent = store.create().unwrap();
     let notifications = SubagentNotifications::new(store.clone());
+    notifications
+        .set_child_event_serializer(Arc::new(LoggingChildEventSerializer { log: log.clone() }));
     let sink_log = log.clone();
     notifications.set_child_event_sink(Arc::new(move |_child_id, event| {
         if let loom_core::AgentEvent::MessageEnd { message } = &event {
@@ -405,11 +419,28 @@ async fn child_events_are_forwarded_after_persistence_exactly_once() {
     let entries = log.lock().unwrap().clone();
     let mut appends = std::collections::HashMap::new();
     let mut forwards = std::collections::HashMap::new();
+    let mut in_serializer = false;
     for entry in &entries {
-        if let Some(role) = entry.strip_prefix("append:") {
+        if entry == "serialize:start" {
+            assert!(!in_serializer, "serializer must not nest: {entries:?}");
+            in_serializer = true;
+        } else if entry == "serialize:end" {
+            assert!(in_serializer, "serializer ended without start: {entries:?}");
+            in_serializer = false;
+        } else if let Some(role) = entry.strip_prefix("append:") {
+            if role == "assistant" || role == "tool" {
+                assert!(
+                    in_serializer,
+                    "child message persistence must run inside the serializer: {entries:?}"
+                );
+            }
             *appends.entry(role).or_insert(0usize) += 1;
         } else if entry == "forward:user" || entry == "forward:assistant" || entry == "forward:tool"
         {
+            assert!(
+                in_serializer,
+                "child event forwarding must run inside the serializer: {entries:?}"
+            );
             let role = entry.strip_prefix("forward:").unwrap();
             let seen = forwards.entry(role).or_insert(0usize);
             assert!(
@@ -417,8 +448,14 @@ async fn child_events_are_forwarded_after_persistence_exactly_once() {
                 "forwarded {role} MessageEnd before its persistence: {entries:?}"
             );
             *seen += 1;
+        } else if entry.starts_with("forward:") {
+            assert!(
+                in_serializer,
+                "child event forwarding must run inside the serializer: {entries:?}"
+            );
         }
     }
+    assert!(!in_serializer, "unbalanced serializer log: {entries:?}");
     assert_eq!(forwards.get("assistant").copied(), Some(2), "{entries:?}");
     assert_eq!(forwards.get("user").copied(), Some(1), "{entries:?}");
     // Every event is forwarded at most once at the boundaries.

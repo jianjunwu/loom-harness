@@ -6,7 +6,8 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use common::{MemoryBlobStore, TestClient, assistant_with_usage, prompt_params};
 use loom_app_server::{
-    BackendFactory, BackendRequest, ServerConfig, SessionBackend, SteerSink, serve,
+    BackendFactory, BackendRequest, ChildEventSerializer, ServerConfig, SessionBackend, SteerSink,
+    serve,
 };
 use loom_core::{
     AgentEndReason, AgentEvent, AgentInput, CancellationToken, ErrorKind, LoomError, Message,
@@ -23,6 +24,7 @@ type ChildEventSink = Arc<dyn Fn(String, AgentEvent) + Send + Sync>;
 #[derive(Default)]
 struct ChildHooks {
     sink: Mutex<Option<ChildEventSink>>,
+    serializer: Mutex<Option<Arc<dyn ChildEventSerializer>>>,
 }
 
 impl ChildHooks {
@@ -67,6 +69,10 @@ impl SessionBackend for ChildBackend {
 
     fn set_child_event_sink(&mut self, sink: Arc<dyn Fn(String, AgentEvent) + Send + Sync>) {
         *self.hooks.sink.lock().unwrap() = Some(sink);
+    }
+
+    fn set_child_event_serializer(&mut self, serializer: Arc<dyn ChildEventSerializer>) {
+        *self.hooks.serializer.lock().unwrap() = Some(serializer);
     }
 
     fn steering_handle(&self) -> Box<dyn SteerSink> {
@@ -602,4 +608,78 @@ async fn session_history_reads_store_only_session_without_creating_runtime() {
         .filter(|message| message.get("method").and_then(Value::as_str) == Some("session/event"))
         .collect();
     assert!(notifications.is_empty(), "{notifications:?}");
+}
+
+#[tokio::test]
+async fn session_history_waits_for_child_event_serializer_and_reports_atomic_cursor() {
+    let dir = TempDir::new().unwrap();
+    let sessions_root = dir.path().join("sessions");
+    let hooks = Arc::new(ChildHooks::default());
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let (mut client, _handle) = spawn_child_server(sessions_root.clone(), hooks.clone(), requests);
+    client.initialize().await;
+    let _parent_id = client.call("session/create", json!({})).await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let child_id = FileSessionStore::new(sessions_root.clone())
+        .create()
+        .unwrap()
+        .id;
+    let serializer = hooks
+        .serializer
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("server installs child event serializer");
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel::<()>();
+    let hooks_thread = hooks.clone();
+    let root_thread = sessions_root.clone();
+    let child_thread = child_id.clone();
+    let emitter = std::thread::spawn(move || {
+        let mut run = || {
+            let store = FileSessionStore::new(root_thread.clone());
+            store
+                .append(
+                    &child_thread,
+                    EntryKind::Message {
+                        message: Message::assistant_text("pending child reply"),
+                    },
+                )
+                .unwrap();
+            locked_tx.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            hooks_thread.emit(
+                &child_thread,
+                AgentEvent::MessageEnd {
+                    message: Message::assistant_text("pending child reply"),
+                },
+            );
+        };
+        serializer.serialize(&mut run);
+    });
+    locked_rx.recv().unwrap();
+    let started = std::time::Instant::now();
+    let page = client
+        .call("session/history", json!({"session_id": child_id}))
+        .await;
+    let elapsed = started.elapsed();
+    emitter.join().unwrap();
+    assert!(
+        elapsed >= std::time::Duration::from_millis(80),
+        "history must wait for the child-event serializer critical section: {elapsed:?}"
+    );
+    assert_eq!(
+        page["child_event_cursor"].as_u64(),
+        Some(1),
+        "history must report the forwarded cursor after waiting: {page}"
+    );
+    assert!(
+        page["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["message"]["content"][0]["text"] == "pending child reply"),
+        "history must include the persisted child message: {page}"
+    );
 }

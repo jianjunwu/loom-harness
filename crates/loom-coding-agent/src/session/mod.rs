@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
-use loom_app_server::WakeInput;
+use loom_app_server::{ChildEventSerializer, WakeInput};
 use loom_artifacts::BlobStore;
 use loom_core::{
     Agent, AgentEvent, AgentInput, HookRegistry, LoomError, Message, Middleware, ModelProvider,
@@ -1044,6 +1044,12 @@ impl CodingSession {
     /// paired with the child session id.
     pub fn set_child_event_sink(&self, sink: Arc<dyn Fn(String, AgentEvent) + Send + Sync>) {
         self.notifications.set_child_event_sink(sink);
+    }
+
+    /// Install the serializer that runs child message persistence plus event
+    /// emission under the server's child-event lock.
+    pub fn set_child_event_serializer(&self, serializer: Arc<dyn ChildEventSerializer>) {
+        self.notifications.set_child_event_serializer(serializer);
     }
 
     /// Drain queued background-child wake inputs in delivery order.

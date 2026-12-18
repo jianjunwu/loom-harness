@@ -39,6 +39,15 @@ pub trait SteerSink: Send + Sync {
     fn steer(&self, input: AgentInput);
 }
 
+/// Runs a child-event persistence and forwarding critical section while
+/// holding the connection's child-event lock so `session/history` snapshots
+/// the child message projection and forwarded-event cursor atomically relative
+/// to persistence and event emission.
+pub trait ChildEventSerializer: Send + Sync {
+    /// Invokes `run` exactly once while holding the serializer lock.
+    fn serialize(&self, run: &mut dyn FnMut());
+}
+
 /// A backend-originated wake input drained through
 /// [`SessionBackend::take_wake_inputs`].
 #[derive(Debug, Clone)]
@@ -121,6 +130,12 @@ pub trait SessionBackend: Send {
     /// without registering a runtime or journaling it. Backends without child
     /// sessions can ignore it.
     fn set_child_event_sink(&mut self, _sink: Arc<dyn Fn(String, AgentEvent) + Send + Sync>) {}
+
+    /// Installs the serializer the backend runs around each persisted child
+    /// event and its sink emission. Backends with child sessions call
+    /// [`ChildEventSerializer::serialize`] so `session/history` observes a
+    /// child message and its forwarded-event cursor together or not at all.
+    fn set_child_event_serializer(&mut self, _serializer: Arc<dyn ChildEventSerializer>) {}
 
     /// Drains backend-originated wake inputs (framed user-role notification
     /// inputs) that should start, steer, or follow an active turn without an

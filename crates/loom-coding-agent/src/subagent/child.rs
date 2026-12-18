@@ -558,144 +558,147 @@ impl SubagentHost {
         let mut stream_error: Option<LoomError> = None;
         let mut expect_initial_echo = !prompt.is_empty();
         while let Some(event) = stream.next().await {
-            let step: Result<(), LoomError> = (|| {
-                match &event {
-                    AgentEvent::MessageEnd { message } => {
-                        if message.role == Role::User {
-                            // The host persists the initial prompt itself; later
-                            // user messages are materialized steer input and stay
-                            // only when actually delivered.
-                            if expect_initial_echo {
-                                expect_initial_echo = false;
-                            } else {
-                                let delivered = {
-                                    let mut queue = pending_steering
-                                        .lock()
-                                        .unwrap_or_else(|error| error.into_inner());
-                                    if queue
-                                        .first()
-                                        .is_some_and(|steer| steer.to_user_message() == *message)
+            let step: Result<(), LoomError> = notifications.serialize_child_event(|| {
+                let step: Result<(), LoomError> = (|| {
+                    match &event {
+                        AgentEvent::MessageEnd { message } => {
+                            if message.role == Role::User {
+                                // The host persists the initial prompt itself; later
+                                // user messages are materialized steer input and stay
+                                // only when actually delivered.
+                                if expect_initial_echo {
+                                    expect_initial_echo = false;
+                                } else {
+                                    let delivered = {
+                                        let mut queue = pending_steering
+                                            .lock()
+                                            .unwrap_or_else(|error| error.into_inner());
+                                        if queue.first().is_some_and(|steer| {
+                                            steer.to_user_message() == *message
+                                        }) {
+                                            queue.remove(0);
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    };
+                                    if delivered
+                                        && !loom_session::is_subagent_notification_message(message)
                                     {
-                                        queue.remove(0);
-                                        true
-                                    } else {
-                                        false
+                                        store.append(
+                                            child_session_id,
+                                            EntryKind::Message {
+                                                message: message.clone(),
+                                            },
+                                        )?;
                                     }
-                                };
-                                if delivered
-                                    && !loom_session::is_subagent_notification_message(message)
-                                {
-                                    store.append(
+                                }
+                            } else {
+                                if message.role == Role::Assistant {
+                                    let text = assistant_text(message);
+                                    if !text.is_empty() {
+                                        last_assistant_text = text;
+                                    }
+                                    for block in &message.content {
+                                        if let ContentBlock::ToolCall { id, name, .. } = block {
+                                            pending_calls.push((id.clone(), name.clone()));
+                                        }
+                                    }
+                                }
+                                if message.role == Role::Tool {
+                                    let mut delivered = Vec::new();
+                                    for block in &message.content {
+                                        if let ContentBlock::ToolResult { tool_call_id, .. } = block
+                                        {
+                                            result_ids.insert(tool_call_id.clone());
+                                            delivered.push(tool_call_id.clone());
+                                        }
+                                    }
+                                    if !delivered.is_empty() {
+                                        tool_results.retain(|block| match block {
+                                            ContentBlock::ToolResult { tool_call_id, .. } => {
+                                                !delivered.contains(tool_call_id)
+                                            }
+                                            _ => true,
+                                        });
+                                    }
+                                }
+                                store.append(
+                                    child_session_id,
+                                    EntryKind::Message {
+                                        message: message.clone(),
+                                    },
+                                )?;
+                                if let Some(usage) = message.usage {
+                                    record_usage(
+                                        store.as_ref(),
                                         child_session_id,
-                                        EntryKind::Message {
-                                            message: message.clone(),
-                                        },
+                                        &usage,
+                                        Some(child_model.as_str()),
                                     )?;
                                 }
                             }
-                        } else {
-                            if message.role == Role::Assistant {
-                                let text = assistant_text(message);
-                                if !text.is_empty() {
-                                    last_assistant_text = text;
-                                }
-                                for block in &message.content {
-                                    if let ContentBlock::ToolCall { id, name, .. } = block {
-                                        pending_calls.push((id.clone(), name.clone()));
-                                    }
-                                }
+                        }
+                        AgentEvent::ToolExecutionUpdate {
+                            tool_name, update, ..
+                        } => {
+                            if let Some(progress) = &progress {
+                                progress(json!({
+                                    "kind": "subagent_tool_update",
+                                    "tool": tool_name,
+                                    "update": update,
+                                }));
                             }
-                            if message.role == Role::Tool {
-                                let mut delivered = Vec::new();
-                                for block in &message.content {
-                                    if let ContentBlock::ToolResult { tool_call_id, .. } = block {
-                                        result_ids.insert(tool_call_id.clone());
-                                        delivered.push(tool_call_id.clone());
-                                    }
-                                }
-                                if !delivered.is_empty() {
-                                    tool_results.retain(|block| match block {
-                                        ContentBlock::ToolResult { tool_call_id, .. } => {
-                                            !delivered.contains(tool_call_id)
-                                        }
-                                        _ => true,
-                                    });
-                                }
+                        }
+                        AgentEvent::ToolExecutionEnd {
+                            tool_call_id,
+                            tool_name,
+                            result,
+                            is_error,
+                        } => {
+                            if let Some(progress) = &progress {
+                                progress(json!({
+                                    "kind": "subagent_tool_end",
+                                    "tool": tool_name,
+                                    "is_error": is_error,
+                                }));
                             }
-                            store.append(
-                                child_session_id,
-                                EntryKind::Message {
-                                    message: message.clone(),
-                                },
-                            )?;
-                            if let Some(usage) = message.usage {
-                                record_usage(
-                                    store.as_ref(),
+                            if result_ids.insert(tool_call_id.clone()) {
+                                tool_results.push(ContentBlock::tool_result(
+                                    tool_call_id.clone(),
+                                    Some(tool_name.clone()),
+                                    result.content.clone(),
+                                    *is_error,
+                                ));
+                            }
+                        }
+                        AgentEvent::TurnEnd { .. } => {
+                            if !tool_results.is_empty() {
+                                let blocks = std::mem::take(&mut tool_results);
+                                store.append(
                                     child_session_id,
-                                    &usage,
-                                    Some(child_model.as_str()),
+                                    EntryKind::Message {
+                                        message: Message::tool_results(blocks),
+                                    },
                                 )?;
                             }
+                            pending_calls.retain(|(id, _)| !result_ids.contains(id));
                         }
-                    }
-                    AgentEvent::ToolExecutionUpdate {
-                        tool_name, update, ..
-                    } => {
-                        if let Some(progress) = &progress {
-                            progress(json!({
-                                "kind": "subagent_tool_update",
-                                "tool": tool_name,
-                                "update": update,
-                            }));
+                        AgentEvent::AgentEnd { reason } => {
+                            end_reason = Some(reason.clone());
                         }
-                    }
-                    AgentEvent::ToolExecutionEnd {
-                        tool_call_id,
-                        tool_name,
-                        result,
-                        is_error,
-                    } => {
-                        if let Some(progress) = &progress {
-                            progress(json!({
-                                "kind": "subagent_tool_end",
-                                "tool": tool_name,
-                                "is_error": is_error,
-                            }));
+                        AgentEvent::Error { error } if stream_error.is_none() => {
+                            stream_error = Some(error.clone());
                         }
-                        if result_ids.insert(tool_call_id.clone()) {
-                            tool_results.push(ContentBlock::tool_result(
-                                tool_call_id.clone(),
-                                Some(tool_name.clone()),
-                                result.content.clone(),
-                                *is_error,
-                            ));
-                        }
+                        _ => {}
                     }
-                    AgentEvent::TurnEnd { .. } => {
-                        if !tool_results.is_empty() {
-                            let blocks = std::mem::take(&mut tool_results);
-                            store.append(
-                                child_session_id,
-                                EntryKind::Message {
-                                    message: Message::tool_results(blocks),
-                                },
-                            )?;
-                        }
-                        pending_calls.retain(|(id, _)| !result_ids.contains(id));
-                    }
-                    AgentEvent::AgentEnd { reason } => {
-                        end_reason = Some(reason.clone());
-                    }
-                    AgentEvent::Error { error } if stream_error.is_none() => {
-                        stream_error = Some(error.clone());
-                    }
-                    _ => {}
+                    Ok(())
+                })();
+                if step.is_ok() {
+                    notifications.emit_child_event(child_session_id, &event);
                 }
-                Ok(())
-            })();
-            if step.is_ok() {
-                notifications.emit_child_event(child_session_id, &event);
-            }
+                step
+            });
             step?;
         }
         // The loop no longer consumes steering input; release the handle

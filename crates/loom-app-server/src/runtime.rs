@@ -68,9 +68,10 @@ pub struct RuntimeShared {
     unsubscribed: AtomicBool,
     /// Per-child seq counters for forwarded child/subagent events. Kept
     /// separate from the parent session's `RuntimeState::seq` so child events
-    /// never perturb the parent's journal or replay cursors, and per child so
-    /// `session/history` can report a child's forwarded-event cursor.
-    child_event_seqs: std::sync::Mutex<HashMap<String, u64>>,
+    /// never perturb the parent's journal or replay cursors, and shared per
+    /// connection so `session/history` can report a child's forwarded-event
+    /// cursor consistently across runtimes.
+    child_event_seqs: Arc<std::sync::Mutex<HashMap<String, u64>>>,
 }
 
 /// A synthesized user message awaiting persistence in the session store.
@@ -476,7 +477,7 @@ impl RuntimeShared {
             deleted: AtomicBool::new(false),
             deleting: AtomicBool::new(false),
             unsubscribed: AtomicBool::new(false),
-            child_event_seqs: std::sync::Mutex::new(HashMap::new()),
+            child_event_seqs: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
     }
 
@@ -548,13 +549,29 @@ impl RuntimeShared {
         }
     }
 
-    /// Emits a forwarded child/subagent event as a `session/event`
-    /// notification whose envelope carries `child_session_id`. Child events
-    /// are not journaled and do not advance the parent session's `seq`; each
-    /// child has its own monotonic forwarded-event sequence.
-    pub async fn emit_child_event(&self, child_session_id: &str, event: SessionEvent) {
+    /// Shares the connection's per-child forwarded-event sequence map so
+    /// `session/history` and every runtime on the connection observe the same
+    /// cursor watermark.
+    pub(crate) fn with_child_event_seqs(
+        mut self,
+        child_event_seqs: Arc<std::sync::Mutex<HashMap<String, u64>>>,
+    ) -> Self {
+        self.child_event_seqs = child_event_seqs;
+        self
+    }
+
+    /// Assigns the next per-child forwarded-event sequence synchronously and
+    /// builds the notification params without sending it yet. Callers run this
+    /// under the connection's child-event serializer lock together with the
+    /// message persistence it covers, so a `session/history` snapshot cannot
+    /// observe the message without the cursor or vice versa.
+    pub fn prepare_child_event(
+        &self,
+        child_session_id: &str,
+        event: SessionEvent,
+    ) -> Option<SessionEventParams> {
         if self.is_closed() {
-            return;
+            return None;
         }
         let seq = {
             let mut seqs = self
@@ -565,19 +582,36 @@ impl RuntimeShared {
             *next += 1;
             *next
         };
-        let params = SessionEventParams {
+        Some(SessionEventParams {
             session_id: child_session_id.to_string(),
             seq,
             event_id: Uuid::new_v4().simple().to_string(),
             timestamp: now_unix_ms(),
             event,
-        };
+        })
+    }
+
+    /// Enqueues a previously prepared forwarded child event notification.
+    pub async fn send_child_event(&self, params: SessionEventParams) {
+        if self.is_closed() {
+            return;
+        }
         let value = serde_json::to_value(&params).expect("session event params serialize");
         let notification = Notification::new(methods::SESSION_EVENT).with_params(value);
         tokio::select! {
             biased;
             _ = self.outbound_close.cancelled() => {}
             _ = self.outbound.send(Outbound::Notification(notification)) => {}
+        }
+    }
+
+    /// Emits a forwarded child/subagent event as a `session/event`
+    /// notification whose envelope carries `child_session_id`. Child events
+    /// are not journaled and do not advance the parent session's `seq`; each
+    /// child has its own monotonic forwarded-event sequence.
+    pub async fn emit_child_event(&self, child_session_id: &str, event: SessionEvent) {
+        if let Some(params) = self.prepare_child_event(child_session_id, event) {
+            self.send_child_event(params).await;
         }
     }
 
