@@ -267,44 +267,53 @@ frontends.
   `permission_mode`, `max_turns`, per-run `timeout_ms`) resolve host-driven:
   structural validation and explicit-provider model resolution fail closed at
   config load, bare model provider ownership and dynamic tool names resolve at
-  session/spawn time, registry precedence is built-in < extension < config, and
-  definitions are pinned into child `Custom("subagent")` metadata for cold
-  resume. `SubagentRuntime` also carries the optional shared `RolloutBudget`
-  (`limit_tokens`, `enforce_limit`, reminder thresholds, sampling/prefill
-  weights): provider-supplied units override weighted cost per call
-  (`output * sampling_weight + input * prefill_weight` with loom's
-  cache-exclusive `input_tokens`), usage accumulates monotonically across the
-  session tree and compaction, exhaustion returns a non-retryable error after
-  the response is recorded, and siblings/spawn are not cancelled or blocked.
-  The coding-agent `delegate` tool selects a definition (default `default`),
-  can run foreground or background, and builds children from the parent's
-  active tools, middleware stack (media, retry, compaction, budget,
-  output-budget, extensions), and hooks, removing `ask_user`/plan tools and
+  session/spawn time, registry precedence is built-in < extension < config
+  (extension definitions register through the `subagent:register` capability /
+  Lua `loom.register_subagent`), and definitions are pinned into child
+  `Custom("subagent")` metadata (`"record":"child_metadata"`, legacy untagged
+  entries readable) for cold resume. `SubagentRuntime` also carries the
+  optional shared `RolloutBudget` (`limit_tokens`, `enforce_limit`, reminder
+  thresholds, sampling/prefill weights): optional provider-supplied
+  `Usage.budget_units` (parsed by the Anthropic, OpenAI Chat, and OpenAI
+  Responses adapters) override weighted cost per call (`output *
+  sampling_weight + input * prefill_weight` with loom's cache-exclusive
+  `input_tokens`), usage accumulates monotonically across the session tree and
+  compaction, exhaustion returns a non-retryable error after the response is
+  recorded, and siblings/spawn are not cancelled or blocked. The coding-agent
+  `delegate` tool selects a definition (default `default`), can run foreground
+  or background, and derives each child's context from the immediate parent's
+  active tools, narrowed permission snapshot, workspace/worktree, and resolved
+  model, removing `ask_user`/plan tools and
   `delegate`/`send_message`/`stop_subagent` at `max_depth`, then always
-  injecting `respond_to_coordinator`. Child policy is the parent's effective
-  coding permission snapshot narrowed by `loom-policy` (`ask` stays `ask`, plan
-  mode propagates, `BYPASS` never widens an ask). Optional `worktree: true`
-  creates a detached git worktree at `.loom/worktrees/<child_session_id>`
-  before child metadata, computes the diff through a temporary index (the real
-  index is untouched), and applies `[subagent] worktree_cleanup`
-  (`keep` default, `clean_on_success`, `clean`). Background children run in a
+  injecting `respond_to_coordinator`; session-bound middleware (media,
+  compaction, output-budget) and `ContextPromptHook` are rebuilt per child
+  while extension hooks/middlewares and retry are shared. Child policy is the
+  parent's effective coding permission snapshot narrowed by `loom-policy` (`ask`
+  stays `ask`, plan mode propagates, `BYPASS` never widens an ask). Optional
+  `worktree: true` creates a detached git worktree at
+  `.loom/worktrees/<child_session_id>` before child metadata, computes the
+  diff through a temporary index (the real index is untouched), and applies
+  `[subagent] worktree_cleanup` (`keep` default, `clean_on_success`, `clean`)
+  on every exit path including timeout/abandoned runs; aborted launches roll
+  back the spawned child session and worktree. Background children run in a
   process-lifetime registry, emit `SubagentNotification` entries (schema v2,
-  projected as synthetic user messages) that queue session wake inputs steered
-  or promoted as wake turns by the app-server, support `send_message` (steer
-  running between turns, resume finished, cold-resume persisted children via
-  pinned metadata) and silent `stop_subagent`, and are cancelled when the
-  parent session unloads. Shared `RolloutBudget` reminders are request-only
-  user messages recomputed per request; advisory mode caps consecutive
-  notification wake turns at 8. Nested-child notifications append to the
-  immediate parent session log without waking the root runtime, and foreground
-  child reports reach a busy parent only at its next turn boundary.
+  projected as synthetic user messages) that queue entry-backed session wake
+  inputs steered or promoted as wake turns by the app-server, support
+  `send_message` (steer running between turns, resume finished, cold-resume
+  persisted children via pinned metadata) and silent `stop_subagent` (both
+  enforcing parent-child ownership), and are cancelled when the parent session
+  unloads. Shared `RolloutBudget` reminders are request-only user messages
+  recomputed per request; advisory mode reserves slots at delivery and caps
+  consecutive notification wake turns at 8. Nested-child notifications append
+  to the immediate parent session log without waking the root runtime, and
+  foreground child reports reach a busy parent only at its next turn boundary.
 - Runtime extensions are defined by `loom-ext`: `manifest.toml` with `name`,
   `version`, optional `api_version` range, `entry` (default `main.lua`),
   `requires`, `sha256`, `description`, `skills`, `prompts`;
   `EXTENSION_API_VERSION = 1`. Capability tokens are `session:write`,
   `event:subscribe`, `tool:register`, `command:register`, `provider:register`,
   `hook:register`, `middleware:register`, `resource:register`, `skill:register`,
-  `template:register`, `ui:request`; host compatibility kinds are added as
+  `template:register`, `subagent:register`, `ui:request`; host compatibility kinds are added as
   `mode:*`, `skill:*`, `feature:*`, `tool:*` requirements. Missing requirements fail
   closed at load; unauthorized API calls return `Permission` errors. The host
   publishes immutable generations (`ExtensionHost::current/generation`), and
@@ -940,7 +949,7 @@ secrets come from env vars (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or
 `top_p`, `stop`, `tool_choice`, `extra`), `thinking`, `prompt_cache`,
 `[models.<id>]`, `[providers.<name>]`, `[permissions]` (user layer only),
 `[retry]`, `[tools]` (`default_timeout_ms`, per-tool `timeouts`,
-`active_groups`), `[media]`, `[subagent]` (`max_concurrent`, `max_turns`, `max_depth`, `timeout_ms`, `default_background`, `worktree_cleanup`), `[subagent.budget]` (`enabled`, `enforce_limit`, `limit_tokens`, `reminder_at_remaining_tokens`, `sampling_token_weight`, `prefill_token_weight`), `[subagents.<name>]` (definition fields, project layer `trust_project`-gated), `[compaction]`, `[packages]`
+`active_groups`), `[media]`, `[subagent]` (`max_concurrent`, `max_turns`, `max_depth`, `timeout_ms`, `default_background`, `worktree_cleanup`; project layer `trust_project`-gated), `[subagent.budget]` (`enabled`, `enforce_limit`, `limit_tokens`, `reminder_at_remaining_tokens`, `sampling_token_weight`, `prefill_token_weight`), `[subagents.<name>]` (definition fields, project layer `trust_project`-gated), `[compaction]`, `[packages]`
 (`registry`, user layer only), `[ui]` (`theme`: `auto`, `dark`, `light`;
 `mode`: `fullscreen`, `inline`, `auto`; `[ui.notifications]` `mode`: `auto`,
 `off`; `condition`: `unfocused`, `always`; `method`: `auto`, `osc777`, `osc9`,

@@ -38,16 +38,23 @@ appended to the child base prompt, opaque `model` reference,
 `tools`/`disallowed_tools` with deny precedence, narrowing `permission_mode`,
 `max_turns`, per-run `timeout_ms`) and `SubagentRegistry` with precedence
 built-in < extension < application config (same-name later registration
-replaces earlier). Structural validation (empty name, zero limits, non-builtin
-permission mode) fails closed. `loom-coding-agent` loads `[subagents.<name>]`
-from layered TOML with unknown fields denied; the project layer is gated by
-`trust_project`. Config load validates structure, explicit `provider/model`
-references, and catalog existence of bare models without assuming the config
-provider beats env/CLI; session creation and model switches validate full model
-and provider ownership against the resolved parent provider. Tool allow/deny
-names resolve at spawn: missing tools are simply absent and an empty resulting
-toolset fails the delegation. Definitions are pinned into the child's
-`Custom("subagent")` metadata as JSON with depth and worktree path.
+replaces earlier). Structural validation (empty name, leading/trailing
+whitespace, zero limits, non-builtin permission mode) fails closed.
+Extensions register definitions through the `subagent:register` capability
+(`ExtensionApi::register_subagent` / Lua `loom.register_subagent`) under the
+same generation and capability checks as other registrations. `loom-coding-agent`
+loads `[subagents.<name>]` from layered TOML with unknown fields denied; both
+the project `[subagents.<name>]` layer and project `[subagent]` settings are
+gated by `trust_project`. Config load validates structure, explicit
+`provider/model` references, and catalog existence of bare models without
+assuming the config provider beats env/CLI; session creation and model switches
+validate full model and provider ownership against the resolved parent
+provider. Tool allow/deny names resolve at spawn: missing tools are simply
+absent and an empty resulting toolset fails the delegation. Definitions are
+pinned into the child's `Custom("subagent")` metadata as JSON with
+`"record":"child_metadata"` (legacy untagged entries remain readable), depth,
+and worktree path; parent-side `ParentChildRecord` entries require both
+`parent_session_id` and `child_session_id`.
 
 ### Lifecycle
 
@@ -69,12 +76,17 @@ agents and removed at `max_depth` alongside `delegate`;
 filtering so allow/deny lists cannot remove it, and is absent from root
 toolsets. `CodingSession` drop shuts the host runtime down so unloading a
 session cancels running background children. Child events forward through a
-shared sink with the child session id; child runs inherit the parent's active
-tools, middleware stack (media, retry, compaction, budget, output-budget,
-extension middlewares), and hooks, while removing `ask_user`, plan tools, and
-depth-limited coordination tools. Foreground and nested children steer between
-turns only, so a foreground child's mid-task report reaches a busy parent at
-its next turn boundary.
+shared sink with the child session id (translating child user messages); the
+host registry derives each child context from the immediate parent's effective
+tools, narrowed permission snapshot, workspace/worktree, and resolved model,
+rebuilding session/workspace-bound middleware (media, compaction,
+output-budget) and `ContextPromptHook` per child while sharing extension
+middlewares/hooks and retry, then removing `ask_user`, plan tools, and
+depth-limited coordination tools; cold resume rebuilds the pinned ancestor
+chain from root. Per-child finish serialization and shutdown-aware launch
+rollback prevent terminal-event reordering and orphaned sessions. Foreground
+and nested children steer between turns only, so a foreground child's mid-task
+report reaches a busy parent at its next turn boundary.
 
 ### Notifications and persistence
 
@@ -88,12 +100,17 @@ sessions get a `ParentChildRecord` `Custom("subagent")` entry at spawn;
 status records share the namespace with `{"record":"status",...}`. Delivery is
 one path in `SubagentNotifications::deliver`: append the notification entry to
 the parent session, then only when the parent is the live runtime owner session
-queue the framed `AgentInput` as a wake input and invoke the waker. The
+reserve an advisory wake slot under the queue lock and queue the framed
+`AgentInput` as an entry-backed wake input before invoking the waker. The
 app-server installs a wake notifier on backends; its runtime listener drains
-`take_wake_inputs` and steers an active steerable turn or queues/starts a wake
-turn (`SessionBackend::run_wake_turn`). The coding-agent wake turn consumes the
-updated projection with an empty agent input and never appends a duplicate user
-message; notification-framed steered messages skip echo persistence. Because
+`take_wake_inputs`, promotes only slot-reserved inputs, and steers an active
+steerable turn or queues/starts a wake turn (`SessionBackend::run_wake_turn`).
+Entry-backed wake inputs reconcile pending snapshot messages against persisted
+`SubagentNotification` entries and skip synthetic user messages when steering;
+snapshots contain each notification at most once. The coding-agent wake turn
+consumes the updated projection with an empty agent input and never appends a
+duplicate user message; notification-framed steered messages skip echo
+persistence. Because
 the runtime holds the backend lock for a whole turn, notifications arriving
 during an active turn are promoted as a follow-up wake turn after the turn
 ends rather than injected mid-turn. Nested-child notifications append to the
@@ -113,8 +130,9 @@ sinks may still record a failed status.
 held by `SubagentRuntime` and shared with the parent middleware stack and all
 children): weighted cost is `output_tokens * sampling_token_weight +
 input_tokens * prefill_token_weight` using loom's cache-exclusive
-`input_tokens` convention, with `record_units` for provider-supplied budget
-units taking precedence per call; accounting is monotonic, ignores
+`input_tokens` convention, with optional provider-supplied `Usage.budget_units`
+(parsed by provider adapters when reported) and `record_units` taking
+precedence per call; accounting is monotonic, saturates overflow, ignores
 NaN/infinite/negative units, charges compaction, and never resets until the
 root session ends or restarts. `[subagent.budget]` configures `enabled`,
 `enforce_limit` (default true), `limit_tokens`, `reminder_at_remaining_tokens`,
@@ -135,13 +153,15 @@ entries beyond the cap are still appended without queuing wake inputs.
 ### Worktree and TUI
 
 Worktrees are created before child metadata, with rollback deleting the child
-session and worktree on metadata or parent-record failure. Diff summaries use a
-temporary `GIT_INDEX_FILE` under the worktree git dir (real index untouched)
-and fall back to `git diff --stat HEAD` with a warning on staging failure;
-`[subagent] worktree_cleanup` is `keep` (default), `clean_on_success`, or
-`clean`, computed after the summary. Extension/MCP tools reused inside a child
-worktree remain bound to the parent workspace; built-in workspace tools are
-rebound. `loom-tui` renders `ToolUpdate::Progress` as a bounded transient
+session and worktree on metadata or parent-record failure and launcher
+`abort_child` rollback removing spawned resources after runtime refusal. Diff
+summaries use a temporary `GIT_INDEX_FILE` under the worktree git dir (real
+index untouched) and fall back to `git diff --stat HEAD` with a warning on
+staging failure; `[subagent] worktree_cleanup` is `keep` (default),
+`clean_on_success`, or `clean`, applied through a finalizer on every exit path
+including timeout and dropped/abandoned runs. Extension/MCP tools reused inside
+a child worktree remain bound to the parent workspace; built-in workspace tools
+are rebound by recorded tool origin. `loom-tui` renders `ToolUpdate::Progress` as a bounded transient
 progress block, renders subagent notification frames as dedicated transcript
 cells in snapshots and live events, and adds a per-tab read-only child side
 panel (`Alt+O` default, remappable; `Esc` or toggle closes; scroll actions
