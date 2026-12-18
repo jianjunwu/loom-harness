@@ -75,6 +75,32 @@ fn invalid_units_are_ignored_safely() {
 }
 
 #[test]
+fn overflowed_weighted_cost_saturates_and_exhausts_enforced_budget() {
+    let budget =
+        RolloutBudget::new(RolloutBudgetConfig::new(100, true).with_weights(f64::MAX, 0.0))
+            .unwrap();
+    let overflowing = usage(0, 2);
+    assert_eq!(budget.weighted_cost(&overflowing), f64::MAX);
+    assert!(budget.record_usage(&overflowing));
+    assert_eq!(budget.used_weighted_tokens(), f64::MAX);
+    assert!(budget.used_weighted_tokens().is_finite());
+    assert!(!budget.used_weighted_tokens().is_nan());
+    assert!(budget.is_exhausted());
+    assert!(budget.check_exhausted().is_err());
+}
+
+#[test]
+fn accumulation_saturates_instead_of_overflowing() {
+    let budget = RolloutBudget::new(RolloutBudgetConfig::new(100, true)).unwrap();
+    assert!(budget.record_units(f64::MAX));
+    assert!(budget.record_units(f64::MAX));
+    assert_eq!(budget.used_weighted_tokens(), f64::MAX);
+    assert!(budget.used_weighted_tokens().is_finite());
+    assert!(budget.used_weighted_tokens() >= 100.0);
+    assert!(budget.is_exhausted());
+}
+
+#[test]
 fn reminder_selects_smallest_crossed_threshold() {
     let budget = RolloutBudget::new(
         RolloutBudgetConfig::new(1000, false).with_reminders(vec![800, 300, 100]),

@@ -115,6 +115,15 @@ pub fn validate_definition(definition: &SubagentDefinition) -> Result<(), LoomEr
             "subagent definition name must not be empty",
         ));
     }
+    if definition.name.trim() != definition.name {
+        return Err(LoomError::new(
+            ErrorKind::InvalidRequest,
+            format!(
+                "subagent definition name `{}` must not have leading or trailing whitespace",
+                definition.name
+            ),
+        ));
+    }
     if definition.max_turns == Some(0) {
         return Err(LoomError::new(
             ErrorKind::InvalidRequest,

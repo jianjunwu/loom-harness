@@ -106,6 +106,26 @@ fn validation_rejects_structural_errors() {
 }
 
 #[test]
+fn validation_rejects_names_with_leading_or_trailing_whitespace() {
+    for name in [" reviewer", "reviewer ", "\treviewer", "reviewer\n"] {
+        let definition = SubagentDefinition::named(name);
+        let error = validate_definition(&definition).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::InvalidRequest);
+        assert!(error.message.contains("whitespace"), "{}", error.message);
+
+        let mut registry = SubagentRegistry::new();
+        let error = registry.insert(definition).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::InvalidRequest);
+        assert_eq!(registry.len(), 0);
+    }
+    assert!(
+        SubagentDefinition::named("code reviewer")
+            .validate()
+            .is_ok()
+    );
+}
+
+#[test]
 fn registry_replaces_by_name_and_iterates_sorted() {
     let mut registry = SubagentRegistry::new();
     assert!(registry.is_empty());

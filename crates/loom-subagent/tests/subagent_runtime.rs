@@ -554,61 +554,38 @@ fn cancellation_mid_run_propagates_to_runner_and_emits_failed() {
 }
 
 #[test]
-fn limits_defaults_and_new_clamps_to_at_least_one() {
+fn limits_defaults_store_values_as_given_without_clamping() {
     let default = SubagentLimits::default();
     assert_eq!(default.max_concurrent, 4);
     assert_eq!(default.max_turns, 20);
     assert_eq!(default.max_depth, 1);
 
-    let clamped = SubagentLimits::new(0, 0);
-    assert_eq!(clamped.max_concurrent, 1);
-    assert_eq!(clamped.max_turns, 1);
-    assert_eq!(clamped.max_depth, 1);
+    let zeros = SubagentLimits::new(0, 0);
+    assert_eq!(zeros.max_concurrent, 0);
+    assert_eq!(zeros.max_turns, 0);
+    assert_eq!(zeros.max_depth, 1);
 
     let explicit = SubagentLimits::new(3, 12).with_max_depth(3);
     assert_eq!(explicit.max_concurrent, 3);
     assert_eq!(explicit.max_turns, 12);
     assert_eq!(explicit.max_depth, 3);
 
-    let clamped_depth = SubagentLimits::new(3, 12).with_max_depth(0);
-    assert_eq!(clamped_depth.max_depth, 1);
-
-    // A runtime built with zero limits still runs one at a time and one turn.
-    let runtime = SubagentRuntime::new(SubagentLimits::new(0, 0));
-    let launcher = MockLauncher::new("child-1");
-    let runner = MockRunner::ok(ok_result("ok", None));
-    block_on(runtime.delegate(
-        &launcher,
-        &runner,
-        fresh_spec(),
-        "prompt",
-        CancellationToken::new(),
-        None,
-        None,
-    ))
-    .unwrap();
-    assert_eq!(runner.calls()[0].max_turns, 1);
+    let zero_depth = SubagentLimits::new(3, 12).with_max_depth(0);
+    assert_eq!(zero_depth.max_depth, 0);
 
     // Public struct fields allow constructing zero limits without calling
-    // `new`; the runtime normalizes them too.
+    // `new`; the runtime stores them as given and fails closed at delegation.
     let literal_zero = SubagentLimits {
         max_concurrent: 0,
         max_turns: 0,
         max_depth: 0,
     };
-    assert_eq!(
-        *SubagentRuntime::new(literal_zero).limits(),
-        SubagentLimits {
-            max_concurrent: 1,
-            max_turns: 1,
-            max_depth: 1,
-        }
-    );
-
     let runtime = SubagentRuntime::new(literal_zero);
+    assert_eq!(*runtime.limits(), literal_zero);
+
     let launcher = MockLauncher::new("child-1");
     let runner = MockRunner::ok(ok_result("ok", None));
-    block_on(runtime.delegate(
+    let error = block_on(runtime.delegate(
         &launcher,
         &runner,
         fresh_spec(),
@@ -617,8 +594,10 @@ fn limits_defaults_and_new_clamps_to_at_least_one() {
         None,
         None,
     ))
-    .unwrap();
-    assert_eq!(runner.calls()[0].max_turns, 1);
+    .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Config);
+    assert_eq!(launcher.spawns(), 0);
+    assert!(runner.calls().is_empty());
 }
 
 struct PanicLauncher;

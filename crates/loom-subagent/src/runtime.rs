@@ -44,14 +44,14 @@ impl Default for SubagentLimits {
 impl SubagentLimits {
     pub fn new(max_concurrent: usize, max_turns: usize) -> Self {
         Self {
-            max_concurrent: max_concurrent.max(1),
-            max_turns: max_turns.max(1),
+            max_concurrent,
+            max_turns,
             max_depth: 1,
         }
     }
 
     pub fn with_max_depth(mut self, max_depth: usize) -> Self {
-        self.max_depth = max_depth.max(1);
+        self.max_depth = max_depth;
         self
     }
 }
@@ -143,6 +143,7 @@ struct RuntimeInner {
     budget: Option<Arc<RolloutBudget>>,
     children: Mutex<HashMap<String, BackgroundChild>>,
     shutdown: AtomicBool,
+    shutdown_cancel: CancellationToken,
 }
 
 #[derive(Clone)]
@@ -162,6 +163,7 @@ struct BackgroundChild {
     run_id: u64,
     run_seq: u64,
     stop_requested: bool,
+    finishing: bool,
     cancel: Option<CancellationToken>,
     setup: BackgroundChildRun,
 }
@@ -169,6 +171,15 @@ struct BackgroundChild {
 enum BackgroundAttempt {
     Initial,
     Resume,
+}
+
+enum SendAction {
+    Steer(Arc<dyn ChildAgentRunner>),
+    Resume {
+        setup: Box<BackgroundChildRun>,
+        run_id: u64,
+        cancel: CancellationToken,
+    },
 }
 
 impl SubagentRuntime {
@@ -197,10 +208,6 @@ impl SubagentRuntime {
         spawner: Option<Arc<dyn TaskSpawner>>,
         budget: Option<Arc<RolloutBudget>>,
     ) -> Self {
-        // Public fields allow constructing zero values directly; normalize
-        // through the clamping constructor so limits and semaphore agree.
-        let limits = SubagentLimits::new(limits.max_concurrent, limits.max_turns)
-            .with_max_depth(limits.max_depth);
         let semaphore = Semaphore::new(limits.max_concurrent);
         Self {
             inner: Arc::new(RuntimeInner {
@@ -210,6 +217,7 @@ impl SubagentRuntime {
                 budget,
                 children: Mutex::new(HashMap::new()),
                 shutdown: AtomicBool::new(false),
+                shutdown_cancel: CancellationToken::new(),
             }),
         }
     }
@@ -301,6 +309,7 @@ impl SubagentRuntime {
         progress: Option<SubagentProgress>,
         events: Option<&(dyn Fn(SubAgentEvent) + Send + Sync)>,
     ) -> Result<SubagentOutcome, LoomError> {
+        validate_limits(&self.inner.limits)?;
         if prompt.trim().is_empty() {
             return Err(LoomError::new(
                 ErrorKind::InvalidRequest,
@@ -308,19 +317,8 @@ impl SubagentRuntime {
             ));
         }
         definition.validate()?;
-        if depth > self.inner.limits.max_depth {
-            return Err(LoomError::new(
-                ErrorKind::InvalidRequest,
-                format!(
-                    "subagent depth {depth} exceeds max_depth {}",
-                    self.inner.limits.max_depth
-                ),
-            ));
-        }
-        let max_turns = definition
-            .max_turns
-            .unwrap_or(self.inner.limits.max_turns)
-            .max(1);
+        validate_depth(&self.inner.limits, depth)?;
+        let max_turns = definition.max_turns.unwrap_or(self.inner.limits.max_turns);
         let timeout_ms = definition.timeout_ms;
         let permit = acquire_cancellable(&self.inner.semaphore, &cancel).await?;
         if cancel.is_cancelled() {
@@ -440,6 +438,7 @@ impl SubagentRuntime {
         events: Option<SubAgentEventSink>,
         notification_sink: ChildNotificationSink,
     ) -> Result<BackgroundHandle, LoomError> {
+        validate_limits(&self.inner.limits)?;
         if prompt.trim().is_empty() {
             return Err(LoomError::new(
                 ErrorKind::InvalidRequest,
@@ -447,15 +446,7 @@ impl SubagentRuntime {
             ));
         }
         definition.validate()?;
-        if depth > self.inner.limits.max_depth {
-            return Err(LoomError::new(
-                ErrorKind::InvalidRequest,
-                format!(
-                    "subagent depth {depth} exceeds max_depth {}",
-                    self.inner.limits.max_depth
-                ),
-            ));
-        }
+        validate_depth(&self.inner.limits, depth)?;
         if self.inner.shutdown.load(Ordering::SeqCst) {
             return Err(shutdown_error());
         }
@@ -464,12 +455,11 @@ impl SubagentRuntime {
             .spawner
             .clone()
             .ok_or_else(spawner_missing_error)?;
-        let max_turns = definition
-            .max_turns
-            .unwrap_or(self.inner.limits.max_turns)
-            .max(1);
+        let max_turns = definition.max_turns.unwrap_or(self.inner.limits.max_turns);
         let timeout_ms = definition.timeout_ms;
-        let permit = self.inner.semaphore.acquire().await;
+        let permit = acquire_cancellable(&self.inner.semaphore, &self.inner.shutdown_cancel)
+            .await
+            .map_err(|_| shutdown_error())?;
         if self.inner.shutdown.load(Ordering::SeqCst) {
             drop(permit);
             return Err(shutdown_error());
@@ -493,7 +483,7 @@ impl SubagentRuntime {
         let setup = BackgroundChildRun {
             spec,
             runner,
-            _launcher: launcher,
+            _launcher: launcher.clone(),
             sink: notification_sink,
             events,
             progress,
@@ -501,27 +491,37 @@ impl SubagentRuntime {
             timeout_ms,
         };
         let cancel = CancellationToken::new();
-        {
+        let rollback = {
             let mut children = self.inner.lock_children();
-            if children.contains_key(&child_session_id) {
-                drop(children);
-                drop(permit);
-                return Err(LoomError::new(
+            if self.inner.shutdown.load(Ordering::SeqCst) {
+                Some(shutdown_error())
+            } else if children.contains_key(&child_session_id) {
+                Some(LoomError::new(
                     ErrorKind::InvalidRequest,
                     format!("background child session `{child_session_id}` is already tracked"),
-                ));
+                ))
+            } else {
+                children.insert(
+                    child_session_id.clone(),
+                    BackgroundChild {
+                        state: ChildState::Running,
+                        run_id: 1,
+                        run_seq: 1,
+                        stop_requested: false,
+                        finishing: false,
+                        cancel: Some(cancel.clone()),
+                        setup: setup.clone(),
+                    },
+                );
+                None
             }
-            children.insert(
-                child_session_id.clone(),
-                BackgroundChild {
-                    state: ChildState::Running,
-                    run_id: 1,
-                    run_seq: 1,
-                    stop_requested: false,
-                    cancel: Some(cancel.clone()),
-                    setup: setup.clone(),
-                },
-            );
+        };
+        if let Some(error) = rollback {
+            drop(permit);
+            let _ = AssertUnwindSafe(launcher.abort_child(&child_session_id))
+                .catch_unwind()
+                .await;
+            return Err(error);
         }
         if let Some(emit) = &setup.events {
             emit(SubAgentEvent::started(
@@ -568,6 +568,7 @@ impl SubagentRuntime {
         events: Option<SubAgentEventSink>,
         notification_sink: ChildNotificationSink,
     ) -> Result<(), LoomError> {
+        validate_limits(&self.inner.limits)?;
         if child_session_id.trim().is_empty() {
             return Err(LoomError::new(
                 ErrorKind::InvalidRequest,
@@ -579,20 +580,11 @@ impl SubagentRuntime {
         }
         spec.definition.validate()?;
         let depth = spec.depth;
-        if depth > self.inner.limits.max_depth {
-            return Err(LoomError::new(
-                ErrorKind::InvalidRequest,
-                format!(
-                    "subagent depth {depth} exceeds max_depth {}",
-                    self.inner.limits.max_depth
-                ),
-            ));
-        }
+        validate_depth(&self.inner.limits, depth)?;
         let max_turns = spec
             .definition
             .max_turns
-            .unwrap_or(self.inner.limits.max_turns)
-            .max(1);
+            .unwrap_or(self.inner.limits.max_turns);
         let timeout_ms = spec.definition.timeout_ms;
         let setup = BackgroundChildRun {
             spec,
@@ -605,6 +597,9 @@ impl SubagentRuntime {
             timeout_ms,
         };
         let mut children = self.inner.lock_children();
+        if self.inner.shutdown.load(Ordering::SeqCst) {
+            return Err(shutdown_error());
+        }
         if children.contains_key(child_session_id) {
             return Err(LoomError::new(
                 ErrorKind::InvalidRequest,
@@ -618,6 +613,7 @@ impl SubagentRuntime {
                 run_id: 0,
                 run_seq: 0,
                 stop_requested: false,
+                finishing: false,
                 cancel: None,
                 setup,
             },
@@ -633,6 +629,7 @@ impl SubagentRuntime {
     /// without launching a new session; `Started` is emitted again for each
     /// resumed run.
     pub fn send_input(&self, child_session_id: &str, text: &str) -> Result<(), LoomError> {
+        validate_limits(&self.inner.limits)?;
         if text.trim().is_empty() {
             return Err(LoomError::new(
                 ErrorKind::InvalidRequest,
@@ -642,96 +639,112 @@ impl SubagentRuntime {
         if self.inner.shutdown.load(Ordering::SeqCst) {
             return Err(shutdown_error());
         }
-        enum Action {
-            Steer(Arc<dyn ChildAgentRunner>),
-            Resume {
-                setup: Box<BackgroundChildRun>,
-                run_id: u64,
-                cancel: CancellationToken,
-            },
-        }
-        let action = {
-            let mut children = self.inner.lock_children();
-            let child = children.get_mut(child_session_id).ok_or_else(|| {
-                LoomError::new(
-                    ErrorKind::InvalidRequest,
-                    format!("unknown child session `{child_session_id}`"),
-                )
-            })?;
-            if child.state == ChildState::Running {
-                Action::Steer(child.setup.runner.clone())
-            } else {
-                if child.cancel.is_some() {
-                    // A stopped run has not finished unwinding yet; resuming
-                    // now would write the same child session concurrently.
-                    return Err(LoomError::new(
-                        ErrorKind::InvalidRequest,
-                        format!("child session `{child_session_id}` is still stopping"),
-                    ));
-                }
-                if self.inner.spawner.is_none() {
-                    return Err(spawner_missing_error());
-                }
-                child.run_seq = child.run_seq.wrapping_add(1);
-                let run_id = child.run_seq;
-                child.run_id = run_id;
-                let cancel = CancellationToken::new();
-                child.state = ChildState::Running;
-                child.stop_requested = false;
-                child.cancel = Some(cancel.clone());
-                Action::Resume {
-                    setup: Box::new(child.setup.clone()),
-                    run_id,
-                    cancel,
-                }
-            }
+        let mut action = self.prepare_send_action(child_session_id)?;
+        let steer_runner = match &action {
+            SendAction::Steer(runner) => Some(runner.clone()),
+            SendAction::Resume { .. } => None,
         };
-        match action {
-            Action::Steer(runner) => {
-                if runner.steer_child(child_session_id, text)? {
-                    Ok(())
-                } else {
-                    Err(LoomError::new(
-                        ErrorKind::InvalidRequest,
-                        format!("child session `{child_session_id}` is not steerable"),
-                    ))
-                }
-            }
-            Action::Resume {
-                setup,
-                run_id,
-                cancel,
-            } => {
-                let spawner = self
-                    .inner
-                    .spawner
-                    .clone()
-                    .ok_or_else(spawner_missing_error)?;
-                if let Some(emit) = &setup.events {
-                    emit(SubAgentEvent::started(
-                        child_session_id.to_string(),
-                        setup.spec.mode,
+        if let Some(runner) = steer_runner {
+            let steered = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                runner.steer_child(child_session_id, text)
+            }));
+            match steered {
+                Ok(Ok(true)) => return Ok(()),
+                Ok(Err(error)) => return Err(error),
+                Err(_) => {
+                    return Err(LoomError::new(
+                        ErrorKind::Internal,
+                        "subagent runner panicked while steering child",
                     ));
                 }
-                let inner = self.inner.clone();
-                let task_child_id = child_session_id.to_string();
-                let task_text = text.to_string();
-                spawner.spawn(Box::pin(async move {
-                    run_background_attempt(
-                        inner,
-                        task_child_id,
-                        run_id,
-                        task_text,
-                        cancel,
-                        *setup,
-                        BackgroundAttempt::Resume,
-                        None,
-                    )
-                    .await;
-                }));
-                Ok(())
+                Ok(Ok(false)) => {
+                    // The run may have finished in the race; recheck state
+                    // before deciding whether resume is now legal.
+                    action = self.prepare_send_action(child_session_id)?;
+                    if matches!(action, SendAction::Steer(_)) {
+                        return Err(LoomError::new(
+                            ErrorKind::InvalidRequest,
+                            format!("child session `{child_session_id}` is not steerable"),
+                        ));
+                    }
+                }
             }
         }
+        let SendAction::Resume {
+            setup,
+            run_id,
+            cancel,
+        } = action
+        else {
+            unreachable!();
+        };
+        let spawner = self
+            .inner
+            .spawner
+            .clone()
+            .ok_or_else(spawner_missing_error)?;
+        if let Some(emit) = &setup.events {
+            emit(SubAgentEvent::started(
+                child_session_id.to_string(),
+                setup.spec.mode,
+            ));
+        }
+        let inner = self.inner.clone();
+        let task_child_id = child_session_id.to_string();
+        let task_text = text.to_string();
+        spawner.spawn(Box::pin(async move {
+            run_background_attempt(
+                inner,
+                task_child_id,
+                run_id,
+                task_text,
+                cancel,
+                *setup,
+                BackgroundAttempt::Resume,
+                None,
+            )
+            .await;
+        }));
+        Ok(())
+    }
+
+    fn prepare_send_action(&self, child_session_id: &str) -> Result<SendAction, LoomError> {
+        let mut children = self.inner.lock_children();
+        if self.inner.shutdown.load(Ordering::SeqCst) {
+            return Err(shutdown_error());
+        }
+        let child = children.get_mut(child_session_id).ok_or_else(|| {
+            LoomError::new(
+                ErrorKind::InvalidRequest,
+                format!("unknown child session `{child_session_id}`"),
+            )
+        })?;
+        if child.finishing {
+            return Err(still_stopping_error(child_session_id));
+        }
+        if child.state == ChildState::Running {
+            return Ok(SendAction::Steer(child.setup.runner.clone()));
+        }
+        if child.cancel.is_some() {
+            // A stopped run has not finished unwinding yet; resuming now would
+            // write the same child session concurrently.
+            return Err(still_stopping_error(child_session_id));
+        }
+        if self.inner.spawner.is_none() {
+            return Err(spawner_missing_error());
+        }
+        child.run_seq = child.run_seq.wrapping_add(1);
+        let run_id = child.run_seq;
+        child.run_id = run_id;
+        let cancel = CancellationToken::new();
+        child.state = ChildState::Running;
+        child.stop_requested = false;
+        child.cancel = Some(cancel.clone());
+        Ok(SendAction::Resume {
+            setup: Box::new(child.setup.clone()),
+            run_id,
+            cancel,
+        })
     }
 
     /// Stop a running background child by cancelling its token and marking the
@@ -776,6 +789,7 @@ impl SubagentRuntime {
     /// background launches and sends.
     pub fn shutdown(&self) {
         self.inner.shutdown.store(true, Ordering::SeqCst);
+        self.inner.shutdown_cancel.cancel();
         self.inner.cancel_all_background();
     }
 
@@ -801,6 +815,9 @@ impl RuntimeInner {
             let mut children = self.lock_children();
             let mut tokens = Vec::new();
             for child in children.values_mut() {
+                if child.finishing {
+                    continue;
+                }
                 if let Some(token) = child.cancel.clone() {
                     child.stop_requested = true;
                     child.state = ChildState::Stopped;
@@ -813,6 +830,48 @@ impl RuntimeInner {
             token.cancel();
         }
     }
+}
+
+fn validate_limits(limits: &SubagentLimits) -> Result<(), LoomError> {
+    for (name, value) in [
+        ("max_concurrent", limits.max_concurrent),
+        ("max_turns", limits.max_turns),
+        ("max_depth", limits.max_depth),
+    ] {
+        if value == 0 {
+            return Err(LoomError::new(
+                ErrorKind::Config,
+                format!("subagent {name} must be at least 1"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_depth(limits: &SubagentLimits, depth: usize) -> Result<(), LoomError> {
+    if depth == 0 {
+        return Err(LoomError::new(
+            ErrorKind::InvalidRequest,
+            "subagent depth must be at least 1",
+        ));
+    }
+    if depth > limits.max_depth {
+        return Err(LoomError::new(
+            ErrorKind::InvalidRequest,
+            format!(
+                "subagent depth {depth} exceeds max_depth {}",
+                limits.max_depth
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn still_stopping_error(child_session_id: &str) -> LoomError {
+    LoomError::new(
+        ErrorKind::InvalidRequest,
+        format!("child session `{child_session_id}` is still stopping"),
+    )
 }
 
 fn shutdown_error() -> LoomError {
@@ -909,31 +968,39 @@ fn finish_background_run(
     child_session_id: &str,
     run_id: u64,
     setup: &BackgroundChildRun,
-    result: Result<ChildRunResult, LoomError>,
+    mut result: Result<ChildRunResult, LoomError>,
     permit: Option<Permit>,
 ) {
-    let stopped = {
+    let known;
+    let stopped;
+    {
         let mut children = inner.lock_children();
         match children.get_mut(child_session_id) {
             Some(child) if child.run_id == run_id => {
-                child.cancel = None;
-                if child.stop_requested {
-                    child.state = ChildState::Stopped;
-                    true
-                } else {
-                    child.state = if result.is_ok() {
-                        ChildState::Completed
-                    } else {
-                        ChildState::Failed
-                    };
-                    false
+                known = true;
+                stopped = child.stop_requested || inner.shutdown.load(Ordering::SeqCst);
+                if stopped && result.is_ok() {
+                    result = Err(LoomError::cancel());
                 }
+                child.state = if stopped {
+                    ChildState::Stopped
+                } else if result.is_ok() {
+                    ChildState::Completed
+                } else {
+                    ChildState::Failed
+                };
+                child.finishing = true;
             }
-            // A newer run superseded this one (possible only after a stop);
-            // leave the newer state alone and stay silent.
-            _ => true,
+            // A stale completion must stay silent.
+            _ => {
+                known = false;
+                stopped = true;
+            }
         }
-    };
+    }
+    if stopped && result.is_ok() {
+        result = Err(LoomError::cancel());
+    }
     match &result {
         Ok(run_result) => {
             if let Some(emit) = &setup.events {
@@ -953,27 +1020,36 @@ fn finish_background_run(
         }
     }
     drop(permit);
-    if stopped || inner.shutdown.load(Ordering::SeqCst) {
-        return;
+    if !stopped && !inner.shutdown.load(Ordering::SeqCst) {
+        let definition = {
+            let name = setup.spec.definition.name.trim();
+            (!name.is_empty()).then(|| setup.spec.definition.name.clone())
+        };
+        match result {
+            Ok(run_result) => (setup.sink)(ChildNotification {
+                child_session_id: child_session_id.to_string(),
+                kind: ChildNotificationKind::Completed,
+                text: run_result.final_text,
+                definition,
+                diff_summary: run_result.diff_summary,
+            }),
+            Err(error) => (setup.sink)(ChildNotification {
+                child_session_id: child_session_id.to_string(),
+                kind: ChildNotificationKind::Failed,
+                text: error.to_string(),
+                definition,
+                diff_summary: None,
+            }),
+        }
     }
-    let definition = {
-        let name = setup.spec.definition.name.trim();
-        (!name.is_empty()).then(|| setup.spec.definition.name.clone())
-    };
-    match result {
-        Ok(run_result) => (setup.sink)(ChildNotification {
-            child_session_id: child_session_id.to_string(),
-            kind: ChildNotificationKind::Completed,
-            text: run_result.final_text,
-            definition,
-            diff_summary: run_result.diff_summary,
-        }),
-        Err(error) => (setup.sink)(ChildNotification {
-            child_session_id: child_session_id.to_string(),
-            kind: ChildNotificationKind::Failed,
-            text: error.to_string(),
-            definition,
-            diff_summary: None,
-        }),
+    if known {
+        let mut children = inner.lock_children();
+        if let Some(child) = children.get_mut(child_session_id)
+            && child.run_id == run_id
+            && child.finishing
+        {
+            child.finishing = false;
+            child.cancel = None;
+        }
     }
 }

@@ -169,6 +169,13 @@ impl SubAgentEvent {
 #[async_trait]
 pub trait ChildSessionLauncher: Send + Sync {
     async fn spawn_child(&self, spec: ChildSessionSpec) -> Result<ChildSessionHandle, LoomError>;
+
+    /// Clean up a child session that was launched but could not be admitted,
+    /// such as one whose launch raced shutdown or collided with an existing
+    /// child id. Hosts that create resources on spawn should remove them here.
+    async fn abort_child(&self, _child_session_id: &str) -> Result<(), LoomError> {
+        Ok(())
+    }
 }
 
 /// Category of a background child notification delivered to a parent host.

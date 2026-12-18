@@ -134,7 +134,12 @@ impl RolloutBudget {
     pub fn weighted_cost(&self, usage: &Usage) -> f64 {
         let sampling = usage.output_tokens as f64 * self.inner.config.sampling_token_weight;
         let prefill = usage.input_tokens as f64 * self.inner.config.prefill_token_weight;
-        sampling + prefill
+        let total = sampling + prefill;
+        if total.is_nan() {
+            0.0
+        } else {
+            total.min(f64::MAX)
+        }
     }
 
     /// Record weighted cost for a provider response. Returns whether the
@@ -145,7 +150,8 @@ impl RolloutBudget {
 
     /// Record provider-supplied budget units, taking precedence for that call.
     /// NaN, infinite, and negative values are ignored so a bad provider value
-    /// cannot corrupt the monotonic accumulator.
+    /// cannot corrupt the monotonic accumulator. Finite accumulation saturates
+    /// at `f64::MAX` so overflow exhausts an enforced budget.
     pub fn record_units(&self, units: f64) -> bool {
         if units.is_finite() && units >= 0.0 {
             let mut guard = self
@@ -153,7 +159,8 @@ impl RolloutBudget {
                 .used_weighted_tokens
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            *guard += units;
+            let next = *guard + units;
+            *guard = if next.is_finite() { next } else { f64::MAX };
         }
         self.is_exhausted()
     }
