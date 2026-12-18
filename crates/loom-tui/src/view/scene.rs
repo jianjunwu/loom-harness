@@ -20,13 +20,14 @@ use super::file_palette::compose_file_palette;
 use super::footer::footer_line;
 use super::modal::compose_modal;
 use super::palette::compose_palette;
+use super::side_panel::{compose_side_panel, split_transcript};
 use super::tab_bar::{tab_bar_line, tab_bar_visible};
 
 /// One full-screen scene ready for a backend to draw.
 ///
 /// Regions use absolute terminal coordinates from the composed `area`. The
-/// draw order is base fill, tab bar, transcript, attachments, composer, footer,
-/// then `overlays` in vector order (later entries draw on top).
+/// draw order is base fill, tab bar, transcript, side panel, attachments,
+/// composer, footer, then `overlays` in vector order (later entries draw on top).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Scene {
     /// Viewport rectangle the scene was composed for.
@@ -37,6 +38,8 @@ pub struct Scene {
     pub tab_bar: Option<SceneRegion>,
     /// Transcript viewport and its rows.
     pub transcript: TranscriptScene,
+    /// Optional read-only subagent side panel shown beside the transcript.
+    pub side_panel: Option<SidePanelScene>,
     /// Optional attachment summary row.
     pub attachments: Option<SceneRegion>,
     /// Optional bordered composer box.
@@ -94,6 +97,21 @@ impl TranscriptScene {
     }
 }
 
+/// Read-only subagent side panel region and its transcript rows.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SidePanelScene {
+    /// Full panel rectangle including the one-column separator at its left edge.
+    pub area: Rect,
+    /// Vertical separator column drawn at `area`'s left edge.
+    pub separator: SceneRegion,
+    /// Header row showing the child session id and close hint.
+    pub header: SceneRegion,
+    /// Transcript body region below the header.
+    pub body: Rect,
+    /// Visible read-only transcript rows, or a loading/error placeholder row.
+    pub rows: Vec<TranscriptRow>,
+}
+
 /// Kind of popup overlay in the scene.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverlayKind {
@@ -130,6 +148,7 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
             base_style: theme.base,
             tab_bar: None,
             transcript: empty_transcript_scene(Rect::new(area.x, area.y, 0, 0), state),
+            side_panel: None,
             attachments: None,
             composer: None,
             footer: None,
@@ -153,21 +172,23 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
         })
     });
 
-    let transcript = if layout.transcript.height > 0 {
-        let width = layout.transcript.width as usize;
-        let height = layout.transcript.height as usize;
+    let (transcript_area, side_panel_area) =
+        split_transcript(layout.transcript, state.side_panel.is_some());
+    let transcript = if transcript_area.height > 0 {
+        let width = transcript_area.width as usize;
+        let height = transcript_area.height as usize;
         let options = state.render_options();
         let mut rows = state.transcript.render_rows(width, height, theme, options);
         super::search::highlight_rows(&mut rows, state, theme);
         super::selection::highlight_rows(&mut rows, state, theme);
         state.record_transcript_view(
-            layout.transcript.x,
-            layout.transcript.y,
-            layout.transcript.height,
+            transcript_area.x,
+            transcript_area.y,
+            transcript_area.height,
             rows.clone(),
         );
         TranscriptScene {
-            area: layout.transcript,
+            area: transcript_area,
             rows,
             top: state.transcript.viewport_offset(),
             total_rows: state.transcript.viewport_total(),
@@ -175,8 +196,9 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
             has_unseen_output: state.transcript.has_unseen_output(),
         }
     } else {
-        empty_transcript_scene(layout.transcript, state)
+        empty_transcript_scene(transcript_area, state)
     };
+    let side_panel = side_panel_area.and_then(|rect| compose_side_panel(state, rect, theme));
 
     let attachments = layout.attachments.map(|rect| {
         let names: Vec<String> = state
@@ -281,6 +303,7 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
         base_style: theme.base,
         tab_bar,
         transcript,
+        side_panel,
         attachments,
         composer,
         footer,

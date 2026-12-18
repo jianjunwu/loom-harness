@@ -17,6 +17,7 @@
 //! | `ReloadTranscript` | `session/load` for the current session | `RpcOutcome::Reloaded` |
 //! | `RefreshSnapshot` | `session/load` for the current session | `RpcOutcome::Refreshed` |
 //! | `LoadHistory` | `session/history` for the current session before `before_entry_id` | `RpcOutcome::History` |
+//! | `LoadSubagentHistory` | `session/history` for the child session with a bounded limit | `RpcOutcome::SubagentHistory` |
 //! | `Prompt` | `session/prompt` | `RpcOutcome::Prompt` |
 //! | `Cancel` / `Compact` | `session/cancel` / `session/compact` | `RpcOutcome::Mutation` |
 //! | `SetModel` / `SetThinking` / `SetPermissionMode` / `SetPlan` / `Rename` | matching `session/*` mutation | `RpcOutcome::Mutation` |
@@ -45,6 +46,7 @@ mod modals;
 mod search;
 mod selection;
 mod shell;
+mod side_panel;
 mod state;
 mod tree;
 mod update;
@@ -61,5 +63,6 @@ pub use modals::{
     THINKING_LEVELS, filter_models, filter_sessions, modal_for_interaction,
 };
 pub use shell::{TabBarState, TabSummary};
+pub use side_panel::{SUBAGENT_HISTORY_LIMIT, SidePanelStatus, SubagentSidePanel};
 pub use state::{AppState, COMPOSER_CHROME_WIDTH, DEFAULT_VIEWPORT_HEIGHT, DEFAULT_VIEWPORT_WIDTH};
 pub(crate) use tree::{TreeRow, flatten_tree};

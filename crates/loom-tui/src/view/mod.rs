@@ -18,13 +18,18 @@ mod pickers;
 mod scene;
 mod search;
 mod selection;
+mod side_panel;
 mod tab_bar;
 mod tree;
 
 #[cfg(test)]
+mod inline_side_panel_tests;
+#[cfg(test)]
 mod tests;
 
-pub use scene::{OverlayKind, Scene, SceneOverlay, SceneRegion, TranscriptScene, compose};
+pub use scene::{
+    OverlayKind, Scene, SceneOverlay, SceneRegion, SidePanelScene, TranscriptScene, compose,
+};
 
 use ratatui::Frame;
 use ratatui::widgets::{Block, Clear, Paragraph};
@@ -58,6 +63,18 @@ pub fn render_frame(frame: &mut Frame<'_>, state: &mut AppState, theme: &Theme) 
         Paragraph::new(transcript_lines).style(base_style),
         transcript_area,
     );
+    if let Some(panel) = scene.side_panel {
+        frame.render_widget(
+            Paragraph::new(panel.separator.lines).style(base_style),
+            panel.separator.area,
+        );
+        frame.render_widget(
+            Paragraph::new(panel.header.lines).style(base_style),
+            panel.header.area,
+        );
+        let lines: Vec<_> = panel.rows.into_iter().map(|row| row.line).collect();
+        frame.render_widget(Paragraph::new(lines).style(base_style), panel.body);
+    }
     if let Some(region) = scene.attachments {
         frame.render_widget(Paragraph::new(region.lines).style(base_style), region.area);
     }

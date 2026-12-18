@@ -9,9 +9,11 @@ mod cell;
 mod history;
 mod inline;
 mod render;
+mod subagent;
 mod view;
 
 pub use cell::{AssistantPart, Cell, CellId, CellKind, NoticeLevel, RenderOptions};
+pub(crate) use subagent::is_subagent_notification_message;
 pub use view::TranscriptRow;
 
 use std::collections::HashMap;
@@ -839,6 +841,11 @@ fn user_cell_kind(message: &Message) -> CellKind {
         }
     }
     let joined = texts.join("\n");
+    if is_subagent_notification_message(message)
+        && let Some(notification) = subagent::parse_notification(&joined)
+    {
+        return notification;
+    }
     if let Some(summary) = joined.strip_prefix("[compaction summary]\n") {
         return CellKind::CompactionSummary {
             text: summary.to_string(),

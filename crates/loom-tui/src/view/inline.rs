@@ -19,6 +19,7 @@ use super::file_palette::{compose_file_palette, popup_rows as file_popup_rows};
 use super::footer::footer_line;
 use super::modal::compose_modal;
 use super::palette::{MAX_VISIBLE_ROWS as PALETTE_MAX_VISIBLE_ROWS, compose_palette};
+use super::side_panel::{compose_side_panel, panel_desired_rows, split_transcript};
 use super::tab_bar::{tab_bar_line, tab_bar_visible};
 
 /// Maximum height reserved for modal dialogs in the inline live region.
@@ -61,13 +62,18 @@ pub(crate) fn compose_inline_live(
     let has_attachments = !state.attachments.is_empty();
     let has_tab_bar = tab_bar_visible(state);
     let options = state.render_options();
+    let (main_shape, side_shape) =
+        split_transcript(Rect::new(0, 0, width, 1), state.side_panel.is_some());
     let total = state.transcript.remaining_total_rows(
         committed_cells,
         has_previous_content,
-        width as usize,
+        main_shape.width as usize,
         theme,
         options,
     );
+    let side_total = side_shape
+        .map(|side| panel_desired_rows(state, side.width, theme, options))
+        .unwrap_or(0);
     let modal_open = !state.modals.is_empty();
     let palette_active = !modal_open && !state.palette.matches().is_empty();
     let palette_height = if palette_active {
@@ -88,7 +94,7 @@ pub(crate) fn compose_inline_live(
         let layout =
             compute_layout_with_tab_bar(area, has_attachments, composer_lines, has_tab_bar);
         let chrome = live_height.saturating_sub(layout.transcript.height);
-        let mut wanted_transcript = total.min(max_height as usize) as u16;
+        let mut wanted_transcript = total.max(side_total).min(max_height as usize) as u16;
         if palette_active {
             wanted_transcript = wanted_transcript.max(palette_height);
         }
@@ -109,12 +115,14 @@ pub(crate) fn compose_inline_live(
 
     let area = Rect::new(0, 0, width, live_height);
     let layout = compute_layout_with_tab_bar(area, has_attachments, composer_lines, has_tab_bar);
-    let mut rows = if layout.transcript.height > 0 {
+    let (main_area, side_panel_area) =
+        split_transcript(layout.transcript, state.side_panel.is_some());
+    let mut rows = if main_area.height > 0 {
         state.transcript.render_live_rows(
             committed_cells,
             has_previous_content,
-            layout.transcript.width as usize,
-            layout.transcript.height as usize,
+            main_area.width as usize,
+            main_area.height as usize,
             theme,
             options,
         )
@@ -122,6 +130,7 @@ pub(crate) fn compose_inline_live(
         Vec::new()
     };
     super::search::highlight_rows(&mut rows, state, theme);
+    let side_panel = side_panel_area.and_then(|rect| compose_side_panel(state, rect, theme));
 
     let mut buffer = Buffer::empty(area);
     Block::default().style(theme.base).render(area, &mut buffer);
@@ -136,7 +145,19 @@ pub(crate) fn compose_inline_live(
         let lines: Vec<Line<'static>> = rows.into_iter().map(|row| row.line).collect();
         Paragraph::new(lines)
             .style(theme.base)
-            .render(layout.transcript, &mut buffer);
+            .render(main_area, &mut buffer);
+    }
+    if let Some(panel) = side_panel {
+        Paragraph::new(panel.separator.lines)
+            .style(theme.base)
+            .render(panel.separator.area, &mut buffer);
+        Paragraph::new(panel.header.lines)
+            .style(theme.base)
+            .render(panel.header.area, &mut buffer);
+        let lines: Vec<Line<'static>> = panel.rows.into_iter().map(|row| row.line).collect();
+        Paragraph::new(lines)
+            .style(theme.base)
+            .render(panel.body, &mut buffer);
     }
     if let Some(rect) = layout.attachments {
         let names: Vec<String> = state

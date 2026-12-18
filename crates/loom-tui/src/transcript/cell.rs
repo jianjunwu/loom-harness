@@ -81,6 +81,18 @@ pub enum CellKind {
         /// Markdown cache for the summary body.
         markdown: MarkdownCache,
     },
+    /// Subagent completion or failure notification rendered as a dim header
+    /// with metadata and body instead of a user prompt bubble.
+    SubagentNotification {
+        /// Notification kind from the framing header, such as `completed`.
+        kind: String,
+        /// Child session id from the `child:` line, when present.
+        child_session_id: Option<String>,
+        /// Subagent definition name from `definition:`, when present.
+        definition: Option<String>,
+        /// Notification body text after the framing lines.
+        text: String,
+    },
     /// Lifecycle or warning notice line.
     Notice {
         /// Notice text.

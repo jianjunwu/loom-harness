@@ -395,6 +395,23 @@ impl Shell {
             return;
         }
 
+        // Child session events are not addressed to a shell tab. Route them to
+        // the matching read-only side panel on the same connection; never mark
+        // the parent tab unread or touch its session state.
+        if let Some(index) = self.tabs.iter().position(|tab| {
+            tab.connection_id == connection_id
+                && tab
+                    .state
+                    .side_panel
+                    .as_ref()
+                    .is_some_and(|panel| panel.session_id == params.session_id)
+        }) {
+            if self.tabs[index].state.handle_side_panel_event(&params) {
+                result.changed = true;
+            }
+            return;
+        }
+
         let key = (connection_id.to_string(), params.session_id.clone());
         let idle_signal = matches!(
             params.event,

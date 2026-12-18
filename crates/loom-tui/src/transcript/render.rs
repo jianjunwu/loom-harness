@@ -66,6 +66,19 @@ pub(crate) fn render_cell(
         CellKind::BranchSummary { text, markdown } => {
             render_summary(BRANCH_HEADER, text, markdown, width, theme)
         }
+        CellKind::SubagentNotification {
+            kind,
+            child_session_id,
+            definition,
+            text,
+        } => render_subagent_notification(
+            kind,
+            child_session_id.as_deref(),
+            definition.as_deref(),
+            text,
+            width,
+            theme,
+        ),
         CellKind::Notice { text, level } => render_notice(text, *level, width, theme),
         CellKind::Error { message } => render_error(message, width, theme),
     }
@@ -302,6 +315,43 @@ fn render_summary(
         if !summary.is_empty() {
             out.extend(summary);
         }
+    }
+    out
+}
+
+fn render_subagent_notification(
+    kind: &str,
+    child_session_id: Option<&str>,
+    definition: Option<&str>,
+    text: &str,
+    width: usize,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    let width = width.max(1);
+    let kind = sanitize_text(kind).replace('\n', " ");
+    let header = format!("── subagent notification: {} ──", kind.trim());
+    let mut out = wrap_line(
+        Line::from(Span::styled(header, theme.dim)).style(theme.dim),
+        width,
+    );
+    for (label, value) in [("child", child_session_id), ("definition", definition)] {
+        let Some(value) = value else {
+            continue;
+        };
+        let cleaned = sanitize_text(value).replace('\n', " ");
+        let cleaned = cleaned.trim();
+        if cleaned.is_empty() {
+            continue;
+        }
+        let line = format!("{label}: {cleaned}");
+        out.extend(wrap_line(
+            Line::from(Span::styled(line, theme.dim)).style(theme.dim),
+            width,
+        ));
+    }
+    let body = sanitize_text(text);
+    if !body.trim().is_empty() {
+        out.extend(wrap_line(Line::from(Span::styled(body, theme.base)), width));
     }
     out
 }

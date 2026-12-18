@@ -240,6 +240,10 @@ impl AppState {
                 before_entry_id,
                 result,
             } => self.apply_history_outcome(&session_id, before_entry_id, result),
+            RpcOutcome::SubagentHistory { session_id, result } => {
+                self.apply_subagent_history_outcome(&session_id, result);
+                Vec::new()
+            }
             RpcOutcome::Prompt(Ok(_)) => Vec::new(),
             RpcOutcome::Prompt(Err(error)) => {
                 self.report_error("prompt", &error);
@@ -458,6 +462,7 @@ impl AppState {
         let effects = self.cancel_pending_extension_ui(&outgoing_session);
         self.session_id = opened.session_id;
         self.transcript = crate::transcript::Transcript::from_snapshot(snapshot);
+        self.side_panel = None;
         self.info = snapshot.info.clone();
         self.usage = snapshot.usage.clone();
         self.context = snapshot.info.context.clone();
@@ -496,6 +501,7 @@ impl AppState {
         let effects = self.cancel_pending_extension_ui(&outgoing_session);
         self.session_id = snapshot.session_id.clone();
         self.transcript = crate::transcript::Transcript::from_snapshot(snapshot);
+        self.side_panel = None;
         self.info = snapshot.info.clone();
         self.usage = snapshot.usage.clone();
         self.context = snapshot.info.context.clone();

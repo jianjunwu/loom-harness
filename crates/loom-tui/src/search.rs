@@ -269,6 +269,20 @@ pub(crate) fn cell_search_text(cell: &Cell) -> String {
         CellKind::CompactionSummary { text, .. } | CellKind::BranchSummary { text, .. } => {
             text.clone()
         }
+        CellKind::SubagentNotification {
+            kind,
+            child_session_id,
+            definition,
+            text,
+        } => join_nonempty(
+            std::iter::once(kind.as_str())
+                .chain(
+                    [child_session_id.as_deref(), definition.as_deref()]
+                        .into_iter()
+                        .flatten(),
+                )
+                .chain(std::iter::once(text.as_str())),
+        ),
         CellKind::Notice { text, .. } => text.clone(),
         CellKind::Error { message } => message.clone(),
     }

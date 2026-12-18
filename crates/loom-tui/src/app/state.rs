@@ -20,7 +20,9 @@ use crate::search::TranscriptSearch;
 use crate::selection::{SelectModeState, SelectionViewport, TranscriptSelection};
 use crate::slash::{SlashCommand, SlashPalette, builtin_commands, merge_commands};
 use crate::term::TerminalMode;
-use crate::transcript::{RenderOptions, Transcript, TranscriptRow};
+use crate::transcript::{
+    RenderOptions, Transcript, TranscriptRow, is_subagent_notification_message,
+};
 use crate::vim::{VimSettings, VimState};
 use crate::width::{sanitize_text, truncate_with_ellipsis};
 
@@ -30,6 +32,7 @@ use super::modals::{ModalStack, modal_for_interaction};
 use super::search::SearchResume;
 use super::selection::ClickState;
 use super::shell::TabBarState;
+use super::side_panel::SubagentSidePanel;
 
 /// Default terminal width before the first resize event.
 pub const DEFAULT_VIEWPORT_WIDTH: usize = 80;
@@ -59,6 +62,8 @@ pub struct AppState {
     pub workspace: String,
     /// Scrollable transcript document.
     pub transcript: Transcript,
+    /// Optional read-only subagent child-session side panel (per tab).
+    pub side_panel: Option<SubagentSidePanel>,
     /// Prompt input editor with history.
     pub composer: Composer,
     /// Slash-command completion palette.
@@ -159,6 +164,7 @@ impl AppState {
             context: snapshot.info.context.clone(),
             workspace,
             transcript: Transcript::from_snapshot(snapshot),
+            side_panel: None,
             composer: Composer::new(),
             palette,
             file_search: FileSearchState::new(),
@@ -452,6 +458,9 @@ pub(crate) fn fork_choices_from_snapshot(snapshot: &Snapshot) -> Vec<ForkChoice>
     let mut choices = Vec::new();
     for entry in &snapshot.messages {
         if entry.message.role != Role::User {
+            continue;
+        }
+        if is_subagent_notification_message(&entry.message) {
             continue;
         }
         let Some(entry_id) = entry.entry_id.as_ref() else {

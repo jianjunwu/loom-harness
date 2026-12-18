@@ -6,7 +6,11 @@ mod shell;
 mod shell_loop;
 
 #[cfg(test)]
+mod effects_subagent_tests;
+#[cfg(test)]
 mod reconnect_tests;
+#[cfg(test)]
+mod shell_side_panel_tests;
 #[cfg(test)]
 mod shell_tests;
 #[cfg(test)]

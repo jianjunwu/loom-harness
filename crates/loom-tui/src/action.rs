@@ -38,6 +38,8 @@ pub enum Action {
     ToggleThinking,
     /// Show keybinding help.
     Help,
+    /// Toggle the read-only subagent side panel for the active tab.
+    ToggleSubagentPanel,
     /// Suspend the TUI and hand control back to the shell.
     Suspend,
     /// Toggle composer-local Vim modal editing.
@@ -112,6 +114,7 @@ impl Action {
         Self::ToggleTools,
         Self::ToggleThinking,
         Self::Help,
+        Self::ToggleSubagentPanel,
         Self::Suspend,
         Self::ToggleVim,
         Self::OpenExternalEditor,
@@ -159,6 +162,7 @@ impl Action {
             Self::ToggleTools => "toggle_tools",
             Self::ToggleThinking => "toggle_thinking",
             Self::Help => "help",
+            Self::ToggleSubagentPanel => "toggle_subagent_panel",
             Self::Suspend => "suspend",
             Self::ToggleVim => "toggle_vim",
             Self::OpenExternalEditor => "open_external_editor",

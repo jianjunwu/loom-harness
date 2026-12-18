@@ -348,8 +348,11 @@ impl AppState {
                 self.open_help();
                 effects
             }
+            Action::ToggleSubagentPanel => self.toggle_subagent_panel(),
             Action::Cancel => {
-                if self.running {
+                if self.close_side_panel() {
+                    Vec::new()
+                } else if self.running {
                     vec![Effect::Cancel]
                 } else {
                     self.palette.reset();
@@ -360,17 +363,29 @@ impl AppState {
             Action::FollowUp => self.submit(true),
             Action::ScrollUp => {
                 let rows = self.page_rows();
-                self.transcript.scroll_up(rows);
+                if let Some(panel) = self.side_panel.as_mut() {
+                    panel.transcript.scroll_up(rows);
+                } else {
+                    self.transcript.scroll_up(rows);
+                }
                 Vec::new()
             }
             Action::ScrollDown => {
                 let rows = self.page_rows();
-                self.transcript.scroll_down(rows);
+                if let Some(panel) = self.side_panel.as_mut() {
+                    panel.transcript.scroll_down(rows);
+                } else {
+                    self.transcript.scroll_down(rows);
+                }
                 Vec::new()
             }
             Action::ScrollTop => {
                 if self.composer.is_empty() {
-                    self.transcript.scroll_top();
+                    if let Some(panel) = self.side_panel.as_mut() {
+                        panel.transcript.scroll_top();
+                    } else {
+                        self.transcript.scroll_top();
+                    }
                     Vec::new()
                 } else {
                     self.perform_edit_fallback(action, key).1
@@ -378,7 +393,11 @@ impl AppState {
             }
             Action::ScrollBottom => {
                 if self.composer.is_empty() {
-                    self.transcript.scroll_bottom();
+                    if let Some(panel) = self.side_panel.as_mut() {
+                        panel.transcript.scroll_bottom();
+                    } else {
+                        self.transcript.scroll_bottom();
+                    }
                     Vec::new()
                 } else {
                     self.perform_edit_fallback(action, key).1

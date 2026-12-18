@@ -111,6 +111,12 @@ pub enum Effect {
     /// Load the current session and refresh metadata, usage, context, and fork
     /// choices while keeping the transcript. Report [`RpcOutcome::Refreshed`].
     RefreshSnapshot,
+    /// Fetch a bounded page of persisted child messages via `session/history`
+    /// for the read-only side panel. Report [`RpcOutcome::SubagentHistory`].
+    LoadSubagentHistory {
+        /// Child session whose read-only history is loaded for the side panel.
+        session_id: String,
+    },
     /// Fetch one older page of persisted messages via `session/history`,
     /// before the given entry id (or the oldest loaded entry). Report
     /// [`RpcOutcome::History`].
@@ -272,6 +278,13 @@ pub enum RpcOutcome {
         /// Cursor that was requested.
         before_entry_id: Option<String>,
         /// Older messages in chronological order and the next older cursor.
+        result: Result<SessionHistoryResult, ClientError>,
+    },
+    /// Result of [`Effect::LoadSubagentHistory`].
+    SubagentHistory {
+        /// Child session whose history was requested.
+        session_id: String,
+        /// Chronological messages for the read-only side panel transcript.
         result: Result<SessionHistoryResult, ClientError>,
     },
     /// Result of [`Effect::Prompt`].

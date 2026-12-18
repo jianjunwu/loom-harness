@@ -1,0 +1,322 @@
+mod common;
+mod transcript_support;
+
+use common::{assert_fits, assert_no_control, lines_to_text};
+use loom_core::{Message, Role};
+use loom_protocol::SnapshotMessage;
+use loom_tui::{CellKind, RenderOptions, Theme, Transcript};
+use serde_json::json;
+use transcript_support::*;
+
+fn notification_message(
+    kind: &str,
+    child: Option<&str>,
+    definition: Option<&str>,
+    body: &str,
+) -> Message {
+    let mut text = format!("[subagent notification: {kind}]");
+    if let Some(child) = child {
+        text.push_str(&format!("\nchild: {child}"));
+    }
+    if let Some(definition) = definition {
+        text.push_str(&format!("\n{definition}"));
+    }
+    if !body.is_empty() {
+        text.push('\n');
+        text.push_str(body);
+    }
+    Message::user(text)
+}
+
+fn snapshot_message(message: Message) -> SnapshotMessage {
+    SnapshotMessage {
+        entry_id: None,
+        message,
+    }
+}
+
+#[test]
+fn snapshot_reconstructs_notification_cell_and_preserves_normal_user() {
+    let messages = vec![
+        Message::user("plain prompt"),
+        notification_message(
+            "completed",
+            Some("child-1"),
+            Some("definition: explore"),
+            "findings: parser fixed",
+        ),
+    ];
+    let transcript = Transcript::from_snapshot(&snapshot(messages));
+    assert_eq!(transcript.cells().len(), 2);
+    match transcript.cells()[0].kind() {
+        CellKind::User { text, attachments } => {
+            assert_eq!(text, "plain prompt");
+            assert!(attachments.is_empty());
+        }
+        other => panic!("expected user cell, got {other:?}"),
+    }
+    match transcript.cells()[1].kind() {
+        CellKind::SubagentNotification {
+            kind,
+            child_session_id,
+            definition,
+            text,
+        } => {
+            assert_eq!(kind, "completed");
+            assert_eq!(child_session_id.as_deref(), Some("child-1"));
+            assert_eq!(definition.as_deref(), Some("explore"));
+            assert_eq!(text, "findings: parser fixed");
+        }
+        other => panic!("expected subagent notification cell, got {other:?}"),
+    }
+}
+
+#[test]
+fn notification_renders_dim_header_metadata_and_body_without_user_marker() {
+    let theme = Theme::dark();
+    let messages = vec![
+        Message::user("plain prompt"),
+        notification_message(
+            "failed",
+            Some("child-2"),
+            Some("definition: reviewer"),
+            "review stopped: timeout",
+        ),
+    ];
+    let mut transcript = Transcript::from_snapshot(&snapshot(messages));
+    let lines = render_all_with(&mut transcript, 80, &theme, RenderOptions::default());
+    let text = lines_to_text(&lines);
+    assert!(text.contains("› plain prompt"), "{text}");
+    assert!(
+        text.contains("── subagent notification: failed ──"),
+        "{text}"
+    );
+    assert!(text.contains("child: child-2"), "{text}");
+    assert!(text.contains("definition: reviewer"), "{text}");
+    assert!(text.contains("review stopped: timeout"), "{text}");
+
+    let cells = transcript.cells();
+    let user_lines = render_all_with(
+        &mut Transcript::from_snapshot(&snapshot(vec![Message::user("plain prompt")])),
+        80,
+        &theme,
+        RenderOptions::default(),
+    );
+    assert_eq!(cells.len(), 2);
+    assert!(user_lines[0].spans[0].content.starts_with("› "));
+
+    let mut notification_only = Transcript::from_snapshot(&snapshot(vec![notification_message(
+        "failed",
+        Some("child-2"),
+        Some("definition: reviewer"),
+        "review stopped: timeout",
+    )]));
+    let notification_lines =
+        render_all_with(&mut notification_only, 80, &theme, RenderOptions::default());
+    let notification_text = lines_to_text(&notification_lines);
+    assert!(
+        !notification_text
+            .lines()
+            .any(|line| line.trim_start().starts_with('›') || line.trim_start().starts_with('>')),
+        "{notification_text}"
+    );
+    let header = &notification_lines[0];
+    assert_eq!(header.style.fg, theme.dim.fg);
+    for span in &header.spans {
+        assert_eq!(span.style.fg, theme.dim.fg);
+    }
+}
+
+#[test]
+fn notification_body_and_metadata_wrap_and_sanitize_at_narrow_width() {
+    let long_body = format!("start\u{1b}[31mred\u{1b}[0m {}", "word ".repeat(20));
+    let message = notification_message(
+        "completed\u{1b}[0m",
+        Some("child-long-id-123"),
+        Some("definition: a-very-long-definition-name"),
+        &long_body,
+    );
+    let mut transcript = Transcript::from_snapshot(&snapshot(vec![message]));
+    let lines = render_all_with(
+        &mut transcript,
+        20,
+        &Theme::dark(),
+        RenderOptions::default(),
+    );
+    assert_fits(&lines, 20);
+    assert_no_control(&lines);
+    let text = lines_to_text(&lines);
+    assert!(text.contains("subagent"), "{text}");
+    assert!(text.contains("notification:"), "{text}");
+    assert!(text.contains("startred"), "{text}");
+    assert!(text.contains("child-long-id-123"), "{text}");
+    assert!(text.contains("a-very-long-definiti"), "{text}");
+}
+
+#[test]
+fn live_message_start_and_end_produce_one_notification_cell() {
+    let mut transcript = Transcript::new();
+    let notification = notification_message(
+        "completed",
+        Some("child-live"),
+        Some("definition: worker"),
+        "live result",
+    );
+    assert!(!transcript.apply_event(&message_start("n1", Role::User)));
+    assert!(transcript.apply_event(&message_end("n1", notification)));
+    assert_eq!(transcript.cells().len(), 1);
+    match transcript.cells()[0].kind() {
+        CellKind::SubagentNotification {
+            kind,
+            child_session_id,
+            definition,
+            text,
+        } => {
+            assert_eq!(kind, "completed");
+            assert_eq!(child_session_id.as_deref(), Some("child-live"));
+            assert_eq!(definition.as_deref(), Some("worker"));
+            assert_eq!(text, "live result");
+        }
+        other => panic!("expected notification cell, got {other:?}"),
+    }
+
+    // A later normal user message still becomes a normal user cell.
+    assert!(!transcript.apply_event(&message_start("u2", Role::User)));
+    assert!(transcript.apply_event(&message_end("u2", Message::user("next prompt"))));
+    assert_eq!(transcript.cells().len(), 2);
+    match transcript.cells()[1].kind() {
+        CellKind::User { text, .. } => assert_eq!(text, "next prompt"),
+        other => panic!("expected user cell, got {other:?}"),
+    }
+}
+
+#[test]
+fn notification_detection_requires_user_role_and_first_text_block_prefix() {
+    // Notifications are user-role only.
+    let assistant = Message::assistant_text("[subagent notification: completed]\nchild: x");
+    let transcript = Transcript::from_snapshot(&snapshot(vec![assistant]));
+    assert!(matches!(
+        transcript.cells()[0].kind(),
+        CellKind::Assistant { .. }
+    ));
+
+    // A user message with other text before the framing stays a normal user cell.
+    let mut transcript = Transcript::new();
+    assert!(transcript.apply_event(&message_end(
+        "u1",
+        Message::user("prefix [subagent notification: completed]"),
+    )));
+    assert!(matches!(
+        transcript.cells()[0].kind(),
+        CellKind::User { .. }
+    ));
+
+    // Missing header details still parse with the body fallback.
+    let bare = notification_message("started", None, None, "no metadata");
+    let transcript = Transcript::from_snapshot(&snapshot(vec![bare]));
+    match transcript.cells()[0].kind() {
+        CellKind::SubagentNotification {
+            kind,
+            child_session_id,
+            definition,
+            text,
+        } => {
+            assert_eq!(kind, "started");
+            assert_eq!(child_session_id, &None);
+            assert_eq!(definition, &None);
+            assert_eq!(text, "no metadata");
+        }
+        other => panic!("expected notification cell, got {other:?}"),
+    }
+}
+
+#[test]
+fn latest_child_session_id_prefers_newest_delegate_output_or_notification() {
+    let mut transcript = Transcript::from_snapshot(&snapshot(vec![
+        Message::assistant(vec![tool_call("d1", "delegate", json!({"goal": "one"}))]),
+        Message::tool_results(vec![tool_result(
+            "d1",
+            Some("delegate"),
+            vec![text_block(
+                "started\nsubagent session: child-delegate\nmore output",
+            )],
+            false,
+        )]),
+    ]));
+    assert_eq!(
+        transcript.latest_subagent_session_id().as_deref(),
+        Some("child-delegate")
+    );
+
+    // A newer delegate result with multiple session lines uses the last line.
+    assert!(transcript.apply_event(&tool_end(
+        "d2",
+        "delegate",
+        loom_core::ToolResult::text(
+            "subagent session: child-first\nsubagent session: child-second"
+        ),
+        false,
+        None,
+        None,
+        None,
+    )));
+    // d2 has no matching call; it still creates a tool cell with output.
+    assert_eq!(
+        transcript.latest_subagent_session_id().as_deref(),
+        Some("child-second")
+    );
+
+    // A newer notification overrides earlier tool output.
+    assert!(transcript.apply_event(&message_end(
+        "n1",
+        notification_message("completed", Some("child-notified"), None, "done"),
+    )));
+    assert_eq!(
+        transcript.latest_subagent_session_id().as_deref(),
+        Some("child-notified")
+    );
+
+    // Notifications without a child field fall back to earlier references.
+    assert!(transcript.apply_event(&message_end(
+        "n2",
+        notification_message("started", None, None, "no child"),
+    )));
+    assert_eq!(
+        transcript.latest_subagent_session_id().as_deref(),
+        Some("child-notified")
+    );
+
+    let empty = Transcript::new();
+    assert_eq!(empty.latest_subagent_session_id(), None);
+}
+
+#[test]
+fn history_reconstruction_matches_snapshot_notification_cells() {
+    let messages = vec![
+        snapshot_message(Message::user("child prompt")),
+        snapshot_message(notification_message(
+            "completed",
+            Some("child-3"),
+            Some("definition: worker"),
+            "done",
+        )),
+    ];
+    let transcript = Transcript::from_snapshot_messages(&messages);
+    assert_eq!(transcript.cells().len(), 2);
+    assert!(matches!(
+        transcript.cells()[0].kind(),
+        CellKind::User { .. }
+    ));
+    match transcript.cells()[1].kind() {
+        CellKind::SubagentNotification {
+            child_session_id, ..
+        } => {
+            assert_eq!(child_session_id.as_deref(), Some("child-3"));
+        }
+        other => panic!("expected notification cell, got {other:?}"),
+    }
+    assert_eq!(
+        transcript.latest_subagent_session_id().as_deref(),
+        Some("child-3")
+    );
+}

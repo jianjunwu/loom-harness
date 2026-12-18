@@ -41,8 +41,9 @@ pub use action::Action;
 pub use app::{
     Activity, AppState, ApprovalChoice, AttachmentChip, CloseTabChoice, Effect,
     ExtensionUiControlState, ForkChoice, INIT_PROMPT, Modal, ModalStack, OpenedSession, PickerMode,
-    RpcOutcome, SessionTarget, THINKING_LEVELS, TabBarState, TabSummary, controls_from_document,
-    extension_ui_prompt, extension_ui_values, filter_models, filter_sessions,
+    RpcOutcome, SUBAGENT_HISTORY_LIMIT, SessionTarget, SidePanelStatus, SubagentSidePanel,
+    THINKING_LEVELS, TabBarState, TabSummary, controls_from_document, extension_ui_prompt,
+    extension_ui_values, filter_models, filter_sessions,
 };
 pub use diff::{render_file_diff, render_unified_diff};
 pub use editor::{
@@ -100,7 +101,8 @@ pub use transcript::{
     AssistantPart, Cell, CellId, CellKind, NoticeLevel, RenderOptions, Transcript, TranscriptRow,
 };
 pub use view::{
-    OverlayKind, Scene, SceneOverlay, SceneRegion, TranscriptScene, compose, render_frame,
+    OverlayKind, Scene, SceneOverlay, SceneRegion, SidePanelScene, TranscriptScene, compose,
+    render_frame,
 };
 pub use vim::{VimMode, VimSettings, VimState, validate_vim_escape_sequence};
 pub use width::{

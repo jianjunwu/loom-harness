@@ -388,6 +388,7 @@ fn help_text(commands: &[SlashCommand]) -> String {
   Ctrl+D         Quit\n\
   Ctrl+Z         Undo input; suspend when input is empty\n\
   Ctrl+O         Toggle expanded tool output\n\
+  Alt+O          Toggle subagent side panel\n\
   Ctrl+T         Toggle thinking blocks\n\
   Ctrl+F         Search transcript (fullscreen)\n\
   Ctrl+N         New tab on the active connection\n\

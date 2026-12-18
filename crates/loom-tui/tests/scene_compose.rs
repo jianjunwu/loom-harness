@@ -84,6 +84,31 @@ fn paint_scene(scene: &Scene) -> (Vec<String>, Vec<Vec<Style>>) {
         base_style,
         &transcript_lines,
     );
+    if let Some(panel) = &scene.side_panel {
+        paint_region(
+            &mut cells,
+            &mut styles,
+            panel.separator.area,
+            base_style,
+            &panel.separator.lines,
+        );
+        paint_region(
+            &mut cells,
+            &mut styles,
+            panel.header.area,
+            base_style,
+            &panel.header.lines,
+        );
+        let panel_lines: Vec<Line<'static>> =
+            panel.rows.iter().cloned().map(|row| row.line).collect();
+        paint_region(
+            &mut cells,
+            &mut styles,
+            panel.body,
+            base_style,
+            &panel_lines,
+        );
+    }
     for region in [&scene.attachments, &scene.composer, &scene.footer]
         .into_iter()
         .flatten()

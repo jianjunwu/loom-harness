@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use loom_app_client::{AppClient, ClientError};
 
-use crate::app::{Effect, OpenedSession, RpcOutcome, SessionTarget};
+use crate::app::{Effect, OpenedSession, RpcOutcome, SUBAGENT_HISTORY_LIMIT, SessionTarget};
 
 /// Open a session for [`SessionTarget`].
 ///
@@ -58,6 +58,12 @@ pub(crate) async fn execute_effect(
                 .session_history(session_id, before_entry_id.as_deref(), None)
                 .await,
             before_entry_id,
+        },
+        Effect::LoadSubagentHistory { session_id: target } => RpcOutcome::SubagentHistory {
+            session_id: target.clone(),
+            result: client
+                .session_history(&target, None, Some(SUBAGENT_HISTORY_LIMIT))
+                .await,
         },
         Effect::Prompt { content, behavior } => {
             RpcOutcome::Prompt(client.session_prompt(session_id, content, behavior).await)
@@ -197,6 +203,10 @@ pub(crate) fn failure_outcome(effect: Effect, session_id: &str, error: ClientErr
         Effect::LoadHistory { before_entry_id } => RpcOutcome::History {
             session_id: session_id.to_string(),
             before_entry_id,
+            result: Err(error),
+        },
+        Effect::LoadSubagentHistory { session_id } => RpcOutcome::SubagentHistory {
+            session_id,
             result: Err(error),
         },
         Effect::Prompt { .. } => RpcOutcome::Prompt(Err(error)),
