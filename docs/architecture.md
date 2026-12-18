@@ -729,6 +729,28 @@ frontends.
   `TerminalSession::copy_to_clipboard` path, setting a status hint for the
   `ControlOutcome` (copied, unsupported, too large, empty, or rejected)
   without writing a transcript notice.
+- TUI shell tabs and connections: `Connection` is the workspace boundary
+  (independent `AppClient` and event stream); `run_tui_shell` opens one tab per
+  connection and routes events and RPC outcomes by connection and session id,
+  while `run_tui` wraps a single `default` connection. Each tab owns an
+  independent `AppState` (transcript, composer, search, modals, pending
+  interactions, extension UI, notifications); switching tabs only changes
+  focus, keeps background tabs subscribed, marks them unread, treats them as
+  unfocused for notifications, and emits queued notifications from every tab
+  between frames. Opening a session already open on the same connection
+  focuses that tab instead of duplicating it. Tab actions are global and
+  rebindable (`new_tab` Ctrl+N, `close_tab` Ctrl+W, `next_tab` Alt+Right,
+  `previous_tab` Alt+Left); the runner intercepts them unless select mode is
+  active or a higher-precedence context binds the key. The tab bar renders in
+  fullscreen and inline views only when at least two tabs exist, showing the
+  session label, connection label, active selection, unread `*`, and
+  `(disconnected)` marker. Closing an idle tab unsubscribes and keeps the
+  session; closing a busy (running or compacting) tab opens a confirmation
+  modal choosing cancel-run-then-close or leave-running, and a detach watcher
+  retries the idle-only `session/unsubscribe` when the turn or compaction
+  ends (reopening the session drops the watcher). A connection owned by the
+  process disconnecting is fatal (`TuiError::Client(Disconnected)`) so the
+  terminal is restored and the error reported.
 - TUI layering and `loom-app-client` contract: `loom-tui` separates terminal
   engine/drawing (`term`, `frame`, `width`, `input`, `theme`), renderers
   (`markdown`, `highlight`, `diff`, `tool`, `slash`, `view`, `transcript`),

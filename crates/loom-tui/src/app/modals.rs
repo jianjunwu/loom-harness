@@ -49,6 +49,33 @@ impl ApprovalChoice {
     }
 }
 
+/// Choice highlighted in the close-running-tab confirmation modal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseTabChoice {
+    /// Cancel the active run, then close the tab and unsubscribe when idle.
+    CancelRunAndClose,
+    /// Close the tab immediately and leave the session running.
+    LeaveRunning,
+}
+
+impl CloseTabChoice {
+    /// Next choice in display order, wrapping around.
+    pub fn next(self) -> Self {
+        match self {
+            Self::CancelRunAndClose => Self::LeaveRunning,
+            Self::LeaveRunning => Self::CancelRunAndClose,
+        }
+    }
+
+    /// Previous choice in display order, wrapping around.
+    pub fn prev(self) -> Self {
+        match self {
+            Self::CancelRunAndClose => Self::LeaveRunning,
+            Self::LeaveRunning => Self::CancelRunAndClose,
+        }
+    }
+}
+
 /// Active sub-dialog of the session picker.
 #[derive(Debug, Clone)]
 pub enum PickerMode {
@@ -166,6 +193,12 @@ pub enum Modal {
         body: String,
         /// Top line offset.
         scroll: usize,
+    },
+    /// Confirmation shown when closing a tab with a running or compacting
+    /// session.
+    CloseTabConfirm {
+        /// Currently highlighted close choice.
+        selected: CloseTabChoice,
     },
     /// Interactive custom UI document from an extension.
     ExtensionUi {

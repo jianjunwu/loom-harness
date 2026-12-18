@@ -11,8 +11,8 @@ use crate::input::KeyStroke;
 
 use super::effects::{Effect, SessionTarget};
 use super::modals::{
-    ApprovalChoice, MODAL_SCROLL_PAGE, Modal, PickerMode, THINKING_LEVELS, filter_models,
-    filter_sessions, new_session_target,
+    ApprovalChoice, CloseTabChoice, MODAL_SCROLL_PAGE, Modal, PickerMode, THINKING_LEVELS,
+    filter_models, filter_sessions, new_session_target,
 };
 
 /// Result of offering one key press to the topmost modal.
@@ -147,6 +147,7 @@ impl Modal {
                 let lines = filter_line_count(Some(body.as_str()));
                 scroll_view_key(lines, scroll, action)
             }
+            Self::CloseTabConfirm { selected } => close_tab_key(selected, action),
             Self::ExtensionUi {
                 request_id,
                 session_id,
@@ -377,6 +378,12 @@ fn session_picker_key(
                     }),
                 }
             }
+            Some(Action::ModalNewline) => match selected_session(entries, filter, *selected) {
+                None => PickerAction::Stay,
+                Some(entry) => PickerAction::CloseWith(Effect::OpenSessionInNewTab {
+                    target: SessionTarget::Resume(entry.session_id),
+                }),
+            },
             Some(Action::ModalUp) => {
                 let len = filter_sessions(entries, &filter.expanded_text()).len();
                 *selected = move_selection(*selected, -1, len);
@@ -632,6 +639,24 @@ fn scroll_view_key(lines: usize, scroll: &mut usize, action: Option<Action>) -> 
         Some(Action::ModalBottom) => {
             *scroll = max;
             ModalKeyOutcome::None
+        }
+        _ => ModalKeyOutcome::None,
+    }
+}
+
+fn close_tab_key(selected: &mut CloseTabChoice, action: Option<Action>) -> ModalKeyOutcome {
+    match action {
+        Some(Action::ModalCancel) => ModalKeyOutcome::Close,
+        Some(Action::ModalPrev | Action::ModalUp) => {
+            *selected = selected.prev();
+            ModalKeyOutcome::None
+        }
+        Some(Action::ModalNext | Action::ModalDown) => {
+            *selected = selected.next();
+            ModalKeyOutcome::None
+        }
+        Some(Action::ModalConfirm) => {
+            ModalKeyOutcome::CloseWith(Effect::CloseTab { choice: *selected })
         }
         _ => ModalKeyOutcome::None,
     }

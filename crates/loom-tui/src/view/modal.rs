@@ -5,7 +5,7 @@ use ratatui::layout::{Position, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
-use crate::app::{ApprovalChoice, Modal};
+use crate::app::{ApprovalChoice, CloseTabChoice, Modal};
 use crate::editor::Composer;
 use crate::theme::Theme;
 use crate::width::{display_width, sanitize_text, truncate_with_ellipsis, wrap_line, wrap_text};
@@ -210,6 +210,7 @@ fn build_modal(modal: &Modal, width: usize, body_cap: usize, theme: &Theme) -> M
             body,
             scroll,
         } => info_view(title, body, *scroll, width, body_cap, theme),
+        Modal::CloseTabConfirm { selected } => close_tab_view(*selected, width, body_cap, theme),
         Modal::ExtensionUi {
             extension,
             document,
@@ -249,6 +250,7 @@ const HINTS_ASK_USER: &str =
     "↑/↓ choose · type for free text · Enter submit · Alt+Enter newline · Esc cancel";
 const HINTS_PLAN: &str = "↑/↓ PgUp/PgDn scroll · Esc close";
 const HINTS_INFO: &str = "↑/↓ PgUp/PgDn scroll · Esc/Enter close";
+const HINTS_CLOSE_TAB: &str = "↑/↓ ←/→ choose · Enter confirm · Esc keep tab open";
 
 fn approval_view(
     interaction: &PendingInteraction,
@@ -533,6 +535,57 @@ fn info_view(
         title: title.to_string(),
         lines: scrollable_lines(body, scroll, width, body_cap, theme.base),
         hints: HINTS_INFO,
+        cursor: None,
+    }
+}
+
+fn close_tab_view(
+    selected: CloseTabChoice,
+    width: usize,
+    body_cap: usize,
+    theme: &Theme,
+) -> ModalView {
+    let title = "Close tab".to_string();
+    let mut lines = Vec::new();
+    if body_cap > 0 {
+        lines.extend(wrap_text_line(
+            "The session is running or compacting. Choose how to close this tab:",
+            width,
+            theme.base,
+        ));
+        let choices = [
+            (
+                CloseTabChoice::CancelRunAndClose,
+                "Cancel run and close",
+                "stop the active turn, then close the tab",
+            ),
+            (
+                CloseTabChoice::LeaveRunning,
+                "Leave running",
+                "close the tab and keep the session running",
+            ),
+        ];
+        for (choice, label, detail) in choices {
+            let text = format!(
+                "{} {label} - {detail}",
+                if choice == selected { "›" } else { " " }
+            );
+            let style = if choice == selected {
+                theme.selection
+            } else {
+                theme.dim
+            };
+            lines.push(line_with_style(
+                truncate_with_ellipsis(&sanitize_inline(&text), width),
+                style,
+            ));
+        }
+        lines.truncate(body_cap);
+    }
+    ModalView {
+        title,
+        lines,
+        hints: HINTS_CLOSE_TAB,
         cursor: None,
     }
 }

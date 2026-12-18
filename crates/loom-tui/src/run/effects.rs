@@ -39,8 +39,10 @@ pub(crate) async fn open_session(
 ///
 /// `session_id` is the session current when the effect was queued. Requests
 /// targeting an explicit session id (`Rename`, `DeleteSession`, `OpenSession`)
-/// use that id instead. `Suspend` and `Quit` are terminal lifecycle effects
-/// owned by the runner and are reported as an error if passed here.
+/// use that id instead. Shell and terminal lifecycle effects (`OpenSessionInNewTab`,
+/// `CloseTab`, `SetTerminalMode`, `CopySelection`, `OpenExternalEditor`,
+/// `Suspend`, `Quit`) are owned by the runner and are reported as an error if
+/// passed here.
 pub(crate) async fn execute_effect(
     effect: Effect,
     client: &AppClient,
@@ -167,7 +169,9 @@ pub(crate) async fn execute_effect(
             let result = client.files_search_cancel(&search_id).await;
             RpcOutcome::FileSearchCancelled { search_id, result }
         }
-        Effect::SetTerminalMode(_)
+        Effect::OpenSessionInNewTab { .. }
+        | Effect::CloseTab { .. }
+        | Effect::SetTerminalMode(_)
         | Effect::CopySelection(_)
         | Effect::OpenExternalEditor
         | Effect::Suspend

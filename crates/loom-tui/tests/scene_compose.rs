@@ -61,6 +61,15 @@ fn paint_scene(scene: &Scene) -> (Vec<String>, Vec<Vec<Style>>) {
     let mut styles = vec![vec![scene.base_style; width]; height];
     let base_style = scene.base_style;
 
+    if let Some(region) = &scene.tab_bar {
+        paint_region(
+            &mut cells,
+            &mut styles,
+            region.area,
+            base_style,
+            &region.lines,
+        );
+    }
     let transcript_lines: Vec<Line<'static>> = scene
         .transcript
         .rows

@@ -323,10 +323,27 @@ fn session_picker_ctrl_r_enters_rename_with_filter() {
 }
 
 #[test]
-fn session_picker_shortcuts_ignore_enter_with_alt() {
+fn session_picker_alt_enter_opens_in_new_tab() {
     let mut state = session_picker_state();
-    assert!(press(&mut state, alt_enter()).is_empty());
-    assert_eq!(state.modals.len(), 1);
+    let effects = press(&mut state, alt_enter());
+    assert_eq!(
+        effects,
+        vec![Effect::OpenSessionInNewTab {
+            target: SessionTarget::Resume("session-1".to_string())
+        }]
+    );
+    assert!(state.modals.is_empty());
+
+    let mut state = session_picker_state();
+    press(&mut state, key(KeyCode::Down));
+    let effects = press(&mut state, alt_enter());
+    assert_eq!(
+        effects,
+        vec![Effect::OpenSessionInNewTab {
+            target: SessionTarget::Resume("session-2".to_string())
+        }]
+    );
+    assert!(state.modals.is_empty());
 }
 
 fn model_picker_state() -> loom_tui::AppState {

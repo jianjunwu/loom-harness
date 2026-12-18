@@ -18,6 +18,7 @@ mod pickers;
 mod scene;
 mod search;
 mod selection;
+mod tab_bar;
 mod tree;
 
 #[cfg(test)]
@@ -50,6 +51,9 @@ pub fn render_frame(frame: &mut Frame<'_>, state: &mut AppState, theme: &Theme) 
         .into_iter()
         .map(|row| row.line)
         .collect();
+    if let Some(region) = scene.tab_bar {
+        frame.render_widget(Paragraph::new(region.lines).style(base_style), region.area);
+    }
     frame.render_widget(
         Paragraph::new(transcript_lines).style(base_style),
         transcript_area,

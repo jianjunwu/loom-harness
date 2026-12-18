@@ -12,6 +12,8 @@
 //! | Effect | Client calls | Outcome |
 //! | --- | --- | --- |
 //! | `OpenSession` | `session/create` or `session/load` + `session/subscribe`, then `command/list`, `model/list` | `RpcOutcome::Opened` |
+//! | `OpenSessionInNewTab` | shell-owned: open or focus a tab on the owning connection | none |
+//! | `CloseTab` | shell-owned: close the owning tab after confirmation | none |
 //! | `ReloadTranscript` | `session/load` for the current session | `RpcOutcome::Reloaded` |
 //! | `RefreshSnapshot` | `session/load` for the current session | `RpcOutcome::Refreshed` |
 //! | `LoadHistory` | `session/history` for the current session before `before_entry_id` | `RpcOutcome::History` |
@@ -42,6 +44,7 @@ mod modal_keys;
 mod modals;
 mod search;
 mod selection;
+mod shell;
 mod state;
 mod tree;
 mod update;
@@ -54,8 +57,9 @@ pub use extension_ui::{
     ExtensionUiControlState, controls_from_document, extension_ui_prompt, extension_ui_values,
 };
 pub use modals::{
-    ApprovalChoice, MODAL_SCROLL_PAGE, Modal, ModalStack, PickerMode, THINKING_LEVELS,
-    filter_models, filter_sessions, modal_for_interaction,
+    ApprovalChoice, CloseTabChoice, MODAL_SCROLL_PAGE, Modal, ModalStack, PickerMode,
+    THINKING_LEVELS, filter_models, filter_sessions, modal_for_interaction,
 };
+pub use shell::{TabBarState, TabSummary};
 pub use state::{AppState, COMPOSER_CHROME_WIDTH, DEFAULT_VIEWPORT_HEIGHT, DEFAULT_VIEWPORT_WIDTH};
 pub(crate) use tree::{TreeRow, flatten_tree};

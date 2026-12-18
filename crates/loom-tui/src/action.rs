@@ -84,6 +84,14 @@ pub enum Action {
     EnterSelectMode,
     /// Copy the current transcript selection to the clipboard.
     CopySelection,
+    /// Open a new session in a new tab on the active connection.
+    NewTab,
+    /// Close the active tab, confirming first if its session is busy.
+    CloseTab,
+    /// Focus the next tab in tab order.
+    NextTab,
+    /// Focus the previous tab in tab order.
+    PreviousTab,
 }
 
 impl Action {
@@ -127,6 +135,10 @@ impl Action {
         Self::FindPrevious,
         Self::EnterSelectMode,
         Self::CopySelection,
+        Self::NewTab,
+        Self::CloseTab,
+        Self::NextTab,
+        Self::PreviousTab,
     ];
 
     /// Stable string id used by future keybinding configuration.
@@ -170,6 +182,10 @@ impl Action {
             Self::FindPrevious => "find_previous",
             Self::EnterSelectMode => "enter_select_mode",
             Self::CopySelection => "copy_selection",
+            Self::NewTab => "new_tab",
+            Self::CloseTab => "close_tab",
+            Self::NextTab => "next_tab",
+            Self::PreviousTab => "previous_tab",
         }
     }
 

@@ -1,38 +1,43 @@
 //! Async runner wiring [`AppState`], the app client, and the terminal session.
 
 mod effects;
+mod shell;
+mod shell_loop;
 
+#[cfg(test)]
+mod shell_tests;
 #[cfg(test)]
 mod tests;
 
 use std::collections::VecDeque;
 use std::io::IsTerminal;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use crossterm::event::EventStream as TermEventStream;
-use futures::StreamExt;
-use loom_app_client::{
-    AppClient, ClientError, ClientEvent, EventStream as ClientEventStream, SessionEventParams,
-};
+use loom_app_client::{AppClient, EventStream as ClientEventStream};
+#[cfg(test)]
 use tokio::sync::mpsc;
+#[cfg(test)]
 use tokio::task::JoinSet;
-use tokio::time::{MissedTickBehavior, interval_at, sleep_until};
 
-use crate::app::{AppState, Effect, OpenedSession, RpcOutcome, SessionTarget};
+use crate::app::{AppState, SessionTarget};
+#[cfg(test)]
+use crate::app::{Effect, RpcOutcome};
 use crate::error::TuiError;
 use crate::frame::FrameCoalescer;
-use crate::input::convert_event;
 use crate::keymap::{KeyMap, default_keymap};
 use crate::mouse::{MouseSettings, resolve_mouse};
 use crate::notify::{NotificationSettings, resolve_notifications};
 use crate::term::{
     CapabilityProfile, ControlOutcome, EmittedControl, RejectReason, TerminalMode, TerminalSession,
 };
-use crate::theme::{Theme, ThemeMode, resolve_theme};
+use crate::theme::{ThemeMode, resolve_theme};
 use crate::vim::VimSettings;
 
 pub use effects::mime_for_path;
-use effects::{execute_effect, open_session};
+use effects::open_session;
+
+use shell::{ConnectionRuntime, Shell, Tab, build_state_from_opened};
+use shell_loop::run_shell_loop;
 
 const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 const TICK_INTERVAL: Duration = Duration::from_millis(100);
@@ -122,6 +127,52 @@ impl RunOptions {
     }
 }
 
+/// One app-server connection owned by the TUI shell.
+///
+/// A connection is the workspace boundary: each connection has its own app
+/// client and event stream, and every tab belongs to exactly one connection.
+pub struct Connection {
+    /// Stable connection identifier used to route shell state.
+    pub id: String,
+    /// Display label shown in the tab bar, such as a workspace name or remote
+    /// address label.
+    pub label: String,
+    /// Workspace root shown by tabs on this connection.
+    pub workspace: String,
+    /// App-server protocol client for this connection.
+    pub client: AppClient,
+    /// Event stream paired with `client`.
+    pub events: ClientEventStream,
+    /// Session to create or resume when this connection is initialized.
+    pub start: SessionTarget,
+    /// Model applied to the initial session when it differs from the
+    /// snapshot's reported model.
+    pub model_override: Option<String>,
+}
+
+impl Connection {
+    /// Create a connection description for [`run_tui_shell`].
+    pub fn new(
+        id: impl Into<String>,
+        label: impl Into<String>,
+        workspace: impl Into<String>,
+        client: AppClient,
+        events: ClientEventStream,
+        start: SessionTarget,
+        model_override: Option<String>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            workspace: workspace.into(),
+            client,
+            events,
+            start,
+            model_override,
+        }
+    }
+}
+
 /// Apply run options to freshly built application state before input dispatch.
 pub(crate) fn apply_run_options(state: &mut AppState, options: &RunOptions) {
     state.set_keymap(options.keymap.clone());
@@ -149,299 +200,130 @@ pub(crate) fn model_override_needed(current: Option<&str>, target: &str) -> bool
 /// The terminal is always restored before returning.
 pub async fn run_tui(
     client: AppClient,
-    mut events: ClientEventStream,
+    events: ClientEventStream,
     options: RunOptions,
 ) -> Result<(), TuiError> {
+    let connection = Connection::new(
+        "default",
+        options.workspace.clone(),
+        options.workspace.clone(),
+        client,
+        events,
+        options.start.clone(),
+        options.model_override.clone(),
+    );
+    run_tui_shell(vec![connection], options).await
+}
+
+/// Run the interactive terminal UI over one or more app-server connections.
+///
+/// Every connection is initialized and opened at its configured start target
+/// into its own tab using `RunOptions` for shared presentation settings. The
+/// first tab is active on entry. The connection list must be non-empty with
+/// unique ids; invalid configuration returns a terminal error before entering
+/// the terminal.
+pub async fn run_tui_shell(
+    connections: Vec<Connection>,
+    options: RunOptions,
+) -> Result<(), TuiError> {
+    if connections.is_empty() {
+        return Err(TuiError::terminal("no connections configured"));
+    }
+    for (index, connection) in connections.iter().enumerate() {
+        if connections[..index]
+            .iter()
+            .any(|other| other.id == connection.id)
+        {
+            return Err(TuiError::terminal(format!(
+                "duplicate connection id: {}",
+                connection.id
+            )));
+        }
+    }
     let theme = resolve_theme(
         options.theme_mode,
         &|key| std::env::var(key).ok(),
         std::io::stdin().is_terminal(),
     );
-    client.initialize().await?;
-    let opened = open_session(&client, &options.start).await?;
-    let OpenedSession {
-        session_id,
-        snapshot,
-        commands,
-        models,
-    } = opened;
-    let mut state = AppState::from_snapshot(&snapshot, options.workspace.clone());
-    state.set_commands(commands);
-    state.set_models(models);
-    apply_run_options(&mut state, &options);
-    if let Some(model) = options.model_override.as_deref()
-        && model_override_needed(state.info.model.as_deref(), model)
-    {
-        client.session_set_model(&session_id, model).await?;
-    }
-
     let profile = CapabilityProfile::detect();
     let resolved = resolve_notifications(&options.notifications, &profile);
     let resolved_mouse = resolve_mouse(&options.mouse, &resolved.profile);
     let mode = resolved_mouse.profile.preferred_mode(options.terminal_mode);
-    state.set_notification_settings(options.notifications);
-    state.set_mouse_settings(resolved_mouse.settings);
-    state.notify_pending_interactions();
+
+    let mut runtimes = Vec::with_capacity(connections.len());
+    let mut tabs = Vec::with_capacity(connections.len());
+    let mut streams = Vec::with_capacity(connections.len());
+    for (index, connection) in connections.into_iter().enumerate() {
+        let Connection {
+            id,
+            label,
+            workspace,
+            client,
+            events,
+            start,
+            model_override,
+        } = connection;
+        client.initialize().await?;
+        let opened = open_session(&client, &start).await?;
+        let session_id = opened.session_id.clone();
+        let state = build_state_from_opened(
+            opened,
+            workspace.clone(),
+            &options,
+            resolved_mouse.settings,
+            options.notifications,
+            None,
+        );
+        if let Some(model) = model_override.as_deref()
+            && model_override_needed(state.info.model.as_deref(), model)
+        {
+            client.session_set_model(&session_id, model).await?;
+        }
+        runtimes.push(ConnectionRuntime {
+            id: id.clone(),
+            label,
+            workspace,
+            client,
+            connected: true,
+        });
+        streams.push((id.clone(), events));
+        tabs.push(Tab {
+            id: (index as u64) + 1,
+            connection_id: id,
+            state,
+            unread: false,
+            disconnected: false,
+            pending_switches: 0,
+            buffered_events: VecDeque::new(),
+            copy_requests: VecDeque::new(),
+        });
+    }
+
+    let mut shell = Shell::new(runtimes, tabs);
     let mut session = TerminalSession::enter_with_profile(mode, resolved_mouse.profile)?;
-    state.terminal_mode = session.mode();
+    let terminal_mode = session.mode();
     let (width, height) = session.size()?;
-    state.set_viewport(width as usize, height as usize);
-    let mut term_events = TermEventStream::new();
-    let result = event_loop(
+    for tab in &mut shell.tabs {
+        tab.state.terminal_mode = terminal_mode;
+        tab.state.set_viewport(width as usize, height as usize);
+    }
+    let result = run_shell_loop(
         &mut session,
-        &mut state,
+        shell,
         &theme,
-        &mut events,
-        &mut term_events,
-        &client,
+        options,
+        resolved_mouse.settings,
+        streams,
     )
     .await;
     drop(session);
     result
 }
 
-async fn event_loop(
-    session: &mut TerminalSession,
-    state: &mut AppState,
-    theme: &Theme,
-    events: &mut ClientEventStream,
-    term_events: &mut TermEventStream,
-    client: &AppClient,
-) -> Result<(), TuiError> {
-    let (rpc_tx, rpc_rx) = mpsc::unbounded_channel::<RpcOutcome>();
-    let (effect_tx, effect_rx) = mpsc::unbounded_channel::<(Effect, String)>();
-    let worker_client = client.clone();
-    let search_rpc_tx = rpc_tx.clone();
-    let mut worker = tokio::spawn(async move {
-        effect_worker(worker_client, effect_rx, rpc_tx).await;
-    });
-
-    let result = event_loop_inner(EventLoopInputs {
-        session,
-        state,
-        theme,
-        events,
-        term_events,
-        effect_tx: &effect_tx,
-        rpc_rx,
-        client,
-        search_rpc_tx: &search_rpc_tx,
-    })
-    .await;
-
-    drop(effect_tx);
-    if tokio::time::timeout(WORKER_SHUTDOWN_TIMEOUT, &mut worker)
-        .await
-        .is_err()
-    {
-        worker.abort();
-        let _ = worker.await;
-    }
-    result
-}
-
-async fn effect_worker(
-    client: AppClient,
-    mut rx: mpsc::UnboundedReceiver<(Effect, String)>,
-    tx: mpsc::UnboundedSender<RpcOutcome>,
-) {
-    while let Some((effect, session_id)) = rx.recv().await {
-        let outcome = execute_effect(effect, &client, &session_id).await;
-        if tx.send(outcome).is_err() {
-            break;
-        }
-    }
-}
-
-async fn wait_for_frame(target: Option<tokio::time::Instant>) {
-    match target {
-        Some(target) => sleep_until(target).await,
-        None => std::future::pending::<()>().await,
-    }
-}
-
-struct EventLoopInputs<'a> {
-    session: &'a mut TerminalSession,
-    state: &'a mut AppState,
-    theme: &'a Theme,
-    events: &'a mut ClientEventStream,
-    term_events: &'a mut TermEventStream,
-    effect_tx: &'a mpsc::UnboundedSender<(Effect, String)>,
-    rpc_rx: mpsc::UnboundedReceiver<RpcOutcome>,
-    client: &'a AppClient,
-    search_rpc_tx: &'a mpsc::UnboundedSender<RpcOutcome>,
-}
-
-struct LoopShared<'a> {
-    effect_tx: &'a mpsc::UnboundedSender<(Effect, String)>,
-    client: &'a AppClient,
-    rpc_tx: &'a mpsc::UnboundedSender<RpcOutcome>,
-    search_tasks: JoinSet<()>,
-    pending_switches: usize,
-    coalescer: FrameCoalescer,
-    copy_requests: VecDeque<String>,
-    start: Instant,
-}
-
-async fn event_loop_inner(inputs: EventLoopInputs<'_>) -> Result<(), TuiError> {
-    let EventLoopInputs {
-        session,
-        state,
-        theme,
-        events,
-        term_events,
-        effect_tx,
-        mut rpc_rx,
-        client,
-        search_rpc_tx,
-    } = inputs;
-    let mut shared = LoopShared {
-        effect_tx,
-        client,
-        rpc_tx: search_rpc_tx,
-        search_tasks: JoinSet::new(),
-        pending_switches: 0,
-        coalescer: FrameCoalescer::new(FRAME_INTERVAL),
-        copy_requests: VecDeque::new(),
-        start: Instant::now(),
-    };
-    shared.coalescer.request_immediate(Duration::ZERO);
-    let mut ticker = interval_at(tokio::time::Instant::now() + TICK_INTERVAL, TICK_INTERVAL);
-    ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    let mut buffered_events: VecDeque<SessionEventParams> = VecDeque::new();
-    let mut disconnected = false;
-
-    let result: Result<(), TuiError> = async {
-        loop {
-            let frame_target = shared.coalescer.next_deadline().map(|deadline| {
-                let remaining = deadline.saturating_sub(shared.start.elapsed());
-                tokio::time::Instant::now() + remaining
-            });
-
-            tokio::select! {
-                term = term_events.next() => {
-                    match term {
-                        Some(Ok(event)) => {
-                            if let Some(input) = convert_event(event) {
-                                let effects = state.handle_term(input);
-                                dispatch_effects(effects, state, session, &mut shared)?;
-                                shared.coalescer.request_immediate(shared.start.elapsed());
-                            }
-                        }
-                        Some(Err(_)) | None => break Ok(()),
-                    }
-                }
-                event = events.recv() => {
-                    match event {
-                        Some(ClientEvent::Session(params)) if shared.pending_switches > 0 => {
-                            buffered_events.push_back(params);
-                        }
-                        Some(ClientEvent::Disconnected(detail)) => {
-                            let effects =
-                                state.handle_client_event(ClientEvent::Disconnected(detail));
-                            dispatch_effects(effects, state, session, &mut shared)?;
-                            disconnected = true;
-                            shared.coalescer.request_immediate(shared.start.elapsed());
-                        }
-                        None => {
-                            let effects =
-                                state.handle_client_event(ClientEvent::Disconnected(None));
-                            dispatch_effects(effects, state, session, &mut shared)?;
-                            disconnected = true;
-                            shared.coalescer.request_immediate(shared.start.elapsed());
-                        }
-                        Some(other) => {
-                            let effects = state.handle_client_event(other);
-                            dispatch_effects(effects, state, session, &mut shared)?;
-                            shared.coalescer.request(shared.start.elapsed());
-                        }
-                    }
-                }
-                outcome = rpc_rx.recv() => {
-                    match outcome {
-                        Some(outcome) => {
-                            let was_switch = matches!(
-                                &outcome,
-                                RpcOutcome::Opened(_) | RpcOutcome::Reloaded(_)
-                            );
-                            let mut effects = state.apply_rpc(outcome);
-                            if was_switch {
-                                shared.pending_switches =
-                                    shared.pending_switches.saturating_sub(1);
-                                while let Some(params) = buffered_events.pop_front() {
-                                    effects.extend(state.handle_session_event(&params));
-                                }
-                            }
-                            dispatch_effects(effects, state, session, &mut shared)?;
-                            shared.coalescer.request(shared.start.elapsed());
-                        }
-                        None => break Err(TuiError::terminal("effect worker stopped")),
-                    }
-                }
-                Some(_) = shared.search_tasks.join_next(), if !shared.search_tasks.is_empty() => {}
-                _ = wait_for_frame(frame_target) => {}
-                _ = ticker.tick() => {
-                    let effects = state.handle_tick();
-                    let search_due = !effects.is_empty();
-                    dispatch_effects(effects, state, session, &mut shared)?;
-                    if state.activity.is_busy() || search_due {
-                        shared.coalescer.request(shared.start.elapsed());
-                    }
-                }
-            }
-
-            if shared.coalescer.take_due(shared.start.elapsed()) {
-                session.draw_state(state, theme)?;
-            }
-            emit_notifications(state, session)?;
-            let elapsed = shared.start.elapsed();
-            flush_copy_requests(
-                state,
-                session,
-                &mut shared.copy_requests,
-                &mut shared.coalescer,
-                elapsed,
-            )?;
-            if disconnected {
-                break Err(TuiError::Client(ClientError::Disconnected));
-            }
-            if state.quit {
-                break Ok(());
-            }
-        }
-    }
-    .await;
-    shared.search_tasks.abort_all();
-    while shared.search_tasks.join_next().await.is_some() {}
-    result
-}
-
-/// Emit queued notifications between frames through the serialized output
-/// arbiter. Must run outside `TerminalSession::draw` so control sequences are
-/// never written inside synchronized frames.
-fn emit_notifications(state: &mut AppState, session: &mut TerminalSession) -> Result<(), TuiError> {
-    for notification in state.take_notifications() {
-        session.notify(&notification.title, &notification.body)?;
-    }
-    Ok(())
-}
-
 /// Drain queued clipboard copy requests between frames through the serialized
 /// output arbiter and surface a status hint for the outcome without writing a
 /// transcript notice.
-fn flush_copy_requests(
-    state: &mut AppState,
-    session: &mut TerminalSession,
-    requests: &mut VecDeque<String>,
-    coalescer: &mut FrameCoalescer,
-    elapsed: Duration,
-) -> Result<(), TuiError> {
-    drain_copy_requests(state, requests, coalescer, elapsed, |text| {
-        session.copy_to_clipboard(text)
-    })
-}
-
-fn drain_copy_requests(
+pub(crate) fn drain_copy_requests(
     state: &mut AppState,
     requests: &mut VecDeque<String>,
     coalescer: &mut FrameCoalescer,
@@ -456,7 +338,7 @@ fn drain_copy_requests(
     Ok(())
 }
 
-fn copy_status_hint(outcome: ControlOutcome) -> &'static str {
+pub(crate) fn copy_status_hint(outcome: ControlOutcome) -> &'static str {
     match outcome {
         ControlOutcome::Emitted(EmittedControl::ClipboardOsc52) => "copied to clipboard",
         ControlOutcome::Unsupported(_) => "clipboard copy is not supported by this terminal",
@@ -467,106 +349,9 @@ fn copy_status_hint(outcome: ControlOutcome) -> &'static str {
     }
 }
 
-fn send_effect(
-    effect_tx: &mpsc::UnboundedSender<(Effect, String)>,
-    effect: Effect,
-    session_id: &str,
-) -> Result<(), TuiError> {
-    effect_tx
-        .send((effect, session_id.to_string()))
-        .map_err(|_| TuiError::terminal("effect worker stopped"))
-}
-
-fn dispatch_effects(
-    effects: Vec<Effect>,
-    state: &mut AppState,
-    session: &mut TerminalSession,
-    shared: &mut LoopShared<'_>,
-) -> Result<(), TuiError> {
-    let start = shared.start;
-    for effect in effects {
-        match effect {
-            Effect::Quit => state.quit = true,
-            Effect::SetTerminalMode(mode) => {
-                if !state.modals.is_empty()
-                    || state.running
-                    || state.transcript.has_unfinalized_cells()
-                {
-                    state.status_hint = Some(
-                        "cannot switch display mode during a dialog or active turn".to_string(),
-                    );
-                    shared.coalescer.request_immediate(start.elapsed());
-                    continue;
-                }
-                match session.set_mode(mode) {
-                    Ok(()) => {
-                        state.terminal_mode = session.mode();
-                        state.clear_selection();
-                        state.status_hint = None;
-                    }
-                    Err(error) => {
-                        state.status_hint = Some(format!("failed to switch display mode: {error}"));
-                    }
-                }
-                shared.coalescer.request_immediate(start.elapsed());
-            }
-            Effect::Suspend => {
-                session.suspend()?;
-                let (width, height) = session.size()?;
-                state.set_viewport(width as usize, height as usize);
-                shared.coalescer.request_immediate(start.elapsed());
-            }
-            Effect::OpenExternalEditor => {
-                let initial = state.composer.expanded_text();
-                session.restore()?;
-                let outcome = crate::external_editor::edit_text_from_env(&initial);
-                let reentered = session.reenter();
-                let size = session.size();
-                if let Ok((width, height)) = &size {
-                    state.set_viewport(*width as usize, *height as usize);
-                }
-                reentered?;
-                size?;
-                let result = outcome.map_err(|error| format!("external editor: {error}"));
-                let effects = state.apply_external_editor_result(result);
-                if !effects.is_empty() {
-                    dispatch_effects(effects, state, session, shared)?;
-                }
-                shared.coalescer.request_immediate(start.elapsed());
-            }
-            Effect::OpenSession { target } => {
-                shared.pending_switches = shared.pending_switches.saturating_add(1);
-                send_effect(
-                    shared.effect_tx,
-                    Effect::OpenSession { target },
-                    &state.session_id,
-                )?;
-            }
-            Effect::ReloadTranscript => {
-                shared.pending_switches = shared.pending_switches.saturating_add(1);
-                send_effect(
-                    shared.effect_tx,
-                    Effect::ReloadTranscript,
-                    &state.session_id,
-                )?;
-            }
-            Effect::FileSearch { .. } | Effect::FileSearchCancel { .. } => {
-                let client = shared.client;
-                let rpc_tx = shared.rpc_tx;
-                spawn_file_search_effect(effect, client, rpc_tx, &mut shared.search_tasks);
-            }
-            Effect::CopySelection(text) => {
-                shared.copy_requests.push_back(text);
-                shared.coalescer.request_immediate(start.elapsed());
-            }
-            other => send_effect(shared.effect_tx, other, &state.session_id)?,
-        }
-    }
-    Ok(())
-}
-
 /// Spawn a file-search or cancel effect concurrently so cancels never queue
 /// behind an in-flight search on the sequential mutation worker.
+#[cfg(test)]
 fn spawn_file_search_effect(
     effect: Effect,
     client: &AppClient,

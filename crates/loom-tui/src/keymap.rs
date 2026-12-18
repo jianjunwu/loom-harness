@@ -456,6 +456,26 @@ pub fn default_bindings() -> Vec<KeyBinding> {
             KeyStroke::new(KeyCode::Char('f'), ctrl),
             Action::FindInTranscript,
         ),
+        KeyBinding::action(
+            Context::Global,
+            KeyStroke::new(KeyCode::Char('n'), ctrl),
+            Action::NewTab,
+        ),
+        KeyBinding::action(
+            Context::Global,
+            KeyStroke::new(KeyCode::Char('w'), ctrl),
+            Action::CloseTab,
+        ),
+        KeyBinding::action(
+            Context::Global,
+            KeyStroke::new(KeyCode::Right, alt),
+            Action::NextTab,
+        ),
+        KeyBinding::action(
+            Context::Global,
+            KeyStroke::new(KeyCode::Left, alt),
+            Action::PreviousTab,
+        ),
         // Search capture bindings.
         KeyBinding::action(
             Context::Search,

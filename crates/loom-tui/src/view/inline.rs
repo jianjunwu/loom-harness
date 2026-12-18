@@ -14,11 +14,12 @@ use crate::app::AppState;
 use crate::theme::Theme;
 
 use super::chrome::box_inner;
-use super::composer::{attachments_line, composer_window, compute_layout};
+use super::composer::{attachments_line, composer_window, compute_layout_with_tab_bar};
 use super::file_palette::{compose_file_palette, popup_rows as file_popup_rows};
 use super::footer::footer_line;
 use super::modal::compose_modal;
 use super::palette::{MAX_VISIBLE_ROWS as PALETTE_MAX_VISIBLE_ROWS, compose_palette};
+use super::tab_bar::{tab_bar_line, tab_bar_visible};
 
 /// Maximum height reserved for modal dialogs in the inline live region.
 const MODAL_LIVE_MIN_HEIGHT: u16 = 16;
@@ -58,6 +59,7 @@ pub(crate) fn compose_inline_live(
     let composer_render = state.composer.render(state.composer_width(), theme);
     let composer_lines = composer_render.lines.len();
     let has_attachments = !state.attachments.is_empty();
+    let has_tab_bar = tab_bar_visible(state);
     let options = state.render_options();
     let total = state.transcript.remaining_total_rows(
         committed_cells,
@@ -83,7 +85,8 @@ pub(crate) fn compose_inline_live(
     let mut live_height = max_height;
     for _ in 0..4 {
         let area = Rect::new(0, 0, width, live_height);
-        let layout = compute_layout(area, has_attachments, composer_lines);
+        let layout =
+            compute_layout_with_tab_bar(area, has_attachments, composer_lines, has_tab_bar);
         let chrome = live_height.saturating_sub(layout.transcript.height);
         let mut wanted_transcript = total.min(max_height as usize) as u16;
         if palette_active {
@@ -105,7 +108,7 @@ pub(crate) fn compose_inline_live(
     }
 
     let area = Rect::new(0, 0, width, live_height);
-    let layout = compute_layout(area, has_attachments, composer_lines);
+    let layout = compute_layout_with_tab_bar(area, has_attachments, composer_lines, has_tab_bar);
     let mut rows = if layout.transcript.height > 0 {
         state.transcript.render_live_rows(
             committed_cells,
@@ -122,6 +125,13 @@ pub(crate) fn compose_inline_live(
 
     let mut buffer = Buffer::empty(area);
     Block::default().style(theme.base).render(area, &mut buffer);
+    if let Some(rect) = layout.tab_bar
+        && let Some(line) = tab_bar_line(state, rect.width as usize, theme)
+    {
+        Paragraph::new(vec![line])
+            .style(theme.base)
+            .render(rect, &mut buffer);
+    }
     if !rows.is_empty() {
         let lines: Vec<Line<'static>> = rows.into_iter().map(|row| row.line).collect();
         Paragraph::new(lines)

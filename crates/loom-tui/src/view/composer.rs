@@ -14,6 +14,7 @@ const MAX_COMPOSER_ROWS: usize = 8;
 /// Regions of the terminal frame produced by [`compute_layout`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FrameLayout {
+    pub tab_bar: Option<Rect>,
     pub transcript: Rect,
     pub attachments: Option<Rect>,
     pub composer: Option<Rect>,
@@ -25,14 +26,26 @@ pub(crate) struct FrameLayout {
 /// The footer occupies the last row, the attachments row sits just above it
 /// when present, and the composer box takes the remaining requested rows.
 /// Tiny areas degrade to zero-height regions without panicking.
+#[cfg(test)]
 pub(crate) fn compute_layout(
     area: Rect,
     has_attachments: bool,
     composer_lines: usize,
 ) -> FrameLayout {
+    compute_layout_with_tab_bar(area, has_attachments, composer_lines, false)
+}
+
+/// Split the frame while reserving the top row for a tab bar when present.
+pub(crate) fn compute_layout_with_tab_bar(
+    area: Rect,
+    has_attachments: bool,
+    composer_lines: usize,
+    has_tab_bar: bool,
+) -> FrameLayout {
     let empty = Rect::new(area.x, area.y, 0, 0);
     if area.width == 0 || area.height == 0 {
         return FrameLayout {
+            tab_bar: None,
             transcript: empty,
             attachments: None,
             composer: None,
@@ -40,25 +53,44 @@ pub(crate) fn compute_layout(
         };
     }
 
-    let footer = Rect::new(area.x, area.y + area.height - 1, area.width, 1);
-    let mut bottom = area.y + area.height - 1;
+    let (tab_bar, content) = if has_tab_bar {
+        (
+            Some(Rect::new(area.x, area.y, area.width, 1)),
+            Rect::new(area.x, area.y + 1, area.width, area.height - 1),
+        )
+    } else {
+        (None, area)
+    };
+    if content.height == 0 {
+        return FrameLayout {
+            tab_bar,
+            transcript: Rect::new(content.x, content.y, content.width, 0),
+            attachments: None,
+            composer: None,
+            footer: None,
+        };
+    }
 
-    let attachments = if has_attachments && bottom > area.y {
+    let footer = Rect::new(content.x, content.y + content.height - 1, content.width, 1);
+    let mut bottom = content.y + content.height - 1;
+
+    let attachments = if has_attachments && bottom > content.y {
         bottom -= 1;
-        Some(Rect::new(area.x, bottom, area.width, 1))
+        Some(Rect::new(content.x, bottom, content.width, 1))
     } else {
         None
     };
 
-    let max_rows = (area.height as usize / 4).clamp(1, MAX_COMPOSER_ROWS);
+    let max_rows = (content.height as usize / 4).clamp(1, MAX_COMPOSER_ROWS);
     let content_rows = composer_lines.max(1).min(max_rows);
     let desired_height = (content_rows + 2).min(u16::MAX as usize) as u16;
-    let available = bottom.saturating_sub(area.y);
+    let available = bottom.saturating_sub(content.y);
     let composer_height = desired_height.min(available);
 
     if composer_height == 0 {
         return FrameLayout {
-            transcript: Rect::new(area.x, area.y, area.width, available),
+            tab_bar,
+            transcript: Rect::new(content.x, content.y, content.width, available),
             attachments,
             composer: None,
             footer: Some(footer),
@@ -67,9 +99,20 @@ pub(crate) fn compute_layout(
 
     let composer_top = bottom - composer_height;
     FrameLayout {
-        transcript: Rect::new(area.x, area.y, area.width, composer_top - area.y),
+        tab_bar,
+        transcript: Rect::new(
+            content.x,
+            content.y,
+            content.width,
+            composer_top - content.y,
+        ),
         attachments,
-        composer: Some(Rect::new(area.x, composer_top, area.width, composer_height)),
+        composer: Some(Rect::new(
+            content.x,
+            composer_top,
+            content.width,
+            composer_height,
+        )),
         footer: Some(footer),
     }
 }

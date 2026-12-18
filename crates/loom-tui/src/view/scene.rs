@@ -15,23 +15,26 @@ use crate::theme::Theme;
 use crate::transcript::TranscriptRow;
 
 use super::chrome::{box_inner, framed_box};
-use super::composer::{attachments_line, composer_window, compute_layout};
+use super::composer::{attachments_line, composer_window, compute_layout_with_tab_bar};
 use super::file_palette::compose_file_palette;
 use super::footer::footer_line;
 use super::modal::compose_modal;
 use super::palette::compose_palette;
+use super::tab_bar::{tab_bar_line, tab_bar_visible};
 
 /// One full-screen scene ready for a backend to draw.
 ///
 /// Regions use absolute terminal coordinates from the composed `area`. The
-/// draw order is base fill, transcript, attachments, composer, footer, then
-/// `overlays` in vector order (later entries draw on top).
+/// draw order is base fill, tab bar, transcript, attachments, composer, footer,
+/// then `overlays` in vector order (later entries draw on top).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Scene {
     /// Viewport rectangle the scene was composed for.
     pub area: Rect,
     /// Base style filling `area` before any region is drawn.
     pub base_style: Style,
+    /// Optional shell tab bar row.
+    pub tab_bar: Option<SceneRegion>,
     /// Transcript viewport and its rows.
     pub transcript: TranscriptScene,
     /// Optional attachment summary row.
@@ -125,6 +128,7 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
         return Scene {
             area,
             base_style: theme.base,
+            tab_bar: None,
             transcript: empty_transcript_scene(Rect::new(area.x, area.y, 0, 0), state),
             attachments: None,
             composer: None,
@@ -135,12 +139,19 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
     }
 
     let composer_render = state.composer.render(state.composer_width(), theme);
-    let layout = compute_layout(
+    let layout = compute_layout_with_tab_bar(
         area,
         !state.attachments.is_empty(),
         composer_render.lines.len(),
+        tab_bar_visible(state),
     );
     let modal_open = !state.modals.is_empty();
+    let tab_bar = layout.tab_bar.and_then(|rect| {
+        tab_bar_line(state, rect.width as usize, theme).map(|line| SceneRegion {
+            area: rect,
+            lines: vec![line],
+        })
+    });
 
     let transcript = if layout.transcript.height > 0 {
         let width = layout.transcript.width as usize;
@@ -268,6 +279,7 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
     Scene {
         area,
         base_style: theme.base,
+        tab_bar,
         transcript,
         attachments,
         composer,

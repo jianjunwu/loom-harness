@@ -39,10 +39,10 @@ pub mod width;
 
 pub use action::Action;
 pub use app::{
-    Activity, AppState, ApprovalChoice, AttachmentChip, Effect, ExtensionUiControlState,
-    ForkChoice, INIT_PROMPT, Modal, ModalStack, OpenedSession, PickerMode, RpcOutcome,
-    SessionTarget, THINKING_LEVELS, controls_from_document, extension_ui_prompt,
-    extension_ui_values, filter_models, filter_sessions,
+    Activity, AppState, ApprovalChoice, AttachmentChip, CloseTabChoice, Effect,
+    ExtensionUiControlState, ForkChoice, INIT_PROMPT, Modal, ModalStack, OpenedSession, PickerMode,
+    RpcOutcome, SessionTarget, THINKING_LEVELS, TabBarState, TabSummary, controls_from_document,
+    extension_ui_prompt, extension_ui_values, filter_models, filter_sessions,
 };
 pub use diff::{render_file_diff, render_unified_diff};
 pub use editor::{
@@ -75,7 +75,7 @@ pub use notify::{
     NotificationMethodSetting, NotificationMode, NotificationPassthrough, NotificationPolicy,
     NotificationSettings, NotificationTrigger, ResolvedNotifications, resolve_notifications,
 };
-pub use run::{RunOptions, mime_for_path, run_tui};
+pub use run::{Connection, RunOptions, mime_for_path, run_tui, run_tui_shell};
 pub use search::{MAX_SEARCH_QUERY_BYTES, SearchMatch, TranscriptSearch};
 pub use selection::{SelectModeState, SelectionPoint, TranscriptSelection};
 pub use slash::{

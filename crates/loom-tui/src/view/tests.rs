@@ -11,7 +11,7 @@ use super::format::{
     spans_width, spinner_frame, truncate_spans,
 };
 use super::modal::{modal_max_height, modal_rect, modal_width};
-use crate::app::{Activity, AppState};
+use crate::app::{Activity, AppState, TabBarState, TabSummary};
 use crate::theme::Theme;
 
 fn area(width: u16, height: u16) -> Rect {
@@ -511,4 +511,140 @@ fn inline_live_renders_search_footer_and_cursor_when_active() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(!normal.contains("find: needle"), "{normal}");
+}
+
+fn tab_summary(
+    id: &str,
+    label: &str,
+    connection: &str,
+    active: bool,
+    unread: bool,
+    disconnected: bool,
+) -> TabSummary {
+    TabSummary {
+        id: id.to_string(),
+        label: label.to_string(),
+        connection_label: connection.to_string(),
+        active,
+        unread,
+        disconnected,
+    }
+}
+
+fn multi_tab_state() -> AppState {
+    let mut state = test_state();
+    let bar = TabBarState::new(vec![
+        tab_summary("tab-1", "main", "local", true, false, false),
+        tab_summary("tab-2", "work", "remote", false, true, false),
+        tab_summary("tab-3", "review", "local", false, false, true),
+    ]);
+    state.set_tab_bar(Some(bar));
+    state
+}
+
+fn buffer_row_text(buffer: &ratatui::buffer::Buffer, y: u16, width: u16) -> String {
+    (0..width)
+        .map(|x| buffer[(x, y)].symbol())
+        .collect::<String>()
+        .trim_end()
+        .to_string()
+}
+
+#[test]
+fn tab_bar_renders_labels_active_unread_and_disconnected_markers() {
+    use super::scene::compose;
+
+    let theme = Theme::dark();
+    let mut state = multi_tab_state();
+    let scene = compose(&mut state, area(80, 24), &theme);
+    let tab_bar = scene.tab_bar.expect("tab bar region");
+    assert_eq!(tab_bar.area, Rect::new(0, 0, 80, 1));
+    assert_eq!(scene.transcript.area.y, 1);
+    let text: String = tab_bar.lines[0]
+        .spans
+        .iter()
+        .map(|span| span.content.as_ref())
+        .collect();
+    assert!(text.contains("main @ local"), "{text}");
+    assert!(text.contains("* work @ remote"), "{text}");
+    assert!(text.contains("review @ local (disconnected)"), "{text}");
+    assert!(text.contains("│"), "{text}");
+
+    let active_span = tab_bar.lines[0]
+        .spans
+        .iter()
+        .find(|span| span.content.contains("main @ local"))
+        .expect("active tab span");
+    assert_eq!(active_span.style, theme.selection);
+    let inactive_span = tab_bar.lines[0]
+        .spans
+        .iter()
+        .find(|span| span.content.contains("work @ remote"))
+        .expect("inactive tab span");
+    assert_eq!(inactive_span.style, theme.footer);
+    let unread_span = tab_bar.lines[0]
+        .spans
+        .iter()
+        .find(|span| span.content == "*")
+        .expect("unread marker span");
+    assert_eq!(unread_span.style, theme.warning);
+}
+
+#[test]
+fn single_tab_has_no_tab_bar_and_scene_is_unchanged() {
+    use super::scene::compose;
+
+    let theme = Theme::dark();
+    let mut plain = test_state();
+    let baseline = compose(&mut plain, area(60, 12), &theme);
+    assert!(baseline.tab_bar.is_none());
+
+    let mut single = test_state();
+    single.set_tab_bar(Some(TabBarState::new(vec![tab_summary(
+        "tab-1", "main", "local", true, false, false,
+    )])));
+    let with_bar = compose(&mut single, area(60, 12), &theme);
+    assert!(with_bar.tab_bar.is_none());
+    assert_eq!(with_bar.transcript.area, baseline.transcript.area);
+    assert_eq!(with_bar.composer, baseline.composer);
+    assert_eq!(with_bar.footer, baseline.footer);
+}
+
+#[test]
+fn tab_bar_tiny_widths_do_not_panic() {
+    use super::inline::compose_inline_live;
+    use super::scene::compose;
+
+    let theme = Theme::dark();
+    for width in [0, 1, 2, 4, 8, 12, 20] {
+        for height in [0, 1, 2, 3] {
+            let mut state = multi_tab_state();
+            let scene = compose(&mut state, area(width, height), &theme);
+            if width == 0 || height == 0 {
+                assert!(scene.tab_bar.is_none());
+            }
+            let _ = compose_inline_live(&mut state, 0, false, width, height, &theme);
+        }
+    }
+}
+
+#[test]
+fn inline_live_renders_tab_bar_when_multiple_tabs_exist() {
+    use super::inline::compose_inline_live;
+
+    let theme = Theme::dark();
+    let mut state = multi_tab_state();
+    let live = compose_inline_live(&mut state, 0, false, 70, 10, &theme);
+    let row = buffer_row_text(&live.buffer, 0, 70);
+    assert!(row.contains("main @ local"), "{row}");
+    assert!(row.contains("* work @ remote"), "{row}");
+    assert!(row.contains("(disconnected)"), "{row}");
+
+    let mut single = test_state();
+    single.set_tab_bar(Some(TabBarState::new(vec![tab_summary(
+        "tab-1", "main", "local", true, false, false,
+    )])));
+    let live = compose_inline_live(&mut single, 0, false, 70, 10, &theme);
+    let row = buffer_row_text(&live.buffer, 0, 70);
+    assert!(!row.contains("main @ local"), "{row}");
 }

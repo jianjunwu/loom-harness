@@ -29,6 +29,7 @@ use super::extension_ui::PendingExtensionUi;
 use super::modals::{ModalStack, modal_for_interaction};
 use super::search::SearchResume;
 use super::selection::ClickState;
+use super::shell::TabBarState;
 
 /// Default terminal width before the first resize event.
 pub const DEFAULT_VIEWPORT_WIDTH: usize = 80;
@@ -132,6 +133,11 @@ pub struct AppState {
     pub(crate) transcript_view: SelectionViewport,
     /// Last left-button click used for double/triple-click detection.
     pub(crate) last_click: Option<ClickState>,
+    /// Whether this tab is in the background.
+    pub(crate) background: bool,
+    /// Tab bar summary attached by the shell runner when more than one tab
+    /// exists; `None` keeps the single-tab layout unchanged.
+    pub(crate) tab_bar: Option<TabBarState>,
 }
 
 impl AppState {
@@ -195,6 +201,8 @@ impl AppState {
             cursor: Some(SessionCursor::from_snapshot(snapshot)),
             transcript_view: SelectionViewport::default(),
             last_click: None,
+            background: false,
+            tab_bar: None,
         };
         state.ensure_pending_modals();
         state
@@ -362,9 +370,9 @@ impl AppState {
         self.focus = focus;
     }
 
-    /// Notification context for the active tab.
+    /// Notification context for this tab; background tabs count as unfocused.
     pub fn notification_context(&self) -> NotificationContext {
-        NotificationContext::active(self.workspace.clone(), self.info.name.clone(), self.focus)
+        self.tab_notification_context()
     }
 
     /// Evaluate a trigger against the active-tab context and queue any

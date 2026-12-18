@@ -21,6 +21,8 @@ use serde_json::Value as JsonValue;
 
 use crate::term::TerminalMode;
 
+use super::modals::CloseTabChoice;
+
 /// Current activity displayed by the spinner and status line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Activity {
@@ -89,6 +91,18 @@ pub enum Effect {
     OpenSession {
         /// Target session selection.
         target: SessionTarget,
+    },
+    /// Open a session in a new tab on the connection that owns the emitting
+    /// tab. The shell runner handles this effect; it is not sent to a worker.
+    OpenSessionInNewTab {
+        /// Target session selection.
+        target: SessionTarget,
+    },
+    /// Close the tab that emitted the confirmation effect. The shell runner
+    /// owns this effect; it is not sent to a worker.
+    CloseTab {
+        /// Choice confirmed in the close-running-tab modal.
+        choice: CloseTabChoice,
     },
     /// Load the current session and replace the transcript, metadata, pending
     /// interactions, and fork choices (used after a fork). Report

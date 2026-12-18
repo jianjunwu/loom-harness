@@ -390,6 +390,9 @@ fn help_text(commands: &[SlashCommand]) -> String {
   Ctrl+O         Toggle expanded tool output\n\
   Ctrl+T         Toggle thinking blocks\n\
   Ctrl+F         Search transcript (fullscreen)\n\
+  Ctrl+N         New tab on the active connection\n\
+  Ctrl+W         Close the active tab\n\
+  Alt+Left/Right Previous / next tab\n\
   F1 / Ctrl+?    Show help\n\
   PgUp / PgDn    Scroll transcript\n\
   Up / Down      History when input is empty; cursor rows otherwise\n\
