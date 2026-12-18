@@ -363,8 +363,10 @@ impl AppState {
             Action::FollowUp => self.submit(true),
             Action::ScrollUp => {
                 let rows = self.page_rows();
-                if let Some(panel) = self.side_panel.as_mut() {
-                    panel.transcript.scroll_up(rows);
+                if self.side_panel_visible() {
+                    if let Some(panel) = self.side_panel.as_mut() {
+                        panel.transcript.scroll_up(rows);
+                    }
                 } else {
                     self.transcript.scroll_up(rows);
                 }
@@ -372,8 +374,10 @@ impl AppState {
             }
             Action::ScrollDown => {
                 let rows = self.page_rows();
-                if let Some(panel) = self.side_panel.as_mut() {
-                    panel.transcript.scroll_down(rows);
+                if self.side_panel_visible() {
+                    if let Some(panel) = self.side_panel.as_mut() {
+                        panel.transcript.scroll_down(rows);
+                    }
                 } else {
                     self.transcript.scroll_down(rows);
                 }
@@ -381,8 +385,10 @@ impl AppState {
             }
             Action::ScrollTop => {
                 if self.composer.is_empty() {
-                    if let Some(panel) = self.side_panel.as_mut() {
-                        panel.transcript.scroll_top();
+                    if self.side_panel_visible() {
+                        if let Some(panel) = self.side_panel.as_mut() {
+                            panel.transcript.scroll_top();
+                        }
                     } else {
                         self.transcript.scroll_top();
                     }
@@ -393,8 +399,10 @@ impl AppState {
             }
             Action::ScrollBottom => {
                 if self.composer.is_empty() {
-                    if let Some(panel) = self.side_panel.as_mut() {
-                        panel.transcript.scroll_bottom();
+                    if self.side_panel_visible() {
+                        if let Some(panel) = self.side_panel.as_mut() {
+                            panel.transcript.scroll_bottom();
+                        }
                     } else {
                         self.transcript.scroll_bottom();
                     }

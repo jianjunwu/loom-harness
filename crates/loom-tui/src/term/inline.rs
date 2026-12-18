@@ -14,6 +14,7 @@ use ratatui::text::Line;
 use crate::app::AppState;
 use crate::theme::Theme;
 use crate::view::inline::compose_inline_live;
+use crate::view::side_panel::main_transcript_width;
 use crate::width::display_width;
 
 #[derive(Debug, Default)]
@@ -77,10 +78,14 @@ impl InlineRenderer {
             self.committed_content = false;
         }
         let options = state.render_options();
+        // Finalized rows become native scrollback and cannot re-wrap later, so
+        // commit them at the same main-column width the live region uses while
+        // the side panel splits the viewport.
+        let commit_width = main_transcript_width(width, state.side_panel.is_some());
         let (committed, next_cell, content) = state.transcript.commit_finalized_lines(
             self.committed_cells,
             self.committed_content,
-            width as usize,
+            commit_width as usize,
             theme,
             options,
         );
@@ -335,7 +340,7 @@ mod tests {
     use serde_json::json;
     use vt100::Parser;
 
-    use crate::app::{AppState, Modal};
+    use crate::app::{AppState, Modal, SidePanelStatus, SubagentSidePanel};
     use crate::transcript::{RenderOptions, Transcript};
 
     fn snapshot(messages: Vec<Message>) -> Snapshot {
@@ -383,6 +388,33 @@ mod tests {
                 delta: delta.to_string(),
             },
         }
+    }
+
+    fn state_with_panel(parent: Vec<Message>) -> AppState {
+        let mut state = state_from(parent);
+        let mut panel = SubagentSidePanel::loading("child-inline");
+        panel.status = SidePanelStatus::Ready;
+        panel.transcript = Transcript::from_snapshot_messages(&[SnapshotMessage {
+            entry_id: None,
+            message: Message::assistant_text("CHILD_PANEL_OUTPUT"),
+        }]);
+        state.side_panel = Some(panel);
+        state
+    }
+
+    fn screen_rows(screen: &vt100::Screen, width: u16, height: u16) -> Vec<String> {
+        (0..height)
+            .map(|row| {
+                (0..width)
+                    .map(|col| {
+                        screen
+                            .cell(row, col)
+                            .map(|cell| cell.contents())
+                            .unwrap_or_default()
+                    })
+                    .collect::<String>()
+            })
+            .collect()
     }
 
     #[test]
@@ -623,6 +655,86 @@ mod tests {
         assert!(
             !output.contains("LIVE_LINE\nLIVE_LINE\nLIVE_LINE"),
             "bounded rows"
+        );
+    }
+
+    #[test]
+    fn inline_commits_finalized_lines_at_main_width_with_side_panel_open() {
+        let mut state = state_with_panel(vec![Message::user("PARENTWORD ".repeat(12))]);
+        let mut renderer = InlineRenderer::default();
+        let output = renderer.build_frame(&mut state, 100, 20, &Theme::dark());
+        assert_eq!(renderer.committed_cells, 1);
+
+        let mut parser = Parser::new(30, 100, 1000);
+        parser.process(&output);
+        let rows = screen_rows(parser.screen(), 100, 30);
+        let parent_rows: Vec<&String> = rows
+            .iter()
+            .filter(|line| line.contains("PARENTWORD"))
+            .collect();
+        assert!(
+            parent_rows.len() >= 3,
+            "parent should wrap at the main width: {parent_rows:?}"
+        );
+        for line in &parent_rows {
+            assert!(
+                line.chars().skip(60).all(|c| c == ' '),
+                "finalized line crossed main width: {line:?}"
+            );
+        }
+        let joined = rows.join("\n");
+        assert!(joined.contains("CHILD_PANEL_OUTPUT"), "{joined}");
+        assert!(joined.contains("subagent child-inline"), "{joined}");
+
+        state.transcript.apply_event(&SessionEvent::MessageStart {
+            message_id: "live".to_string(),
+            role: Role::Assistant,
+            turn_id: "turn-1".to_string(),
+        });
+        state
+            .transcript
+            .apply_event(&streaming_delta(0, &"LIVEWORD ".repeat(10)));
+        let live_output = renderer.build_frame(&mut state, 100, 20, &Theme::dark());
+        assert_eq!(renderer.committed_cells, 1);
+        let mut live_parser = Parser::new(20, 100, 1000);
+        live_parser.process(&live_output);
+        let live_rows = screen_rows(live_parser.screen(), 100, 20);
+        let main_of = |line: &String| -> String { line.chars().take(60).collect() };
+        let live_word_rows = live_rows
+            .iter()
+            .filter(|line| main_of(line).contains("LIVEWORD"))
+            .count();
+        assert!(live_word_rows >= 2, "{live_rows:?}");
+        for line in &live_rows {
+            let main = main_of(line);
+            assert!(
+                !main.contains("CHILD_PANEL_OUTPUT"),
+                "panel output crossed into main width: {line:?}"
+            );
+            if main.contains("LIVEWORD") {
+                assert!(
+                    !main.contains('│'),
+                    "live transcript row crossed into panel columns: {line:?}"
+                );
+            }
+        }
+        let live_word_count: usize = live_rows
+            .iter()
+            .map(|line| main_of(line).matches("LIVEWORD").count())
+            .sum();
+        assert_eq!(live_word_count, 10, "{live_rows:?}");
+        let side_of = |line: &String| -> String { line.chars().skip(60).collect() };
+        let side_joined = live_rows.iter().map(side_of).collect::<Vec<_>>().join("\n");
+        assert!(side_joined.contains("CHILD_PANEL_OUTPUT"), "{live_rows:?}");
+        assert!(
+            side_joined.contains("subagent child-inline"),
+            "{live_rows:?}"
+        );
+        assert!(
+            live_rows
+                .iter()
+                .any(|line| line.chars().nth(60) == Some('│')),
+            "panel separator missing at column 60: {live_rows:?}"
         );
     }
 

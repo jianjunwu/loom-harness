@@ -2,12 +2,13 @@ mod app_support;
 
 use app_support::*;
 use crossterm::event::{KeyCode, KeyModifiers};
-use loom_app_client::{SessionLoadResult, Snapshot};
+use loom_app_client::{SessionHistoryResult, SessionLoadResult, Snapshot, SnapshotMessage};
+use loom_core::ContentBlock;
 use loom_tui::app::modal_for_interaction;
 use loom_tui::input::{MouseAction, MouseButton, MouseInput};
 use loom_tui::{
-    AppState, Effect, MouseSettings, OpenedSession, RpcOutcome, Scene, TermInput, Theme, compose,
-    display_width,
+    AppState, Effect, KeyStroke, MouseSettings, OpenedSession, RpcOutcome, Scene, SidePanelStatus,
+    TermInput, Theme, compose, display_width,
 };
 use ratatui::layout::Rect;
 
@@ -459,4 +460,197 @@ fn snapshot_replacement_and_session_switch_clear_selection() {
     })));
     assert!(state.selection.is_empty());
     assert!(!state.select_mode.is_active());
+}
+
+fn panel_history(session_id: &str, messages: Vec<loom_core::Message>) -> SessionHistoryResult {
+    SessionHistoryResult {
+        session_id: session_id.to_string(),
+        leaf: None,
+        messages: messages
+            .into_iter()
+            .map(|message| SnapshotMessage {
+                entry_id: None,
+                message,
+            })
+            .collect(),
+        next_cursor: None,
+    }
+}
+
+fn state_with_ready_panel() -> AppState {
+    let mut messages: Vec<SnapshotMessage> = (0..40)
+        .map(|index| {
+            entry(
+                &format!("p{index}"),
+                user_message(&format!("parent line {index}")),
+            )
+        })
+        .collect();
+    messages.push(entry(
+        "delegate-call",
+        loom_core::Message::assistant(vec![ContentBlock::tool_call(
+            "d1",
+            "delegate",
+            serde_json::json!({"goal": "inspect"}),
+        )]),
+    ));
+    messages.push(entry(
+        "delegate-result",
+        loom_core::Message::tool_results(vec![ContentBlock::tool_result(
+            "d1",
+            Some("delegate".to_string()),
+            vec![ContentBlock::text("subagent session: child-1")],
+            false,
+        )]),
+    ));
+    let mut state = state_with(&snapshot_with(messages));
+    let alt_o = KeyStroke::new(KeyCode::Char('o'), KeyModifiers::ALT);
+    let effects = press(&mut state, alt_o);
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::LoadSubagentHistory { session_id }] if session_id == "child-1"
+    ));
+    let child_messages: Vec<_> = (0..40)
+        .map(|index| assistant_message(&format!("child line {index}")))
+        .collect();
+    let outcome = state.apply_rpc(RpcOutcome::SubagentHistory {
+        session_id: "child-1".to_string(),
+        result: Ok(panel_history("child-1", child_messages)),
+    });
+    assert!(outcome.is_empty());
+    assert_eq!(
+        state.side_panel.as_ref().expect("panel").status,
+        SidePanelStatus::Ready
+    );
+    state
+}
+
+#[test]
+fn mouse_selection_and_wheel_respect_recorded_panel_columns() {
+    let mut state = state_with_ready_panel();
+    let scene = compose_scene(&mut state, 100, 12);
+    let panel_area = scene
+        .side_panel
+        .as_ref()
+        .expect("panel visible at width 100")
+        .area;
+    let transcript_area = scene.transcript.area;
+    assert!(panel_area.x >= transcript_area.right());
+
+    // Clicking or dragging in panel columns cannot anchor or extend a
+    // transcript selection.
+    assert!(down(&mut state, panel_area.x + 4, panel_area.y + 2).is_empty());
+    assert!(state.selection.is_empty());
+    assert!(drag(&mut state, panel_area.x + 6, panel_area.y + 3).is_empty());
+    assert!(state.selection.is_empty());
+
+    let (column, row) = locate(&scene, "parent line");
+    down(&mut state, column, row);
+    drag(&mut state, column + 4, row);
+    let selected = state.selection.text(&state.transcript);
+    assert!(!selected.is_empty());
+    drag(&mut state, panel_area.x + 3, row);
+    assert_eq!(state.selection.text(&state.transcript), selected);
+    up(&mut state, panel_area.x + 3, row);
+
+    // Wheel over panel columns scrolls only the panel.
+    let parent_offset = state.transcript.viewport_offset();
+    let panel_offset = state
+        .side_panel
+        .as_ref()
+        .expect("panel")
+        .transcript
+        .viewport_offset();
+    mouse(
+        &mut state,
+        MouseAction::ScrollUp,
+        panel_area.x + 5,
+        panel_area.y + 2,
+    );
+    assert_eq!(state.transcript.viewport_offset(), parent_offset);
+    assert!(
+        state
+            .side_panel
+            .as_ref()
+            .expect("panel")
+            .transcript
+            .viewport_offset()
+            < panel_offset
+    );
+
+    // Wheel over transcript columns scrolls only the parent transcript.
+    compose_scene(&mut state, 100, 12);
+    let parent_before = state.transcript.viewport_offset();
+    let panel_before = state
+        .side_panel
+        .as_ref()
+        .expect("panel")
+        .transcript
+        .viewport_offset();
+    mouse(
+        &mut state,
+        MouseAction::ScrollUp,
+        transcript_area.x + 2,
+        transcript_area.y + 2,
+    );
+    assert!(state.transcript.viewport_offset() < parent_before);
+    assert_eq!(
+        state
+            .side_panel
+            .as_ref()
+            .expect("panel")
+            .transcript
+            .viewport_offset(),
+        panel_before
+    );
+
+    // Wheel outside both transcript rows and columns does nothing.
+    let parent_outside = state.transcript.viewport_offset();
+    let panel_outside = state
+        .side_panel
+        .as_ref()
+        .expect("panel")
+        .transcript
+        .viewport_offset();
+    mouse(&mut state, MouseAction::ScrollUp, 101, transcript_area.y);
+    mouse(
+        &mut state,
+        MouseAction::ScrollUp,
+        transcript_area.x,
+        transcript_area.bottom() + 1,
+    );
+    assert_eq!(state.transcript.viewport_offset(), parent_outside);
+    assert_eq!(
+        state
+            .side_panel
+            .as_ref()
+            .expect("panel")
+            .transcript
+            .viewport_offset(),
+        panel_outside
+    );
+
+    // When the viewport is too narrow to render the panel, panel columns
+    // belong to the full-width transcript and scroll the parent.
+    let scene = compose_scene(&mut state, 60, 12);
+    assert!(scene.side_panel.is_none());
+    let transcript_area = scene.transcript.area;
+    let parent_before = state.transcript.viewport_offset();
+    let panel_before = state
+        .side_panel
+        .as_ref()
+        .expect("panel")
+        .transcript
+        .viewport_offset();
+    mouse(&mut state, MouseAction::ScrollUp, 50, transcript_area.y + 2);
+    assert!(state.transcript.viewport_offset() < parent_before);
+    assert_eq!(
+        state
+            .side_panel
+            .as_ref()
+            .expect("panel")
+            .transcript
+            .viewport_offset(),
+        panel_before
+    );
 }

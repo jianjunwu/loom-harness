@@ -18,7 +18,7 @@ mod pickers;
 mod scene;
 mod search;
 mod selection;
-mod side_panel;
+pub(crate) mod side_panel;
 mod tab_bar;
 mod tree;
 

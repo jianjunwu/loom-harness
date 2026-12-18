@@ -294,7 +294,7 @@ fn side_panel_events_append_live_messages_and_tools_only_when_ready_and_matching
     )));
     assert!(!panel_text(&mut state).contains("wrong child"));
 
-    // Loading panels ignore events.
+    // Loading panels buffer events until history arrives.
     let mut loading = delegate_state();
     press(&mut loading, alt_o());
     assert!(!loading.handle_side_panel_event(&child_params(
@@ -451,6 +451,211 @@ fn scroll_actions_move_open_side_panel_and_resume_parent_after_close() {
     assert!(state.transcript.viewport_offset() < parent_offset);
     press(&mut state, key(KeyCode::End));
     assert!(state.transcript.is_following());
+}
+
+#[test]
+fn scroll_actions_follow_rendered_layout_below_panel_split_width() {
+    let parent_messages = (0..40)
+        .map(|index| {
+            entry(
+                &format!("p{index}"),
+                user_message(&format!("parent line {index}")),
+            )
+        })
+        .collect::<Vec<_>>();
+    let child_messages = (0..40)
+        .map(|index| assistant_message(&format!("child line {index}")))
+        .collect::<Vec<_>>();
+    let mut snap = snapshot_with(parent_messages);
+    snap.messages.push(entry(
+        "n-delegate",
+        Message::user("[subagent notification: completed]\nchild: child-1\ndone"),
+    ));
+    let mut state = state_with(&snap);
+    state.set_viewport(60, 10);
+    ready_panel(&mut state, child_messages);
+    let narrow = compose(&mut state, Rect::new(0, 0, 60, 10), &Theme::dark());
+    assert!(narrow.side_panel.is_none());
+    assert!(state.transcript.is_following());
+    let parent_before = state.transcript.viewport_offset();
+    assert!(parent_before > 0);
+    let panel_before = state
+        .side_panel
+        .as_ref()
+        .expect("panel")
+        .transcript
+        .viewport_offset();
+
+    press(&mut state, key(KeyCode::PageUp));
+    assert!(!state.transcript.is_following());
+    assert!(state.transcript.viewport_offset() < parent_before);
+    let panel = state.side_panel.as_ref().expect("panel");
+    assert!(panel.transcript.is_following());
+    assert_eq!(panel.transcript.viewport_offset(), panel_before);
+
+    press(&mut state, key(KeyCode::Home));
+    assert_eq!(state.transcript.viewport_offset(), 0);
+    assert!(
+        state
+            .side_panel
+            .as_ref()
+            .expect("panel")
+            .transcript
+            .is_following()
+    );
+    press(&mut state, key(KeyCode::End));
+    assert!(state.transcript.is_following());
+
+    state.set_viewport(100, 10);
+    let wide = compose(&mut state, Rect::new(0, 0, 100, 10), &Theme::dark());
+    assert!(wide.side_panel.is_some());
+    let parent_offset = state.transcript.viewport_offset();
+    let panel_wide_offset = state
+        .side_panel
+        .as_ref()
+        .expect("panel")
+        .transcript
+        .viewport_offset();
+    assert!(panel_wide_offset > 0);
+    press(&mut state, key(KeyCode::PageUp));
+    assert!(state.transcript.is_following());
+    assert_eq!(state.transcript.viewport_offset(), parent_offset);
+    let panel = state.side_panel.as_ref().expect("panel");
+    assert!(!panel.transcript.is_following());
+    assert!(panel.transcript.viewport_offset() < panel_wide_offset);
+}
+
+#[test]
+fn loading_panel_buffers_matching_events_and_applies_after_history_with_cursor_gate() {
+    let mut state = delegate_state();
+    press(&mut state, alt_o());
+    assert_eq!(
+        state.side_panel.as_ref().expect("panel").status,
+        SidePanelStatus::Loading
+    );
+
+    // Wrong child sessions are never buffered.
+    assert!(!state.handle_side_panel_event(&child_params(
+        "child-other",
+        20,
+        transcript_support::message_end("m-wrong", assistant_message("wrong child")),
+    )));
+    // Matching events are buffered while loading, including a duplicate seq.
+    assert!(!state.handle_side_panel_event(&child_params(
+        "child-1",
+        11,
+        transcript_support::message_end("m-buf", assistant_message("buffered child")),
+    )));
+    assert!(!state.handle_side_panel_event(&child_params(
+        "child-1",
+        11,
+        transcript_support::message_end("m-dup", assistant_message("buffered duplicate")),
+    )));
+    assert!(
+        state
+            .side_panel
+            .as_ref()
+            .expect("panel")
+            .transcript
+            .cells()
+            .is_empty()
+    );
+
+    state.apply_rpc(RpcOutcome::SubagentHistory {
+        session_id: "child-1".to_string(),
+        result: Ok(history_result(
+            "child-1",
+            vec![assistant_message("history first")],
+        )),
+    });
+    let text = panel_text(&mut state);
+    assert!(text.contains("history first"), "{text}");
+    assert!(text.contains("buffered child"), "{text}");
+    assert!(!text.contains("buffered duplicate"), "{text}");
+    assert!(!text.contains("wrong child"), "{text}");
+    let history_at = text.find("history first").expect("history text");
+    let buffered_at = text.find("buffered child").expect("buffered text");
+    assert!(
+        history_at < buffered_at,
+        "buffered events follow history: {text}"
+    );
+
+    // Events at or before the applied sequence are replayed and ignored.
+    assert!(!state.handle_side_panel_event(&child_params(
+        "child-1",
+        11,
+        transcript_support::message_end("m-replay", assistant_message("replayed eleven")),
+    )));
+    assert!(!state.handle_side_panel_event(&child_params(
+        "child-1",
+        10,
+        transcript_support::message_end("m-old", assistant_message("replayed ten")),
+    )));
+    let text = panel_text(&mut state);
+    assert!(!text.contains("replayed eleven"), "{text}");
+    assert!(!text.contains("replayed ten"), "{text}");
+
+    assert!(state.handle_side_panel_event(&child_params(
+        "child-1",
+        12,
+        transcript_support::message_end("m-live", assistant_message("fresh child")),
+    )));
+    assert!(panel_text(&mut state).contains("fresh child"));
+    assert!(!state.handle_side_panel_event(&child_params(
+        "child-other",
+        30,
+        transcript_support::message_end("m-other", assistant_message("still wrong")),
+    )));
+    assert!(!panel_text(&mut state).contains("still wrong"));
+}
+
+#[test]
+fn resumed_child_user_prompt_renders_as_user_cell_in_side_panel() {
+    let mut state = delegate_state();
+    press(&mut state, alt_o());
+    assert!(!state.handle_side_panel_event(&child_params(
+        "child-1",
+        11,
+        transcript_support::message_end("u-resume", Message::user("resumed child prompt")),
+    )));
+    state.apply_rpc(RpcOutcome::SubagentHistory {
+        session_id: "child-1".to_string(),
+        result: Ok(history_result(
+            "child-1",
+            vec![assistant_message("history")],
+        )),
+    });
+    let text = panel_text(&mut state);
+    assert!(text.contains("› resumed child prompt"), "{text}");
+    let cell = state
+        .side_panel
+        .as_ref()
+        .expect("panel")
+        .transcript
+        .cells()
+        .last()
+        .expect("user cell");
+    match cell.kind() {
+        CellKind::User { text, .. } => assert_eq!(text, "resumed child prompt"),
+        other => panic!("expected user cell, got {other:?}"),
+    }
+
+    // A live user prompt on a ready panel also renders as a user cell.
+    assert!(state.handle_side_panel_event(&child_params(
+        "child-1",
+        12,
+        transcript_support::message_end("u-steer", Message::user("steered child prompt")),
+    )));
+    assert!(panel_text(&mut state).contains("› steered child prompt"));
+    let cell = state
+        .side_panel
+        .as_ref()
+        .expect("panel")
+        .transcript
+        .cells()
+        .last()
+        .expect("user cell");
+    assert!(matches!(cell.kind(), CellKind::User { text, .. } if text == "steered child prompt"));
 }
 
 #[test]

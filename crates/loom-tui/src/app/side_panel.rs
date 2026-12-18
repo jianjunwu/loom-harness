@@ -13,7 +13,7 @@ pub const SUBAGENT_HISTORY_LIMIT: u32 = 200;
 /// Loading status of the side panel history and live stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SidePanelStatus {
-    /// History request is in flight; live events are ignored.
+    /// History request is in flight; matching live events are buffered.
     Loading,
     /// History loaded and live events are applied to the panel transcript.
     Ready,
@@ -30,6 +30,10 @@ pub struct SubagentSidePanel {
     pub status: SidePanelStatus,
     /// Self-contained read-only transcript with its own scroll state.
     pub transcript: Transcript,
+    /// Last child event sequence applied to the panel transcript.
+    pub(crate) applied_seq: Option<u64>,
+    /// Matching child events received while history is still loading.
+    pub(crate) buffered_events: Vec<SessionEventParams>,
 }
 
 impl SubagentSidePanel {
@@ -39,12 +43,24 @@ impl SubagentSidePanel {
             session_id: session_id.into(),
             status: SidePanelStatus::Loading,
             transcript: Transcript::new(),
+            applied_seq: None,
+            buffered_events: Vec::new(),
         }
     }
 
     /// Whether the panel is ready to apply live child events.
     pub fn is_ready(&self) -> bool {
         matches!(self.status, SidePanelStatus::Ready)
+    }
+
+    /// Apply one event after the cursor gate and advance the applied sequence.
+    fn apply_live_event(&mut self, params: &SessionEventParams) -> bool {
+        if self.applied_seq.is_some_and(|last| params.seq <= last) {
+            return false;
+        }
+        let changed = self.transcript.apply_event(&params.event);
+        self.applied_seq = Some(params.seq);
+        changed
     }
 }
 
@@ -73,19 +89,28 @@ impl AppState {
         self.side_panel.take().is_some()
     }
 
-    /// Apply one child-session event to the open, ready side panel.
+    /// Apply one child-session event to the open side panel.
     ///
-    /// Events for another session, or while the panel is loading or failed,
-    /// are ignored. This only mutates the panel transcript; parent cursor,
-    /// active-turn, and transcript state are untouched.
+    /// Events for another session are ignored. While history is loading,
+    /// matching events are buffered and replayed after the history result is
+    /// applied; failed panels ignore live events. Ready panels ignore events at
+    /// or before the last applied sequence. This only mutates panel state;
+    /// parent cursor, active-turn, and transcript state are untouched.
     pub fn handle_side_panel_event(&mut self, params: &SessionEventParams) -> bool {
         let Some(panel) = self.side_panel.as_mut() else {
             return false;
         };
-        if panel.session_id != params.session_id || !panel.is_ready() {
+        if panel.session_id != params.session_id {
             return false;
         }
-        panel.transcript.apply_event(&params.event)
+        match panel.status {
+            SidePanelStatus::Loading => {
+                panel.buffered_events.push(params.clone());
+                false
+            }
+            SidePanelStatus::Ready => panel.apply_live_event(params),
+            SidePanelStatus::Error(_) => false,
+        }
     }
 
     /// Fill the side panel transcript from a `session/history` outcome.
@@ -104,12 +129,20 @@ impl AppState {
             Ok(page) if page.session_id == session_id => {
                 panel.transcript = Transcript::from_snapshot_messages(&page.messages);
                 panel.status = SidePanelStatus::Ready;
+                let buffered = std::mem::take(&mut panel.buffered_events);
+                for event in buffered {
+                    if event.session_id == panel.session_id {
+                        panel.apply_live_event(&event);
+                    }
+                }
             }
             Ok(_) => {
+                panel.buffered_events.clear();
                 panel.status =
                     SidePanelStatus::Error("subagent history session mismatch".to_string());
             }
             Err(error) => {
+                panel.buffered_events.clear();
                 panel.status = SidePanelStatus::Error(error.to_string());
             }
         }

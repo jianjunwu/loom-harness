@@ -42,6 +42,13 @@ pub(crate) fn split_transcript(area: Rect, panel_open: bool) -> (Rect, Option<Re
     (main, Some(side))
 }
 
+/// Width of the main transcript column at a viewport width with the panel state.
+pub(crate) fn main_transcript_width(width: u16, panel_open: bool) -> u16 {
+    split_transcript(Rect::new(0, 0, width, 1), panel_open)
+        .0
+        .width
+}
+
 /// Compose the side panel scene for `area`, using the tab's panel state.
 pub(crate) fn compose_side_panel(
     state: &mut AppState,

@@ -2,13 +2,13 @@ use std::collections::VecDeque;
 
 use loom_app_client::{
     AppClient, ClientConfig, ClientEvent, EventStream, SessionEvent, SessionEventParams,
-    SessionInfo, SessionStatus, Snapshot, SnapshotMessage, connect_stream,
+    SessionHistoryResult, SessionInfo, SessionStatus, Snapshot, SnapshotMessage, connect_stream,
 };
 use loom_core::Message;
 use tokio::io::DuplexStream;
 
 use crate::app::AppState;
-use crate::{RenderOptions, SidePanelStatus, SubagentSidePanel, Theme, Transcript};
+use crate::{RenderOptions, RpcOutcome, SidePanelStatus, SubagentSidePanel, Theme, Transcript};
 
 use super::shell::{ConnectionRuntime, Shell, Tab};
 
@@ -80,6 +80,8 @@ fn attach_panel(tab: &mut Tab, child_session_id: &str, status: SidePanelStatus, 
         session_id: child_session_id.to_string(),
         status,
         transcript: Transcript::from_snapshot_messages(&panel_messages(marker)),
+        applied_seq: None,
+        buffered_events: Vec::new(),
     });
 }
 
@@ -201,16 +203,50 @@ async fn unmatched_child_event_routes_to_matching_panel_without_touching_parent(
 }
 
 #[tokio::test]
-async fn child_event_is_ignored_while_panel_is_loading_error_or_wrong_session() {
+async fn child_event_buffers_while_loading_and_is_ignored_when_error_or_wrong_session() {
     let (client, _events, _peer) = connect_client().await;
     let mut loading = tab(1, "conn-a", "s-parent");
     attach_panel(&mut loading, "child-1", SidePanelStatus::Loading, "loading");
     let mut shell = Shell::new(vec![runtime("conn-a", client)], vec![loading]);
     let parent_cells = shell.tabs[0].state.transcript.cells().len();
 
-    let routed = shell.handle_connection_event("conn-a", assistant_end("child-1", 1, "too early"));
+    // Wrong child sessions are not buffered while loading.
+    let routed =
+        shell.handle_connection_event("conn-a", assistant_end("child-other", 1, "wrong child"));
+    assert!(!routed.changed);
+    let routed = shell.handle_connection_event("conn-a", assistant_end("child-1", 2, "too early"));
     assert!(!routed.changed);
     assert_eq!(child_panel_cells(&shell, 0), 1);
+
+    // The buffered event is applied after the history page arrives.
+    shell.tabs[0].state.apply_rpc(RpcOutcome::SubagentHistory {
+        session_id: "child-1".to_string(),
+        result: Ok(SessionHistoryResult {
+            session_id: "child-1".to_string(),
+            leaf: None,
+            messages: panel_messages("loaded"),
+            next_cursor: None,
+        }),
+    });
+    assert_eq!(child_panel_cells(&shell, 0), 2);
+    {
+        let panel = shell.tabs[0].state.side_panel.as_mut().expect("panel");
+        let text = panel
+            .transcript
+            .render_visible(80, 100, &Theme::dark(), RenderOptions::default())
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("history loaded"), "{text}");
+        assert!(text.contains("too early"), "{text}");
+        assert!(!text.contains("wrong child"), "{text}");
+    }
     assert_eq!(shell.tabs[0].state.transcript.cells().len(), parent_cells);
 
     shell.tabs[0]
@@ -220,9 +256,9 @@ async fn child_event_is_ignored_while_panel_is_loading_error_or_wrong_session() 
         .expect("panel")
         .status = SidePanelStatus::Error("failed".to_string());
     let routed =
-        shell.handle_connection_event("conn-a", assistant_end("child-1", 2, "after error"));
+        shell.handle_connection_event("conn-a", assistant_end("child-1", 3, "after error"));
     assert!(!routed.changed);
-    assert_eq!(child_panel_cells(&shell, 0), 1);
+    assert_eq!(child_panel_cells(&shell, 0), 2);
 
     shell.tabs[0]
         .state
@@ -231,9 +267,9 @@ async fn child_event_is_ignored_while_panel_is_loading_error_or_wrong_session() 
         .expect("panel")
         .status = SidePanelStatus::Ready;
     let routed =
-        shell.handle_connection_event("conn-a", assistant_end("child-other", 3, "wrong session"));
+        shell.handle_connection_event("conn-a", assistant_end("child-other", 4, "wrong session"));
     assert!(!routed.changed);
-    assert_eq!(child_panel_cells(&shell, 0), 1);
+    assert_eq!(child_panel_cells(&shell, 0), 2);
     assert!(!shell.tabs[0].unread);
 }
 

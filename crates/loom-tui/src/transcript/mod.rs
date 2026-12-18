@@ -614,6 +614,15 @@ impl Transcript {
         let Some(&index) = self.tool_cells.get(tool_call_id) else {
             return false;
         };
+        // Progress after a terminal result would unfinalize a committed cell.
+        if matches!(update, ToolUpdate::Progress { .. })
+            && let CellKind::Tool {
+                status: ToolStatus::Done,
+                ..
+            } = &self.cells[index].kind
+        {
+            return false;
+        }
         match update {
             ToolUpdate::StdoutDelta { delta } | ToolUpdate::StderrDelta { delta } => {
                 if delta.is_empty() {

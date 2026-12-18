@@ -878,3 +878,45 @@ fn snapshot_and_live_event_sequence_render_equivalently() {
         );
     }
 }
+
+#[test]
+fn late_tool_progress_after_tool_end_is_ignored() {
+    let mut transcript = Transcript::new();
+    assert!(transcript.apply_event(&tool_start("c1", "bash", bash_args("ls"))));
+    assert!(transcript.apply_event(&progress_event("c1", json!({"step": 1}))));
+    assert!(transcript.apply_event(&tool_end(
+        "c1",
+        "bash",
+        ToolResult::text("final output"),
+        false,
+        None,
+        Some(5),
+        None,
+    )));
+    let revision = transcript.cells()[0].revision();
+    assert!(transcript.cells()[0].is_finalized());
+
+    assert!(!transcript.apply_event(&progress_event("c1", json!({"step": 2}))));
+    assert!(!transcript.apply_event(&progress_event("c1", json!("late progress"))));
+    let cell = &transcript.cells()[0];
+    assert_eq!(cell.revision(), revision);
+    assert!(cell.is_finalized());
+    match cell.kind() {
+        CellKind::Tool {
+            output,
+            progress,
+            status,
+            duration_ms,
+            ..
+        } => {
+            assert_eq!(output, "final output");
+            assert_eq!(progress, &None);
+            assert_eq!(*status, ToolStatus::Done);
+            assert_eq!(*duration_ms, Some(5));
+        }
+        other => panic!("unexpected cell: {other:?}"),
+    }
+    let rendered = lines_to_text(&render_all(&mut transcript, 200));
+    assert!(rendered.contains("final output"), "{rendered}");
+    assert!(!rendered.contains("progress"), "{rendered}");
+}

@@ -18,6 +18,8 @@ use crate::notify::{
 };
 use crate::search::TranscriptSearch;
 use crate::selection::{SelectModeState, SelectionViewport, TranscriptSelection};
+use ratatui::layout::Rect;
+
 use crate::slash::{SlashCommand, SlashPalette, builtin_commands, merge_commands};
 use crate::term::TerminalMode;
 use crate::transcript::{
@@ -136,6 +138,8 @@ pub struct AppState {
     pub(crate) cursor: Option<SessionCursor>,
     /// Visible transcript rows recorded by the last fullscreen scene.
     pub(crate) transcript_view: SelectionViewport,
+    /// Rendered side panel area recorded by the last scene, cleared when hidden.
+    pub(crate) side_panel_view: Option<Rect>,
     /// Last left-button click used for double/triple-click detection.
     pub(crate) last_click: Option<ClickState>,
     /// Whether this tab is in the background.
@@ -206,6 +210,7 @@ impl AppState {
             agent_run: 0,
             cursor: Some(SessionCursor::from_snapshot(snapshot)),
             transcript_view: SelectionViewport::default(),
+            side_panel_view: None,
             last_click: None,
             background: false,
             tab_bar: None,
@@ -286,15 +291,29 @@ impl AppState {
         &mut self,
         x: u16,
         y: u16,
+        width: u16,
         height: u16,
         rows: Vec<TranscriptRow>,
     ) {
         self.transcript_view = SelectionViewport {
             origin_x: x,
             origin_y: y,
+            width,
             height,
             rows,
         };
+    }
+
+    /// Record the side panel area rendered by the last scene.
+    pub(crate) fn record_side_panel_view(&mut self, area: Option<Rect>) {
+        self.side_panel_view = area;
+    }
+
+    /// Whether the side panel is visible in the current rendered layout.
+    pub(crate) fn side_panel_visible(&self) -> bool {
+        self.side_panel.is_some()
+            && self.viewport_width
+                >= crate::view::side_panel::SIDE_PANEL_MIN_VIEWPORT_WIDTH as usize
     }
 
     /// Clear any transcript selection, select mode, and click tracking.

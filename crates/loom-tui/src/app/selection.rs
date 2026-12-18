@@ -56,19 +56,45 @@ impl AppState {
             }
             MouseAction::Up(MouseButton::Left) => self.mouse_left_up(),
             MouseAction::ScrollUp => {
-                if self.transcript_view.contains_row(mouse.row) {
-                    self.transcript.scroll_up(WHEEL_SCROLL_ROWS);
-                }
+                self.scroll_wheel_up(mouse.column, mouse.row);
                 Vec::new()
             }
             MouseAction::ScrollDown => {
-                if self.transcript_view.contains_row(mouse.row) {
-                    self.transcript.scroll_down(WHEEL_SCROLL_ROWS);
-                }
+                self.scroll_wheel_down(mouse.column, mouse.row);
                 Vec::new()
             }
             _ => Vec::new(),
         }
+    }
+
+    fn scroll_wheel_up(&mut self, column: u16, row: u16) {
+        if self.wheel_targets_side_panel(column, row) {
+            if let Some(panel) = self.side_panel.as_mut() {
+                panel.transcript.scroll_up(WHEEL_SCROLL_ROWS);
+            }
+        } else if self.transcript_view.contains_cell(column, row) {
+            self.transcript.scroll_up(WHEEL_SCROLL_ROWS);
+        }
+    }
+
+    fn scroll_wheel_down(&mut self, column: u16, row: u16) {
+        if self.wheel_targets_side_panel(column, row) {
+            if let Some(panel) = self.side_panel.as_mut() {
+                panel.transcript.scroll_down(WHEEL_SCROLL_ROWS);
+            }
+        } else if self.transcript_view.contains_cell(column, row) {
+            self.transcript.scroll_down(WHEEL_SCROLL_ROWS);
+        }
+    }
+
+    fn wheel_targets_side_panel(&self, column: u16, row: u16) -> bool {
+        self.side_panel_visible()
+            && self.side_panel_view.is_some_and(|area| {
+                column >= area.x
+                    && column < area.x.saturating_add(area.width)
+                    && row >= area.y
+                    && row < area.y.saturating_add(area.height)
+            })
     }
 
     fn mouse_left_down(&mut self, mouse: &MouseInput) -> Vec<Effect> {
@@ -88,7 +114,7 @@ impl AppState {
     }
 
     fn mouse_left_drag(&mut self, mouse: &MouseInput) {
-        if !self.selection.is_dragging() {
+        if !self.selection.is_dragging() || !self.transcript_view.contains_column(mouse.column) {
             return;
         }
         if let Some(point) = self.transcript_view.point_at(mouse.column, mouse.row) {

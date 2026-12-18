@@ -183,6 +183,7 @@ impl SelectModeState {
 pub(crate) struct SelectionViewport {
     pub(crate) origin_x: u16,
     pub(crate) origin_y: u16,
+    pub(crate) width: u16,
     pub(crate) height: u16,
     pub(crate) rows: Vec<TranscriptRow>,
 }
@@ -190,6 +191,9 @@ pub(crate) struct SelectionViewport {
 impl SelectionViewport {
     /// Point under terminal coordinate `(column, row)` when it hits a cell row.
     pub(crate) fn point_at(&self, column: u16, row: u16) -> Option<SelectionPoint> {
+        if !self.contains_column(column) {
+            return None;
+        }
         let row_index = self.row_index(row)?;
         let rendered = self.rows.get(row_index)?;
         let cell_id = rendered.cell_id?;
@@ -206,6 +210,16 @@ impl SelectionViewport {
     /// Whether a terminal row falls inside the transcript viewport.
     pub(crate) fn contains_row(&self, row: u16) -> bool {
         self.row_index(row).is_some()
+    }
+
+    /// Whether a terminal column falls inside the rendered transcript columns.
+    pub(crate) fn contains_column(&self, column: u16) -> bool {
+        column >= self.origin_x && column < self.origin_x.saturating_add(self.width)
+    }
+
+    /// Whether a terminal coordinate falls inside the transcript viewport.
+    pub(crate) fn contains_cell(&self, column: u16, row: u16) -> bool {
+        self.contains_column(column) && self.contains_row(row)
     }
 
     /// Terminal row is above or below the transcript viewport.
@@ -228,6 +242,9 @@ impl SelectionViewport {
 
     /// Selectable point on the first or last visible row at `column`.
     pub(crate) fn edge_point(&self, bottom: bool, column: u16) -> Option<SelectionPoint> {
+        if !self.contains_column(column) {
+            return None;
+        }
         let rendered = if bottom {
             self.rows
                 .iter()

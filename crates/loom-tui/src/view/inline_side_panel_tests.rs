@@ -29,6 +29,8 @@ fn state_with_panel() -> AppState {
             entry_id: None,
             message: Message::assistant_text("child inline output"),
         }]),
+        applied_seq: None,
+        buffered_events: Vec::new(),
     });
     state
 }

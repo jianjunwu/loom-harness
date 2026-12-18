@@ -320,3 +320,94 @@ fn history_reconstruction_matches_snapshot_notification_cells() {
         Some("child-3")
     );
 }
+
+#[test]
+fn notification_body_lines_starting_with_headers_stay_in_body() {
+    for body in [
+        "definition: body mentions a definition",
+        "child: body mentions a child",
+        "definition: body\nchild: still body text",
+        "child: body text\ndefinition: still body",
+    ] {
+        // With both metadata headers, only the leading header lines are
+        // consumed and body lines that look like headers stay intact.
+        let framed = format!(
+            "[subagent notification: completed]\nchild: child-1\ndefinition: worker\n{body}"
+        );
+        let transcript = Transcript::from_snapshot(&snapshot(vec![Message::user(framed)]));
+        match transcript.cells()[0].kind() {
+            CellKind::SubagentNotification {
+                kind,
+                child_session_id,
+                definition,
+                text,
+            } => {
+                assert_eq!(kind, "completed");
+                assert_eq!(child_session_id.as_deref(), Some("child-1"));
+                assert_eq!(definition.as_deref(), Some("worker"));
+                assert_eq!(text, body);
+            }
+            other => panic!("expected notification cell, got {other:?}"),
+        }
+
+        // Without metadata headers, the first body line is not stolen for
+        // metadata even when it starts with a header prefix.
+        let bare = format!("[subagent notification: completed]\n{body}");
+        let transcript = Transcript::from_snapshot(&snapshot(vec![Message::user(bare)]));
+        match transcript.cells()[0].kind() {
+            CellKind::SubagentNotification {
+                kind,
+                child_session_id,
+                definition,
+                text,
+            } => {
+                assert_eq!(kind, "completed");
+                assert_eq!(child_session_id, &None);
+                assert_eq!(definition, &None);
+                assert_eq!(text, body);
+            }
+            other => panic!("expected notification cell, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn latest_child_session_id_ignores_non_delegate_tool_output() {
+    let transcript = Transcript::from_snapshot(&snapshot(vec![
+        Message::assistant(vec![tool_call("b1", "bash", json!({"command": "echo hi"}))]),
+        Message::tool_results(vec![tool_result(
+            "b1",
+            Some("bash"),
+            vec![text_block("subagent session: child-from-bash")],
+            false,
+        )]),
+    ]));
+    assert_eq!(transcript.latest_subagent_session_id(), None);
+
+    let mut transcript = Transcript::new();
+    assert!(transcript.apply_event(&tool_end(
+        "b2",
+        "read",
+        loom_core::ToolResult::text("subagent session: child-from-read"),
+        false,
+        None,
+        None,
+        None,
+    )));
+    assert_eq!(transcript.latest_subagent_session_id(), None);
+
+    // A delegate line after unrelated tool output still wins.
+    assert!(transcript.apply_event(&tool_end(
+        "d1",
+        "delegate",
+        loom_core::ToolResult::text("subagent session: child-from-delegate"),
+        false,
+        None,
+        None,
+        None,
+    )));
+    assert_eq!(
+        transcript.latest_subagent_session_id().as_deref(),
+        Some("child-from-delegate")
+    );
+}

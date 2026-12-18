@@ -34,31 +34,50 @@ pub(crate) fn is_subagent_notification_message(message: &Message) -> bool {
 
 pub(super) fn parse_notification(text: &str) -> Option<CellKind> {
     let rest = text.strip_prefix(NOTIFICATION_PREFIX)?;
-    let (kind, body) = match rest.split_once(']') {
-        Some((kind, body)) => (kind.trim(), body.strip_prefix('\n').unwrap_or(body)),
-        None => (rest.trim(), ""),
+    let (header, mut body) = match rest.split_once('\n') {
+        Some((header, body)) => (header, body),
+        None => (rest, ""),
     };
-    let (child_session_id, body) = take_field(body, CHILD_PREFIX);
-    let (definition, body) = take_field(body, DEFINITION_PREFIX);
+    let Some(kind) = header.strip_suffix(']') else {
+        return Some(CellKind::SubagentNotification {
+            kind: header.trim().to_string(),
+            child_session_id: None,
+            definition: None,
+            text: String::new(),
+        });
+    };
+    // Canonical frames put a child header first and a definition header only
+    // after it. Values must be single non-empty tokens so ordinary body prose
+    // starting with `child:` or `definition:` is not mistaken for metadata.
+    let mut child_session_id = None;
+    let mut definition = None;
+    if let Some((child, remaining)) = take_header(body, CHILD_PREFIX) {
+        child_session_id = Some(child);
+        body = remaining;
+        if let Some((name, remaining)) = take_header(body, DEFINITION_PREFIX) {
+            definition = Some(name);
+            body = remaining;
+        }
+    }
     Some(CellKind::SubagentNotification {
-        kind: kind.to_string(),
+        kind: kind.trim().to_string(),
         child_session_id,
         definition,
         text: body.to_string(),
     })
 }
 
-fn take_field<'a>(body: &'a str, prefix: &str) -> (Option<String>, &'a str) {
-    let Some(rest) = body.strip_prefix(prefix) else {
-        return (None, body);
-    };
+fn take_header<'a>(body: &'a str, prefix: &str) -> Option<(String, &'a str)> {
+    let rest = body.strip_prefix(prefix)?;
     let (value, remaining) = match rest.split_once('\n') {
         Some((value, remaining)) => (value, remaining),
         None => (rest, ""),
     };
     let value = value.trim();
-    let value = (!value.is_empty()).then(|| value.to_string());
-    (value, remaining)
+    if value.is_empty() || value.chars().any(char::is_whitespace) {
+        return None;
+    }
+    Some((value.to_string(), remaining))
 }
 
 /// Latest child session referenced by a delegate tool output or a notification.
@@ -80,7 +99,7 @@ pub(super) fn latest_child_session_id(transcript: &Transcript) -> Option<String>
                     return Some(id.to_string());
                 }
             }
-            CellKind::Tool { output, .. } => {
+            CellKind::Tool { name, output, .. } if name == "delegate" => {
                 if let Some(id) = latest_delegate_session(output) {
                     return Some(id);
                 }
@@ -121,9 +140,9 @@ impl Transcript {
 
     /// Most recent child session id referenced in this transcript.
     ///
-    /// Notification cells contribute their `child:` field; tool cells
-    /// contribute `subagent session: <id>` lines from delegate output. Returns
-    /// `None` when no reference appears.
+    /// Notification cells contribute their `child:` field; delegate tool cells
+    /// contribute `subagent session: <id>` lines from output. Returns `None`
+    /// when no reference appears.
     pub fn latest_subagent_session_id(&self) -> Option<String> {
         latest_child_session_id(self)
     }

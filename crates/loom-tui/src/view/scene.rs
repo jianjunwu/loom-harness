@@ -143,6 +143,8 @@ pub struct SceneOverlay {
 pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
     state.set_viewport(area.width as usize, area.height as usize);
     if area.width == 0 || area.height == 0 {
+        state.record_transcript_view(area.x, area.y, 0, 0, Vec::new());
+        state.record_side_panel_view(None);
         return Scene {
             area,
             base_style: theme.base,
@@ -184,6 +186,7 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
         state.record_transcript_view(
             transcript_area.x,
             transcript_area.y,
+            transcript_area.width,
             transcript_area.height,
             rows.clone(),
         );
@@ -196,9 +199,17 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
             has_unseen_output: state.transcript.has_unseen_output(),
         }
     } else {
+        state.record_transcript_view(
+            transcript_area.x,
+            transcript_area.y,
+            transcript_area.width,
+            0,
+            Vec::new(),
+        );
         empty_transcript_scene(transcript_area, state)
     };
     let side_panel = side_panel_area.and_then(|rect| compose_side_panel(state, rect, theme));
+    state.record_side_panel_view(side_panel.as_ref().map(|panel| panel.area));
 
     let attachments = layout.attachments.map(|rect| {
         let names: Vec<String> = state

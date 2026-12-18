@@ -50,6 +50,8 @@ pub(crate) fn compose_inline_live(
 ) -> InlineLive {
     state.set_viewport(width as usize, max_height as usize);
     if width == 0 || max_height == 0 {
+        state.record_transcript_view(0, 0, 0, 0, Vec::new());
+        state.record_side_panel_view(None);
         return InlineLive {
             buffer: Buffer::empty(Rect::new(0, 0, width, max_height)),
             height: 0,
@@ -131,6 +133,7 @@ pub(crate) fn compose_inline_live(
     };
     super::search::highlight_rows(&mut rows, state, theme);
     let side_panel = side_panel_area.and_then(|rect| compose_side_panel(state, rect, theme));
+    state.record_side_panel_view(side_panel.as_ref().map(|panel| panel.area));
 
     let mut buffer = Buffer::empty(area);
     Block::default().style(theme.base).render(area, &mut buffer);
