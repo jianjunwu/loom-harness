@@ -110,7 +110,9 @@ impl Drop for ForegroundFinalizer<'_> {
 }
 
 /// Clears the finishing flag and cancellation token for a background run on
-/// every exit from terminal publication, including an unexpected unwind.
+/// every exit from terminal publication, including an unexpected unwind. If a
+/// resume was queued while the run was unwinding, atomically starts it after
+/// the terminal publication so a second run never races the first.
 struct FinishCleanup {
     inner: Arc<RuntimeInner>,
     child_session_id: String,
@@ -119,14 +121,58 @@ struct FinishCleanup {
 
 impl Drop for FinishCleanup {
     fn drop(&mut self) {
-        let mut children = self.inner.lock_children();
-        if let Some(child) = children.get_mut(&self.child_session_id)
-            && child.run_id == self.run_id
-            && child.finishing
-        {
+        let next = {
+            let mut children = self.inner.lock_children();
+            let Some(child) = children.get_mut(&self.child_session_id) else {
+                return;
+            };
+            if child.run_id != self.run_id || !child.finishing {
+                return;
+            }
             child.finishing = false;
             child.cancel = None;
-        }
+            if self.inner.shutdown.load(Ordering::SeqCst) || child.stop_requested {
+                child.pending_resumes.clear();
+                return;
+            }
+            if self.inner.spawner.is_none() {
+                return;
+            }
+            let Some(text) = child.pending_resumes.pop_front() else {
+                return;
+            };
+            child.run_seq = child.run_seq.wrapping_add(1);
+            let run_id = child.run_seq;
+            let cancel = CancellationToken::new();
+            child.run_id = run_id;
+            child.state = ChildState::Running;
+            child.stop_requested = false;
+            child.cancel = Some(cancel.clone());
+            Some((child.setup.clone(), run_id, cancel, text))
+        };
+        let Some((setup, run_id, cancel, text)) = next else {
+            return;
+        };
+        let spawner = self.inner.spawner.clone();
+        emit_background(
+            &setup.events,
+            SubAgentEvent::started(self.child_session_id.clone(), setup.spec.mode),
+        );
+        let run = BackgroundRun::new(
+            self.inner.clone(),
+            self.child_session_id.clone(),
+            run_id,
+            setup,
+            None,
+        );
+        let spawned = std::panic::catch_unwind(AssertUnwindSafe(move || {
+            if let Some(spawner) = spawner {
+                spawner.spawn(Box::pin(async move {
+                    run_background_attempt(run, text, cancel, BackgroundAttempt::Resume).await;
+                }));
+            }
+        }));
+        let _ = spawned;
     }
 }
 

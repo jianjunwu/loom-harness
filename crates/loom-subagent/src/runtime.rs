@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -125,6 +125,7 @@ struct BackgroundChild {
     finishing: bool,
     cancel: Option<CancellationToken>,
     setup: BackgroundChildRun,
+    pending_resumes: VecDeque<String>,
 }
 
 enum BackgroundAttempt {
@@ -139,6 +140,7 @@ enum SendAction {
         run_id: u64,
         cancel: CancellationToken,
     },
+    QueuedPending,
 }
 
 impl SubagentRuntime {
@@ -472,6 +474,7 @@ impl SubagentRuntime {
                         finishing: false,
                         cancel: Some(cancel.clone()),
                         setup: setup.clone(),
+                        pending_resumes: VecDeque::new(),
                     },
                 );
                 None
@@ -589,6 +592,7 @@ impl SubagentRuntime {
                 finishing: false,
                 cancel: None,
                 setup,
+                pending_resumes: VecDeque::new(),
             },
         );
         Ok(())
@@ -609,7 +613,11 @@ impl SubagentRuntime {
     /// failed, or stopped) starts a new background run for the same child
     /// session via [`ChildAgentRunner::resume_child`] without launching a new
     /// session and returns [`SendInputOutcome::Resumed`]; `Started` is emitted
-    /// again for each resumed run.
+    /// again for each resumed run. When `steer_child` returns `false` the state
+    /// is rechecked under the children lock: a finished child resumes
+    /// immediately, while a child whose active run is still unwinding queues a
+    /// resume that starts after the active run publishes its terminal state,
+    /// and also reports [`SendInputOutcome::Resumed`].
     pub fn send_input_with_outcome(
         &self,
         child_session_id: &str,
@@ -626,11 +634,8 @@ impl SubagentRuntime {
             return Err(shutdown_error());
         }
         let mut action = self.prepare_send_action(child_session_id)?;
-        let steer_runner = match &action {
-            SendAction::Steer(runner) => Some(runner.clone()),
-            SendAction::Resume { .. } => None,
-        };
-        if let Some(runner) = steer_runner {
+        if let SendAction::Steer(runner) = &action {
+            let runner = runner.clone();
             let steered = std::panic::catch_unwind(AssertUnwindSafe(|| {
                 runner.steer_child(child_session_id, text)
             }));
@@ -644,25 +649,20 @@ impl SubagentRuntime {
                     ));
                 }
                 Ok(Ok(false)) => {
-                    // The run may have finished in the race; recheck state
-                    // before deciding whether resume is now legal.
-                    action = self.prepare_send_action(child_session_id)?;
-                    if matches!(action, SendAction::Steer(_)) {
-                        return Err(LoomError::new(
-                            ErrorKind::InvalidRequest,
-                            format!("child session `{child_session_id}` is not steerable"),
-                        ));
-                    }
+                    // The run may have finished or still be unwinding; recheck
+                    // under the lock before choosing resume or queueing.
+                    action = self.prepare_resend_action(child_session_id, text)?;
                 }
             }
         }
-        let SendAction::Resume {
-            setup,
-            run_id,
-            cancel,
-        } = action
-        else {
-            unreachable!();
+        let (setup, run_id, cancel) = match action {
+            SendAction::Resume {
+                setup,
+                run_id,
+                cancel,
+            } => (setup, run_id, cancel),
+            SendAction::QueuedPending => return Ok(SendInputOutcome::Resumed),
+            SendAction::Steer(_) => unreachable!("steer action handled above"),
         };
         let spawner = self
             .inner
@@ -717,6 +717,41 @@ impl SubagentRuntime {
             // write the same child session concurrently.
             return Err(still_stopping_error(child_session_id));
         }
+        self.prepare_resume_locked(child)
+    }
+
+    fn prepare_resend_action(
+        &self,
+        child_session_id: &str,
+        text: &str,
+    ) -> Result<SendAction, LoomError> {
+        let mut children = self.inner.lock_children();
+        if self.inner.shutdown.load(Ordering::SeqCst) {
+            return Err(shutdown_error());
+        }
+        let child = children.get_mut(child_session_id).ok_or_else(|| {
+            LoomError::new(
+                ErrorKind::InvalidRequest,
+                format!("unknown child session `{child_session_id}`"),
+            )
+        })?;
+        if child.finishing {
+            return Err(still_stopping_error(child_session_id));
+        }
+        if child.state == ChildState::Running {
+            if self.inner.spawner.is_none() {
+                return Err(spawner_missing_error());
+            }
+            child.pending_resumes.push_back(text.to_string());
+            return Ok(SendAction::QueuedPending);
+        }
+        if child.cancel.is_some() {
+            return Err(still_stopping_error(child_session_id));
+        }
+        self.prepare_resume_locked(child)
+    }
+
+    fn prepare_resume_locked(&self, child: &mut BackgroundChild) -> Result<SendAction, LoomError> {
         if self.inner.spawner.is_none() {
             return Err(spawner_missing_error());
         }
@@ -755,6 +790,7 @@ impl SubagentRuntime {
             }
             child.stop_requested = true;
             child.state = ChildState::Stopped;
+            child.pending_resumes.clear();
             child.cancel.clone()
         };
         if let Some(token) = token {
@@ -802,6 +838,7 @@ impl RuntimeInner {
             let mut children = self.lock_children();
             let mut tokens = Vec::new();
             for child in children.values_mut() {
+                child.pending_resumes.clear();
                 if child.finishing {
                     continue;
                 }

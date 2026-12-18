@@ -633,7 +633,7 @@ async fn stop_child_cancels_silently_errors_on_unknown_and_finished() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn send_input_steers_running_child_and_errors_when_not_steerable() {
+async fn send_input_steers_running_child_and_queues_resume_when_not_steerable() {
     let runtime = runtime_with(SubagentLimits::new(2, 5));
     let launcher = Arc::new(IdLauncher::new());
     let (release_tx, release_rx) = oneshot::channel::<()>();
@@ -670,12 +670,13 @@ async fn send_input_steers_running_child_and_errors_when_not_steerable() {
     let notification = recv_notification(&mut notifications).await;
     assert_eq!(notification.kind, ChildNotificationKind::Completed);
 
-    // Runner that refuses steering returns an error without changing state.
+    // Runner that refuses steering queues a resume after the active run ends.
     let (release_tx2, release_rx2) = oneshot::channel::<()>();
     let (entered_tx2, mut entered_rx2) = unbounded_channel();
     let refusing = Arc::new(
         ControlledRunner::new()
             .child_result(Ok(completed("done", None)))
+            .resume_result(Ok(completed("resumed-after-refusal", None)))
             .gate(release_rx2)
             .steer_returns(false)
             .with_entered(entered_tx2),
@@ -695,9 +696,7 @@ async fn send_input_steers_running_child_and_errors_when_not_steerable() {
         .await
         .unwrap();
     let _ = entered_rx2.recv().await.unwrap();
-    let error = runtime.send_input("child-2", "nope").unwrap_err();
-    assert_eq!(error.kind, ErrorKind::InvalidRequest);
-    assert!(error.message.contains("not steerable"), "{}", error.message);
+    runtime.send_input("child-2", "nope").unwrap();
     assert_eq!(
         *refusing.steers.lock().unwrap(),
         vec![("child-2".to_string(), "nope".to_string())]
@@ -706,9 +705,13 @@ async fn send_input_steers_running_child_and_errors_when_not_steerable() {
         runtime.child_status("child-2").unwrap().state,
         ChildState::Running
     );
+    assert!(refusing.resume_calls.lock().unwrap().is_empty());
     release_tx2.send(()).unwrap();
-    let notification = recv_notification(&mut notifications).await;
-    assert_eq!(notification.child_session_id, "child-2");
+    let first = recv_notification(&mut notifications).await;
+    assert_eq!(first.child_session_id, "child-2");
+    let resumed = recv_notification(&mut notifications).await;
+    assert_eq!(resumed.text, "resumed-after-refusal");
+    assert_eq!(refusing.resume_calls.lock().unwrap()[0].prompt, "nope");
 
     let error = runtime.send_input("missing-child", "input").unwrap_err();
     assert_eq!(error.kind, ErrorKind::InvalidRequest);

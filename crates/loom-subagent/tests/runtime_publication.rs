@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use futures::channel::oneshot;
 use tokio::sync::mpsc::unbounded_channel;
 
-use loom_core::{CancellationToken, ErrorKind, LoomError};
+use loom_core::{CancellationToken, LoomError};
 use loom_subagent::{
     ChildNotificationKind, ChildNotificationSink, ChildSessionMode, ChildState, SendInputOutcome,
     SubAgentEvent, SubAgentEventSink, SubagentDefinition, SubagentLimits, SubagentRuntime,
@@ -357,7 +357,7 @@ async fn send_input_with_outcome_distinguishes_steered_and_resumed() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn send_input_with_outcome_errors_when_steer_refuses_running_child() {
+async fn send_input_with_outcome_queues_resume_when_steer_refuses_running_child() {
     let control = FinalizerControl::new();
     let runtime = runtime_with(SubagentLimits::new(1, 5));
     let launcher = Arc::new(IdLauncher::new());
@@ -366,6 +366,7 @@ async fn send_input_with_outcome_errors_when_steer_refuses_running_child() {
     let runner = Arc::new(
         RecordingRunner::new(control)
             .run_result(Ok(completed("done", None)))
+            .resume_result(Ok(completed("resumed", None)))
             .gate(release_rx)
             .with_entered(entered_tx)
             .steer_returns(false),
@@ -375,7 +376,7 @@ async fn send_input_with_outcome_errors_when_steer_refuses_running_child() {
     runtime
         .delegate_background(
             launcher,
-            runner,
+            runner.clone(),
             fresh_spec(),
             "work",
             &SubagentDefinition::default(),
@@ -387,12 +388,18 @@ async fn send_input_with_outcome_errors_when_steer_refuses_running_child() {
         .await
         .unwrap();
     let _ = entered_rx.recv().await.unwrap();
-    let error = runtime
-        .send_input_with_outcome("child-1", "nope")
-        .unwrap_err();
-    assert_eq!(error.kind, ErrorKind::InvalidRequest);
-    assert!(error.message.contains("not steerable"), "{}", error.message);
+    assert_eq!(
+        runtime.send_input_with_outcome("child-1", "nope"),
+        Ok(SendInputOutcome::Resumed)
+    );
+    assert_eq!(runner.calls().len(), 1);
     release_tx.send(()).unwrap();
-    let notification = recv_notification(&mut notifications).await;
-    assert_eq!(notification.text, "done");
+    let first = recv_notification(&mut notifications).await;
+    assert_eq!(first.text, "done");
+    let second = recv_notification(&mut notifications).await;
+    assert_eq!(second.text, "resumed");
+    assert_eq!(
+        runner.calls(),
+        vec![(false, "work".to_string()), (true, "nope".to_string())]
+    );
 }
