@@ -156,6 +156,7 @@ max_concurrent = 2
         SubagentSettings {
             max_concurrent: Some(2),
             max_turns: None,
+            worktree_cleanup: None,
         }
     );
     assert_eq!(
@@ -177,6 +178,7 @@ max_concurrent = 2
         subagent: SubagentSettings {
             max_concurrent: Some(2),
             max_turns: Some(5),
+            worktree_cleanup: None,
         },
         ..Config::default()
     };
@@ -184,6 +186,7 @@ max_concurrent = 2
         subagent: SubagentSettings {
             max_concurrent: Some(1),
             max_turns: None,
+            worktree_cleanup: None,
         },
         ..Config::default()
     };
@@ -193,6 +196,7 @@ max_concurrent = 2
         SubagentSettings {
             max_concurrent: Some(1),
             max_turns: Some(5),
+            worktree_cleanup: None,
         }
     );
     let reverse = overlay.merged_with(&base);
@@ -201,6 +205,7 @@ max_concurrent = 2
         SubagentSettings {
             max_concurrent: Some(2),
             max_turns: Some(5),
+            worktree_cleanup: None,
         }
     );
 }
@@ -590,7 +595,7 @@ async fn delegate_worktree_reports_staging_failure_warning() {
         assistant_calls(vec![(
             "call_lock",
             "bash",
-            json!({"command": r#"touch "$(git rev-parse --git-path index).lock""#}),
+            json!({"command": r#"touch "$(git rev-parse --absolute-git-dir)/loom-diff-index.lock""#}),
         )]),
         assistant_text("locked"),
         assistant_text("done"),
@@ -979,7 +984,7 @@ async fn delegate_child_keeps_parent_deny_rule() {
 }
 
 #[tokio::test]
-async fn delegate_tool_declares_sequential_mutating_metadata() {
+async fn delegate_tool_declares_parallel_mutating_metadata() {
     use loom_core::ExecutionMode;
 
     let dir = tempdir().unwrap();
@@ -994,6 +999,6 @@ async fn delegate_tool_declares_sequential_mutating_metadata() {
         .find(|tool| tool.name() == "delegate")
         .expect("delegate tool");
     assert!(!delegate.is_read_only());
-    assert_eq!(delegate.execution_mode(), ExecutionMode::Sequential);
-    assert!(!delegate.is_concurrency_safe());
+    assert_eq!(delegate.execution_mode(), ExecutionMode::Parallel);
+    assert!(delegate.is_concurrency_safe());
 }

@@ -5,8 +5,8 @@ mod runtime;
 mod semaphore;
 
 pub use contracts::{
-    AgentMailbox, AgentMessage, ChildSessionHandle, ChildSessionLauncher, ChildSessionMode,
-    ChildSessionSpec, ParentChildRecord, SubAgentEvent,
+    ChildSessionHandle, ChildSessionLauncher, ChildSessionMode, ChildSessionSpec,
+    ParentChildRecord, SubAgentEvent,
 };
 pub use runtime::{
     ChildAgentRunner, ChildRunResult, SubagentLimits, SubagentOutcome, SubagentProgress,

@@ -12,12 +12,11 @@ use loom_core::{
 use loom_resources::ResourceSet;
 use loom_session::{EntryKind, SessionStore, record_prompt_snapshot, record_usage};
 use loom_subagent::{
-    ChildRunResult, ChildSessionHandle, ChildSessionMode, ChildSessionSpec, SubagentProgress,
-    SubagentRuntime,
+    ChildRunResult, ChildSessionHandle, ChildSessionSpec, SubagentProgress, SubagentRuntime,
 };
 use serde_json::json;
 
-use crate::config::Config;
+use crate::config::{Config, WorktreeCleanup};
 use crate::permission::CodingPermissionSnapshot;
 
 const WORKTREE_DIFF_LIMIT: usize = 4000;
@@ -82,30 +81,44 @@ impl SubagentHost {
         spec: ChildSessionSpec,
         worktree: bool,
     ) -> Result<ChildSessionHandle, LoomError> {
-        if spec.mode == ChildSessionMode::Fork {
-            return Err(LoomError::new(
-                ErrorKind::InvalidRequest,
-                "fork mode is not supported for subagents",
-            ));
-        }
         let context = self.snapshot().ok_or_else(|| {
             LoomError::new(ErrorKind::Internal, "subagent context is not available")
         })?;
         let child = context.store.create()?;
-        let data = json!({
+        let worktree_path = if worktree {
+            match create_worktree(&context.workspace, &child.id) {
+                Ok(path) => Some(path),
+                Err(error) => {
+                    let _ = context.store.delete(&child.id);
+                    return Err(error);
+                }
+            }
+        } else {
+            None
+        };
+        let mut data = json!({
             "parent_session_id": spec.parent_session_id.clone(),
             "parent_entry_id": spec.parent_entry_id.clone(),
             "mode": "fresh",
             "name": spec.name.clone(),
             "worktree": worktree,
         });
-        context.store.append(
+        if let Some(path) = &worktree_path {
+            data["worktree_path"] = json!(path.display().to_string());
+        }
+        if let Err(error) = context.store.append(
             &child.id,
             EntryKind::Custom {
                 namespace: Some("subagent".to_string()),
                 data,
             },
-        )?;
+        ) {
+            if let Some(path) = &worktree_path {
+                let _ = remove_worktree(&context.workspace, path);
+            }
+            let _ = context.store.delete(&child.id);
+            return Err(error);
+        }
         Ok(ChildSessionHandle {
             child_session_id: child.id,
             mode: spec.mode,
@@ -128,7 +141,14 @@ impl SubagentHost {
             LoomError::new(ErrorKind::Internal, "subagent context is not available")
         })?;
         let worktree_path = if worktree {
-            Some(create_worktree(&context.workspace, child_session_id)?)
+            let path = worktree_path_for(&context.workspace, child_session_id)?;
+            if !path.is_dir() {
+                return Err(LoomError::new(
+                    ErrorKind::ToolError,
+                    format!("worktree does not exist: {}", path.display()),
+                ));
+            }
+            Some(path)
         } else {
             None
         };
@@ -343,41 +363,94 @@ impl SubagentHost {
             )?;
         }
         if let Some(error) = stream_error {
-            return Err(error);
-        }
-        match end_reason {
-            Some(AgentEndReason::Completed) => {
-                let diff_summary = match worktree_path.as_deref() {
-                    Some(path) => {
-                        let diff = worktree_diff_summary(path)?;
-                        Some(if diff.is_empty() {
-                            format!("worktree: {}", path.display())
-                        } else {
-                            format!("worktree: {}\n{diff}", path.display())
-                        })
-                    }
-                    None => None,
-                };
-                Ok(ChildRunResult {
-                    final_text: last_assistant_text,
-                    diff_summary,
-                })
-            }
-            Some(AgentEndReason::Cancelled) => Err(LoomError::cancel()),
-            Some(AgentEndReason::MaxTurns) => Err(LoomError::new(
-                ErrorKind::ToolError,
-                format!("subagent exceeded max turns ({max_turns})"),
-            )),
-            Some(AgentEndReason::Error) => Err(LoomError::new(
-                ErrorKind::ToolError,
-                "subagent ended with error",
-            )),
-            None => Err(LoomError::new(
-                ErrorKind::ToolError,
-                "subagent stream ended without agent_end",
-            )),
+            let cleanup = context.config.subagent.resolved_worktree_cleanup();
+            let warning =
+                cleanup_warning(cleanup, false, &context.workspace, worktree_path.as_deref());
+            apply_cleanup_warning(Err(error), warning)
+        } else {
+            let result = match end_reason {
+                Some(AgentEndReason::Completed) => {
+                    let diff_summary = match worktree_path.as_deref() {
+                        Some(path) => worktree_diff_summary(path).map(|diff| {
+                            Some(if diff.is_empty() {
+                                format!("worktree: {}", path.display())
+                            } else {
+                                format!("worktree: {}\n{diff}", path.display())
+                            })
+                        }),
+                        None => Ok(None),
+                    };
+                    diff_summary.map(|diff_summary| ChildRunResult {
+                        final_text: last_assistant_text,
+                        diff_summary,
+                    })
+                }
+                Some(AgentEndReason::Cancelled) => Err(LoomError::cancel()),
+                Some(AgentEndReason::MaxTurns) => Err(LoomError::new(
+                    ErrorKind::ToolError,
+                    format!("subagent exceeded max turns ({max_turns})"),
+                )),
+                Some(AgentEndReason::Error) => Err(LoomError::new(
+                    ErrorKind::ToolError,
+                    "subagent ended with error",
+                )),
+                None => Err(LoomError::new(
+                    ErrorKind::ToolError,
+                    "subagent stream ended without agent_end",
+                )),
+            };
+            let cleanup = context.config.subagent.resolved_worktree_cleanup();
+            let success = result.is_ok();
+            let warning = cleanup_warning(
+                cleanup,
+                success,
+                &context.workspace,
+                worktree_path.as_deref(),
+            );
+            apply_cleanup_warning(result, warning)
         }
     }
+}
+
+fn apply_cleanup_warning(
+    result: Result<ChildRunResult, LoomError>,
+    warning: Option<String>,
+) -> Result<ChildRunResult, LoomError> {
+    match (result, warning) {
+        (Ok(mut run_result), Some(warning)) => {
+            run_result.diff_summary = Some(match run_result.diff_summary.take() {
+                Some(diff) => format!("{warning}\n{diff}"),
+                None => warning,
+            });
+            Ok(run_result)
+        }
+        (Ok(run_result), None) => Ok(run_result),
+        (Err(mut error), Some(warning)) => {
+            error.message = format!("{warning}; {}", error.message);
+            Err(error)
+        }
+        (Err(error), None) => Err(error),
+    }
+}
+
+fn cleanup_warning(
+    cleanup: WorktreeCleanup,
+    success: bool,
+    workspace: &Path,
+    worktree: Option<&Path>,
+) -> Option<String> {
+    let path = worktree?;
+    let remove = match cleanup {
+        WorktreeCleanup::Keep => false,
+        WorktreeCleanup::CleanOnSuccess => success,
+        WorktreeCleanup::Clean => true,
+    };
+    if !remove {
+        return None;
+    }
+    remove_worktree(workspace, path)
+        .err()
+        .map(|error| format!("warning: {error}"))
 }
 
 fn assistant_text(message: &Message) -> String {
@@ -429,10 +502,53 @@ fn git_output(workspace: &Path, args: &[&str]) -> Result<String, LoomError> {
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-fn create_worktree(workspace: &Path, child_session_id: &str) -> Result<PathBuf, LoomError> {
+fn git_output_with_index(
+    workspace: &Path,
+    args: &[&str],
+    index: &str,
+) -> Result<String, LoomError> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(workspace)
+        .args(args)
+        .env("GIT_INDEX_FILE", index)
+        .output()
+        .map_err(|error| {
+            LoomError::new(
+                ErrorKind::ToolError,
+                format!("failed to run git {}: {error}", args.join(" ")),
+            )
+        })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(LoomError::new(
+            ErrorKind::ToolError,
+            format!("git {} failed: {stderr}", args.join(" ")),
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn worktree_path_for(workspace: &Path, child_session_id: &str) -> Result<PathBuf, LoomError> {
     // `git -C` changes into the workspace before resolving later arguments, so
     // a relative workspace would otherwise make the worktree path relative to
     // the workspace itself instead of the process working directory.
+    let workspace = std::path::absolute(workspace).map_err(|error| {
+        LoomError::new(
+            ErrorKind::ToolError,
+            format!(
+                "failed to resolve workspace path {}: {error}",
+                workspace.display()
+            ),
+        )
+    })?;
+    Ok(workspace
+        .join(".loom")
+        .join("worktrees")
+        .join(child_session_id))
+}
+
+fn create_worktree(workspace: &Path, child_session_id: &str) -> Result<PathBuf, LoomError> {
     let workspace = std::path::absolute(workspace).map_err(|error| {
         LoomError::new(
             ErrorKind::ToolError,
@@ -449,10 +565,7 @@ fn create_worktree(workspace: &Path, child_session_id: &str) -> Result<PathBuf, 
             "failed to resolve git repository root for worktree",
         ));
     }
-    let worktree_path = workspace
-        .join(".loom")
-        .join("worktrees")
-        .join(child_session_id);
+    let worktree_path = worktree_path_for(&workspace, child_session_id)?;
     if let Some(parent) = worktree_path.parent() {
         std::fs::create_dir_all(parent).map_err(|error| {
             LoomError::new(
@@ -492,15 +605,51 @@ fn create_worktree(workspace: &Path, child_session_id: &str) -> Result<PathBuf, 
     Ok(worktree_path)
 }
 
+fn remove_worktree(workspace: &Path, worktree: &Path) -> Result<(), LoomError> {
+    let workspace = std::path::absolute(workspace).map_err(|error| {
+        LoomError::new(
+            ErrorKind::ToolError,
+            format!(
+                "failed to resolve workspace path {}: {error}",
+                workspace.display()
+            ),
+        )
+    })?;
+    let worktree = std::path::absolute(worktree).map_err(|error| {
+        LoomError::new(
+            ErrorKind::ToolError,
+            format!(
+                "failed to resolve worktree path {}: {error}",
+                worktree.display()
+            ),
+        )
+    })?;
+    git_output(
+        &workspace,
+        &["worktree", "remove", "--force", &worktree.to_string_lossy()],
+    )?;
+    Ok(())
+}
+
 fn write_warning(error: &LoomError) -> String {
     format!("warning: {error}; untracked files may be missing from the diff summary")
 }
 
 fn worktree_diff_summary(worktree: &Path) -> Result<String, LoomError> {
-    // `git diff HEAD` omits untracked files, so stage new files in the worktree
-    // first; the worktree stays on disk after the run for review.
-    let add_result = git_output(worktree, &["add", "-A"]);
-    let diff = git_output(worktree, &["diff", "--stat", "HEAD"])?;
+    // Stage into a temporary index under the worktree's git directory so
+    // untracked files appear in the summary without mutating the real index.
+    let git_dir = git_output(worktree, &["rev-parse", "--absolute-git-dir"])?;
+    let index_path = PathBuf::from(git_dir.trim()).join("loom-diff-index");
+    let _ = std::fs::remove_file(&index_path);
+    let index = index_path.to_string_lossy().into_owned();
+    let _ = git_output_with_index(worktree, &["read-tree", "HEAD"], &index);
+    let add_result = git_output_with_index(worktree, &["add", "-A"], &index);
+    let diff_result = match &add_result {
+        Ok(_) => git_output_with_index(worktree, &["diff", "--cached", "--stat", "HEAD"], &index),
+        Err(_) => git_output(worktree, &["diff", "--stat", "HEAD"]),
+    };
+    let _ = std::fs::remove_file(&index_path);
+    let diff = diff_result?;
     let summary = truncate_diff_summary(diff.trim_end());
     match add_result {
         Ok(_) => Ok(summary),

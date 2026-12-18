@@ -10,8 +10,6 @@ use loom_core::error::LoomError;
 pub enum ChildSessionMode {
     /// Empty transcript, only the child's own prompt.
     Fresh,
-    /// Copy the parent transcript up to the fork point.
-    Fork,
 }
 
 /// Request to create a child session from a parent.
@@ -77,33 +75,6 @@ impl ParentChildRecord {
     }
 }
 
-/// Message routed between agents (parent-child or sibling).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct AgentMessage {
-    pub from: String,
-    pub to: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub kind: Option<String>,
-    #[serde(default)]
-    pub content: Value,
-}
-
-impl AgentMessage {
-    pub fn new(from: impl Into<String>, to: impl Into<String>, content: Value) -> Self {
-        Self {
-            from: from.into(),
-            to: to.into(),
-            kind: None,
-            content,
-        }
-    }
-
-    pub fn with_kind(mut self, kind: impl Into<String>) -> Self {
-        self.kind = Some(kind.into());
-        self
-    }
-}
-
 /// Lifecycle notifications emitted for a sub-agent run. `Completed` and
 /// `Failed` are terminal; a launcher emits exactly one of them.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -165,12 +136,4 @@ impl SubAgentEvent {
 #[async_trait]
 pub trait ChildSessionLauncher: Send + Sync {
     async fn spawn_child(&self, spec: ChildSessionSpec) -> Result<ChildSessionHandle, LoomError>;
-}
-
-/// Asynchronous mailbox between agents. `receive` returns `None` when no
-/// message is queued for the recipient.
-#[async_trait]
-pub trait AgentMailbox: Send + Sync {
-    async fn send(&self, message: AgentMessage) -> Result<(), LoomError>;
-    async fn receive(&self, recipient: &str) -> Result<Option<AgentMessage>, LoomError>;
 }

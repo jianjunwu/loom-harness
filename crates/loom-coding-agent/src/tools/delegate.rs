@@ -112,7 +112,7 @@ impl Tool for DelegateTool {
     }
 
     fn execution_mode(&self) -> ExecutionMode {
-        ExecutionMode::Sequential
+        ExecutionMode::Parallel
     }
 
     fn is_read_only(&self) -> bool {
@@ -120,7 +120,7 @@ impl Tool for DelegateTool {
     }
 
     fn is_concurrency_safe(&self) -> bool {
-        false
+        true
     }
 
     async fn execute(&self, args: Value, ctx: ToolContext) -> ToolResult {
