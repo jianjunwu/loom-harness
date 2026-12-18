@@ -144,25 +144,25 @@ async fn broker_decision(
     broker: &Arc<dyn PermissionBroker>,
     request: &PermissionRequest,
     cancel: &CancellationToken,
-) -> Result<(), PreflightOutcome> {
+) -> Result<(), Box<PreflightOutcome>> {
     match await_broker(broker.as_ref(), request, cancel).await {
         BrokerOutcome::Allow => Ok(()),
-        BrokerOutcome::Deny(reason) => Err(PreflightOutcome::Result {
+        BrokerOutcome::Deny(reason) => Err(Box::new(PreflightOutcome::Result {
             result: denied(&reason),
-        }),
-        BrokerOutcome::Ask(reason) => Err(PreflightOutcome::Result {
+        })),
+        BrokerOutcome::Ask(reason) => Err(Box::new(PreflightOutcome::Result {
             result: approval_required(&reason),
-        }),
+        })),
         BrokerOutcome::Cancelled => {
             cancel.cancel();
-            Err(PreflightOutcome::Cancelled)
+            Err(Box::new(PreflightOutcome::Cancelled))
         }
-        BrokerOutcome::Failed(error) => Err(PreflightOutcome::Result {
+        BrokerOutcome::Failed(error) => Err(Box::new(PreflightOutcome::Result {
             result: ToolResult::with_error(
                 error.clone(),
                 format!("permission broker error: {error}"),
             ),
-        }),
+        })),
     }
 }
 
@@ -323,7 +323,7 @@ pub(crate) async fn preflight_tool_call(
             };
         };
         if let Err(outcome) = broker_decision(broker, &request, &tool_cancel).await {
-            return outcome;
+            return *outcome;
         }
         if tool_cancel.is_cancelled() || cancel.is_cancelled() {
             return PreflightOutcome::Cancelled;

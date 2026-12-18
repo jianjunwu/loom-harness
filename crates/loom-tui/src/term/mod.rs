@@ -607,11 +607,22 @@ mod tests {
         assert!(!should_enable_mouse(TerminalMode::Inline, &profile));
         profile.mouse_reporting = false;
         assert!(!should_enable_mouse(TerminalMode::Fullscreen, &profile));
-        let enable = mouse_capture_bytes(true);
-        let disable = mouse_capture_bytes(false);
-        assert!(!enable.is_empty());
-        assert!(!disable.is_empty());
-        assert_ne!(enable, disable);
+        // crossterm routes mouse capture through the WinAPI console mode on
+        // Windows instead of emitting escape sequences, so queueing the
+        // command there produces no bytes.
+        #[cfg(not(windows))]
+        {
+            let enable = mouse_capture_bytes(true);
+            let disable = mouse_capture_bytes(false);
+            assert!(!enable.is_empty());
+            assert!(!disable.is_empty());
+            assert_ne!(enable, disable);
+        }
+        #[cfg(windows)]
+        {
+            assert!(mouse_capture_bytes(true).is_empty());
+            assert!(mouse_capture_bytes(false).is_empty());
+        }
     }
 
     #[test]
