@@ -23,9 +23,11 @@ pub mod input;
 pub mod keymap;
 pub mod keymap_config;
 pub mod markdown;
+pub mod mouse;
 pub mod notify;
 pub mod run;
 pub mod search;
+pub mod selection;
 pub mod slash;
 pub mod term;
 pub mod theme;
@@ -67,6 +69,7 @@ pub use keymap_config::{
     keymap_report, parse_key, resolve_keymap,
 };
 pub use markdown::{MarkdownCache, render_markdown};
+pub use mouse::{MouseMode, MouseSettings, ResolvedMouse, resolve_mouse};
 pub use notify::{
     AppNotification, FocusState, NotificationCondition, NotificationContext,
     NotificationMethodSetting, NotificationMode, NotificationPassthrough, NotificationPolicy,
@@ -74,6 +77,7 @@ pub use notify::{
 };
 pub use run::{RunOptions, mime_for_path, run_tui};
 pub use search::{MAX_SEARCH_QUERY_BYTES, SearchMatch, TranscriptSearch};
+pub use selection::{SelectModeState, SelectionPoint, TranscriptSelection};
 pub use slash::{
     SlashCommand, SlashInvocation, SlashPalette, builtin_commands, merge_commands, parse_slash,
 };

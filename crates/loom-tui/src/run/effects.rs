@@ -168,6 +168,7 @@ pub(crate) async fn execute_effect(
             RpcOutcome::FileSearchCancelled { search_id, result }
         }
         Effect::SetTerminalMode(_)
+        | Effect::CopySelection(_)
         | Effect::OpenExternalEditor
         | Effect::Suspend
         | Effect::Quit => RpcOutcome::Error {

@@ -159,13 +159,13 @@ fn default_settings_resolve_to_default_keymap() {
 
 #[test]
 fn override_replaces_default_keys_for_action_in_context() {
-    let resolved = bind("global", "help", serde_json::json!(["f2"]))
+    let resolved = bind("global", "help", serde_json::json!(["f5"]))
         .resolve()
         .expect("resolves");
     assert_eq!(
         resolved.resolve(
             &[Context::Global, Context::Composer, Context::Transcript],
-            stroke(KeyCode::F(2), KeyModifiers::NONE)
+            stroke(KeyCode::F(5), KeyModifiers::NONE)
         ),
         Some(Action::Help)
     );
@@ -524,4 +524,99 @@ fn transcript_search_action_and_context_are_configurable_and_reported() {
     let custom = keymap_report(&resolved);
     assert!(custom.contains("find_in_transcript: F3"), "{custom}");
     assert!(custom.contains("find_next: F4"), "{custom}");
+}
+
+#[test]
+fn selection_actions_are_configurable_and_reported() {
+    let default = default_keymap();
+    assert_eq!(
+        default.resolve(
+            &[Context::Transcript, Context::Global],
+            stroke(KeyCode::F(2), KeyModifiers::NONE)
+        ),
+        Some(Action::EnterSelectMode)
+    );
+    assert_eq!(
+        default.resolve(
+            &[Context::Transcript, Context::Global],
+            stroke(KeyCode::F(4), KeyModifiers::NONE)
+        ),
+        Some(Action::CopySelection)
+    );
+    let report = keymap_report(&default);
+    assert!(report.contains("[transcript]"), "{report}");
+    assert!(
+        report
+            .lines()
+            .any(|line| line.contains("enter_select_mode:") && line.contains("F2")),
+        "{report}"
+    );
+    assert!(
+        report
+            .lines()
+            .any(|line| line.contains("copy_selection:") && line.contains("F4")),
+        "{report}"
+    );
+
+    let resolved = settings(serde_json::json!({
+        "transcript": {
+            "enter_select_mode": "f6",
+            "copy_selection": ["f7", "f8"],
+            "scroll_up": [],
+        },
+    }))
+    .resolve()
+    .expect("selection bindings resolve");
+    assert_eq!(
+        resolved.resolve(
+            &[Context::Transcript, Context::Global],
+            stroke(KeyCode::F(6), KeyModifiers::NONE)
+        ),
+        Some(Action::EnterSelectMode)
+    );
+    assert_eq!(
+        resolved.resolve(
+            &[Context::Transcript, Context::Global],
+            stroke(KeyCode::F(2), KeyModifiers::NONE)
+        ),
+        None
+    );
+    assert_eq!(
+        resolved.resolve(
+            &[Context::Transcript, Context::Global],
+            stroke(KeyCode::F(7), KeyModifiers::NONE)
+        ),
+        Some(Action::CopySelection)
+    );
+    assert_eq!(
+        resolved.resolve(
+            &[Context::Transcript, Context::Global],
+            stroke(KeyCode::F(8), KeyModifiers::NONE)
+        ),
+        Some(Action::CopySelection)
+    );
+    assert_eq!(
+        resolved.resolve(
+            &[Context::Transcript, Context::Global],
+            stroke(KeyCode::PageUp, KeyModifiers::NONE)
+        ),
+        None
+    );
+    let custom = keymap_report(&resolved);
+    assert!(custom.contains("enter_select_mode: F6"), "{custom}");
+    assert!(custom.contains("copy_selection: F7, F8"), "{custom}");
+    assert!(
+        custom
+            .lines()
+            .any(|line| line.contains("scroll_up:") && line.contains("(disabled)")),
+        "{custom}"
+    );
+
+    let conflict = bind("transcript", "copy_selection", serde_json::json!("f2"))
+        .resolve()
+        .expect_err("F2 is bound to enter_select_mode");
+    assert_eq!(
+        conflict.path.as_deref(),
+        Some("ui.keymap.transcript.copy_selection")
+    );
 }

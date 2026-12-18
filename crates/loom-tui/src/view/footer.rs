@@ -30,6 +30,14 @@ pub(crate) fn footer_left_spans(state: &AppState, theme: &Theme) -> Vec<Span<'st
     if let Some(label) = state.vim.mode_label() {
         push_segment(&mut spans, label, theme.accent, theme);
     }
+    if state.select_mode.is_active() {
+        push_segment(
+            &mut spans,
+            "select: arrows move · v select · y copy · Esc exit",
+            theme.accent,
+            theme,
+        );
+    }
     if let Some(hint) = state.status_hint.as_deref() {
         let hint = sanitize_inline(hint);
         let hint = hint.trim();

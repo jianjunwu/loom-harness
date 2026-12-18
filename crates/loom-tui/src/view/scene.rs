@@ -148,6 +148,13 @@ pub fn compose(state: &mut AppState, area: Rect, theme: &Theme) -> Scene {
         let options = state.render_options();
         let mut rows = state.transcript.render_rows(width, height, theme, options);
         super::search::highlight_rows(&mut rows, state, theme);
+        super::selection::highlight_rows(&mut rows, state, theme);
+        state.record_transcript_view(
+            layout.transcript.x,
+            layout.transcript.y,
+            layout.transcript.height,
+            rows.clone(),
+        );
         TranscriptScene {
             area: layout.transcript,
             rows,

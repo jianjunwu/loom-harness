@@ -54,11 +54,12 @@ impl AppState {
     }
 
     fn dispatch_key(&mut self, key: KeyStroke) -> DispatchOutcome {
-        let handlers: [fn(&mut AppState, KeyStroke) -> DispatchOutcome; 5] = [
+        let handlers: [fn(&mut AppState, KeyStroke) -> DispatchOutcome; 6] = [
             Self::dispatch_modal_key,
             Self::dispatch_palette_key,
             Self::dispatch_file_palette_key,
             Self::dispatch_search_key,
+            Self::dispatch_select_key,
             Self::dispatch_main_key,
         ];
         for handler in handlers {
@@ -416,6 +417,8 @@ impl AppState {
                 Vec::new()
             }
             Action::OpenExternalEditor => vec![Effect::OpenExternalEditor],
+            Action::EnterSelectMode => self.enter_select_mode(),
+            Action::CopySelection => self.copy_selection(),
             Action::Suspend => {
                 if self.composer.is_empty() {
                     vec![Effect::Suspend]
@@ -482,7 +485,7 @@ impl AppState {
         (handled, effects)
     }
 
-    fn page_rows(&self) -> usize {
+    pub(super) fn page_rows(&self) -> usize {
         self.viewport_height.saturating_sub(1).max(1)
     }
 }

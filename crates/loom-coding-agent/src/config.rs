@@ -16,9 +16,11 @@ use loom_session::CompactionConfig;
 use loom_subagent::SubagentLimits;
 
 mod keymap;
+mod mouse;
 mod notifications;
 mod vim;
 pub use keymap::{UiKeymapSettings, resolved_ui_keymap};
+pub use mouse::resolved_ui_mouse;
 pub use notifications::{UiNotificationsSettings, resolved_ui_notifications};
 pub use vim::resolved_ui_vim;
 
@@ -98,6 +100,12 @@ pub struct UiSettings {
     /// Optional two-character Insert-mode Escape sequence, for example `jj`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vim_escape: Option<String>,
+    /// Fullscreen mouse capture preference: `auto`, `on`, or `off`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mouse: Option<String>,
+    /// Copy non-empty mouse selections on release (default false).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy_on_select: Option<bool>,
 }
 
 /// `[packages]`: package registry locator from the user config layer only.

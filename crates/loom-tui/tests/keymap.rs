@@ -84,11 +84,22 @@ fn default_bindings_match_legacy_default_action() {
         KeyStroke::char('a'),
         ctrl('x'),
         KeyStroke::new(KeyCode::Backspace, none),
-        KeyStroke::new(KeyCode::F(2), none),
     ] {
         assert_eq!(default_action(stroke), None);
         assert_eq!(keymap.resolve(&contexts, stroke), None);
     }
+    assert_eq!(
+        keymap.resolve(&contexts, KeyStroke::new(KeyCode::F(2), KeyModifiers::NONE)),
+        Some(Action::EnterSelectMode)
+    );
+    assert_eq!(
+        default_action(KeyStroke::new(KeyCode::F(2), KeyModifiers::NONE)),
+        None
+    );
+    assert_eq!(
+        keymap.resolve(&contexts, KeyStroke::new(KeyCode::F(4), KeyModifiers::NONE)),
+        Some(Action::CopySelection)
+    );
 }
 
 #[test]

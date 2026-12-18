@@ -3,14 +3,15 @@ use std::time::Duration;
 use loom_coding_agent::config::{
     Config, DEFAULT_MAX_CONTEXT_IMAGES, DEFAULT_READ_MAX_IMAGE_BYTES, MediaSettings,
     PermissionRuleConfig, PermissionsSettings, RetrySettings, ToolsSettings, permission_rules,
-    resolved_ui_keymap, resolved_ui_mode, resolved_ui_notifications, resolved_ui_theme,
-    validate_tool_groups,
+    resolved_ui_keymap, resolved_ui_mode, resolved_ui_mouse, resolved_ui_notifications,
+    resolved_ui_theme, validate_tool_groups,
 };
 use loom_core::{ErrorKind, PermissionDecision};
 use loom_policy::PermissionRule;
 use loom_tui::{
-    Action, BindingTarget, Context, KeyStroke, NotificationCondition, NotificationMethodSetting,
-    NotificationMode, NotificationPassthrough, NotificationSettings, default_keymap, parse_key,
+    Action, BindingTarget, Context, KeyStroke, MouseMode, MouseSettings, NotificationCondition,
+    NotificationMethodSetting, NotificationMode, NotificationPassthrough, NotificationSettings,
+    default_keymap, parse_key,
 };
 
 fn parse(toml_str: &str) -> Config {
@@ -422,6 +423,76 @@ fn ui_mode_comes_from_user_layer_and_validates_names() {
 }
 
 #[test]
+fn ui_mouse_comes_from_user_layer_and_validates_modes() {
+    let default = Config::default();
+    assert_eq!(default.ui.mouse, None);
+    assert_eq!(default.ui.copy_on_select, None);
+    assert_eq!(
+        resolved_ui_mouse(&default).unwrap(),
+        MouseSettings::default()
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let user_path = dir.path().join("user.toml");
+    let project_path = dir.path().join("project.toml");
+    std::fs::write(&user_path, "[ui]\nmouse = \"on\"\ncopy_on_select = true\n").unwrap();
+    std::fs::write(
+        &project_path,
+        "[ui]\nmouse = \"off\"\ncopy_on_select = false\n",
+    )
+    .unwrap();
+
+    let config = Config::load_paths(Some(&project_path), Some(&user_path)).unwrap();
+    assert_eq!(config.ui.mouse.as_deref(), Some("on"));
+    assert_eq!(config.ui.copy_on_select, Some(true));
+    assert_eq!(
+        resolved_ui_mouse(&config).unwrap(),
+        MouseSettings::default()
+            .with_mode(MouseMode::On)
+            .with_copy_on_select(true)
+    );
+
+    let project_only = Config::load_paths(Some(&project_path), None).unwrap();
+    assert_eq!(project_only.ui.mouse, None);
+    assert_eq!(project_only.ui.copy_on_select, None);
+    assert_eq!(
+        resolved_ui_mouse(&project_only).unwrap(),
+        MouseSettings::default(),
+        "project [ui] mouse settings must be ignored"
+    );
+
+    let cases = [
+        ("auto", MouseMode::Auto),
+        ("  ON ", MouseMode::On),
+        ("enabled", MouseMode::On),
+        ("true", MouseMode::On),
+        ("off", MouseMode::Off),
+        ("disabled", MouseMode::Off),
+        ("false", MouseMode::Off),
+    ];
+    for (raw, mode) in cases {
+        let parsed: Config =
+            toml::from_str(&format!("[ui]\nmouse = \"{}\"\n", raw.escape_debug())).unwrap();
+        assert_eq!(
+            resolved_ui_mouse(&parsed).unwrap(),
+            MouseSettings::default().with_mode(mode),
+            "raw={raw:?}"
+        );
+    }
+
+    let copy_only: Config = toml::from_str("[ui]\ncopy_on_select = true\n").unwrap();
+    assert_eq!(
+        resolved_ui_mouse(&copy_only).unwrap(),
+        MouseSettings::default().with_copy_on_select(true)
+    );
+    let invalid: Config = toml::from_str("[ui]\nmouse = \"  BOGUS \"\n").unwrap();
+    let error = resolved_ui_mouse(&invalid).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Config);
+    assert!(error.message.contains("unknown ui mouse: bogus"), "{error}");
+    assert!(toml::from_str::<Config>("[ui]\ncopy_on_select = \"yes\"\n").is_err());
+}
+
+#[test]
 fn ui_notifications_come_from_user_layer_and_validate_names() {
     let default = Config::default();
     assert_eq!(
@@ -585,7 +656,7 @@ fn ui_keymap_resolves_overrides_and_ignores_project_layer() {
         &user_path,
         r#"
 [ui.keymap.global]
-help = ["f1", "f2"]
+help = ["f1", "f5"]
 
 [ui.keymap.composer]
 submit = []
@@ -607,8 +678,8 @@ toggle_tools = "ctrl+k"
     let config = Config::load_paths(Some(&project_path), Some(&user_path)).unwrap();
     let keymap = resolved_ui_keymap(&config).unwrap();
     let global = [Context::Global, Context::Composer, Context::Transcript];
-    let f2 = parse_key("f2").unwrap();
-    assert_eq!(keymap.resolve(&global, f2), Some(Action::Help));
+    let f5 = parse_key("f5").unwrap();
+    assert_eq!(keymap.resolve(&global, f5), Some(Action::Help));
     assert_eq!(
         keymap.resolve(&global, KeyStroke::ctrl('o')),
         Some(Action::ToggleTools),

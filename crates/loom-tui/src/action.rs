@@ -80,6 +80,10 @@ pub enum Action {
     FindNext,
     /// Select the previous search match.
     FindPrevious,
+    /// Enter fullscreen transcript keyboard select mode.
+    EnterSelectMode,
+    /// Copy the current transcript selection to the clipboard.
+    CopySelection,
 }
 
 impl Action {
@@ -121,6 +125,8 @@ impl Action {
         Self::FindInTranscript,
         Self::FindNext,
         Self::FindPrevious,
+        Self::EnterSelectMode,
+        Self::CopySelection,
     ];
 
     /// Stable string id used by future keybinding configuration.
@@ -162,6 +168,8 @@ impl Action {
             Self::FindInTranscript => "find_in_transcript",
             Self::FindNext => "find_next",
             Self::FindPrevious => "find_previous",
+            Self::EnterSelectMode => "enter_select_mode",
+            Self::CopySelection => "copy_selection",
         }
     }
 

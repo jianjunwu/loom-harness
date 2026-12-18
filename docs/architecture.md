@@ -56,9 +56,10 @@ crates/                Cargo workspace members (crates/*, edition 2024, resolver
                        pending interactions, attachment upload (client.rs, events.rs, cursor.rs, interactions.rs, error.rs)
   loom-tui/            Coding-agent terminal frontend: terminal engine/drawing, input and keymap, theme, width/wrapping,
                        editor/composer, markdown and syntax highlighting, diff and tool renderers, transcript cells and
-                       search, lazy history backfill, view/footer/modals, app state/effects/modal keys, async runner
+                       search, fullscreen selection/select-mode/OSC 52 copy, mouse settings, lazy history backfill,
+                       view/footer/modals, app state/effects/modal keys, async runner
                        (lib.rs, term.rs, input.rs, theme.rs, frame.rs, width.rs, editor.rs, markdown.rs, highlight.rs,
-                       diff.rs, tool.rs, slash.rs, search.rs, app/, view/, transcript/, run/)
+                       diff.rs, tool.rs, slash.rs, search.rs, selection.rs, mouse.rs, app/, view/, transcript/, run/)
   loom-providers/      Anthropic/OpenAI Chat/OpenAI Responses adapters (single-attempt classified errors, SSE, debug spans),
                        auth/OAuth refresh, catalog refresh, token counters, media matrix/capability gating, Retry-After parsing, pricing
   loom-session/        JSONL schema v2 store (create/load/list/append/fork/delete) + migration, projection, compaction v2,
@@ -417,8 +418,8 @@ frontends.
   closed when no recorder is available or persistence fails, and retains the
   resulting `RememberedApproval` matcher so matching permission requests in the
   same runtime auto-allow before creating a pending interaction. `trust_project`,
-  `permission_mode`, `[ui]` (`theme`, `mode`, `notifications`), and
-  `[packages].registry` are user-layer only.
+  `permission_mode`, all `[ui]` settings, and `[packages].registry` are
+  user-layer only.
 - User input is a fail-closed broker seam: core defines `UserInputBroker`,
   `PendingInteraction::user_input`, and `request_user_input_with_options`;
   `InteractionKind::UserInput` carries optional structured `options` (omitted
@@ -693,6 +694,41 @@ frontends.
   bounded `TerminalOutput` arbiter; OSC 99 is never emitted. Focus reporting
   is enabled only when the resolved profile supports it and disabled on
   restore, suspend, and panic restore.
+  Mouse input is converted from crossterm down/up/drag/moved/wheel events with
+  modifiers carried on `TermInput`; selection handles left-button events.
+  Mouse reporting is enabled only in fullscreen mode when the resolved profile supports
+  `mouse_reporting` and `[ui] mouse` is not `off` (`auto` follows the profile,
+  `on` forces the capability), and is disabled on restore, suspend, reenter,
+  panic restore, and fullscreen-to-inline transitions. Inline mode never
+  captures mouse input, so terminal-native selection works and selection/copy
+  actions reject with a status hint. In fullscreen mode the app owns a
+  character/word/line transcript selection anchored by cell id, rendered line
+  index, and character offset over cached rendered lines, so it stays stable
+  across redraws, scrolling, and viewport changes. Left click/drag selects,
+  double-click selects a word (grapheme-aware), triple-click selects a line, a
+  drag outside the transcript viewport auto-scrolls one row per drag event,
+  and the mouse wheel scrolls the transcript viewport by three rows only while
+  over the transcript in fullscreen. Selection is cleared on session
+  switch/reload/snapshot replacement, mode switch, and search open. Selected
+  text is extracted from rendered cell lines joined with newlines, sanitized,
+  and bounded to the clipboard payload limit; visible rows highlight it with
+  `theme.selection` after search highlighting so search match modifiers remain,
+  and snapshots without a selection are unchanged. `[ui] copy_on_select =
+  true` emits a copy effect on mouse release when the selection is non-empty.
+  Keyboard select mode (`Action::EnterSelectMode`, `F2` default in the
+  transcript context) enters a fullscreen cursor over transcript rows without
+  mouse capture; arrows move (Left/Right by grapheme), PgUp/PgDn/Home/End and
+  `g`/`G` jump, `v` toggles a selection anchor, `y`/Enter copy, and Esc exits,
+  with a footer hint and cursor highlight. Select mode captures keys so the
+  composer is untouched while modal, palette, file-search, and search handlers
+  keep precedence; empty transcripts are a no-op and inline mode rejects with
+  a hint. `Action::CopySelection` (`copy_selection`, `F4` default in the
+  transcript context) copies the current selection; the runner queues
+  `Effect::CopySelection(text)` and drains requests between frames through the
+  serialized output arbiter's OSC 52 write-only, bounded
+  `TerminalSession::copy_to_clipboard` path, setting a status hint for the
+  `ControlOutcome` (copied, unsupported, too large, empty, or rejected)
+  without writing a transcript notice.
 - TUI layering and `loom-app-client` contract: `loom-tui` separates terminal
   engine/drawing (`term`, `frame`, `width`, `input`, `theme`), renderers
   (`markdown`, `highlight`, `diff`, `tool`, `slash`, `view`, `transcript`),
@@ -815,10 +851,14 @@ secrets come from env vars (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or
 `bel`; `passthrough`: `auto`, `on`, `off`; `vim`: boolean, default `false`,
 enabling composer-local Vim editing; `vim_escape`: optional two-character
 Insert-mode Escape sequence such as `"jj"`, validated after trimming as exactly
-two non-control, non-whitespace characters; `[ui.keymap.<context>.<action>]`
+two non-control, non-whitespace characters; `mouse`: `auto`, `on`, `off`,
+default `auto` (`enabled`/`disabled`/`true`/`false` aliases normalized
+case-insensitively); `copy_on_select`: boolean, default `false`;
+`[ui.keymap.<context>.<action>]`
 with contexts `global`, `composer`, `transcript`, `search`, `modal`, `palette`,
 `vim` and stable `Action` ids (`submit`, `help`, `toggle_tools`,
-`find_in_transcript`, `find_next`, `find_previous`, `modal_cancel`,
+`find_in_transcript`, `find_next`, `find_previous`, `enter_select_mode`,
+`copy_selection`, `modal_cancel`,
 etc., as printed by `/keymap`); each value is one key string, an array of key
 strings, or `[]` to disable that action in the context and leave unbind
 tombstones on its default keys; modifiers `ctrl`/`shift`/`alt`/`super` and
@@ -872,8 +912,8 @@ servers use `mcp.json` (user `<config_dir>/mcp.json` plus trusted project
   is advisory only, not a security boundary, and escalates allow/read-only
   rules to Ask/Deny (explicit deny wins; bypass skips it). `trust_project`,
   `permission_mode`, `[ui]` (`theme`, `mode`, `notifications`, `keymap`, `vim`,
-  `vim_escape`), and `[packages].registry` come only from the user config layer,
-  never project config.
+  `vim_escape`, `mouse`, `copy_on_select`), and `[packages].registry` come only
+  from the user config layer, never project config.
 - Context-window usage is `Usage::prompt_tokens()` (input plus cache
   read/creation; the OpenAI adapter normalizes its inclusive `prompt_tokens`
   to exclusive input); `latest_usage` resets at compaction and `migrate_entry`
@@ -946,8 +986,9 @@ servers use `mcp.json` (user `<config_dir>/mcp.json` plus trusted project
   fail the gate.
 - Permission rules come only from the user config layer; project
   `.loom/config.toml` cannot define `permissions`, `permission_mode`,
-  `[ui]` (`theme`, `mode`, `notifications`, `keymap`), `trust_project`, or
-  `[packages].registry` (merge preserves the user layer).
+  `[ui]` (`theme`, `mode`, `notifications`, `keymap`, `vim`, `vim_escape`,
+  `mouse`, `copy_on_select`), `trust_project`, or `[packages].registry` (merge
+  preserves the user layer).
   Always-allow rules from the REPL escape glob metacharacters in `command`
   (bash) and `path` arguments and are written to the user config after the
   turn; they auto-allow matching calls in the same turn. The app-server
@@ -1043,7 +1084,7 @@ servers use `mcp.json` (user `<config_dir>/mcp.json` plus trusted project
   preferred over a server error. `loom` enters the TUI only when stdin and
   stdout are both TTYs and `--repl`/`--app-server`/`--print`/help/version are
   absent, so redirected or piped streams keep the line REPL.
-- TUI theme, display-mode, notification, keymap, and Vim resolution happens
+- TUI theme, display-mode, notification, keymap, Vim, and mouse resolution happens
   before terminal startup from user config `[ui]` (`theme = "auto"` probes the
   terminal if needed; `mode` is `fullscreen`, `inline`, or `auto`;
   `[ui.notifications]` `mode` is `auto`/`off`, `condition` is
@@ -1051,11 +1092,13 @@ servers use `mcp.json` (user `<config_dir>/mcp.json` plus trusted project
   `passthrough` is `auto`/`on`/`off`; `[ui.keymap.<context>.<action>]`
   overrides default keys, `[]` disables an action with unbind tombstones, and
   reserved `Esc`/`Ctrl+C`/`Ctrl+D`/`Ctrl+Z` stay on their default actions;
-  unknown values, actions, contexts, malformed keys, and key conflicts are
+  `mouse` is `auto`/`on`/`off` with `copy_on_select` a boolean; unknown
+  values, actions, contexts, malformed keys, and key conflicts are
   config errors; invalid `vim_escape` values are config errors naming
-  `vim_escape`); project `[ui]` is ignored. The resolved keymap and Vim
-  settings travel through `RunOptions` and are applied to `AppState` before the
-  event loop; `/keymap` shows every effective binding and tombstone by context.
+  `vim_escape`); project `[ui]` is ignored. The resolved keymap, Vim, and
+  mouse settings travel through `RunOptions` and are applied to `AppState`
+  before the event loop; `/keymap` shows every effective binding and tombstone
+  by context.
   Vim is disabled by default so existing composer behavior is unchanged; when
   enabled the composer starts in Normal mode and `/vim [on|off]` or the
   `toggle_vim` action (`Alt+V` default) toggles it at runtime. Vim mode is
@@ -1079,9 +1122,11 @@ servers use `mcp.json` (user `<config_dir>/mcp.json` plus trusted project
   defaults to inline. The terminal session enters/leaves the alternate screen
   (`\x1b[?1049h`/`\x1b[?1049l`) only in fullscreen mode, enables bracketed
   paste in both modes, enables focus reporting (`\x1b[?1004h`) only when the
-  resolved profile supports it and disables it (`\x1b[?1004l`) on restore,
-  suspend, and panic restore, and restores raw mode, cursor, and paste state
-  on drop/panic; inline reloads start a new scrollback segment without erasing
-  committed history. Ctrl+D quits the composer, Enter submits.
+  resolved profile supports it, enables mouse reporting only in fullscreen when
+  the resolved profile and `[ui] mouse` allow it, and disables focus and mouse
+  reporting on restore, suspend, reenter, mode transitions, and panic restore,
+  and restores raw mode, cursor, and paste state on drop/panic; inline reloads
+  start a new scrollback segment without erasing committed history. Ctrl+D
+  quits the composer, Enter submits.
   `session/list` ordering, events, and pending interactions come from the
   protocol; the TUI must not reconstruct session state from local guesses.

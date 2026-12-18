@@ -23,8 +23,11 @@ use crate::error::TuiError;
 use crate::frame::FrameCoalescer;
 use crate::input::convert_event;
 use crate::keymap::{KeyMap, default_keymap};
+use crate::mouse::{MouseSettings, resolve_mouse};
 use crate::notify::{NotificationSettings, resolve_notifications};
-use crate::term::{CapabilityProfile, TerminalMode, TerminalSession};
+use crate::term::{
+    CapabilityProfile, ControlOutcome, EmittedControl, RejectReason, TerminalMode, TerminalSession,
+};
 use crate::theme::{Theme, ThemeMode, resolve_theme};
 use crate::vim::VimSettings;
 
@@ -56,6 +59,8 @@ pub struct RunOptions {
     pub keymap: KeyMap,
     /// Resolved composer Vim modal settings (`[ui] vim` / `vim_escape`).
     pub vim: VimSettings,
+    /// Mouse capture and copy-on-select settings (`[ui] mouse` / `copy_on_select`).
+    pub mouse: MouseSettings,
 }
 
 impl RunOptions {
@@ -70,6 +75,7 @@ impl RunOptions {
             notifications: NotificationSettings::default(),
             keymap: default_keymap(),
             vim: VimSettings::default(),
+            mouse: MouseSettings::default(),
         }
     }
 
@@ -108,12 +114,19 @@ impl RunOptions {
         self.vim = vim;
         self
     }
+
+    /// Set resolved mouse capture and copy-on-select settings.
+    pub fn with_mouse(mut self, mouse: MouseSettings) -> Self {
+        self.mouse = mouse;
+        self
+    }
 }
 
 /// Apply run options to freshly built application state before input dispatch.
 pub(crate) fn apply_run_options(state: &mut AppState, options: &RunOptions) {
     state.set_keymap(options.keymap.clone());
     state.set_vim_settings(options.vim.clone());
+    state.set_mouse_settings(options.mouse);
 }
 
 /// Whether an initial model override request should be sent.
@@ -164,10 +177,12 @@ pub async fn run_tui(
 
     let profile = CapabilityProfile::detect();
     let resolved = resolve_notifications(&options.notifications, &profile);
-    let mode = resolved.profile.preferred_mode(options.terminal_mode);
+    let resolved_mouse = resolve_mouse(&options.mouse, &resolved.profile);
+    let mode = resolved_mouse.profile.preferred_mode(options.terminal_mode);
     state.set_notification_settings(options.notifications);
+    state.set_mouse_settings(resolved_mouse.settings);
     state.notify_pending_interactions();
-    let mut session = TerminalSession::enter_with_profile(mode, resolved.profile)?;
+    let mut session = TerminalSession::enter_with_profile(mode, resolved_mouse.profile)?;
     state.terminal_mode = session.mode();
     let (width, height) = session.size()?;
     state.set_viewport(width as usize, height as usize);
@@ -264,6 +279,7 @@ struct LoopShared<'a> {
     search_tasks: JoinSet<()>,
     pending_switches: usize,
     coalescer: FrameCoalescer,
+    copy_requests: VecDeque<String>,
     start: Instant,
 }
 
@@ -286,6 +302,7 @@ async fn event_loop_inner(inputs: EventLoopInputs<'_>) -> Result<(), TuiError> {
         search_tasks: JoinSet::new(),
         pending_switches: 0,
         coalescer: FrameCoalescer::new(FRAME_INTERVAL),
+        copy_requests: VecDeque::new(),
         start: Instant::now(),
     };
     shared.coalescer.request_immediate(Duration::ZERO);
@@ -377,6 +394,14 @@ async fn event_loop_inner(inputs: EventLoopInputs<'_>) -> Result<(), TuiError> {
                 session.draw_state(state, theme)?;
             }
             emit_notifications(state, session)?;
+            let elapsed = shared.start.elapsed();
+            flush_copy_requests(
+                state,
+                session,
+                &mut shared.copy_requests,
+                &mut shared.coalescer,
+                elapsed,
+            )?;
             if disconnected {
                 break Err(TuiError::Client(ClientError::Disconnected));
             }
@@ -399,6 +424,47 @@ fn emit_notifications(state: &mut AppState, session: &mut TerminalSession) -> Re
         session.notify(&notification.title, &notification.body)?;
     }
     Ok(())
+}
+
+/// Drain queued clipboard copy requests between frames through the serialized
+/// output arbiter and surface a status hint for the outcome without writing a
+/// transcript notice.
+fn flush_copy_requests(
+    state: &mut AppState,
+    session: &mut TerminalSession,
+    requests: &mut VecDeque<String>,
+    coalescer: &mut FrameCoalescer,
+    elapsed: Duration,
+) -> Result<(), TuiError> {
+    drain_copy_requests(state, requests, coalescer, elapsed, |text| {
+        session.copy_to_clipboard(text)
+    })
+}
+
+fn drain_copy_requests(
+    state: &mut AppState,
+    requests: &mut VecDeque<String>,
+    coalescer: &mut FrameCoalescer,
+    elapsed: Duration,
+    mut copy: impl FnMut(&str) -> Result<ControlOutcome, TuiError>,
+) -> Result<(), TuiError> {
+    while let Some(text) = requests.pop_front() {
+        let outcome = copy(&text)?;
+        state.status_hint = Some(copy_status_hint(outcome).to_string());
+        coalescer.request_immediate(elapsed);
+    }
+    Ok(())
+}
+
+fn copy_status_hint(outcome: ControlOutcome) -> &'static str {
+    match outcome {
+        ControlOutcome::Emitted(EmittedControl::ClipboardOsc52) => "copied to clipboard",
+        ControlOutcome::Unsupported(_) => "clipboard copy is not supported by this terminal",
+        ControlOutcome::Rejected(RejectReason::TooLarge { .. }) => "selection is too large to copy",
+        ControlOutcome::Rejected(RejectReason::Empty) => "nothing to copy",
+        ControlOutcome::Emitted(_) => "copied to clipboard",
+        ControlOutcome::Rejected(_) => "clipboard copy failed",
+    }
 }
 
 fn send_effect(
@@ -435,6 +501,7 @@ fn dispatch_effects(
                 match session.set_mode(mode) {
                     Ok(()) => {
                         state.terminal_mode = session.mode();
+                        state.clear_selection();
                         state.status_hint = None;
                     }
                     Err(error) => {
@@ -487,6 +554,10 @@ fn dispatch_effects(
                 let client = shared.client;
                 let rpc_tx = shared.rpc_tx;
                 spawn_file_search_effect(effect, client, rpc_tx, &mut shared.search_tasks);
+            }
+            Effect::CopySelection(text) => {
+                shared.copy_requests.push_back(text);
+                shared.coalescer.request_immediate(start.elapsed());
             }
             other => send_effect(shared.effect_tx, other, &state.session_id)?,
         }

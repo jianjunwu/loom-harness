@@ -216,6 +216,8 @@ pub enum Effect {
     },
     /// Switch the terminal UI between fullscreen and inline display modes.
     SetTerminalMode(TerminalMode),
+    /// Copy selected transcript text through the runner's clipboard path.
+    CopySelection(String),
     /// Edit the composer text in the external editor through the runner's
     /// terminal lifecycle path. The runner restores the terminal, runs
     /// `$VISUAL`/`$EDITOR` (fallback `vi`), and always re-enters the terminal.

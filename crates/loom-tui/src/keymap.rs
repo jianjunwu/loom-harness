@@ -539,6 +539,16 @@ pub fn default_bindings() -> Vec<KeyBinding> {
             KeyStroke::new(KeyCode::End, none),
             Action::ScrollBottom,
         ),
+        KeyBinding::action(
+            Context::Transcript,
+            KeyStroke::new(KeyCode::F(2), none),
+            Action::EnterSelectMode,
+        ),
+        KeyBinding::action(
+            Context::Transcript,
+            KeyStroke::new(KeyCode::F(4), none),
+            Action::CopySelection,
+        ),
         // Palette bindings.
         KeyBinding::action(
             Context::Palette,

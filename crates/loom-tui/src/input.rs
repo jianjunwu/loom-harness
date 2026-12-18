@@ -49,11 +49,58 @@ impl KeyStroke {
     }
 }
 
+/// Mouse button reported by a terminal mouse event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MouseButton {
+    /// Left button.
+    Left,
+    /// Middle button.
+    Middle,
+    /// Right button.
+    Right,
+}
+
+/// Mouse action reduced to the events the UI cares about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MouseAction {
+    /// A button was pressed.
+    Down(MouseButton),
+    /// A button was released.
+    Up(MouseButton),
+    /// A button was dragged while held.
+    Drag(MouseButton),
+    /// Pointer movement without a held button.
+    Moved,
+    /// Wheel scrolled up.
+    ScrollUp,
+    /// Wheel scrolled down.
+    ScrollDown,
+    /// Wheel scrolled left.
+    ScrollLeft,
+    /// Wheel scrolled right.
+    ScrollRight,
+}
+
+/// Mouse event in zero-based terminal cell coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MouseInput {
+    /// Mouse action and button.
+    pub action: MouseAction,
+    /// Zero-based column.
+    pub column: u16,
+    /// Zero-based row.
+    pub row: u16,
+    /// Modifier keys held during the event.
+    pub modifiers: KeyModifiers,
+}
+
 /// Input normalized from terminal events before reaching the app state machine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TermInput {
     /// A key press or key repeat.
     Key(KeyStroke),
+    /// A mouse event received while mouse reporting is captured.
+    Mouse(MouseInput),
     /// Text delivered through bracketed paste.
     Paste(String),
     /// Terminal size change in columns and rows.
@@ -72,7 +119,8 @@ pub enum TermInput {
 /// Convert a crossterm event into a terminal input.
 ///
 /// Key releases are ignored, key repeats are treated as presses, and mouse
-/// events are not consumed by the keyboard-driven UI.
+/// events carry their action, position, and modifiers into the app layer where
+/// fullscreen mode decides whether to use them.
 pub fn convert_event(event: Event) -> Option<TermInput> {
     match event {
         Event::Key(key) => match key.kind {
@@ -92,7 +140,35 @@ pub fn convert_event(event: Event) -> Option<TermInput> {
         Event::Resize(width, height) => Some(TermInput::Resize { width, height }),
         Event::FocusGained => Some(TermInput::FocusGained),
         Event::FocusLost => Some(TermInput::FocusLost),
-        Event::Mouse(_) => None,
+        Event::Mouse(mouse) => Some(TermInput::Mouse(MouseInput {
+            action: convert_mouse_kind(mouse.kind),
+            column: mouse.column,
+            row: mouse.row,
+            modifiers: mouse.modifiers,
+        })),
+    }
+}
+
+fn convert_mouse_kind(kind: crossterm::event::MouseEventKind) -> MouseAction {
+    use crossterm::event::MouseEventKind as CKind;
+    match kind {
+        CKind::Down(button) => MouseAction::Down(convert_mouse_button(button)),
+        CKind::Up(button) => MouseAction::Up(convert_mouse_button(button)),
+        CKind::Drag(button) => MouseAction::Drag(convert_mouse_button(button)),
+        CKind::Moved => MouseAction::Moved,
+        CKind::ScrollUp => MouseAction::ScrollUp,
+        CKind::ScrollDown => MouseAction::ScrollDown,
+        CKind::ScrollLeft => MouseAction::ScrollLeft,
+        CKind::ScrollRight => MouseAction::ScrollRight,
+    }
+}
+
+fn convert_mouse_button(button: crossterm::event::MouseButton) -> MouseButton {
+    use crossterm::event::MouseButton as CButton;
+    match button {
+        CButton::Left => MouseButton::Left,
+        CButton::Middle => MouseButton::Middle,
+        CButton::Right => MouseButton::Right,
     }
 }
 
@@ -258,7 +334,7 @@ mod tests {
     }
 
     #[test]
-    fn converts_paste_resize_focus_and_ignores_mouse() {
+    fn converts_paste_resize_focus_and_mouse() {
         assert_eq!(
             convert_event(Event::Paste("hello".into())),
             Some(TermInput::Paste("hello".into()))
@@ -280,9 +356,58 @@ mod tests {
             kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
             column: 1,
             row: 2,
-            modifiers: KeyModifiers::NONE,
+            modifiers: KeyModifiers::SHIFT,
         });
-        assert_eq!(convert_event(mouse), None);
+        assert_eq!(
+            convert_event(mouse),
+            Some(TermInput::Mouse(MouseInput {
+                action: MouseAction::Down(MouseButton::Left),
+                column: 1,
+                row: 2,
+                modifiers: KeyModifiers::SHIFT,
+            }))
+        );
+    }
+
+    #[test]
+    fn converts_all_mouse_actions_and_buttons() {
+        use crossterm::event::{MouseButton as CButton, MouseEvent, MouseEventKind as CKind};
+        let cases = [
+            (
+                CKind::Down(CButton::Middle),
+                MouseAction::Down(MouseButton::Middle),
+            ),
+            (
+                CKind::Up(CButton::Right),
+                MouseAction::Up(MouseButton::Right),
+            ),
+            (
+                CKind::Drag(CButton::Left),
+                MouseAction::Drag(MouseButton::Left),
+            ),
+            (CKind::Moved, MouseAction::Moved),
+            (CKind::ScrollUp, MouseAction::ScrollUp),
+            (CKind::ScrollDown, MouseAction::ScrollDown),
+            (CKind::ScrollLeft, MouseAction::ScrollLeft),
+            (CKind::ScrollRight, MouseAction::ScrollRight),
+        ];
+        for (kind, action) in cases {
+            let event = Event::Mouse(MouseEvent {
+                kind,
+                column: 12,
+                row: 7,
+                modifiers: KeyModifiers::CONTROL,
+            });
+            assert_eq!(
+                convert_event(event),
+                Some(TermInput::Mouse(MouseInput {
+                    action,
+                    column: 12,
+                    row: 7,
+                    modifiers: KeyModifiers::CONTROL,
+                }))
+            );
+        }
     }
 
     #[test]

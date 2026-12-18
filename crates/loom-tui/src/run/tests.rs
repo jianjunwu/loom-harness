@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
 use std::time::Duration;
 
@@ -12,16 +12,23 @@ use tokio::io::{BufReader, DuplexStream, ReadHalf, WriteHalf};
 use tokio::time::timeout;
 
 use super::effects::{execute_effect, mime_for_path};
-use super::{RunOptions, apply_run_options, model_override_needed};
+use super::{
+    RunOptions, apply_run_options, copy_status_hint, drain_copy_requests, model_override_needed,
+};
 use crate::app::{AppState, Effect, RpcOutcome, SessionTarget};
+use crate::frame::FrameCoalescer;
 use crate::input::{KeyStroke, TermInput};
 use crate::keymap::{KeyMap, default_keymap};
 use crate::keymap_config::KeymapSettings;
+use crate::mouse::{MouseMode, MouseSettings};
 use crate::notify::{
     NotificationCondition, NotificationMethodSetting, NotificationMode, NotificationPassthrough,
     NotificationSettings,
 };
-use crate::term::TerminalMode;
+use crate::term::{
+    Capability, CapabilityProfile, ControlOutcome, EmittedControl, MAX_CLIPBOARD_BYTES,
+    RejectReason, TerminalMode, TerminalOutput,
+};
 use crate::theme::ThemeMode;
 
 #[test]
@@ -45,6 +52,11 @@ fn run_options_defaults_and_builders() {
     assert_eq!(options.notifications, NotificationSettings::default());
     assert_eq!(options.keymap, default_keymap());
     assert_eq!(options.vim, crate::vim::VimSettings::default());
+    assert_eq!(options.mouse, MouseSettings::default());
+
+    let mouse = MouseSettings::default()
+        .with_mode(MouseMode::On)
+        .with_copy_on_select(true);
 
     let notifications = NotificationSettings {
         mode: NotificationMode::Auto,
@@ -67,13 +79,26 @@ fn run_options_defaults_and_builders() {
         .with_terminal_mode(TerminalMode::Inline)
         .with_notifications(notifications)
         .with_keymap(keymap.clone())
-        .with_vim(vim.clone());
+        .with_vim(vim.clone())
+        .with_mouse(mouse);
     assert_eq!(options.theme_mode, ThemeMode::Light);
     assert_eq!(options.model_override.as_deref(), Some("claude-opus"));
     assert_eq!(options.terminal_mode, Some(TerminalMode::Inline));
     assert_eq!(options.notifications, notifications);
     assert_eq!(options.keymap, keymap);
     assert_eq!(options.vim, vim);
+    assert_eq!(options.mouse, mouse);
+}
+
+#[test]
+fn apply_run_options_applies_mouse_settings() {
+    let mouse = MouseSettings::default()
+        .with_mode(MouseMode::Off)
+        .with_copy_on_select(true);
+    let options = RunOptions::new("/work", SessionTarget::New { model: None }).with_mouse(mouse);
+    let mut state = AppState::from_snapshot(&minimal_snapshot(), "/work".to_string());
+    apply_run_options(&mut state, &options);
+    assert_eq!(state.mouse_settings, mouse);
 }
 
 fn minimal_snapshot() -> Snapshot {
@@ -597,4 +622,97 @@ async fn load_history_effect_calls_session_history_with_cursor() {
         }
         other => panic!("unexpected outcome: {other:?}"),
     }
+}
+
+#[test]
+fn copy_status_hint_maps_control_outcomes() {
+    assert_eq!(
+        copy_status_hint(ControlOutcome::Emitted(EmittedControl::ClipboardOsc52)),
+        "copied to clipboard"
+    );
+    assert_eq!(
+        copy_status_hint(ControlOutcome::Unsupported(Capability::ClipboardOsc52)),
+        "clipboard copy is not supported by this terminal"
+    );
+    assert_eq!(
+        copy_status_hint(ControlOutcome::Rejected(RejectReason::TooLarge {
+            limit: MAX_CLIPBOARD_BYTES,
+            size: MAX_CLIPBOARD_BYTES + 1,
+        })),
+        "selection is too large to copy"
+    );
+    assert_eq!(
+        copy_status_hint(ControlOutcome::Rejected(RejectReason::Empty)),
+        "nothing to copy"
+    );
+    assert_eq!(
+        copy_status_hint(ControlOutcome::Rejected(RejectReason::InsideFrame)),
+        "clipboard copy failed"
+    );
+    assert_eq!(
+        copy_status_hint(ControlOutcome::Rejected(RejectReason::Inactive)),
+        "clipboard copy failed"
+    );
+}
+
+#[test]
+fn drain_copy_requests_emits_between_frames_sets_hint_and_drains_queue() {
+    let mut state = AppState::from_snapshot(&minimal_snapshot(), "/work".to_string());
+    let initial_cells = state.transcript.cells().len();
+    let mut requests: VecDeque<String> = ["first", "second", "third"]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    let mut coalescer = FrameCoalescer::new(Duration::from_millis(100));
+    let now = Duration::from_millis(40);
+    let outcomes = [
+        ControlOutcome::Emitted(EmittedControl::ClipboardOsc52),
+        ControlOutcome::Unsupported(Capability::ClipboardOsc52),
+        ControlOutcome::Rejected(RejectReason::TooLarge {
+            limit: MAX_CLIPBOARD_BYTES,
+            size: MAX_CLIPBOARD_BYTES + 1,
+        }),
+    ];
+    let mut iter = outcomes.into_iter();
+    let mut copied = Vec::new();
+    drain_copy_requests(&mut state, &mut requests, &mut coalescer, now, |text| {
+        copied.push(text.to_string());
+        Ok(iter.next().expect("scripted outcome"))
+    })
+    .expect("drain");
+
+    assert_eq!(copied, ["first", "second", "third"]);
+    assert!(requests.is_empty());
+    assert_eq!(
+        state.status_hint.as_deref(),
+        Some("selection is too large to copy")
+    );
+    assert!(coalescer.is_pending());
+    assert_eq!(coalescer.next_deadline(), Some(now));
+    assert_eq!(state.transcript.cells().len(), initial_cells);
+}
+
+#[test]
+fn drain_copy_requests_uses_serialized_output_arbiter_for_osc52() {
+    let profile = CapabilityProfile {
+        is_tty: true,
+        clipboard_osc52: true,
+        ..CapabilityProfile::default()
+    };
+    let mut output = TerminalOutput::new(Vec::new(), profile);
+    let mut state = AppState::from_snapshot(&minimal_snapshot(), "/work".to_string());
+    let mut requests = VecDeque::from(["hello".to_string()]);
+    let mut coalescer = FrameCoalescer::new(Duration::from_millis(100));
+
+    drain_copy_requests(
+        &mut state,
+        &mut requests,
+        &mut coalescer,
+        Duration::from_millis(10),
+        |text| Ok(output.copy_to_clipboard(text).expect("copy write")),
+    )
+    .expect("drain");
+
+    assert_eq!(state.status_hint.as_deref(), Some("copied to clipboard"));
+    assert_eq!(output.into_inner(), b"\x1b]52;c;aGVsbG8=\x07".to_vec());
 }

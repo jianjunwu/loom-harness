@@ -11,14 +11,16 @@ use loom_core::{ContentBlock, Message, Role};
 use crate::editor::Composer;
 use crate::file_search::{FileSearchState, detect_file_token};
 use crate::keymap::KeyMap;
+use crate::mouse::MouseSettings;
 use crate::notify::{
     AppNotification, FocusState, NotificationContext, NotificationPolicy, NotificationSettings,
     NotificationTrigger,
 };
 use crate::search::TranscriptSearch;
+use crate::selection::{SelectModeState, SelectionViewport, TranscriptSelection};
 use crate::slash::{SlashCommand, SlashPalette, builtin_commands, merge_commands};
 use crate::term::TerminalMode;
-use crate::transcript::{RenderOptions, Transcript};
+use crate::transcript::{RenderOptions, Transcript, TranscriptRow};
 use crate::vim::{VimSettings, VimState};
 use crate::width::{sanitize_text, truncate_with_ellipsis};
 
@@ -26,6 +28,7 @@ use super::effects::{Activity, AttachmentChip, Effect, ForkChoice};
 use super::extension_ui::PendingExtensionUi;
 use super::modals::{ModalStack, modal_for_interaction};
 use super::search::SearchResume;
+use super::selection::ClickState;
 
 /// Default terminal width before the first resize event.
 pub const DEFAULT_VIEWPORT_WIDTH: usize = 80;
@@ -63,6 +66,12 @@ pub struct AppState {
     pub file_search: FileSearchState,
     /// Fullscreen transcript search state.
     pub search: TranscriptSearch,
+    /// Fullscreen application-owned transcript selection.
+    pub selection: TranscriptSelection,
+    /// Fullscreen keyboard select-mode cursor and anchor.
+    pub select_mode: SelectModeState,
+    /// Resolved mouse reporting and copy-on-select settings.
+    pub mouse_settings: MouseSettings,
     /// Cursor for the next older persisted history page, or `None` when no
     /// older history exists.
     pub history_cursor: Option<String>,
@@ -119,6 +128,10 @@ pub struct AppState {
     pub(crate) agent_run: u64,
     /// Last contiguous event cursor for the current session log epoch.
     pub(crate) cursor: Option<SessionCursor>,
+    /// Visible transcript rows recorded by the last fullscreen scene.
+    pub(crate) transcript_view: SelectionViewport,
+    /// Last left-button click used for double/triple-click detection.
+    pub(crate) last_click: Option<ClickState>,
 }
 
 impl AppState {
@@ -144,6 +157,9 @@ impl AppState {
             palette,
             file_search: FileSearchState::new(),
             search: TranscriptSearch::new(),
+            selection: TranscriptSelection::new(),
+            select_mode: SelectModeState::default(),
+            mouse_settings: MouseSettings::default(),
             history_cursor: snapshot.history_cursor.clone(),
             history_loading: false,
             search_resume: None,
@@ -177,6 +193,8 @@ impl AppState {
             notification_queue: VecDeque::new(),
             agent_run: 0,
             cursor: Some(SessionCursor::from_snapshot(snapshot)),
+            transcript_view: SelectionViewport::default(),
+            last_click: None,
         };
         state.ensure_pending_modals();
         state
@@ -242,6 +260,34 @@ impl AppState {
     pub fn set_viewport(&mut self, width: usize, height: usize) {
         self.viewport_width = width;
         self.viewport_height = height;
+    }
+
+    /// Apply resolved mouse settings used for copy-on-select behavior.
+    pub fn set_mouse_settings(&mut self, settings: MouseSettings) {
+        self.mouse_settings = settings;
+    }
+
+    /// Record visible fullscreen transcript rows for mouse coordinate mapping.
+    pub(crate) fn record_transcript_view(
+        &mut self,
+        x: u16,
+        y: u16,
+        height: u16,
+        rows: Vec<TranscriptRow>,
+    ) {
+        self.transcript_view = SelectionViewport {
+            origin_x: x,
+            origin_y: y,
+            height,
+            rows,
+        };
+    }
+
+    /// Clear any transcript selection, select mode, and click tracking.
+    pub fn clear_selection(&mut self) {
+        self.selection.clear();
+        self.select_mode.exit();
+        self.last_click = None;
     }
 
     /// Render options derived from the current visibility toggles.

@@ -26,6 +26,7 @@ impl AppState {
             }
             TermInput::Paste(text) => self.handle_paste(&text),
             TermInput::Key(key) => self.handle_key(key),
+            TermInput::Mouse(mouse) => self.handle_mouse(mouse),
             TermInput::FocusGained => {
                 self.set_focus(FocusState::Focused);
                 Vec::new()
@@ -465,6 +466,7 @@ impl AppState {
         self.history_loading = false;
         self.search.reset();
         self.search_resume = None;
+        self.clear_selection();
         self.pending = PendingInteractions::from_snapshot(snapshot);
         self.fork_choices = fork_choices_from_snapshot(snapshot);
         self.running = snapshot.status == SessionStatus::Running;
@@ -502,6 +504,7 @@ impl AppState {
         self.history_loading = false;
         self.search.reset();
         self.search_resume = None;
+        self.clear_selection();
         self.pending = PendingInteractions::from_snapshot(snapshot);
         self.fork_choices = fork_choices_from_snapshot(snapshot);
         self.running = snapshot.status == SessionStatus::Running;

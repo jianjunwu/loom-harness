@@ -36,6 +36,7 @@ impl AppState {
         let effects = self.file_search.reset();
         self.search.open();
         self.search_resume = None;
+        self.clear_selection();
         self.quit_armed = false;
         self.status_hint = None;
         effects

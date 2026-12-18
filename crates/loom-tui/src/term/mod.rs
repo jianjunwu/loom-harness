@@ -19,7 +19,8 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use crossterm::cursor;
 use crossterm::event::{
-    DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste, EnableFocusChange,
+    DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
+    EnableFocusChange, EnableMouseCapture,
 };
 use crossterm::execute;
 use crossterm::style::ResetColor;
@@ -47,6 +48,21 @@ const ACTIVE_INLINE: u8 = 2;
 static PANIC_HOOK: Once = Once::new();
 static TERMINAL_ACTIVE: AtomicU8 = AtomicU8::new(ACTIVE_INACTIVE);
 static FOCUS_REPORTING_ENABLED: AtomicBool = AtomicBool::new(false);
+static MOUSE_REPORTING_ENABLED: AtomicBool = AtomicBool::new(false);
+
+fn should_enable_mouse(mode: TerminalMode, profile: &CapabilityProfile) -> bool {
+    mode == TerminalMode::Fullscreen && profile.mouse_reporting
+}
+
+fn mouse_capture_bytes(enable: bool) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    if enable {
+        let _ = crossterm::queue!(&mut bytes, EnableMouseCapture);
+    } else {
+        let _ = crossterm::queue!(&mut bytes, DisableMouseCapture);
+    }
+    bytes
+}
 
 fn active_code(mode: TerminalMode) -> u8 {
     match mode {
@@ -121,6 +137,9 @@ fn restore_terminal_io(leave_alternate_screen: bool) -> std::io::Result<()> {
     if FOCUS_REPORTING_ENABLED.swap(false, Ordering::SeqCst) {
         record(execute!(stdout, DisableFocusChange));
     }
+    if MOUSE_REPORTING_ENABLED.swap(false, Ordering::SeqCst) {
+        record(execute!(stdout, DisableMouseCapture));
+    }
     record(execute!(stdout, DisableBracketedPaste));
     if leave_alternate_screen {
         record(execute!(stdout, LeaveAlternateScreen));
@@ -180,11 +199,12 @@ impl Write for CaptureWriter {
 
 /// An entered terminal session.
 ///
-/// Enables raw mode and bracketed paste without mouse capture. Fullscreen mode
-/// also enters the alternate screen; inline mode keeps the normal screen so
-/// committed transcript rows remain in native scrollback. Dropping the session
-/// restores the terminal best-effort. Panics restore the terminal through a
-/// chained panic hook installed once.
+/// Enables raw mode and bracketed paste. Fullscreen mode also enters the
+/// alternate screen and, when the capability profile supports mouse reporting,
+/// enables mouse capture; inline mode keeps the normal screen and mouse capture
+/// disabled so committed transcript rows and terminal-native selection stay
+/// intact. Dropping the session restores the terminal best-effort. Panics
+/// restore the terminal through a chained panic hook installed once.
 ///
 /// Frames and control writes share [`TerminalOutput`], so they cannot
 /// interleave; every session method that emits takes `&mut self`.
@@ -241,6 +261,13 @@ impl TerminalSession {
                 return Err(error.into());
             }
             FOCUS_REPORTING_ENABLED.store(true, Ordering::SeqCst);
+        }
+        if should_enable_mouse(mode, &profile) {
+            if let Err(error) = execute!(stdout, EnableMouseCapture) {
+                let _ = restore_terminal_io(mode == TerminalMode::Fullscreen);
+                return Err(error.into());
+            }
+            MOUSE_REPORTING_ENABLED.store(true, Ordering::SeqCst);
         }
         let capture = CaptureWriter::default();
         let terminal = match new_terminal(&capture) {
@@ -326,7 +353,13 @@ impl TerminalSession {
         let _span = tracing::debug_span!("tui.set_mode").entered();
         match (self.mode, mode) {
             (TerminalMode::Fullscreen, TerminalMode::Inline) => {
-                self.emit_bytes(b"\x1b[?1049l\x1b[?25h\x1b[0m")?;
+                let mut bytes = Vec::new();
+                if MOUSE_REPORTING_ENABLED.load(Ordering::SeqCst) {
+                    bytes.extend_from_slice(&mouse_capture_bytes(false));
+                }
+                bytes.extend_from_slice(b"\x1b[?1049l\x1b[?25h\x1b[0m");
+                self.emit_bytes(&bytes)?;
+                MOUSE_REPORTING_ENABLED.store(false, Ordering::SeqCst);
                 self.mode = TerminalMode::Inline;
                 TERMINAL_ACTIVE.store(active_code(TerminalMode::Inline), Ordering::SeqCst);
                 self.inline.reset_anchor();
@@ -334,12 +367,25 @@ impl TerminalSession {
             }
             (TerminalMode::Inline, TerminalMode::Fullscreen) => {
                 let fresh = new_terminal(&self.capture)?;
+                let mouse_enabled =
+                    should_enable_mouse(TerminalMode::Fullscreen, self.output.profile());
                 let mut bytes = self.inline.leave_normal_screen();
                 bytes.extend_from_slice(b"\x1b[?1049h\x1b[2J\x1b[H");
+                if mouse_enabled {
+                    bytes.extend_from_slice(&mouse_capture_bytes(true));
+                }
                 if let Err(error) = self.emit_bytes(&bytes) {
-                    let _ = self.emit_bytes(b"\x1b[?1049l\x1b[?25h");
+                    let mut cleanup = Vec::new();
+                    if mouse_enabled {
+                        cleanup.extend_from_slice(&mouse_capture_bytes(false));
+                    }
+                    cleanup.extend_from_slice(b"\x1b[?1049l\x1b[?25h");
+                    let _ = self.emit_bytes(&cleanup);
                     self.inline.reset_anchor();
                     return Err(error);
+                }
+                if mouse_enabled {
+                    MOUSE_REPORTING_ENABLED.store(true, Ordering::SeqCst);
                 }
                 self.terminal = fresh;
                 self.mode = TerminalMode::Fullscreen;
@@ -454,6 +500,13 @@ impl TerminalSession {
             }
             FOCUS_REPORTING_ENABLED.store(true, Ordering::SeqCst);
         }
+        if should_enable_mouse(self.mode, self.output.profile()) {
+            if let Err(error) = execute!(stdout, EnableMouseCapture) {
+                let _ = restore_terminal_io(self.mode == TerminalMode::Fullscreen);
+                return Err(error.into());
+            }
+            MOUSE_REPORTING_ENABLED.store(true, Ordering::SeqCst);
+        }
         match self.mode {
             TerminalMode::Fullscreen => {
                 let fresh = match new_terminal(&self.capture) {
@@ -542,6 +595,23 @@ mod tests {
         expected.extend_from_slice(SYNC_BEGIN);
         expected.extend_from_slice(SYNC_END);
         assert_eq!(writer, expected);
+    }
+
+    #[test]
+    fn mouse_capture_only_enabled_for_fullscreen_capable_profile() {
+        let mut profile = CapabilityProfile {
+            mouse_reporting: true,
+            ..CapabilityProfile::default()
+        };
+        assert!(should_enable_mouse(TerminalMode::Fullscreen, &profile));
+        assert!(!should_enable_mouse(TerminalMode::Inline, &profile));
+        profile.mouse_reporting = false;
+        assert!(!should_enable_mouse(TerminalMode::Fullscreen, &profile));
+        let enable = mouse_capture_bytes(true);
+        let disable = mouse_capture_bytes(false);
+        assert!(!enable.is_empty());
+        assert!(!disable.is_empty());
+        assert_ne!(enable, disable);
     }
 
     #[test]

@@ -41,6 +41,7 @@ mod extension_ui_keys;
 mod modal_keys;
 mod modals;
 mod search;
+mod selection;
 mod state;
 mod tree;
 mod update;
