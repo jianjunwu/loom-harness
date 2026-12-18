@@ -366,12 +366,10 @@ pub(super) async fn session_history(
             "limit must be between 1 and {MAX_SESSION_HISTORY_LIMIT}"
         )));
     }
-    let runtime = load_or_get(state, &params.session_id).await?;
-    let session = runtime
-        .shared
-        .store
-        .load(&runtime.shared.session_id)
-        .map_err(map_store_error)?;
+    let store = resolve_store_for(state, &params.session_id)
+        .await
+        .map_err(|_| RpcError::session_not_found(&params.session_id))?;
+    let session = store.load(&params.session_id).map_err(map_store_error)?;
     let projected: Vec<SnapshotMessage> = session
         .project_entries()
         .map_err(map_session_error)?
@@ -393,7 +391,7 @@ pub(super) async fn session_history(
         None
     };
     to_value(SessionHistoryResult {
-        session_id: runtime.shared.session_id.clone(),
+        session_id: params.session_id,
         leaf: session.leaf.clone(),
         messages,
         next_cursor,

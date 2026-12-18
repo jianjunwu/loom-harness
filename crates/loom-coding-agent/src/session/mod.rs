@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use loom_artifacts::BlobStore;
 use loom_core::{
-    Agent, AgentInput, HookRegistry, LoomError, Message, Middleware, ModelProvider,
+    Agent, AgentEvent, AgentInput, HookRegistry, LoomError, Message, Middleware, ModelProvider,
     PermissionBroker, PermissionMode, ThinkingConfig, Tool, ToolDefinition, Toolkit,
     UserInputBroker,
 };
@@ -1023,6 +1023,12 @@ impl CodingSession {
     /// queued as a wake input.
     pub fn set_wake_notifier(&self, notifier: Arc<dyn Fn() + Send + Sync>) {
         self.notifications.set_waker(Some(notifier));
+    }
+
+    /// Install the sink that receives every AgentEvent emitted by a child run,
+    /// paired with the child session id.
+    pub fn set_child_event_sink(&self, sink: Arc<dyn Fn(String, AgentEvent) + Send + Sync>) {
+        self.notifications.set_child_event_sink(sink);
     }
 
     /// Drain queued background-child wake inputs in delivery order.

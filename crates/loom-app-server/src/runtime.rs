@@ -66,6 +66,10 @@ pub struct RuntimeShared {
     /// connection; suppresses later emits from any in-flight work so the
     /// connection stops receiving events for the old runtime.
     unsubscribed: AtomicBool,
+    /// Seq counter for forwarded child/subagent events. Kept separate from
+    /// the parent session's `RuntimeState::seq` so child events never perturb
+    /// the parent's journal or replay cursors.
+    child_seq: AtomicU64,
 }
 
 /// A synthesized user message awaiting persistence in the session store.
@@ -417,6 +421,7 @@ impl RuntimeShared {
             deleted: AtomicBool::new(false),
             deleting: AtomicBool::new(false),
             unsubscribed: AtomicBool::new(false),
+            child_seq: AtomicU64::new(0),
         }
     }
 
@@ -485,6 +490,30 @@ impl RuntimeShared {
             _ = self
                 .outbound
                 .send(Outbound::Notification(notification)) => {}
+        }
+    }
+
+    /// Emits a forwarded child/subagent event as a `session/event`
+    /// notification whose envelope carries `child_session_id`. Child events
+    /// are not journaled and do not advance the parent session's `seq`.
+    pub async fn emit_child_event(&self, child_session_id: &str, event: SessionEvent) {
+        if self.is_closed() {
+            return;
+        }
+        let seq = self.child_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let params = SessionEventParams {
+            session_id: child_session_id.to_string(),
+            seq,
+            event_id: Uuid::new_v4().simple().to_string(),
+            timestamp: now_unix_ms(),
+            event,
+        };
+        let value = serde_json::to_value(&params).expect("session event params serialize");
+        let notification = Notification::new(methods::SESSION_EVENT).with_params(value);
+        tokio::select! {
+            biased;
+            _ = self.outbound_close.cancelled() => {}
+            _ = self.outbound.send(Outbound::Notification(notification)) => {}
         }
     }
 

@@ -74,6 +74,13 @@ pub trait SessionBackend: Send {
     /// needs; backends without background wake work can ignore it.
     fn set_wake_notifier(&mut self, _notifier: Arc<dyn Fn() + Send + Sync>) {}
 
+    /// Installs the sink a backend invokes with `(child_session_id, event)`
+    /// pairs for child/subagent sessions it runs. The server forwards each
+    /// event as a `session/event` notification carrying the child session id
+    /// without registering a runtime or journaling it. Backends without child
+    /// sessions can ignore it.
+    fn set_child_event_sink(&mut self, _sink: Arc<dyn Fn(String, AgentEvent) + Send + Sync>) {}
+
     /// Drains backend-originated wake inputs (framed user-role notification
     /// inputs) that should start, steer, or follow an active turn without an
     /// incoming `session/prompt`. Called by the runtime after a wake

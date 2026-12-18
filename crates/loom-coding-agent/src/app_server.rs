@@ -110,6 +110,10 @@ impl SessionBackend for CodingSessionBackend {
         self.session.set_wake_notifier(notifier);
     }
 
+    fn set_child_event_sink(&mut self, sink: Arc<dyn Fn(String, AgentEvent) + Send + Sync>) {
+        self.session.set_child_event_sink(sink);
+    }
+
     fn take_wake_inputs(&mut self) -> Vec<AgentInput> {
         self.session.take_wake_inputs()
     }

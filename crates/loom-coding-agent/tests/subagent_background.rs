@@ -347,8 +347,11 @@ async fn app_server_wake_turn_runs_on_background_notification() {
         let mut collected = Vec::new();
         loop {
             let params = client.next_event().await;
-            let done = matches!(params.event, SessionEvent::AgentEnd { .. });
-            collected.push(params);
+            let done = params.session_id == session_id
+                && matches!(params.event, SessionEvent::AgentEnd { .. });
+            if params.session_id == session_id {
+                collected.push(params);
+            }
             if done {
                 return collected;
             }

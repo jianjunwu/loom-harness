@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
-use loom_core::{AgentInput, LoomError};
+use loom_core::{AgentEvent, AgentInput, LoomError};
 use loom_session::{
     EntryKind, SessionStore, SubagentNotificationKind, subagent_notification_message,
 };
@@ -21,6 +21,7 @@ pub(crate) const MAX_STATUS_TEXT_CHARS: usize = 2000;
 pub const ADVISORY_WAKE_TURN_LIMIT: u32 = 8;
 
 type WakerSlot = Arc<StdMutex<Option<Arc<dyn Fn() + Send + Sync>>>>;
+type ChildEventSink = Arc<dyn Fn(String, AgentEvent) + Send + Sync>;
 
 /// Shared handle that appends subagent notifications to a parent session log
 /// and wakes the live session runtime.
@@ -37,6 +38,9 @@ pub struct SubagentNotifications {
     /// Advisory-budget wake cap; `None` means no cap.
     wake_turn_limit: Arc<StdMutex<Option<u32>>>,
     consecutive_wake_turns: Arc<AtomicU32>,
+    /// Sink receiving `(child_session_id, event)` for live child runs; hosts
+    /// such as the app-server install it to stream child transcripts.
+    child_event_sink: Arc<StdMutex<Option<ChildEventSink>>>,
 }
 
 impl SubagentNotifications {
@@ -48,6 +52,29 @@ impl SubagentNotifications {
             owner: Arc::new(StdMutex::new(None)),
             wake_turn_limit: Arc::new(StdMutex::new(None)),
             consecutive_wake_turns: Arc::new(AtomicU32::new(0)),
+            child_event_sink: Arc::new(StdMutex::new(None)),
+        }
+    }
+
+    /// Install the sink that receives every AgentEvent emitted by a child run,
+    /// paired with the child session id.
+    pub fn set_child_event_sink(&self, sink: Arc<dyn Fn(String, AgentEvent) + Send + Sync>) {
+        *self
+            .child_event_sink
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(sink);
+    }
+
+    /// Forward one child run event to the installed sink without holding the
+    /// slot lock while calling it.
+    pub fn emit_child_event(&self, child_session_id: &str, event: &AgentEvent) {
+        let sink = self
+            .child_event_sink
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        if let Some(sink) = sink {
+            sink(child_session_id.to_string(), event.clone());
         }
     }
 

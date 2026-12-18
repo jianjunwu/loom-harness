@@ -27,6 +27,7 @@ use crate::tools::{
     SEND_MESSAGE_TOOL_NAME, STOP_SUBAGENT_TOOL_NAME, SendMessageTool,
 };
 
+use super::notifications::notifications_for_context;
 use super::spawn::child_metadata;
 use super::worktree::{
     apply_cleanup_warning, cleanup_warning, worktree_diff_summary, worktree_path_for,
@@ -398,6 +399,7 @@ impl SubagentHost {
             },
         )?;
 
+        let notifications = notifications_for_context(&context);
         let mut stream = agent.run(agent_context, prompt, cancel);
         let mut tool_results: Vec<ContentBlock> = Vec::new();
         let mut result_ids: HashSet<String> = HashSet::new();
@@ -407,6 +409,7 @@ impl SubagentHost {
         let mut stream_error: Option<LoomError> = None;
         let mut expect_initial_echo = !prompt.is_empty();
         while let Some(event) = stream.next().await {
+            notifications.emit_child_event(child_session_id, &event);
             match &event {
                 AgentEvent::MessageEnd { message } => {
                     if message.role == Role::User {

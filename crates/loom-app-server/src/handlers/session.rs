@@ -1,7 +1,10 @@
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 
 use loom_core::{
-    AgentInput, CompactionOutcome, CompactionTrigger, ContentBlock, ErrorKind, MediaSource,
+    AgentEvent, AgentInput, CompactionOutcome, CompactionTrigger, ContentBlock, ErrorKind,
+    MediaSource,
 };
 use loom_protocol::error_codes;
 use loom_protocol::jsonrpc::{Notification, Request, RequestId, RpcError};
@@ -33,6 +36,7 @@ use crate::runtime::{
     latest_session_name, resolve_stale_pending,
 };
 use crate::server::{ConnectionState, Outbound};
+use crate::translate::Translator;
 use crate::turn::{activate_turn_locked, emit_user_message_locked};
 
 pub(super) async fn get_registered(
@@ -106,10 +110,14 @@ async fn create_runtime(
         backend: AsyncMutex::new(backend),
     });
     let (wake_tx, mut wake_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let (child_tx, mut child_rx) = tokio::sync::mpsc::unbounded_channel::<(String, AgentEvent)>();
     {
         let mut backend = runtime.backend.lock().await;
         backend.set_wake_notifier(Arc::new(move || {
             let _ = wake_tx.send(());
+        }));
+        backend.set_child_event_sink(Arc::new(move |child_session_id, event| {
+            let _ = child_tx.send((child_session_id, event));
         }));
     }
     // The listener holds only a weak runtime handle: the notifier sender lives
@@ -122,6 +130,32 @@ async fn create_runtime(
                 break;
             };
             crate::turn::handle_wake_signal(&runtime).await;
+        }
+    });
+    // Child/subagent events are translated per child session and forwarded
+    // without registering a runtime or touching the parent's journal.
+    let child_weak = Arc::downgrade(&runtime);
+    tokio::spawn(async move {
+        let mut translators: HashMap<String, Translator> = HashMap::new();
+        while let Some((child_session_id, event)) = child_rx.recv().await {
+            let Some(runtime) = child_weak.upgrade() else {
+                break;
+            };
+            let shared = runtime.shared.clone();
+            drop(runtime);
+            if shared.is_closed() {
+                continue;
+            }
+            let translator = translators
+                .entry(child_session_id.clone())
+                .or_insert_with(|| {
+                    Translator::new(child_session_id.clone(), Arc::new(AtomicUsize::new(0)))
+                });
+            for protocol_event in translator.translate(&event) {
+                shared
+                    .emit_child_event(&child_session_id, protocol_event)
+                    .await;
+            }
         }
     });
     Ok(runtime)
