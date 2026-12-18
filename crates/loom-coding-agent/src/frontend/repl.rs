@@ -2,6 +2,7 @@ use std::cell::RefCell;
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use futures::StreamExt;
 use loom_core::{CancellationToken, ErrorKind, LoomError, PermissionDecision, PermissionMode};
@@ -14,6 +15,7 @@ use crate::attachments::try_build_input;
 use crate::frontend::ext_commands::{self, OpOutcome};
 use crate::frontend::headless::OutputFormat;
 use crate::frontend::render::Renderer;
+use crate::frontend::repl_ui::{self, ReplUiPump, UiCommand};
 use crate::permission::always_allow_rule;
 use crate::session::CodingSession;
 
@@ -693,6 +695,24 @@ fn writeln_out<W: Write>(out: &Rc<RefCell<W>>, text: &str) {
     let _ = guard.flush();
 }
 
+fn drain_ui_commands(
+    ui: &mut ReplUiPump,
+    ui_rx: &mut tokio::sync::mpsc::UnboundedReceiver<UiCommand>,
+    ui_rx_open: &mut bool,
+    write: &dyn Fn(&str),
+) {
+    while *ui_rx_open {
+        match ui_rx.try_recv() {
+            Ok(command) => ui.handle_command(command, write),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                *ui_rx_open = false;
+                break;
+            }
+        }
+    }
+}
+
 fn approval_prompt(approval: &ApprovalRequest) -> String {
     let arguments = serde_json::to_string(&approval.request.arguments)
         .unwrap_or_else(|_| approval.request.arguments.to_string());
@@ -783,6 +803,12 @@ pub async fn run_repl_with_lines_mode<W: Write>(
     let out = Rc::new(RefCell::new(out));
     let mut approval_rx = session.install_interactive_broker();
     let mut user_input_rx = session.install_interactive_user_input();
+    let (ui_broker, mut ui_rx) = repl_ui::channel();
+    let broker: Arc<dyn loom_app_server::ExtensionUiBroker> = Arc::new(ui_broker.clone());
+    session.set_extension_ui_broker(Some(broker));
+    let mut ui = ReplUiPump::new(ui_broker);
+    let mut ui_rx_open = true;
+    let write_ui = |text: &str| write_out(&out, text);
     let workspace = session.workspace().to_path_buf();
     let blob_store = session.blob_store();
 
@@ -800,6 +826,23 @@ pub async fn run_repl_with_lines_mode<W: Write>(
     }
 
     loop {
+        if ui.wants_line() {
+            tokio::select! {
+                maybe_cmd = ui_rx.recv(), if ui_rx_open => match maybe_cmd {
+                    Some(command) => ui.handle_command(command, &write_ui),
+                    None => ui_rx_open = false,
+                },
+                maybe_line = lines.next() => match maybe_line {
+                    Some(line) => ui.handle_line(&line, &write_ui),
+                    None => {
+                        ui.handle_eof(&write_ui);
+                        write_out(&out, "\n");
+                        break;
+                    }
+                },
+            }
+            continue;
+        }
         write_out(&out, "> ");
         let Some(line) = lines.next().await else {
             write_out(&out, "\n");
@@ -824,7 +867,28 @@ pub async fn run_repl_with_lines_mode<W: Write>(
             continue;
         }
         let turn_text = if is_command(trimmed) {
-            match handle_command(&mut session, trimmed).await {
+            let command = handle_command(&mut session, trimmed);
+            futures::pin_mut!(command);
+            let mut command_lines_open = true;
+            let outcome = loop {
+                let wants_line = ui.wants_line() && command_lines_open;
+                tokio::select! {
+                    outcome = &mut command => break outcome,
+                    maybe_cmd = ui_rx.recv(), if ui_rx_open => match maybe_cmd {
+                        Some(command) => ui.handle_command(command, &write_ui),
+                        None => ui_rx_open = false,
+                    },
+                    maybe_line = lines.next(), if wants_line => match maybe_line {
+                        Some(line) => ui.handle_line(&line, &write_ui),
+                        None => {
+                            ui.handle_eof(&write_ui);
+                            command_lines_open = false;
+                        }
+                    },
+                }
+            };
+            drain_ui_commands(&mut ui, &mut ui_rx, &mut ui_rx_open, &write_ui);
+            match outcome {
                 Ok(CommandAction::Output(text)) => {
                     writeln_out(&out, &text);
                     continue;
@@ -859,8 +923,13 @@ pub async fn run_repl_with_lines_mode<W: Write>(
             let mut pending_prompts: std::collections::VecDeque<PendingPrompt> =
                 std::collections::VecDeque::new();
             loop {
+                let ui_wants_line = ui.wants_line();
                 tokio::select! {
                     result = &mut turn_fut => break result,
+                    maybe_cmd = ui_rx.recv(), if ui_rx_open => match maybe_cmd {
+                        Some(command) => ui.handle_command(command, &write_ui),
+                        None => ui_rx_open = false,
+                    },
                     Some(approval) = approval_rx.recv() => {
                         let auto_allowed = new_rules.iter().any(|rule| {
                             matches!(rule.decision, PermissionDecision::Allow)
@@ -888,9 +957,12 @@ pub async fn run_repl_with_lines_mode<W: Write>(
                                 .send(Err("no input available".to_string()));
                         }
                     }
-                    maybe_line = lines.next(), if lines_open && (steer_during_turn || !pending_prompts.is_empty()) => {
+                    maybe_line = lines.next(), if lines_open && (ui_wants_line || steer_during_turn || !pending_prompts.is_empty()) => {
                         match maybe_line {
                             Some(line) => {
+                                if ui.wants_line() {
+                                    ui.handle_line(&line, &write_ui);
+                                } else {
                                 match pending_prompts.pop_front() {
                                     Some(PendingPrompt::Approval(approval)) => {
                                         if let Some(rule) = answer_approval(&out, approval, &line) {
@@ -929,8 +1001,10 @@ pub async fn run_repl_with_lines_mode<W: Write>(
                                         }
                                     }
                                 }
+                                }
                             }
                             None => {
+                                ui.handle_eof(&write_ui);
                                 // No client input can answer pending prompts: fail closed.
                                 while let Some(prompt) = pending_prompts.pop_front() {
                                     match prompt {
@@ -957,6 +1031,7 @@ pub async fn run_repl_with_lines_mode<W: Write>(
                 }
             }
         };
+        drain_ui_commands(&mut ui, &mut ui_rx, &mut ui_rx_open, &write_ui);
         for rule in new_rules {
             if let Err(error) = session.add_permission_rule(rule) {
                 writeln_out(
@@ -972,5 +1047,7 @@ pub async fn run_repl_with_lines_mode<W: Write>(
             writeln_out(&out, &format!("extension error: {line}"));
         }
     }
+    session.set_extension_ui_broker(None);
+    ui.shutdown("line REPL closed");
     Ok(())
 }

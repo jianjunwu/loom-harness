@@ -11,4 +11,5 @@ pub mod ext_commands;
 pub mod headless;
 pub mod render;
 pub mod repl;
+pub(crate) mod repl_ui;
 pub mod tui;

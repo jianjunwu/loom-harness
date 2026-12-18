@@ -1,16 +1,21 @@
 mod app_server_support;
 
+use std::cell::RefCell;
+use std::io::Write;
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use app_server_support::{create_session, spawn_server};
 use async_trait::async_trait;
+use futures::stream;
 use loom_app_server::{
     ExtensionUiBroker as HostUiBroker, ExtensionUiHandle as HostUiHandle,
     ExtensionUiRequest as HostUiRequest,
 };
 use loom_coding_agent::config::Config;
+use loom_coding_agent::repl::run_repl_with_lines_mode;
 use loom_coding_agent::session::CodingSession;
 use loom_core::{CancellationToken, ContentBlock, ErrorKind, LoomError, ToolContext};
 use loom_protocol::ui::{
@@ -514,4 +519,78 @@ async fn app_server_without_extension_ui_capability_fails_command() {
             .any(|message| message.get("method").and_then(Value::as_str)
                 == Some("extension/ui/show"))
     );
+}
+
+#[derive(Clone)]
+struct ReplBuf(Rc<RefCell<Vec<u8>>>);
+
+impl ReplBuf {
+    fn new() -> Self {
+        Self(Rc::new(RefCell::new(Vec::new())))
+    }
+
+    fn contents(&self) -> String {
+        String::from_utf8_lossy(&self.0.borrow()).into_owned()
+    }
+}
+
+impl Write for ReplBuf {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.borrow_mut().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+async fn run_repl_ui(inputs: &[&str]) -> String {
+    let (_dir, workspace) = make_workspace();
+    write_script(&workspace, "ui.lua", UI_SCRIPT);
+    let provider = Arc::new(ScriptedProvider::new(vec![]));
+    let session = CodingSession::new_with_provider(&workspace, project_config(), provider).unwrap();
+    let out = ReplBuf::new();
+    let lines: Vec<String> = inputs.iter().map(|line| (*line).to_string()).collect();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        run_repl_with_lines_mode(session, stream::iter(lines), out.clone(), false),
+    )
+    .await
+    .expect("REPL extension UI must not hang")
+    .unwrap();
+    out.contents()
+}
+
+#[tokio::test]
+async fn repl_command_renders_text_ui_and_returns_values() {
+    let output = run_repl_ui(&["/ask", "2", "y", "/quit"]).await;
+    assert!(output.contains("── Deploy ──"), "{output}");
+    assert!(output.contains("1) staging (default)"), "{output}");
+    assert!(output.contains("2) prod"), "{output}");
+    assert!(
+        output.contains("Target [1-2, default: staging]"),
+        "{output}"
+    );
+    assert!(output.contains("Proceed? [y/N]"), "{output}");
+    assert!(output.contains("submitted:prod:true"), "{output}");
+    assert!(!output.contains("error:"), "{output}");
+}
+
+#[tokio::test]
+async fn repl_cancel_token_cancels_extension_ui() {
+    let output = run_repl_ui(&["/ask", ":cancel", "/quit"]).await;
+    assert!(output.contains("(extension UI cancelled)"), "{output}");
+    assert!(output.contains("cancelled:nil:nil"), "{output}");
+    assert!(!output.contains("error:"), "{output}");
+}
+
+#[tokio::test]
+async fn repl_eof_cancels_extension_ui_without_hanging() {
+    let output = run_repl_ui(&["/ask"]).await;
+    assert!(
+        output.contains("(extension UI cancelled: end of input)"),
+        "{output}"
+    );
+    assert!(output.contains("cancelled:nil:nil"), "{output}");
 }
