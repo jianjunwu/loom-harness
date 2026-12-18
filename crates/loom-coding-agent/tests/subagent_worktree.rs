@@ -200,6 +200,7 @@ worktree_cleanup = "keep"
     assert!(toml::from_str::<Config>("[subagent]\nworktree_cleanup = \"nope\"\n").is_err());
 
     let base = Config {
+        trust_project: true,
         subagent: SubagentSettings {
             max_concurrent: Some(2),
             max_turns: Some(5),

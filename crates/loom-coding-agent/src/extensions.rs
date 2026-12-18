@@ -429,6 +429,20 @@ pub(crate) fn select_provider(
     config::build_provider_with_config(config, resolved)
 }
 
+/// Subagent definitions registered by loaded extensions, empty without
+/// scripting support.
+pub(crate) fn extension_subagents(
+    extensions: &Extensions,
+) -> Vec<loom_subagent::SubagentDefinition> {
+    #[cfg(feature = "scripting")]
+    if let Some(host) = extensions.as_ref() {
+        return host.current().subagents();
+    }
+    #[cfg(not(feature = "scripting"))]
+    let _ = extensions;
+    Vec::new()
+}
+
 /// Built-in extension tools with external extension tools merged on top.
 /// A later external registration with the same name replaces the built-in tool
 /// in place; new external tools append after built-ins.

@@ -15,11 +15,22 @@ struct StopSubagentArgs {
 /// Cancel a running background subagent child.
 pub struct StopSubagentTool {
     host: SubagentHost,
+    caller_session_id: Option<String>,
 }
 
 impl StopSubagentTool {
     pub fn new(host: SubagentHost) -> Self {
-        Self { host }
+        Self {
+            host,
+            caller_session_id: None,
+        }
+    }
+
+    /// Attribute child ownership to the calling child session for nested
+    /// delegation.
+    pub fn with_caller_session(mut self, session_id: impl Into<String>) -> Self {
+        self.caller_session_id = Some(session_id.into());
+        self
     }
 }
 
@@ -63,7 +74,11 @@ impl Tool for StopSubagentTool {
             Ok(args) => args,
             Err(err) => return err,
         };
-        match self.host.stop_subagent(&args.child_session_id) {
+        let result = match &self.caller_session_id {
+            Some(caller) => self.host.stop_subagent_from(caller, &args.child_session_id),
+            None => self.host.stop_subagent(&args.child_session_id),
+        };
+        match result {
             Ok(()) => ToolResult::text(format!("stopped {}", args.child_session_id)),
             Err(error) => ToolResult::with_error(error.clone(), error.to_string()),
         }

@@ -11,6 +11,7 @@ use loom_core::{
 };
 use loom_resources::ResourceSet;
 use loom_session::{FileSessionStore, SessionStore};
+use loom_subagent::SubagentDefinition;
 use loom_testing::ScriptedProvider;
 use serde_json::json;
 
@@ -32,6 +33,14 @@ fn test_config() -> Config {
 }
 
 fn host_context(workspace: &Path, config: Config) -> SubagentContext {
+    host_context_with_definitions(workspace, config, Vec::new())
+}
+
+fn host_context_with_definitions(
+    workspace: &Path,
+    config: Config,
+    extension_definitions: Vec<SubagentDefinition>,
+) -> SubagentContext {
     let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(sessions_dir(workspace)));
     let provider: Arc<dyn ModelProvider> = Arc::new(ScriptedProvider::new(vec![]));
     SubagentContext {
@@ -55,6 +64,7 @@ fn host_context(workspace: &Path, config: Config) -> SubagentContext {
         provider_resolver: None,
         notifications: None,
         budget: None,
+        extension_definitions,
     }
 }
 
@@ -121,6 +131,81 @@ fn host_registry_applies_global_timeout_and_refreshes_on_context_update() {
     host.update_context(host_context(&workspace, updated));
     assert_eq!(registry_names(&host), vec!["default", "extra", "reviewer"]);
     assert_eq!(host.registry().get("extra").unwrap().timeout_ms, Some(700));
+}
+
+#[test]
+fn host_registry_merges_extension_definitions_below_config_and_validates_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let mut config = test_config();
+    config.subagent.timeout_ms = Some(700);
+    config.subagents.insert(
+        "worker".to_string(),
+        SubagentDefinitionConfig {
+            description: "config worker".to_string(),
+            prompt: Some("CONFIG PROMPT".to_string()),
+            max_turns: Some(2),
+            ..SubagentDefinitionConfig::default()
+        },
+    );
+    let extension_definitions = vec![
+        SubagentDefinition::named("default")
+            .with_description("extension default")
+            .with_prompt("EXT DEFAULT")
+            .with_max_turns(1),
+        SubagentDefinition::named("worker")
+            .with_description("extension worker")
+            .with_timeout_ms(50)
+            .with_max_turns(9),
+        SubagentDefinition::named("reviewer")
+            .with_description("extension reviewer")
+            .with_max_turns(3),
+    ];
+    let host = SubagentHost::new(host_context_with_definitions(
+        &workspace,
+        config.clone(),
+        extension_definitions,
+    ))
+    .unwrap();
+    assert_eq!(registry_names(&host), vec!["default", "reviewer", "worker"]);
+    let default = host.registry().default_definition().cloned().unwrap();
+    assert_eq!(default.description, "extension default");
+    assert_eq!(default.timeout_ms, Some(700));
+    assert_eq!(default.max_turns, Some(1));
+    let reviewer = host.resolve_definition("reviewer").unwrap();
+    assert_eq!(reviewer.description, "extension reviewer");
+    assert_eq!(reviewer.timeout_ms, Some(700));
+    let worker = host.resolve_definition("worker").unwrap();
+    assert_eq!(worker.description, "config worker");
+    assert_eq!(worker.prompt.as_deref(), Some("CONFIG PROMPT"));
+    assert_eq!(worker.max_turns, Some(2));
+    assert_eq!(worker.timeout_ms, Some(700));
+
+    for (definition, needle) in [
+        (
+            SubagentDefinition::named("bad").with_model("missing-model"),
+            "unknown model `missing-model`",
+        ),
+        (
+            SubagentDefinition::named("bad").with_max_turns(0),
+            "max_turns must be at least 1",
+        ),
+    ] {
+        let error = SubagentHost::new(host_context_with_definitions(
+            &workspace,
+            config.clone(),
+            vec![definition],
+        ))
+        .err()
+        .expect("invalid extension definition must fail host construction");
+        assert_eq!(error.kind, loom_core::ErrorKind::Config);
+        assert!(
+            error.message.contains("invalid subagent definition `bad`"),
+            "{error}"
+        );
+        assert!(error.message.contains(needle), "{error}");
+    }
 }
 
 async fn run_timeout_case(global_ms: Option<u64>, definition_ms: Option<u64>) -> (String, bool) {

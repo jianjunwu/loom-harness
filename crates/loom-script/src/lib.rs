@@ -75,8 +75,8 @@
 //! Runtime registration, mutation, and UI access require operation tokens:
 //! `tool:register`, `command:register`, `provider:register`, `hook:register`,
 //! `middleware:register`, `skill:register`, `template:register`,
-//! `event:subscribe`, `session:write` (for `loom.append_entry`), and
-//! `ui:request` (for extension UI broker calls).
+//! `subagent:register`, `event:subscribe`, `session:write` (for
+//! `loom.append_entry`), and `ui:request` (for extension UI broker calls).
 //!
 //! [`ExtensionHost::reload_if_changed`] fingerprints every regular file under
 //! the extension directories (scripts, manifests, and resources) and builds a
@@ -160,8 +160,11 @@
 //! called at least once the returned array is ignored; otherwise the returned
 //! array is emitted after the callback returns. `{ type = "error", error =
 //! "message" }` is accepted as shorthand for a provider error event.
-//! `loom.register_skill` and `loom.register_template` expose skills and prompt
-//! templates through [`ExtensionSet`].
+//! `loom.register_skill`, `loom.register_template`, and `loom.register_subagent`
+//! expose skills, prompt templates, and subagent definitions through
+//! [`ExtensionSet`]. `loom.register_subagent{ name, description?, prompt?,
+//! model?, tools?, disallowed_tools?, permission_mode?, max_turns?,
+//! timeout_ms? }` validates the definition before recording it.
 //!
 //! # Extension UI
 //!
@@ -224,6 +227,7 @@ pub use loom_ext::{
     HostCapabilities, RegisteredCommand, RegisteredSkill, RegisteredTemplate,
     SessionShutdownReason, SessionStartReason,
 };
+pub use loom_subagent::SubagentDefinition;
 pub use set::ExtensionSet;
 
 /// Extension API version implemented by this runtime (matches

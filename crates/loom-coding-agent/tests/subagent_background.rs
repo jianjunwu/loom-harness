@@ -45,13 +45,17 @@ default_background = true
     assert!(parsed.subagent.resolved_default_background());
 
     let base = Config {
+        trust_project: true,
         subagent: SubagentSettings {
             default_background: Some(true),
             ..SubagentSettings::default()
         },
         ..Config::default()
     };
-    let empty = Config::default();
+    let empty = Config {
+        trust_project: true,
+        ..Config::default()
+    };
     assert_eq!(
         base.merged_with(&empty).subagent.default_background,
         Some(true)

@@ -57,6 +57,17 @@ loom.register_template{
   description = "Summarize $1",
   template = "Summarize $1 in ${2:-one sentence}.",
 }
+loom.register_subagent{
+  name = "worker",
+  description = "Background worker",
+  prompt = "Do the task carefully.",
+  model = "test-model",
+  tools = { "read", "bash" },
+  disallowed_tools = { "delegate" },
+  permission_mode = "accept-edits",
+  max_turns = 4,
+  timeout_ms = 5000,
+}
 loom.register_command{
   name = "hello",
   description = "Greets and records",
@@ -94,6 +105,24 @@ loom.register_command{
             "Summarize $1 in ${2:-one sentence}.",
         )]
     );
+    let subagents = set.snapshot().subagents();
+    assert_eq!(subagents.len(), 1);
+    let worker = &subagents[0];
+    assert_eq!(worker.name, "worker");
+    assert_eq!(worker.description, "Background worker");
+    assert_eq!(worker.prompt.as_deref(), Some("Do the task carefully."));
+    assert_eq!(worker.model.as_deref(), Some("test-model"));
+    assert_eq!(
+        worker.tools,
+        Some(vec!["read".to_string(), "bash".to_string()])
+    );
+    assert_eq!(worker.disallowed_tools, vec!["delegate".to_string()]);
+    assert_eq!(
+        worker.permission_mode.as_ref().map(|mode| mode.as_str()),
+        Some("accept-edits")
+    );
+    assert_eq!(worker.max_turns, Some(4));
+    assert_eq!(worker.timeout_ms, Some(5000));
     let commands = set.commands();
     assert_eq!(commands.len(), 1);
     assert_eq!(commands[0].name, "hello");
@@ -120,6 +149,7 @@ async fn skills_and_templates_override_by_name_across_extensions() {
         r#"
 loom.register_skill{ name = "shared", description = "first", instructions = "one" }
 loom.register_template{ name = "shared", description = "first", template = "one" }
+loom.register_subagent{ name = "shared", description = "first", max_turns = 1 }
 "#,
     );
     write_script(
@@ -128,6 +158,7 @@ loom.register_template{ name = "shared", description = "first", template = "one"
         r#"
 loom.register_skill{ name = "shared", description = "second", instructions = "two" }
 loom.register_template{ name = "shared", description = "second", template = "two" }
+loom.register_subagent{ name = "shared", description = "second", max_turns = 2 }
 "#,
     );
     let host = ExtensionHost::load_with_options(
@@ -144,6 +175,55 @@ loom.register_template{ name = "shared", description = "second", template = "two
         set.templates(),
         vec![RegisteredTemplate::new("shared", "second", "two")]
     );
+    let subagents = set.snapshot().subagents();
+    assert_eq!(subagents.len(), 1);
+    assert_eq!(subagents[0].name, "shared");
+    assert_eq!(subagents[0].description, "second");
+    assert_eq!(subagents[0].max_turns, Some(2));
+}
+
+#[test]
+fn register_subagent_validates_definition_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    let cases = [
+        (
+            "invalid_name.lua",
+            "loom.register_subagent{ name = \" padded \" }\n",
+            "leading or trailing whitespace",
+        ),
+        (
+            "zero_turns.lua",
+            "loom.register_subagent{ name = \"zero_turns\", max_turns = 0 }\n",
+            "max_turns must be at least 1",
+        ),
+        (
+            "bad_mode.lua",
+            "loom.register_subagent{ name = \"bad_mode\", permission_mode = \"yolo\" }\n",
+            "unsupported permission_mode",
+        ),
+        (
+            "bad_tools.lua",
+            "loom.register_subagent{ name = \"bad_tools\", tools = \"read\" }\n",
+            "`tools` must be a table",
+        ),
+    ];
+    for (file, source, _) in cases {
+        write_script(dir.path(), file, source);
+    }
+    let host = ExtensionHost::load_with_options(
+        dir.path(),
+        None,
+        ExtensionOptions::default().with_workspace_trusted(true),
+    );
+    let set = host.current();
+    assert!(set.snapshot().subagents().is_empty());
+    let errors = set.load_errors();
+    for (_, _, expected) in cases {
+        assert!(
+            errors.iter().any(|error| error.message.contains(expected)),
+            "missing `{expected}` in {errors:?}"
+        );
+    }
 }
 
 #[test]

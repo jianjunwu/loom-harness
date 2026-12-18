@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use loom_core::{Hook, LoomError, ModelProvider, Tool};
 use loom_ext::{EventKind, ExtensionSnapshot, RegisteredSkill, RegisteredTemplate};
+use loom_subagent::SubagentDefinition;
 
 use crate::actor::ActorHandle;
 use crate::hook::EventDispatchHook;
@@ -80,6 +81,10 @@ impl ExtensionSet {
         self.snapshot.templates()
     }
 
+    pub fn subagents(&self) -> Vec<SubagentDefinition> {
+        self.snapshot.subagents()
+    }
+
     /// Metadata for every planned extension, including load errors.
     pub fn extensions(&self) -> Vec<ExtensionInfo> {
         self.metadata.clone()
@@ -104,6 +109,7 @@ impl ExtensionSet {
             && self.snapshot.providers().is_empty()
             && self.snapshot.skills().is_empty()
             && self.snapshot.templates().is_empty()
+            && self.snapshot.subagents().is_empty()
             && !self.has_event_handlers()
     }
 }

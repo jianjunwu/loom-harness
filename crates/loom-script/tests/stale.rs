@@ -66,6 +66,9 @@ local calls = {
   register_template = function()
     loom.register_template{ name = "late_template", template = "late" }
   end,
+  register_subagent = function()
+    loom.register_subagent{ name = "late_subagent" }
+  end,
   append_entry = function()
     loom.append_entry{ namespace = "late", data = { late = true } }
   end,
@@ -125,6 +128,7 @@ loom.register_tool{
         "register_middleware",
         "register_skill",
         "register_template",
+        "register_subagent",
         "append_entry",
     ] {
         let result = old_tool
@@ -150,6 +154,7 @@ loom.register_tool{
     assert!(set_v2.middlewares().is_empty());
     assert!(set_v2.skills().is_empty());
     assert!(set_v2.templates().is_empty());
+    assert!(set_v2.snapshot().subagents().is_empty());
     assert!(set_v2.hooks().is_empty());
     assert!(sink.entries.lock().unwrap().is_empty());
 

@@ -29,9 +29,10 @@
 //! [`ExtensionHost::begin_generation`] activates the next generation and yields
 //! an [`ExtensionBuilder`]; [`ExtensionHost::publish`] swaps a finished
 //! snapshot atomically. Registration order is load order then registration
-//! order within each extension. Tools, commands, providers, skills, and
-//! templates override earlier registrations by name (last wins, ordered by the
-//! winning registration); hooks, middleware, and event handlers append in
+//! order within each extension. Tools, commands, providers, skills,
+//! templates, and subagent definitions override earlier registrations by name
+//! (last wins, ordered by the winning registration); hooks, middleware, and
+//! event handlers append in
 //! registration order. Unregistering a winner removes it without re-revealing
 //! overridden entries.
 //!
@@ -69,8 +70,8 @@ pub use api::{
 pub use capability::{
     COMMAND_REGISTER, CapabilityGrant, CapabilitySet, EVENT_SUBSCRIBE, HOOK_REGISTER,
     HostCapabilities, MIDDLEWARE_REGISTER, PROVIDER_REGISTER, RESOURCE_REGISTER, SESSION_WRITE,
-    SKILL_REGISTER, STANDARD_CAPABILITIES, TEMPLATE_REGISTER, TOOL_REGISTER, UI_REQUEST,
-    validate_capability_token,
+    SKILL_REGISTER, STANDARD_CAPABILITIES, SUBAGENT_REGISTER, TEMPLATE_REGISTER, TOOL_REGISTER,
+    UI_REQUEST, validate_capability_token,
 };
 pub use context::{CommandContext, EntrySink, ExtensionContext, GenerationClock};
 pub use event::{

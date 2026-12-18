@@ -551,6 +551,14 @@ fn build_generation(
                                 });
                             }
                         }
+                        RegistrationDescriptor::Subagent { definition } => {
+                            if let Err(error) = api.register_subagent(definition) {
+                                registration_errors.push(ExtensionError {
+                                    source: source.clone(),
+                                    message: error.message,
+                                });
+                            }
+                        }
                     }
                 }
                 if !hook_regs.is_empty() {

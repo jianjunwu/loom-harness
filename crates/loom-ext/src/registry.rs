@@ -14,6 +14,7 @@ use std::sync::Arc;
 use loom_core::{
     Hook, HookRegistry, LoomError, Middleware, MiddlewareRegistry, ModelProvider, Tool,
 };
+use loom_subagent::SubagentDefinition;
 use serde::{Deserialize, Serialize};
 
 use crate::api::{
@@ -87,6 +88,7 @@ pub(crate) struct RegistrationState {
     middlewares: Vec<Registration<Arc<dyn Middleware>>>,
     skills: Vec<Registration<RegisteredSkill>>,
     templates: Vec<Registration<RegisteredTemplate>>,
+    subagents: Vec<Registration<SubagentDefinition>>,
     handlers: Vec<Registration<RegisteredHandlerEntry>>,
 }
 
@@ -210,6 +212,7 @@ impl ExtensionRegistry {
             || remove_by_id(&mut state.middlewares, &handle)
             || remove_by_id(&mut state.skills, &handle)
             || remove_by_id(&mut state.templates, &handle)
+            || remove_by_id(&mut state.subagents, &handle)
             || remove_by_id(&mut state.handlers, &handle);
         if removed {
             Ok(())
@@ -243,6 +246,7 @@ impl ExtensionRegistry {
             middlewares: active_values(state.middlewares),
             skills: active_values(state.skills),
             templates: active_values(state.templates),
+            subagents: active_values(state.subagents),
             handlers: active_values(state.handlers),
             errors: self.errors,
         }
@@ -421,6 +425,25 @@ impl ExtensionRegistry {
         );
         Ok(handle)
     }
+
+    pub(crate) fn add_subagent(
+        &mut self,
+        context: &ExtensionContext,
+        definition: SubagentDefinition,
+    ) -> Result<RegistrationHandle, LoomError> {
+        require_name("subagent", &definition.name)?;
+        definition.validate()?;
+        let name = definition.name.clone();
+        let handle = allocate(&mut self.registrations, context);
+        push_named(
+            &mut self.registrations.subagents,
+            &handle,
+            &name,
+            definition,
+            |definition| definition.name.clone(),
+        );
+        Ok(handle)
+    }
 }
 
 /// Immutable published generation of extensions, registrations, and load
@@ -440,6 +463,7 @@ pub struct ExtensionSnapshot {
     pub(crate) middlewares: Vec<Arc<dyn Middleware>>,
     pub(crate) skills: Vec<RegisteredSkill>,
     pub(crate) templates: Vec<RegisteredTemplate>,
+    pub(crate) subagents: Vec<SubagentDefinition>,
     pub(crate) handlers: Vec<RegisteredHandlerEntry>,
     pub(crate) errors: Vec<ExtensionError>,
 }
@@ -468,6 +492,7 @@ impl ExtensionSnapshot {
             middlewares: Vec::new(),
             skills: Vec::new(),
             templates: Vec::new(),
+            subagents: Vec::new(),
             handlers: Vec::new(),
             errors: Vec::new(),
         }
@@ -557,6 +582,10 @@ impl ExtensionSnapshot {
         self.templates.clone()
     }
 
+    pub fn subagents(&self) -> Vec<SubagentDefinition> {
+        self.subagents.clone()
+    }
+
     /// Load errors recorded while building this generation.
     pub fn errors(&self) -> Vec<ExtensionError> {
         self.errors.clone()
@@ -614,6 +643,7 @@ impl fmt::Debug for ExtensionSnapshot {
             .field("middlewares", &self.middlewares.len())
             .field("skills", &self.skills.len())
             .field("templates", &self.templates.len())
+            .field("subagents", &self.subagents.len())
             .field("handlers", &self.handlers.len())
             .field("errors", &self.errors.len())
             .finish()

@@ -181,6 +181,7 @@ max_concurrent = 2
     );
 
     let base = Config {
+        trust_project: true,
         subagent: SubagentSettings {
             max_concurrent: Some(2),
             max_turns: Some(5),
@@ -193,6 +194,7 @@ max_concurrent = 2
         ..Config::default()
     };
     let overlay = Config {
+        trust_project: true,
         subagent: SubagentSettings {
             max_concurrent: Some(1),
             max_turns: None,

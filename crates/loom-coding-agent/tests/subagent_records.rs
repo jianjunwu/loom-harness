@@ -342,6 +342,7 @@ fn host_context(
         provider_resolver: None,
         notifications: None,
         budget: None,
+        extension_definitions: Vec::new(),
     }
 }
 

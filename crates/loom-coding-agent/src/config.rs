@@ -457,7 +457,13 @@ impl Config {
             retry: self.retry.merged_with(&overlay.retry),
             tools: self.tools.merged_with(&overlay.tools),
             media: self.media.merged_with(&overlay.media),
-            subagent: self.subagent.merged_with(&overlay.subagent),
+            // Subagent bounds (concurrency, depth, timeout, budget) are
+            // project-controlled only when the workspace is trusted.
+            subagent: if merge_provider_network {
+                self.subagent.merged_with(&overlay.subagent)
+            } else {
+                self.subagent.clone()
+            },
             subagents,
             // UI preferences are user-controlled presentation settings; project
             // config must not override the user's terminal appearance.

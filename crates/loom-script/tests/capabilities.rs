@@ -229,6 +229,11 @@ async fn runtime_registrations_require_operation_capability_tokens() {
             "loom.register_template{ name = \"t\", template = \"x\" }\n",
         ),
         (
+            "no_subagent",
+            "subagent:register",
+            "loom.register_subagent{ name = \"s\" }\n",
+        ),
+        (
             "no_session_write",
             "session:write",
             "loom.append_entry{ namespace = \"n\", data = { ok = true } }\n",
@@ -255,6 +260,7 @@ async fn runtime_registrations_require_operation_capability_tokens() {
     assert!(set.middlewares().is_empty());
     assert!(set.skills().is_empty());
     assert!(set.templates().is_empty());
+    assert!(set.snapshot().subagents().is_empty());
 
     let errors = set.load_errors();
     for (dir_name, token, _) in ops {

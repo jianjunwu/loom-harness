@@ -3,10 +3,15 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use loom_core::{ErrorKind, HookEvent, LoomError};
 use loom_ext::*;
+use loom_subagent::SubagentDefinition;
 use serde_json::json;
 
 mod support;
 use support::*;
+
+fn subagent(name: &str) -> SubagentDefinition {
+    SubagentDefinition::named(name).with_description(format!("definition {name}"))
+}
 
 fn requires_without(token: &str) -> Vec<&'static str> {
     STANDARD_CAPABILITIES
@@ -34,6 +39,7 @@ impl Extension for FullExtension {
         api.register_middleware(recording_middleware("mw"))?;
         api.register_skill(RegisteredSkill::new("skill", "a skill", "do it"))?;
         api.register_template(RegisteredTemplate::new("tpl", "a template", "hello $1"))?;
+        api.register_subagent(subagent("worker"))?;
         api.on(
             EventKind::AgentStart,
             recording_handler("handler", &Arc::new(Mutex::new(Vec::new())), false),
@@ -91,6 +97,9 @@ fn extension_setup_registers_all_surfaces() {
         assert_eq!(snapshot.skills()[0].name, "skill");
         assert_eq!(snapshot.templates().len(), 1);
         assert_eq!(snapshot.templates()[0].template, "hello $1");
+        assert_eq!(snapshot.subagents().len(), 1);
+        assert_eq!(snapshot.subagents()[0].name, "worker");
+        assert_eq!(snapshot.subagents()[0].description, "definition worker");
         assert_eq!(snapshot.event_handlers(EventKind::AgentStart).len(), 1);
         assert!(snapshot.errors().is_empty());
     });
@@ -220,6 +229,22 @@ fn missing_operation_capabilities_reject_without_registering() {
         assert_eq!(error.kind, ErrorKind::Permission);
     }
     assert!(builder.finish().templates().is_empty());
+
+    // register_subagent
+    let host = ExtensionHost::default();
+    let mut builder = host.begin_generation();
+    {
+        let mut api = builder
+            .begin_extension(
+                "ext",
+                manifest_with_requires("ext", &requires_without(SUBAGENT_REGISTER)),
+            )
+            .unwrap();
+        let error = api.register_subagent(subagent("worker")).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Permission);
+        assert!(error.message.contains(SUBAGENT_REGISTER));
+    }
+    assert!(builder.finish().subagents().is_empty());
 
     // on (event subscribe)
     let host = ExtensionHost::default();
@@ -484,6 +509,9 @@ impl Extension for NamedExtension {
                 marker.clone(),
                 marker.clone(),
             ))?;
+            api.register_subagent(
+                SubagentDefinition::named(name).with_description(marker.clone()),
+            )?;
         }
         Ok(())
     }
@@ -552,6 +580,13 @@ fn later_named_registrations_override_earlier_ones() {
         let template_names: Vec<_> = snapshot.templates().into_iter().map(|t| t.name).collect();
         assert_eq!(template_names, ["y", "x"]);
         assert_eq!(snapshot.templates()[1].template, "b1");
+        let subagent_names: Vec<_> = snapshot
+            .subagents()
+            .into_iter()
+            .map(|definition| definition.name)
+            .collect();
+        assert_eq!(subagent_names, ["y", "x"]);
+        assert_eq!(snapshot.subagents()[1].description, "b1");
     });
 }
 
@@ -824,6 +859,7 @@ fn empty_registration_names_are_rejected() {
                         PROVIDER_REGISTER,
                         SKILL_REGISTER,
                         TEMPLATE_REGISTER,
+                        SUBAGENT_REGISTER,
                     ],
                 ),
             )
@@ -850,6 +886,10 @@ fn empty_registration_names_are_rejected() {
             .register_template(RegisteredTemplate::new("", "d", "t"))
             .unwrap_err();
         assert_eq!(error.kind, ErrorKind::InvalidRequest);
+        let error = api.register_subagent(subagent("  ")).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::InvalidRequest);
+        let error = api.register_subagent(subagent(" padded ")).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::InvalidRequest);
     }
     let snapshot = builder.finish();
     assert!(snapshot.tools().is_empty());
@@ -857,4 +897,41 @@ fn empty_registration_names_are_rejected() {
     assert!(snapshot.providers().is_empty());
     assert!(snapshot.skills().is_empty());
     assert!(snapshot.templates().is_empty());
+    assert!(snapshot.subagents().is_empty());
+}
+
+#[test]
+fn register_subagent_rejects_stale_generation_and_unregisters_active_handles() {
+    let host = ExtensionHost::default();
+    let mut builder1 = host.begin_generation();
+    let mut stale_api = builder1
+        .begin_extension(
+            "stale",
+            manifest_with_requires("stale", &[SUBAGENT_REGISTER]),
+        )
+        .unwrap();
+    let builder2 = host.begin_generation();
+    let error = stale_api.register_subagent(subagent("late")).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::InvalidRequest);
+    assert!(
+        error.message.contains("stale extension generation"),
+        "{}",
+        error.message
+    );
+    drop(stale_api);
+    drop(builder2);
+    let snapshot = builder1.finish();
+    assert!(snapshot.subagents().is_empty());
+
+    let host = ExtensionHost::default();
+    let mut builder = host.begin_generation();
+    let handle;
+    {
+        let mut api = builder
+            .begin_extension("ext", manifest_with_requires("ext", &[SUBAGENT_REGISTER]))
+            .unwrap();
+        handle = api.register_subagent(subagent("worker")).unwrap();
+    }
+    builder.unregister(handle).unwrap();
+    assert!(builder.finish().subagents().is_empty());
 }

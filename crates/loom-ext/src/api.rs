@@ -6,12 +6,13 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use loom_core::{Hook, LoomError, Middleware, ModelProvider, Tool};
+use loom_subagent::SubagentDefinition;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::capability::{
     COMMAND_REGISTER, CapabilityGrant, EVENT_SUBSCRIBE, HOOK_REGISTER, MIDDLEWARE_REGISTER,
-    PROVIDER_REGISTER, SKILL_REGISTER, TEMPLATE_REGISTER, TOOL_REGISTER,
+    PROVIDER_REGISTER, SKILL_REGISTER, SUBAGENT_REGISTER, TEMPLATE_REGISTER, TOOL_REGISTER,
 };
 use crate::context::{CommandContext, ExtensionContext};
 use crate::event::{EventHandler, EventKind, Generation, SessionShutdownReason};
@@ -303,6 +304,14 @@ impl<'a> ExtensionApi<'a> {
     ) -> Result<RegistrationHandle, LoomError> {
         self.authorize(TEMPLATE_REGISTER)?;
         self.registry.add_template(&self.context, template)
+    }
+
+    pub fn register_subagent(
+        &mut self,
+        definition: SubagentDefinition,
+    ) -> Result<RegistrationHandle, LoomError> {
+        self.authorize(SUBAGENT_REGISTER)?;
+        self.registry.add_subagent(&self.context, definition)
     }
 
     pub fn append_entry(&self, namespace: &str, data: Value) -> Result<String, LoomError> {

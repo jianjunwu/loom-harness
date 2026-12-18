@@ -127,7 +127,10 @@ limit_tokens = 100
     .unwrap();
     assert!(disabled.subagent.resolved_budget().is_none());
 
-    let mut base = Config::default();
+    let mut base = Config {
+        trust_project: true,
+        ..Config::default()
+    };
     base.subagent.budget = Some(SubagentBudgetSettings {
         enabled: Some(true),
         enforce_limit: None,
@@ -136,7 +139,10 @@ limit_tokens = 100
         sampling_token_weight: Some(2.0),
         prefill_token_weight: None,
     });
-    let mut overlay = Config::default();
+    let mut overlay = Config {
+        trust_project: true,
+        ..Config::default()
+    };
     overlay.subagent.budget = Some(SubagentBudgetSettings {
         enabled: None,
         enforce_limit: Some(false),

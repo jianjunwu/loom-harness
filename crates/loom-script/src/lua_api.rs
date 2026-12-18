@@ -8,10 +8,12 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use loom_core::PermissionMode;
 use loom_ext::{
     COMMAND_REGISTER, EVENT_SUBSCRIBE, HOOK_REGISTER, MIDDLEWARE_REGISTER, PROVIDER_REGISTER,
-    SKILL_REGISTER, TEMPLATE_REGISTER, TOOL_REGISTER,
+    SKILL_REGISTER, SUBAGENT_REGISTER, TEMPLATE_REGISTER, TOOL_REGISTER,
 };
+use loom_subagent::SubagentDefinition;
 use mlua::{Function, Lua, Result as LuaResult, Table, Value};
 use serde_json::json;
 
@@ -92,6 +94,58 @@ fn optional_string(table: &Table, key: &str, context: &str) -> LuaResult<String>
         Value::String(s) => Ok(s.to_string_lossy()),
         other => Err(reg_err(format!(
             "{context}: `{key}` must be a string, got {}",
+            other.type_name()
+        ))),
+    }
+}
+
+fn optional_string_option(table: &Table, key: &str, context: &str) -> LuaResult<Option<String>> {
+    match field(table, key) {
+        Value::Nil => Ok(None),
+        Value::String(s) => Ok(Some(s.to_string_lossy())),
+        other => Err(reg_err(format!(
+            "{context}: `{key}` must be a string, got {}",
+            other.type_name()
+        ))),
+    }
+}
+
+fn optional_string_list(table: &Table, key: &str, context: &str) -> LuaResult<Option<Vec<String>>> {
+    match field(table, key) {
+        Value::Nil => Ok(None),
+        Value::Table(values) => {
+            let len = values.raw_len();
+            let mut items = Vec::with_capacity(len);
+            for index in 1..=len {
+                match values.raw_get::<Value>(index)? {
+                    Value::String(s) => items.push(s.to_string_lossy()),
+                    other => {
+                        return Err(reg_err(format!(
+                            "{context}: `{key}[{index}]` must be a string, got {}",
+                            other.type_name()
+                        )));
+                    }
+                }
+            }
+            Ok(Some(items))
+        }
+        other => Err(reg_err(format!(
+            "{context}: `{key}` must be a table, got {}",
+            other.type_name()
+        ))),
+    }
+}
+
+fn optional_unsigned(table: &Table, key: &str, context: &str) -> LuaResult<Option<u64>> {
+    match field(table, key) {
+        Value::Nil => Ok(None),
+        Value::Integer(value) if value >= 0 => Ok(Some(value as u64)),
+        Value::Number(value) if value >= 0.0 && value.fract() == 0.0 => Ok(Some(value as u64)),
+        Value::Integer(_) | Value::Number(_) => Err(reg_err(format!(
+            "{context}: `{key}` must be a non-negative integer"
+        ))),
+        other => Err(reg_err(format!(
+            "{context}: `{key}` must be a number, got {}",
             other.type_name()
         ))),
     }
@@ -387,6 +441,57 @@ pub(crate) fn setup_lua(lua: &Lua, state: &Rc<RefCell<SetupState>>) -> LuaResult
         Ok(())
     })?;
     loom.set("register_template", register_template)?;
+
+    let state_ref = Rc::clone(state);
+    let register_subagent = lua.create_function(move |_, arg: Value| -> LuaResult<()> {
+        begin_registration(&state_ref, "loom.register_subagent", SUBAGENT_REGISTER)?;
+        let spec = expect_table(arg, "loom.register_subagent")?;
+        let name = required_string(&spec, "name", "loom.register_subagent")?;
+        let context = format!("loom.register_subagent `{name}`");
+        let description = optional_string(&spec, "description", &context)?;
+        let prompt = optional_string_option(&spec, "prompt", &context)?;
+        let model = optional_string_option(&spec, "model", &context)?;
+        let tools = optional_string_list(&spec, "tools", &context)?;
+        let disallowed_tools =
+            optional_string_list(&spec, "disallowed_tools", &context)?.unwrap_or_default();
+        let permission_mode = match field(&spec, "permission_mode") {
+            Value::Nil => None,
+            Value::String(s) => Some(PermissionMode::new(s.to_string_lossy())),
+            other => {
+                return Err(reg_err(format!(
+                    "{context}: `permission_mode` must be a string, got {}",
+                    other.type_name()
+                )));
+            }
+        };
+        let max_turns = optional_unsigned(&spec, "max_turns", &context)?
+            .map(|value| {
+                usize::try_from(value)
+                    .map_err(|_| reg_err(format!("{context}: `max_turns` is out of range")))
+            })
+            .transpose()?;
+        let timeout_ms = optional_unsigned(&spec, "timeout_ms", &context)?;
+        let definition = SubagentDefinition {
+            name,
+            description,
+            prompt,
+            model,
+            tools,
+            disallowed_tools,
+            permission_mode,
+            max_turns,
+            timeout_ms,
+        };
+        definition
+            .validate()
+            .map_err(|error| reg_err(format!("{context}: {}", error.message)))?;
+        state_ref
+            .borrow_mut()
+            .registrations
+            .push(RegistrationDescriptor::Subagent { definition });
+        Ok(())
+    })?;
+    loom.set("register_subagent", register_subagent)?;
 
     let state_ref = Rc::clone(state);
     let append_entry = lua.create_function(move |_, arg: Value| -> LuaResult<String> {

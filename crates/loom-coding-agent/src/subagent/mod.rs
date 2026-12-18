@@ -50,6 +50,8 @@ pub struct SubagentContext {
     pub notifications: Option<SubagentNotifications>,
     /// Shared rollout budget for the session tree.
     pub budget: Option<Arc<RolloutBudget>>,
+    /// Subagent definitions registered by loaded extensions.
+    pub extension_definitions: Vec<SubagentDefinition>,
 }
 
 /// Spawns detached background tasks on the ambient tokio runtime.
@@ -99,7 +101,12 @@ pub(crate) fn host_from_inner(inner: Arc<HostInner>) -> SubagentHost {
 
 fn registry_for_context(context: &SubagentContext) -> Result<SubagentRegistry, LoomError> {
     let catalog = build_catalog(&context.config);
-    build_subagent_registry(&context.config, &catalog, &context.provider_name)
+    build_subagent_registry(
+        &context.config,
+        &catalog,
+        &context.provider_name,
+        &context.extension_definitions,
+    )
 }
 
 impl SubagentHost {
@@ -129,8 +136,8 @@ impl SubagentHost {
     }
 
     /// Clone the current definitions registry. Definitions are built-in
-    /// `default` plus config definitions in precedence order with the global
-    /// timeout applied.
+    /// `default`, extension definitions, and config definitions in precedence
+    /// order with the global timeout applied.
     pub fn registry(&self) -> SubagentRegistry {
         self.inner
             .registry

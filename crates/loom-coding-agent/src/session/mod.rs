@@ -26,8 +26,8 @@ use crate::config::{self, Config, ResolvedModel};
 use crate::cost::{CostReport, cost_report_for};
 use crate::extension_ui::{ExtensionUiSlot, extension_ui_slot};
 use crate::extensions::{
-    Extensions, extension_hooks, extension_middlewares, extension_tools, load_session_extensions,
-    select_provider_lua,
+    Extensions, extension_hooks, extension_middlewares, extension_subagents, extension_tools,
+    load_session_extensions, select_provider_lua,
 };
 use crate::mcp::{McpManager, McpServerStatus};
 use crate::permission::{CodingPermissionSnapshot, PlanModeState};
@@ -338,6 +338,7 @@ impl CodingSession {
             provider_resolver: None,
             notifications: Some(notifications.clone()),
             budget: budget.clone(),
+            extension_definitions: extension_subagents(&extensions),
         })?;
         let builtins = construct_builtins(
             &workspace,
@@ -637,6 +638,7 @@ impl CodingSession {
             provider_resolver: None,
             notifications: Some(notifications.clone()),
             budget: budget.clone(),
+            extension_definitions: extension_subagents(&extensions),
         })?;
         let builtins = construct_builtins(
             &workspace,

@@ -389,8 +389,16 @@ pub(crate) fn build_subagent_registry(
     config: &Config,
     catalog: &ModelCatalog,
     parent_provider: &str,
+    extension_definitions: &[SubagentDefinition],
 ) -> Result<SubagentRegistry, LoomError> {
     validate_subagent_config(config, catalog, parent_provider)?;
+    for definition in extension_definitions {
+        definition
+            .validate()
+            .map_err(|error| definition_config_error(&definition.name, error))?;
+        resolve_definition_model(config, catalog, parent_provider, definition)
+            .map_err(|error| definition_config_error(&definition.name, error))?;
+    }
     let default_timeout = config.subagent.resolved_timeout_ms();
     let mut registry = SubagentRegistry::new();
     let mut default = SubagentDefinition::default();
@@ -398,6 +406,15 @@ pub(crate) fn build_subagent_registry(
     registry
         .insert(default)
         .map_err(|error| definition_config_error("default", error))?;
+    // Extension definitions sit between built-ins and config so a same-named
+    // config definition still wins while scripts can replace `default`.
+    for definition in extension_definitions {
+        let mut definition = definition.clone();
+        definition.timeout_ms = definition.timeout_ms.or(default_timeout);
+        registry
+            .insert(definition)
+            .map_err(|error| definition_config_error("extension", error))?;
+    }
     for (name, definition_config) in &config.subagents {
         let mut definition = definition_config.to_definition(name);
         definition.timeout_ms = definition.timeout_ms.or(default_timeout);

@@ -10,7 +10,8 @@ use loom_session::EntryKind;
 use crate::config::{self, Config, ResolvedModel};
 use crate::extensions::{
     extension_command_infos, extension_hooks, extension_infos, extension_middlewares,
-    extension_tools, reload_session_extensions, select_provider, select_provider_lua,
+    extension_subagents, extension_tools, reload_session_extensions, select_provider,
+    select_provider_lua,
 };
 use crate::permission::{CodingPermissionSnapshot, PlanModeState};
 use crate::session_build::{
@@ -151,6 +152,7 @@ impl CodingSession {
             provider_resolver: Some(self.provider_resolver()),
             notifications: Some(self.notifications.clone()),
             budget: self.budget.clone(),
+            extension_definitions: extension_subagents(&self.extensions),
         }
     }
 
@@ -161,6 +163,9 @@ impl CodingSession {
     /// Reconstruct built-ins for the given session identity and plan mode,
     /// then rebuild merged tools, hooks, middlewares, toolkit, and agent.
     fn rebuild_state(&mut self, session_id: &str, plan: &PlanModeState) -> SystemPrompt {
+        // Builtins capture the definition registry when constructed (for the
+        // delegate tool description), so refresh the host before building them.
+        self.subagent.update_context(self.subagent_context());
         let builtins = construct_builtins(
             &self.workspace,
             &self.config,

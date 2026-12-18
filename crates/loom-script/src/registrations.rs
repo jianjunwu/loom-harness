@@ -6,6 +6,7 @@
 //! `loom_ext::ExtensionApi`.
 
 use loom_ext::EventKind;
+use loom_subagent::SubagentDefinition;
 use serde_json::Value as JsonValue;
 
 /// Callback points intercepted by [`loom_core::Hook`].
@@ -107,6 +108,9 @@ pub(crate) enum RegistrationDescriptor {
         name: String,
         description: String,
         template: String,
+    },
+    Subagent {
+        definition: SubagentDefinition,
     },
 }
 

@@ -24,7 +24,7 @@ use crate::config::build_catalog;
 use crate::session_build::{SteerHandle, tool_names_from_definitions};
 use crate::tools::{
     DelegateTool, RESPOND_TO_COORDINATOR_TOOL_NAME, RespondToCoordinatorTool,
-    SEND_MESSAGE_TOOL_NAME, STOP_SUBAGENT_TOOL_NAME, SendMessageTool,
+    SEND_MESSAGE_TOOL_NAME, STOP_SUBAGENT_TOOL_NAME, SendMessageTool, StopSubagentTool,
 };
 
 use super::notifications::notifications_for_context;
@@ -207,8 +207,16 @@ impl SubagentHost {
             ),
             &context.config,
         );
+        let stop_subagent_tool: Arc<dyn Tool> = wrap_child_tool(
+            Arc::new(
+                StopSubagentTool::new(self.clone())
+                    .with_caller_session(child_session_id.to_string()),
+            ),
+            &context.config,
+        );
         let mut delegate_placed = false;
         let mut send_placed = false;
+        let mut stop_placed = false;
         for tool in &parent_tools {
             if tool.name() == DELEGATE_TOOL_NAME {
                 if !delegate_placed {
@@ -221,6 +229,13 @@ impl SubagentHost {
                 if !send_placed {
                     assembled_tools.push(send_message_tool.clone());
                     send_placed = true;
+                }
+                continue;
+            }
+            if tool.name() == STOP_SUBAGENT_TOOL_NAME {
+                if !stop_placed {
+                    assembled_tools.push(stop_subagent_tool.clone());
+                    stop_placed = true;
                 }
                 continue;
             }
@@ -242,6 +257,9 @@ impl SubagentHost {
         }
         if !send_placed {
             assembled_tools.push(send_message_tool);
+        }
+        if !stop_placed {
+            assembled_tools.push(stop_subagent_tool);
         }
         let max_depth = self.inner.runtime.limits().max_depth;
         let mut framework_excluded: Vec<&str> = SUBAGENT_EXCLUDED_TOOLS.to_vec();

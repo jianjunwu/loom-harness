@@ -96,6 +96,9 @@ impl SubagentHost {
                 "child input must not be empty",
             ));
         }
+        // Every tracked or persisted child must still be owned by the caller;
+        // the live runtime registry alone is not an authorization boundary.
+        let link = find_parent_child_record(context, caller_session_id, child_session_id)?;
         let runtime = self.runtime();
         if let Some(status) = runtime.child_status(child_session_id) {
             runtime.send_input(child_session_id, text)?;
@@ -105,7 +108,7 @@ impl SubagentHost {
                 SendMessageOutcome::Resumed
             });
         }
-        self.cold_resume(context, caller_session_id, child_session_id)?;
+        self.cold_resume(context, link, caller_session_id, child_session_id)?;
         runtime.send_input(child_session_id, text)?;
         Ok(SendMessageOutcome::Resumed)
     }
@@ -113,10 +116,10 @@ impl SubagentHost {
     fn cold_resume(
         &self,
         context: &SubagentContext,
+        link: ParentChildRecord,
         caller_session_id: &str,
         child_session_id: &str,
     ) -> Result<(), LoomError> {
-        let link = find_parent_child_record(context, caller_session_id, child_session_id)?;
         let child_session = context.store.load(child_session_id).map_err(|_| {
             LoomError::new(
                 ErrorKind::InvalidRequest,
@@ -175,10 +178,23 @@ impl SubagentHost {
         Ok(())
     }
 
-    /// Stop a running background child. Stopped children emit no completion
-    /// notification.
-    pub fn stop_subagent(&self, child_session_id: &str) -> Result<(), LoomError> {
+    /// Stop a running background child owned by `caller_session_id`. Stopped
+    /// children emit no completion notification.
+    pub(crate) fn stop_subagent_from(
+        &self,
+        caller_session_id: &str,
+        child_session_id: &str,
+    ) -> Result<(), LoomError> {
+        let context = self.context()?;
+        find_parent_child_record(&context, caller_session_id, child_session_id)?;
         self.runtime().stop_child(child_session_id)
+    }
+
+    /// Stop a running background child owned by the host's current session.
+    pub fn stop_subagent(&self, child_session_id: &str) -> Result<(), LoomError> {
+        let context = self.context()?;
+        let caller_session_id = context.session_id.clone();
+        self.stop_subagent_from(&caller_session_id, child_session_id)
     }
 
     /// Deliver a child-to-parent message notification and wake the immediate

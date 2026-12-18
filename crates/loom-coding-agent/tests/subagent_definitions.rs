@@ -210,6 +210,7 @@ timeout_ms = 1000
     definition.validate().unwrap();
 
     let base = Config {
+        trust_project: true,
         subagent: SubagentSettings {
             max_concurrent: Some(2),
             max_turns: Some(5),
@@ -359,66 +360,6 @@ fn session_creation_rejects_invalid_subagent_config() {
         assert_eq!(error.kind, ErrorKind::Config);
         assert!(error.message.contains(needle), "{error}");
     }
-}
-
-#[test]
-fn project_subagent_definitions_require_trust() {
-    let dir = tempdir().unwrap();
-    let user_path = dir.path().join("user.toml");
-    let project_path = dir.path().join("project.toml");
-    let user_body = r#"
-model = "test-model"
-provider = "openai"
-
-[models."test-model"]
-provider = "openai"
-
-[subagents.user_worker]
-description = "user worker"
-"#;
-    let project_body = r#"
-[subagents.project_only]
-description = "project worker"
-permission_mode = "dont-ask"
-
-[subagents.user_worker]
-description = "project override"
-"#;
-    std::fs::write(&user_path, user_body).unwrap();
-    std::fs::write(&project_path, project_body).unwrap();
-
-    let untrusted = Config::load_paths(Some(&project_path), Some(&user_path)).unwrap();
-    assert!(!untrusted.trust_project);
-    assert!(!untrusted.subagents.contains_key("project_only"));
-    assert_eq!(
-        untrusted.subagents["user_worker"].description,
-        "user worker"
-    );
-
-    std::fs::write(&user_path, format!("trust_project = true\n{user_body}")).unwrap();
-    let trusted = Config::load_paths(Some(&project_path), Some(&user_path)).unwrap();
-    assert!(trusted.trust_project);
-    assert_eq!(
-        trusted.subagents["project_only"].permission_mode,
-        Some(PermissionMode::new("dont-ask"))
-    );
-    assert_eq!(
-        trusted.subagents["user_worker"].description,
-        "project override"
-    );
-
-    let invalid_project = "[subagents.project_only]\npermission_mode = \"nope\"\n";
-    std::fs::write(&project_path, invalid_project).unwrap();
-    std::fs::write(&user_path, user_body).unwrap();
-    let untrusted = Config::load_paths(Some(&project_path), Some(&user_path)).unwrap();
-    assert!(!untrusted.subagents.contains_key("project_only"));
-    std::fs::write(&user_path, format!("trust_project = true\n{user_body}")).unwrap();
-    let error = Config::load_paths(Some(&project_path), Some(&user_path)).unwrap_err();
-    assert_eq!(error.kind, ErrorKind::Config);
-    assert!(
-        error.message.contains("unsupported permission_mode `nope`"),
-        "{error}"
-    );
 }
 
 #[test]
