@@ -111,7 +111,7 @@ cargo test -p loom-tui
 cargo test --test agent_loop              # loop behavior
 cargo test --test contract                # type/serde contracts
 cargo test -p loom-coding-agent --features scripting
-cargo run -p loom-coding-agent -- [--workspace DIR]       # TUI on a TTY; --repl for line REPL
+cargo run -p loom-coding-agent -- [--workspace DIR]... [--connect CMD]...  # TUI on a TTY; --repl for line REPL
 cargo run -p loom-coding-agent -- --app-server [--workspace DIR]
 cargo run -p loom-coding-agent -- -p "prompt" [--output-format text|json]
 cargo run -p loom-coding-agent -- ext list|search|install|remove|update ...
@@ -192,7 +192,7 @@ contract set, configuration surface, and pitfalls are in
 - Coding-agent built-in capabilities live in a built-in extension layer (`builtin:*`); later same-name Lua/package registrations replace built-ins deterministically; hooks and middlewares keep built-in order ahead of Lua.
 - MCP lives in `loom-mcp`, not core; project MCP config loads only with `trust_project`; MCP adapters default to sequential execution.
 - App-server runtime failures travel as `session/event` notifications, never as JSON-RPC error responses. `loom-protocol` depends only on `loom-core` and stays wire-only (no client runtime); `loom-app-server` does not depend on the coding agent.
-- The TUI talks to the coding-agent runtime only through `loom-app-client` and the app-server protocol (in-process duplex in `loom`); `loom-tui` never depends on `loom-coding-agent`. The `loom` CLI defaults to the TUI only when stdin and stdout are terminals and `--repl`/`--app-server`/`--print`/help/version are absent; `--repl` or redirected streams use the line REPL. The TUI restores the terminal (alternate screen, raw mode, panic hook) on exit.
+- The TUI talks to the coding-agent runtime only through `loom-app-client` and the app-server protocol (in-process duplex in `loom`); `loom-tui` never depends on `loom-coding-agent`. The `loom` CLI defaults to the TUI only when stdin and stdout are terminals and `--repl`/`--app-server`/`--print`/help/version are absent; `--repl` or redirected streams use the line REPL. Repeatable `--workspace` and `--connect` (a shell command running `--app-server` over stdio) apply only to the TUI; non-TUI modes accept one workspace and no connect. The TUI restores the terminal (alternate screen, raw mode, panic hook) on exit.
 - Context instruction files ignore symlinks and non-regular files; workspace/ancestor `SYSTEM.md` and `APPEND_SYSTEM.md` require `trust_project`; the combined `AGENTS.md` body is capped at 32 KiB.
 - Libraries only emit `tracing` debug spans (`agent.run`, `agent.turn`, `model.call`, `tool.call`, `provider.request`); hosts install any subscriber or exporter.
 
@@ -249,7 +249,8 @@ contract set, configuration surface, and pitfalls are in
   pipes; `crates/loom-tui` tests cover rendering snapshots/`TestBackend`-style
   frames, editor/input, markdown/tool/diff renderers, modal keys, and app
   state; coding-agent `tests/tui_frontend.rs` covers in-process connect and
-  shutdown, and `tests/tui_e2e.rs` drives the real binary through a
+  shutdown, `tests/tui_connections.rs` covers multi-workspace and remote
+  `--connect` spawn/reconnect/child cleanup, and `tests/tui_e2e.rs` drives the real binary through a
   `portable-pty` terminal with `vt100` screen assertions and wiremock SSE
   provider responses (TUI default, `--repl` fallback, alternate-screen restore).
 - Coding-agent tests cover headless CLI/output, permission rules and ask_user,

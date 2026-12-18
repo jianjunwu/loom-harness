@@ -11,6 +11,8 @@ use loom_core::{
 
 use crate::config::{self, Config};
 use crate::frontend::app_server::run_app_server;
+use crate::frontend::cli_args::{CONNECT_NEEDS_TUI, MULTIPLE_WORKSPACES_NEED_TUI};
+use crate::frontend::connections::{LocalWorkspace, TuiLaunch, resolve_tui_settings};
 use crate::frontend::ext_cli;
 use crate::frontend::headless;
 use crate::frontend::repl::{self, CliArgs};
@@ -75,7 +77,24 @@ pub async fn run(args: Vec<String>) -> i32 {
         return 0;
     }
 
-    let workspace = match parsed.workspace.clone() {
+    if tui::should_use_tui(
+        &parsed,
+        std::io::stdin().is_terminal(),
+        std::io::stdout().is_terminal(),
+    ) {
+        return run_tui_mode(parsed).await;
+    }
+
+    if !parsed.connects.is_empty() {
+        eprintln!("error: {CONNECT_NEEDS_TUI}\n\n{}", repl::usage());
+        return 2;
+    }
+    if parsed.workspaces.len() > 1 {
+        eprintln!("error: {MULTIPLE_WORKSPACES_NEED_TUI}\n\n{}", repl::usage());
+        return 2;
+    }
+
+    let workspace = match parsed.workspaces.first().cloned() {
         Some(workspace) => workspace,
         None => match std::env::current_dir() {
             Ok(workspace) => workspace,
@@ -105,36 +124,7 @@ pub async fn run(args: Vec<String>) -> i32 {
         Ok(config) => config,
         Err(error) => return fail(error),
     };
-    if let Some(model) = &parsed.model {
-        config.model = Some(model.clone());
-    }
-    if let Some(mode) = &parsed.permission_mode {
-        config.permission_mode = Some(mode.clone());
-    }
-    if let Some(mode) = &parsed.ui_mode {
-        config.ui.mode = if mode == "auto" {
-            None
-        } else {
-            Some(mode.clone())
-        };
-    }
-    if tui::should_use_tui(
-        &parsed,
-        std::io::stdin().is_terminal(),
-        std::io::stdout().is_terminal(),
-    ) {
-        return match tui::run_tui_frontend(
-            workspace.clone(),
-            config,
-            parsed.resume.clone(),
-            parsed.model.clone(),
-        )
-        .await
-        {
-            Ok(()) => 0,
-            Err(error) => fail(error),
-        };
-    }
+    apply_cli_overrides(&mut config, &parsed);
     let catalog = config::build_catalog(&config);
     let resolved = match crate::session::resolve_requested_model_with_env(
         &mut config,
@@ -162,6 +152,71 @@ pub async fn run(args: Vec<String>) -> i32 {
     };
 
     match repl::run_repl(session).await {
+        Ok(()) => 0,
+        Err(error) => fail(error),
+    }
+}
+
+fn apply_cli_overrides(config: &mut Config, parsed: &CliArgs) {
+    if let Some(model) = &parsed.model {
+        config.model = Some(model.clone());
+    }
+    if let Some(mode) = &parsed.permission_mode {
+        config.permission_mode = Some(mode.clone());
+    }
+    if let Some(mode) = &parsed.ui_mode {
+        config.ui.mode = if mode == "auto" {
+            None
+        } else {
+            Some(mode.clone())
+        };
+    }
+}
+
+async fn run_tui_mode(parsed: CliArgs) -> i32 {
+    let workspace_paths: Vec<PathBuf> =
+        if parsed.workspaces.is_empty() && parsed.connects.is_empty() {
+            match std::env::current_dir() {
+                Ok(workspace) => vec![workspace],
+                Err(error) => {
+                    eprintln!("error: failed to determine current directory: {error}");
+                    return 1;
+                }
+            }
+        } else {
+            parsed.workspaces.clone()
+        };
+    let mut local_workspaces = Vec::with_capacity(workspace_paths.len());
+    for workspace in workspace_paths {
+        let mut config = match Config::load(&workspace) {
+            Ok(config) => config,
+            Err(error) => return fail(error),
+        };
+        apply_cli_overrides(&mut config, &parsed);
+        local_workspaces.push(LocalWorkspace { workspace, config });
+    }
+    let primary_config = match local_workspaces.first() {
+        Some(local) => local.config.clone(),
+        None => match Config::load_paths(None, Config::user_config_path().as_deref()) {
+            Ok(mut config) => {
+                apply_cli_overrides(&mut config, &parsed);
+                config
+            }
+            Err(error) => return fail(error),
+        },
+    };
+    let settings = match resolve_tui_settings(&primary_config) {
+        Ok(settings) => settings,
+        Err(error) => return fail(error),
+    };
+    let launch = TuiLaunch {
+        local_workspaces,
+        connects: parsed.connects.clone(),
+        resume: parsed.resume.clone(),
+        model_override: parsed.model.clone(),
+        settings,
+    };
+    match tui::run_tui_frontend_with(launch).await {
         Ok(()) => 0,
         Err(error) => fail(error),
     }

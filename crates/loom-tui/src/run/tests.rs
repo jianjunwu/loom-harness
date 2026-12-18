@@ -32,6 +32,78 @@ use crate::term::{
 use crate::theme::ThemeMode;
 
 #[test]
+fn connection_identity_resolves_workspace_and_label_from_initialize() {
+    use loom_app_client::{InitializeResult, ServerCapabilities, ServerInfo, WorkspaceInfo};
+
+    let initialized = InitializeResult {
+        server_info: ServerInfo {
+            name: "loom-app-server".to_string(),
+            version: "0.1.0".to_string(),
+        },
+        protocol_version: loom_app_client::PROTOCOL_VERSION,
+        api_version: 0,
+        capabilities: ServerCapabilities::default(),
+        workspace: Some(WorkspaceInfo {
+            root: "/remote/project".to_string(),
+            name: Some("project".to_string()),
+        }),
+    };
+
+    assert_eq!(
+        super::resolve_connection_identity(
+            "remote-1",
+            "ssh host".to_string(),
+            String::new(),
+            &initialized,
+        ),
+        ("ssh host".to_string(), "/remote/project".to_string())
+    );
+    assert_eq!(
+        super::resolve_connection_identity("remote-1", String::new(), String::new(), &initialized,),
+        ("project".to_string(), "/remote/project".to_string())
+    );
+    assert_eq!(
+        super::resolve_connection_identity(
+            "local-1",
+            "local".to_string(),
+            "/local".to_string(),
+            &initialized,
+        ),
+        ("local".to_string(), "/local".to_string())
+    );
+
+    let root_only = InitializeResult {
+        workspace: Some(WorkspaceInfo {
+            root: "/remote/root".to_string(),
+            name: None,
+        }),
+        ..initialized
+    };
+    assert_eq!(
+        super::resolve_connection_identity("remote-1", String::new(), String::new(), &root_only,),
+        ("/remote/root".to_string(), "/remote/root".to_string())
+    );
+
+    let no_workspace = InitializeResult {
+        workspace: None,
+        ..root_only
+    };
+    assert_eq!(
+        super::resolve_connection_identity("remote-2", String::new(), String::new(), &no_workspace,),
+        ("remote-2".to_string(), "remote-2".to_string())
+    );
+    assert_eq!(
+        super::resolve_connection_identity(
+            "remote-2",
+            "fallback".to_string(),
+            String::new(),
+            &no_workspace,
+        ),
+        ("fallback".to_string(), "fallback".to_string())
+    );
+}
+
+#[test]
 fn model_override_is_needed_only_when_snapshot_model_differs() {
     assert!(!model_override_needed(
         Some("claude-sonnet"),

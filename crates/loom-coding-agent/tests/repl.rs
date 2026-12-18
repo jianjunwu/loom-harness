@@ -68,7 +68,8 @@ fn cli_args_empty() {
             resume: None,
             app_server: false,
             repl: false,
-            workspace: None,
+            workspaces: Vec::new(),
+            connects: Vec::new(),
             help: false,
             version: false,
             print: None,
@@ -93,8 +94,8 @@ fn cli_args_repl_flag_and_conflicts() {
     assert!(combined.repl);
     assert_eq!(combined.resume.as_deref(), Some("abc"));
     assert_eq!(
-        combined.workspace.as_deref(),
-        Some(std::path::Path::new("/tmp/ws"))
+        combined.workspaces,
+        vec![std::path::PathBuf::from("/tmp/ws")]
     );
 
     let with_app_server = parse(&["--repl", "--app-server"]).unwrap_err();
@@ -145,29 +146,26 @@ fn cli_args_help_and_version() {
 fn cli_args_app_server_and_workspace_forms() {
     let flag = parse(&["--app-server"]).unwrap();
     assert!(flag.app_server);
-    assert!(flag.workspace.is_none());
+    assert!(flag.workspaces.is_empty());
     assert!(flag.resume.is_none());
 
     let separate = parse(&["--app-server", "--workspace", "/tmp/ws"]).unwrap();
     assert!(separate.app_server);
     assert_eq!(
-        separate.workspace.as_deref(),
-        Some(std::path::Path::new("/tmp/ws"))
+        separate.workspaces,
+        vec![std::path::PathBuf::from("/tmp/ws")]
     );
 
     let equals = parse(&["--workspace=/tmp/other", "--app-server"]).unwrap();
     assert!(equals.app_server);
     assert_eq!(
-        equals.workspace.as_deref(),
-        Some(std::path::Path::new("/tmp/other"))
+        equals.workspaces,
+        vec![std::path::PathBuf::from("/tmp/other")]
     );
 
     let repl = parse(&["--workspace", "/tmp/ws"]).unwrap();
     assert!(!repl.app_server);
-    assert_eq!(
-        repl.workspace.as_deref(),
-        Some(std::path::Path::new("/tmp/ws"))
-    );
+    assert_eq!(repl.workspaces, vec![std::path::PathBuf::from("/tmp/ws")]);
 
     let conflict = parse(&["--resume", "abc", "--app-server"]).unwrap_err();
     assert!(
@@ -183,6 +181,93 @@ fn cli_args_app_server_and_workspace_forms() {
     );
     let empty = parse(&["--workspace="]).unwrap_err();
     assert!(empty.contains("--workspace"), "{empty}");
+}
+
+#[test]
+fn cli_args_workspaces_and_connects_preserve_order() {
+    let parsed = parse(&[
+        "--workspace",
+        "/tmp/a",
+        "--workspace=/tmp/b",
+        "--connect",
+        "ssh host-a loom --app-server",
+        "--connect=ssh host-b loom --app-server",
+    ])
+    .unwrap();
+    assert_eq!(
+        parsed.workspaces,
+        vec![
+            std::path::PathBuf::from("/tmp/a"),
+            std::path::PathBuf::from("/tmp/b"),
+        ]
+    );
+    assert_eq!(
+        parsed.connects,
+        vec![
+            "ssh host-a loom --app-server",
+            "ssh host-b loom --app-server",
+        ]
+    );
+}
+
+#[test]
+fn cli_args_connect_rejects_missing_or_invalid_values() {
+    for args in [
+        vec!["--connect"],
+        vec!["--connect", ""],
+        vec!["--connect", "-x"],
+        vec!["--connect="],
+    ] {
+        let error = parse(&args).unwrap_err();
+        assert!(
+            error.contains("--connect") && error.contains("usage"),
+            "unexpected error for {args:?}: {error}"
+        );
+    }
+    let missing_workspace = parse(&["--workspace", "--connect", "cmd"]).unwrap_err();
+    assert!(
+        missing_workspace.contains("--workspace") && missing_workspace.contains("usage"),
+        "unexpected error: {missing_workspace}"
+    );
+}
+
+#[test]
+fn cli_args_non_tui_rejects_multiple_workspaces_and_connects() {
+    for args in [
+        vec![
+            "--print",
+            "hi",
+            "--workspace",
+            "/tmp/a",
+            "--workspace",
+            "/tmp/b",
+        ],
+        vec!["--repl", "--workspace", "/tmp/a", "--workspace=/tmp/b"],
+        vec![
+            "--app-server",
+            "--workspace",
+            "/tmp/a",
+            "--workspace",
+            "/tmp/b",
+        ],
+    ] {
+        let error = parse(&args).unwrap_err();
+        assert!(
+            error.contains("multiple --workspace") && error.contains("usage"),
+            "unexpected error for {args:?}: {error}"
+        );
+    }
+    for args in [
+        vec!["--print", "hi", "--connect", "cmd"],
+        vec!["--repl", "--connect=cmd"],
+        vec!["--app-server", "--connect", "cmd"],
+    ] {
+        let error = parse(&args).unwrap_err();
+        assert!(
+            error.contains("--connect") && error.contains("terminal UI") && error.contains("usage"),
+            "unexpected error for {args:?}: {error}"
+        );
+    }
 }
 
 #[test]
@@ -216,6 +301,7 @@ fn usage_mentions_key_pieces() {
         "loom [--resume <id>]",
         "loom --app-server",
         "--workspace <dir>",
+        "--connect <command>",
         "/model",
         "/new",
         "/sessions",

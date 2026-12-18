@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use loom_packages::{Consent, PackageManager};
 
 use crate::config::Config;
+use crate::frontend::cli_args::{CONNECT_NEEDS_TUI, MULTIPLE_WORKSPACES_NEED_TUI};
 use crate::frontend::ext_commands::{self, ExtRequest, OpOutcome};
 use crate::packages;
 
@@ -72,6 +73,7 @@ fn parse_ext_args(args: &[String]) -> Result<Option<Parsed>, ExtCliError> {
     }
     let mut project = false;
     let mut workspace: Option<PathBuf> = None;
+    let mut workspace_seen = false;
     let mut approvals: Option<Vec<String>> = None;
     let mut positional: Vec<String> = Vec::new();
     let mut index = 1;
@@ -90,6 +92,10 @@ fn parse_ext_args(args: &[String]) -> Result<Option<Parsed>, ExtCliError> {
                         "--workspace requires a directory".to_string(),
                     ));
                 }
+                if workspace_seen {
+                    return Err(ExtCliError::Usage(MULTIPLE_WORKSPACES_NEED_TUI.to_string()));
+                }
+                workspace_seen = true;
                 workspace = Some(PathBuf::from(value));
                 index += 1;
             }
@@ -114,6 +120,12 @@ fn parse_ext_args(args: &[String]) -> Result<Option<Parsed>, ExtCliError> {
                 approvals = Some(parse_approvals(value)?);
                 index += 1;
             }
+            "--connect" => {
+                return Err(ExtCliError::Usage(CONNECT_NEEDS_TUI.to_string()));
+            }
+            other if other.starts_with("--connect=") => {
+                return Err(ExtCliError::Usage(CONNECT_NEEDS_TUI.to_string()));
+            }
             other if other.starts_with("--workspace=") => {
                 let value = &other["--workspace=".len()..];
                 if value.trim().is_empty() {
@@ -121,6 +133,10 @@ fn parse_ext_args(args: &[String]) -> Result<Option<Parsed>, ExtCliError> {
                         "--workspace requires a directory".to_string(),
                     ));
                 }
+                if workspace_seen {
+                    return Err(ExtCliError::Usage(MULTIPLE_WORKSPACES_NEED_TUI.to_string()));
+                }
+                workspace_seen = true;
                 workspace = Some(PathBuf::from(value));
             }
             other if other.starts_with("--approve-added-capabilities=") => {

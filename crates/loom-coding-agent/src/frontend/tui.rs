@@ -6,20 +6,20 @@
 //! store without depending on the coding-agent runtime directly.
 
 use std::path::PathBuf;
-use std::time::Duration;
 
 use loom_app_client::{AppClient, ClientConfig, EventStream};
 use loom_core::{ErrorKind, LoomError};
-use loom_tui::{RunOptions, SessionTarget, TerminalMode, ThemeMode, TuiError};
+use loom_tui::{RunOptions, SessionTarget, TuiError};
 use tokio::task::JoinHandle;
 
-use crate::config::{self, Config};
+use crate::config::Config;
 use crate::frontend::app_server::app_server_components;
+use crate::frontend::connections::{
+    LocalWorkspace, TuiLaunch, open_connections, resolve_tui_settings,
+};
 use crate::frontend::repl::CliArgs;
 
 const DUPLEX_BYTES: usize = 256 * 1024;
-/// Bound on waiting for the in-process server to observe client EOF.
-const SERVER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Decide whether an interactive invocation should open the terminal UI.
 ///
@@ -41,7 +41,7 @@ pub fn should_use_tui(parsed: &CliArgs, stdin_is_tty: bool, stdout_is_tty: bool)
 /// The TUI renders and resolves extension custom UI, so it advertises the
 /// `extension_ui` capability to the server; headless and REPL connections keep
 /// their own capability sets.
-fn tui_client_config() -> ClientConfig {
+pub(crate) fn tui_client_config() -> ClientConfig {
     ClientConfig::new("loom", env!("CARGO_PKG_VERSION")).with_extension_ui(true)
 }
 
@@ -83,54 +83,44 @@ pub async fn run_tui_frontend(
     resume: Option<String>,
     model_override: Option<String>,
 ) -> Result<(), LoomError> {
-    let theme_mode = match config::resolved_ui_theme(&config)? {
-        Some(theme) => ThemeMode::parse(&theme).unwrap_or(ThemeMode::Auto),
-        None => ThemeMode::Auto,
-    };
-    let terminal_mode = config::resolved_ui_mode(&config)?
-        .as_deref()
-        .and_then(TerminalMode::parse);
-    let notifications = config::resolved_ui_notifications(&config)?;
-    let keymap = config::resolved_ui_keymap(&config)?;
-    let vim = config::resolved_ui_vim(&config)?;
-    let mouse = config::resolved_ui_mouse(&config)?;
-    let (client, events, mut server) = connect_in_process(workspace.clone(), config).await?;
-    let start = match resume {
-        Some(session_id) => SessionTarget::Resume(session_id),
-        None => SessionTarget::New { model: None },
-    };
-    let mut options = RunOptions::new(workspace.display().to_string(), start)
-        .with_theme_mode(theme_mode)
-        .with_notifications(notifications)
-        .with_keymap(keymap)
-        .with_vim(vim)
-        .with_mouse(mouse);
-    if let Some(model) = model_override {
-        options = options.with_model_override(model);
-    }
-    if let Some(mode) = terminal_mode {
+    let settings = resolve_tui_settings(&config)?;
+    run_tui_frontend_with(TuiLaunch {
+        local_workspaces: vec![LocalWorkspace { workspace, config }],
+        connects: Vec::new(),
+        resume,
+        model_override,
+        settings,
+    })
+    .await
+}
+
+/// Run the terminal UI over local workspaces and remote connect commands.
+///
+/// Every connection is opened before the terminal is entered. Local
+/// workspaces come first in listed order, then remote commands. On exit (or a
+/// startup failure) remote children are killed and in-process servers are
+/// awaited with a bounded timeout.
+pub async fn run_tui_frontend_with(launch: TuiLaunch) -> Result<(), LoomError> {
+    let initial_workspace = launch
+        .local_workspaces
+        .first()
+        .map(|local| local.workspace.display().to_string())
+        .unwrap_or_default();
+    let settings = launch.settings.clone();
+    let mut opened = open_connections(&launch).await?;
+    let connections = opened.take_connections();
+    let mut options = RunOptions::new(initial_workspace, SessionTarget::New { model: None })
+        .with_theme_mode(settings.theme_mode)
+        .with_notifications(settings.notifications)
+        .with_keymap(settings.keymap)
+        .with_vim(settings.vim)
+        .with_mouse(settings.mouse);
+    if let Some(mode) = settings.terminal_mode {
         options = options.with_terminal_mode(mode);
     }
-    let tui_result = loom_tui::run_tui(client, events, options).await;
-
-    // `run_tui` consumed the client and event stream, so the server observes
-    // transport EOF and finishes on its own. Bound the wait so a stuck server
-    // cannot hang process exit.
-    let server_result = match tokio::time::timeout(SERVER_SHUTDOWN_TIMEOUT, &mut server).await {
-        Ok(joined) => joined.unwrap_or_else(|error| {
-            Err(LoomError::new(
-                ErrorKind::Internal,
-                format!("in-process app server task failed: {error}"),
-            ))
-        }),
-        Err(_) => {
-            server.abort();
-            let _ = server.await;
-            Ok(())
-        }
-    };
-
-    match (tui_result, server_result) {
+    let tui_result = loom_tui::run_tui_shell(connections, options).await;
+    let finish_result = opened.finish().await;
+    match (tui_result, finish_result) {
         (Err(error), _) => Err(map_tui_error(error)),
         (Ok(()), Err(error)) => Err(error),
         (Ok(()), Ok(())) => Ok(()),
@@ -157,7 +147,8 @@ mod tests {
             resume: None,
             app_server: false,
             repl: false,
-            workspace: None,
+            workspaces: Vec::new(),
+            connects: Vec::new(),
             help: false,
             version: false,
             print: None,

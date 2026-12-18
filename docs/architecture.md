@@ -344,11 +344,15 @@ frontends.
   middlewares keep the established order ahead of Lua middlewares, and resource
   precedence is disk < package-bundled < extension-registered. The library
   runtime modules are embeddable; frontend modules under `frontend/` (`tui`,
-  `repl`, `headless`, `cli`, `ext_cli`, `ext_commands`, `render`,
-  `app_server`) and `main.rs` are thin frontends over the runtime API. The TUI
-  frontend starts the app server in-process over a duplex stream with the same
-  `app_server_components` as `--app-server`, connects `loom-app-client`, and
-  awaits or aborts the server task on exit so no task outlives the process.
+  `connections`, `cli_args`, `repl`, `headless`, `cli`, `ext_cli`,
+  `ext_commands`, `render`, `app_server`) and `main.rs` are thin frontends over
+  the runtime API. The TUI frontend starts one in-process app server per local
+  workspace over a duplex stream with the same `app_server_components` as
+  `--app-server`, connects `loom-app-client`, and also spawns remote
+  `--connect` commands (`sh -c` on Unix, `cmd /C` on Windows) whose stdin and
+  stdout carry the app-server protocol with stderr discarded. It awaits or
+  aborts in-process server tasks on exit and kills/waits every spawned child so
+  no task or process outlives the frontend.
 - Skills are metadata-first (`SKILL.md` frontmatter, body loaded by the `Skill`
   tool); injected metadata and tool output include each skill directory with
   guidance to resolve relative paths against it; project resources under `.loom/` load only when `trust_project` is
@@ -657,7 +661,18 @@ frontends.
   when stdin and stdout are both terminals and none of `--repl`, `--app-server`,
   `--print`, `--help`, or `--version` is set; `--repl` or redirected streams
   fall back to the line REPL, and `--resume`, `--model`,
-  `--permission-mode`, and `--ui-mode` apply to both interactive paths. The
+  `--permission-mode`, and `--ui-mode` apply to both interactive paths. In the
+  TUI, repeatable `--workspace <dir>` options open local connections in listed
+  order and repeatable `--connect <command>` options open remote app-server
+  connections in listed order; with neither, one local connection serves the
+  current directory, and `--connect` without `--workspace` adds no implicit
+  current-directory connection. Each local workspace loads its own layered
+  config with CLI overrides, and presentation settings resolve once from the
+  first local config (or user config for remote-only launches). `--resume`
+  applies only to the first connection; `--model` sets the local config model
+  and connection model override on every connection. `--print`, `--app-server`,
+  `--repl`, and `loom ext` accept at most one `--workspace` and reject
+  `--connect`. The
   display mode follows `CapabilityProfile::preferred_mode`: known-good local
   terminals default to fullscreen, while SSH, multiplexers, unknown, and
   limited terminals default to inline; user-layer `[ui] mode` and `--ui-mode`
@@ -732,7 +747,11 @@ frontends.
 - TUI shell tabs and connections: `Connection` is the workspace boundary
   (independent `AppClient` and event stream); `run_tui_shell` opens one tab per
   connection and routes events and RPC outcomes by connection and session id,
-  while `run_tui` wraps a single `default` connection. Each tab owns an
+  while `run_tui` wraps a single `default` connection. A connection with an
+  empty workspace takes the initialized `WorkspaceInfo.root` (falling back to
+  its label or id), and one with an empty label takes `WorkspaceInfo.name` or
+  the root; local connections use `local-N` ids and remote ones `remote-N`
+  with a truncated command label. Each tab owns an
   independent `AppState` (transcript, composer, search, modals, pending
   interactions, extension UI, notifications); switching tabs only changes
   focus, keeps background tabs subscribed, marks them unread, treats them as
@@ -750,7 +769,9 @@ frontends.
   retries the idle-only `session/unsubscribe` when the turn or compaction
   ends (reopening the session drops the watcher). A connection owned by the
   process disconnecting is fatal (`TuiError::Client(Disconnected)`) so the
-  terminal is restored and the error reported.
+  terminal is restored and the error reported. Remote `--connect` connections
+  attach a reconnector that kills and waits for the previous child before
+  spawning a fresh shell command with the same line.
 - Remote connection reconnect: `Connection::with_reconnector` attaches a
   `Reconnector` factory and `ReconnectBackoff` (default initial 500 ms, max
   10 s) for duplex-stream connections. A lost reconnectable connection keeps
@@ -1118,10 +1139,13 @@ servers use `mcp.json` (user `<config_dir>/mcp.json` plus trusted project
   through app-server methods and the event stream. The coding-agent TUI entry
   uses `app_server_components` and an in-process duplex so `--app-server` and
   the TUI share one host setup, including the `initialize` workspace metadata;
-  the TUI client handshake advertises the `extension_ui` capability.
-  Shutdown drops the client/event stream, awaits
-  the server task for a bounded 1 s timeout, then aborts it; a TUI error is
-  preferred over a server error. `loom` enters the TUI only when stdin and
+  the TUI client handshake advertises the `extension_ui` capability. Remote
+  `--connect` children are tracked in a child registry, killed before terminal
+  entry failures return, and killed/waited on TUI exit; reconnect kills and
+  waits for the prior child before spawning a fresh one. Shutdown drops the
+  client/event streams, awaits each server task for a bounded 1 s timeout, then
+  aborts it, and kills remote children; a TUI error is preferred over a server
+  error. `loom` enters the TUI only when stdin and
   stdout are both TTYs and `--repl`/`--app-server`/`--print`/help/version are
   absent, so redirected or piped streams keep the line REPL.
 - TUI theme, display-mode, notification, keymap, Vim, and mouse resolution happens

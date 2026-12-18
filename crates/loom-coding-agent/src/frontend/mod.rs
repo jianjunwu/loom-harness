@@ -6,6 +6,8 @@
 
 pub mod app_server;
 pub mod cli;
+pub mod cli_args;
+pub mod connections;
 pub mod ext_cli;
 pub mod ext_commands;
 pub mod headless;

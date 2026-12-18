@@ -156,6 +156,9 @@ fn ext_cli_install_list_remove_and_usage_errors() {
         vec!["list", "--unknown"],
         vec!["list", "--approve-added-capabilities", "session:write"],
         vec!["install", "pkg", "--approve-added-capabilities"],
+        vec!["list", "--workspace", "a", "--workspace", "b"],
+        vec!["list", "--connect", "cmd"],
+        vec!["list", "--connect=cmd"],
     ] {
         let output = env.run(&args);
         let text = assert_exit(&output, 2);
@@ -165,6 +168,20 @@ fn ext_cli_install_list_remove_and_usage_errors() {
         );
         assert!(stdout(&output).is_empty(), "args {args:?}");
     }
+
+    let repeated = assert_exit(
+        &env.run(&["list", "--workspace", "a", "--workspace", "b"]),
+        2,
+    );
+    assert!(
+        repeated.contains("multiple --workspace options require the terminal UI"),
+        "{repeated}"
+    );
+    let connect = assert_exit(&env.run(&["list", "--connect", "cmd"]), 2);
+    assert!(
+        connect.contains("--connect requires the terminal UI"),
+        "{connect}"
+    );
 
     let help = assert_success(&env.run(&["--help"]));
     assert!(help.contains("--approve-added-capabilities"), "{help}");

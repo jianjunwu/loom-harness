@@ -52,11 +52,16 @@ cargo test --workspace --all-features
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 
-# Interactive coding-agent REPL (model provider + API key from config/env)
+# Interactive coding agent (TUI on a terminal, line REPL otherwise; model provider + API key from config/env)
 cargo run -p loom-coding-agent
 cargo run -p loom-coding-agent -- --workspace /path/to/project
 
-# Resume an existing session in the REPL
+# Terminal UI with multiple local workspaces in listed order, and remote
+# app-server connections launched through the shell over stdio
+cargo run -p loom-coding-agent -- --workspace /path/one --workspace /path/two
+cargo run -p loom-coding-agent -- --workspace /path/one --connect "ssh host loom --app-server"
+
+# Resume an existing session (first connection when the TUI has several)
 cargo run -p loom-coding-agent -- --resume <session-id>
 
 # Headless: one turn, final assistant text on stdout
@@ -69,6 +74,8 @@ cargo run -p loom-coding-agent -- -p "Continue" --session <id> --model claude-so
 
 # JSON-RPC app-server over stdio (see docs/protocol.md)
 cargo run -p loom-coding-agent -- --app-server [--workspace DIR]
+
+# Non-TUI modes accept at most one --workspace and no --connect
 
 # Extension packages
 cargo run -p loom-coding-agent -- ext list

@@ -197,6 +197,40 @@ impl Connection {
     }
 }
 
+/// Resolve the display label and workspace for a connection from its declared
+/// values and the server's `initialize` workspace metadata.
+pub(crate) fn resolve_connection_identity(
+    id: &str,
+    label: String,
+    workspace: String,
+    initialized: &loom_app_client::InitializeResult,
+) -> (String, String) {
+    let info = initialized.workspace.as_ref();
+    let root = info
+        .map(|info| info.root.clone())
+        .filter(|root| !root.is_empty());
+    let workspace = if workspace.is_empty() {
+        root.clone().unwrap_or_else(|| {
+            if label.is_empty() {
+                id.to_string()
+            } else {
+                label.clone()
+            }
+        })
+    } else {
+        workspace
+    };
+    let label = if label.is_empty() {
+        info.and_then(|info| info.name.clone())
+            .filter(|name| !name.is_empty())
+            .or(root)
+            .unwrap_or_else(|| workspace.clone())
+    } else {
+        label
+    };
+    (label, workspace)
+}
+
 /// Apply run options to freshly built application state before input dispatch.
 pub(crate) fn apply_run_options(state: &mut AppState, options: &RunOptions) {
     state.set_keymap(options.keymap.clone());
@@ -289,7 +323,8 @@ pub async fn run_tui_shell(
             reconnect,
             reconnect_backoff,
         } = connection;
-        client.initialize().await?;
+        let initialized = client.initialize().await?;
+        let (label, workspace) = resolve_connection_identity(&id, label, workspace, &initialized);
         let opened = open_session(&client, &start).await?;
         let session_id = opened.session_id.clone();
         let state = build_state_from_opened(
