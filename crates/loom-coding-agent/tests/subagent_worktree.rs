@@ -520,7 +520,10 @@ async fn background_timeout_removes_worktree_when_cleanup_is_clean() {
     let (_dir, workspace, child_id, text) =
         background_timeout_outcome(WorktreeCleanup::Clean).await;
     assert!(text.contains("timed out"), "{text}");
-    assert!(text.contains("worktree:"), "timeout diff summary missing: {text}");
+    assert!(
+        text.contains("worktree:"),
+        "timeout diff summary missing: {text}"
+    );
     let worktree = workspace.join(".loom").join("worktrees").join(&child_id);
     assert!(!worktree.exists(), "{}", worktree.display());
     assert!(!runtime_worktree_registered(&workspace, &child_id));
@@ -536,7 +539,10 @@ async fn background_timeout_keeps_worktree_when_cleanup_is_clean_on_success() {
     let (_dir, workspace, child_id, text) =
         background_timeout_outcome(WorktreeCleanup::CleanOnSuccess).await;
     assert!(text.contains("timed out"), "{text}");
-    assert!(text.contains("worktree:"), "timeout diff summary missing: {text}");
+    assert!(
+        text.contains("worktree:"),
+        "timeout diff summary missing: {text}"
+    );
     let worktree = workspace.join(".loom").join("worktrees").join(&child_id);
     assert!(worktree.is_dir(), "{}", worktree.display());
     assert!(runtime_worktree_registered(&workspace, &child_id));
@@ -734,7 +740,10 @@ async fn background_store_error_finalizes_worktree_and_notifies() {
             other => panic!("expected notification, got {other:?}"),
         };
         assert!(text.contains("injected child run append failure"), "{text}");
-        assert!(text.contains("worktree:"), "store-error diff summary missing: {text}");
+        assert!(
+            text.contains("worktree:"),
+            "store-error diff summary missing: {text}"
+        );
         let worktree = workspace.join(".loom").join("worktrees").join(&child_id);
         assert_eq!(worktree.is_dir(), keep, "{}", worktree.display());
         assert_eq!(runtime_worktree_registered(&workspace, &child_id), keep);

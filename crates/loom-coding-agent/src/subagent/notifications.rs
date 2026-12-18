@@ -617,10 +617,7 @@ mod ownership_tests {
         let dir = tempfile::tempdir().unwrap();
         let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(dir.path()));
         let root = store.create().unwrap().id;
-        let sink = notification_sink(
-            SubagentNotifications::new(store.clone()),
-            root.clone(),
-        );
+        let sink = notification_sink(SubagentNotifications::new(store.clone()), root.clone());
         sink(ChildNotification {
             child_session_id: "child-1".to_string(),
             kind: ChildNotificationKind::Failed,

@@ -25,8 +25,7 @@ pub use notifications::{UiNotificationsSettings, resolved_ui_notifications};
 pub(crate) use subagent::build_subagent_registry;
 pub use subagent::{
     ChildSessionCleanup, SubagentBudgetSettings, SubagentDefinitionConfig, SubagentSettings,
-    WorktreeCleanup,
-    resolve_subagent_model, validate_subagent_config,
+    WorktreeCleanup, resolve_subagent_model, validate_subagent_config,
 };
 pub use vim::resolved_ui_vim;
 
