@@ -1,14 +1,18 @@
 //! Bounded sub-agent delegation contracts and runtime.
 
 mod contracts;
+mod definition;
 mod runtime;
 mod semaphore;
+mod tools;
 
 pub use contracts::{
     ChildSessionHandle, ChildSessionLauncher, ChildSessionMode, ChildSessionSpec,
     ParentChildRecord, SubAgentEvent,
 };
+pub use definition::{SubagentDefinition, SubagentRegistry, validate_definition};
 pub use runtime::{
-    ChildAgentRunner, ChildRunResult, SubagentLimits, SubagentOutcome, SubagentProgress,
-    SubagentRuntime,
+    ChildAgentRunner, ChildRunResult, ChildRunSpec, SubagentLimits, SubagentOutcome,
+    SubagentProgress, SubagentRuntime,
 };
+pub use tools::{DELEGATE_TOOL_NAME, apply_tool_filter, ensure_toolset_non_empty};

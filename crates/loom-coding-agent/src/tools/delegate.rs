@@ -4,8 +4,8 @@ use loom_core::{
     parse_tool_args,
 };
 use loom_subagent::{
-    ChildAgentRunner, ChildRunResult, ChildSessionHandle, ChildSessionLauncher, ChildSessionMode,
-    ChildSessionSpec, SubagentProgress,
+    ChildAgentRunner, ChildRunResult, ChildRunSpec, ChildSessionHandle, ChildSessionLauncher,
+    ChildSessionMode, ChildSessionSpec, DELEGATE_TOOL_NAME, SubagentProgress, SubagentRegistry,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -16,17 +16,64 @@ use crate::subagent::SubagentHost;
 struct DelegateArgs {
     prompt: String,
     #[serde(default)]
+    subagent: Option<String>,
+    #[serde(default)]
     worktree: bool,
 }
 
-/// Delegate a bounded task to a fresh child session with a restricted tool set.
+fn delegate_description(registry: &SubagentRegistry) -> String {
+    let definitions = registry
+        .iter()
+        .map(|definition| {
+            let description = definition.description.trim();
+            if description.is_empty() {
+                definition.name.clone()
+            } else {
+                format!("{}: {description}", definition.name)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let definitions = if definitions.is_empty() {
+        "none".to_string()
+    } else {
+        definitions
+    };
+    format!(
+        "Delegate a bounded task to a fresh subagent and return its final answer.\nAvailable subagent definitions:\n{definitions}\nWhen making multiple parallel delegations into the shared workspace without worktrees, assign disjoint write sets."
+    )
+}
+
+/// Delegate a bounded task to a fresh child session using a named definition.
 pub struct DelegateTool {
     host: SubagentHost,
+    depth: usize,
+    parent_session_id: Option<String>,
+    description: String,
 }
 
 impl DelegateTool {
     pub fn new(host: SubagentHost) -> Self {
-        Self { host }
+        Self::at_depth(host, 0)
+    }
+
+    /// Build the delegation tool for a parent agent at `depth` (root is 0);
+    /// each execution spawns a child at `depth + 1`.
+    pub fn at_depth(host: SubagentHost, depth: usize) -> Self {
+        let description = delegate_description(&host.registry());
+        Self {
+            host,
+            depth,
+            parent_session_id: None,
+            description,
+        }
+    }
+
+    /// Record the session id that owns this tool so nested delegations link to
+    /// the immediate child session rather than the root session.
+    pub fn with_parent_session(mut self, session_id: impl Into<String>) -> Self {
+        self.parent_session_id = Some(session_id.into());
+        self
     }
 }
 
@@ -55,21 +102,12 @@ struct DelegateRunner {
 impl ChildAgentRunner for DelegateRunner {
     async fn run_child(
         &self,
-        child_session_id: &str,
-        prompt: &str,
-        max_turns: usize,
+        spec: ChildRunSpec,
         cancel: CancellationToken,
         progress: Option<SubagentProgress>,
     ) -> Result<ChildRunResult, LoomError> {
         self.host
-            .run_child_with_worktree(
-                child_session_id,
-                prompt,
-                max_turns,
-                self.worktree,
-                cancel,
-                progress,
-            )
+            .run_child_with_worktree(&spec, self.worktree, cancel, progress)
             .await
     }
 }
@@ -87,11 +125,11 @@ fn brief_name(prompt: &str) -> String {
 #[async_trait]
 impl Tool for DelegateTool {
     fn name(&self) -> &str {
-        "delegate"
+        DELEGATE_TOOL_NAME
     }
 
     fn description(&self) -> &str {
-        "Delegate a bounded task to a fresh subagent with read/write/edit/bash/glob/grep tools and return its final answer."
+        &self.description
     }
 
     fn parameters(&self) -> Value {
@@ -101,6 +139,10 @@ impl Tool for DelegateTool {
                 "prompt": {
                     "type": "string",
                     "description": "Bounded task for the subagent; include all context it needs."
+                },
+                "subagent": {
+                    "type": "string",
+                    "description": "Named subagent definition to run; defaults to \"default\"."
                 },
                 "worktree": {
                     "type": "boolean",
@@ -134,14 +176,36 @@ impl Tool for DelegateTool {
                 "delegation prompt must not be empty",
             );
         }
+        let subagent_name = args
+            .subagent
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .unwrap_or("default");
+        let definition = match self.host.resolve_definition(subagent_name) {
+            Ok(definition) => definition,
+            Err(error) => {
+                return ToolResult::with_error(
+                    error.clone(),
+                    format!("delegation failed: {error}"),
+                );
+            }
+        };
         let Some(context) = self.host.snapshot() else {
             return ToolResult::error_kind(
                 ErrorKind::Internal,
                 "subagent host context is not available",
             );
         };
-        let spec = ChildSessionSpec::new(context.session_id.clone(), ChildSessionMode::Fresh)
-            .with_name(brief_name(&args.prompt));
+        let depth = self.depth + 1;
+        let parent_session_id = self
+            .parent_session_id
+            .clone()
+            .unwrap_or_else(|| context.session_id.clone());
+        let spec = ChildSessionSpec::new(parent_session_id, ChildSessionMode::Fresh)
+            .with_name(brief_name(&args.prompt))
+            .with_definition(definition.clone())
+            .with_depth(depth);
         let updates = ctx.updates.clone();
         let progress: SubagentProgress = std::sync::Arc::new(move |update: Value| {
             if let Some(sender) = &updates {
@@ -158,11 +222,13 @@ impl Tool for DelegateTool {
             worktree: args.worktree,
         };
         let outcome = runtime
-            .delegate(
+            .delegate_with_definition(
                 &launcher,
                 &runner,
                 spec,
                 &args.prompt,
+                &definition,
+                depth,
                 ctx.cancel.clone(),
                 Some(progress),
                 None,

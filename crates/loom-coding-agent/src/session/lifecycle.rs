@@ -16,7 +16,7 @@ use crate::permission::{CodingPermissionSnapshot, PlanModeState};
 use crate::session_build::{
     AgentBuild, append_initial_entries, assemble_tools, rebuild_agent, tool_names_from_definitions,
 };
-use crate::subagent::SubagentContext;
+use crate::subagent::{ProviderResolver, SubagentContext};
 
 use super::{CodingSession, config_dir, construct_builtins};
 
@@ -117,11 +117,23 @@ impl CodingSession {
         ))
     }
 
+    fn provider_resolver(&self) -> ProviderResolver {
+        let builtins = self.builtins.clone();
+        let extensions = self.extensions.clone();
+        let config = self.config.clone();
+        let provider_override = self.provider_override.clone();
+        Arc::new(move |resolved: &ResolvedModel| match &provider_override {
+            Some(provider) => Ok(provider.clone()),
+            None => select_provider(&builtins, &extensions, &config, resolved),
+        })
+    }
+
     fn subagent_context(&self) -> SubagentContext {
         SubagentContext {
             workspace: self.workspace.clone(),
             store: self.store.clone(),
             provider: self.provider.clone(),
+            provider_name: self.resolved.provider.clone(),
             model: self.resolved.model.clone(),
             params: self.resolved.params.clone(),
             config: self.config.clone(),
@@ -131,10 +143,15 @@ impl CodingSession {
                 self.permission_rules.clone(),
                 self.plan.clone(),
             ),
+            resources: self.resources.clone(),
+            toolkit: self.toolkit.clone(),
+            hooks: self.hooks.clone(),
+            middlewares: self.middlewares.clone(),
+            provider_resolver: Some(self.provider_resolver()),
         }
     }
 
-    fn refresh_subagent_context(&self) {
+    pub(super) fn refresh_subagent_context(&self) {
         self.subagent.update_context(self.subagent_context());
     }
 
@@ -163,14 +180,14 @@ impl CodingSession {
         let hooks = extension_hooks(&builtins, &self.extensions);
         let builtin_middlewares = builtins.middlewares();
         let extension_middlewares = extension_middlewares(&self.extensions);
-        let (agent, toolkit, system_prompt) = rebuild_agent(AgentBuild {
+        let (agent, toolkit, system_prompt, middlewares) = rebuild_agent(AgentBuild {
             workspace: &self.workspace,
             provider: &self.provider,
             resolved: &self.resolved,
             tools: &tools,
             extra_groups: builtins.extra_groups(),
             resources: &self.resources,
-            hooks,
+            hooks: hooks.clone(),
             builtin_middlewares: &builtin_middlewares,
             extension_middlewares: &extension_middlewares,
             config: &self.config,
@@ -185,6 +202,8 @@ impl CodingSession {
         self.tools = tools;
         self.toolkit = toolkit;
         self.agent = agent;
+        self.hooks = hooks;
+        self.middlewares = middlewares;
         self.refresh_subagent_context();
         system_prompt
     }
@@ -230,6 +249,10 @@ impl CodingSession {
             ..new_config
         };
         new_resolved.params.thinking = config::resolved_thinking(&new_config)?;
+        // Bare subagent model ids resolve against the parent provider; fail
+        // the switch instead of keeping stale definitions that only fail later
+        // at delegation time.
+        config::validate_subagent_config(&new_config, &new_catalog, &new_resolved.provider)?;
         let new_provider = match &self.provider_override {
             Some(provider) => provider.clone(),
             None => self.select_provider_for(&new_resolved)?,

@@ -20,6 +20,7 @@ use crate::packages;
 #[cfg(feature = "scripting")]
 pub(crate) type Extensions = Option<Arc<loom_script::ExtensionHost>>;
 #[cfg(not(feature = "scripting"))]
+#[derive(Clone)]
 pub(crate) struct Extensions;
 
 #[cfg(feature = "scripting")]

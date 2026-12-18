@@ -22,7 +22,11 @@ mod vim;
 pub use keymap::{UiKeymapSettings, resolved_ui_keymap};
 pub use mouse::resolved_ui_mouse;
 pub use notifications::{UiNotificationsSettings, resolved_ui_notifications};
-pub use subagent::{SubagentSettings, WorktreeCleanup};
+pub(crate) use subagent::build_subagent_registry;
+pub use subagent::{
+    SubagentDefinitionConfig, SubagentSettings, WorktreeCleanup, resolve_subagent_model,
+    validate_subagent_config,
+};
 pub use vim::resolved_ui_vim;
 
 pub const DEFAULT_MODEL: &str = "claude-sonnet-4-5";
@@ -79,6 +83,8 @@ pub struct Config {
     pub media: MediaSettings,
     #[serde(default)]
     pub subagent: SubagentSettings,
+    #[serde(default)]
+    pub subagents: BTreeMap<String, SubagentDefinitionConfig>,
     #[serde(default)]
     pub ui: UiSettings,
 }
@@ -358,6 +364,7 @@ impl Config {
             config = config.merged_with(&project_config);
         }
         validate_providers(&config)?;
+        subagent::validate_loaded_config(&config)?;
         Ok(config)
     }
 
@@ -408,6 +415,12 @@ impl Config {
                 providers.insert(name.clone(), merged);
             }
         }
+        let mut subagents = self.subagents.clone();
+        if merge_provider_network {
+            for (name, definition) in &overlay.subagents {
+                subagents.insert(name.clone(), definition.clone());
+            }
+        }
         let compaction = match (&self.compaction, &overlay.compaction) {
             (Some(base), Some(overlay)) => Some(base.merged_with(overlay)),
             (Some(base), None) => Some(base.clone()),
@@ -445,6 +458,7 @@ impl Config {
             tools: self.tools.merged_with(&overlay.tools),
             media: self.media.merged_with(&overlay.media),
             subagent: self.subagent.merged_with(&overlay.subagent),
+            subagents,
             // UI preferences are user-controlled presentation settings; project
             // config must not override the user's terminal appearance.
             ui: self.ui.clone(),

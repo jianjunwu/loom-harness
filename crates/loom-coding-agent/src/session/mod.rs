@@ -4,8 +4,9 @@ use std::sync::{Arc, Mutex};
 
 use loom_artifacts::BlobStore;
 use loom_core::{
-    Agent, AgentInput, LoomError, Message, ModelProvider, PermissionBroker, PermissionMode,
-    ThinkingConfig, Tool, ToolDefinition, Toolkit, UserInputBroker,
+    Agent, AgentInput, HookRegistry, LoomError, Message, Middleware, ModelProvider,
+    PermissionBroker, PermissionMode, ThinkingConfig, Tool, ToolDefinition, Toolkit,
+    UserInputBroker,
 };
 use loom_policy::PermissionRule;
 use loom_providers::ModelCatalog;
@@ -57,6 +58,8 @@ pub struct CodingSession {
     resources: Arc<ResourceSet>,
     toolkit: Toolkit,
     agent: Agent,
+    hooks: HookRegistry,
+    middlewares: Vec<Arc<dyn Middleware>>,
     pending_steering: Arc<Mutex<Vec<AgentInput>>>,
     permission_mode: PermissionMode,
     permission_rules: Vec<PermissionRule>,
@@ -252,6 +255,7 @@ impl CodingSession {
     ) -> Result<Self, LoomError> {
         resolved.params.thinking = config::resolved_thinking(&config)?;
         let permission_mode = config::resolved_permission_mode(&config)?;
+        config::validate_subagent_config(&config, &catalog, &resolved.provider)?;
         let (permission_rules, user_config_path, user_input_slot) =
             resolve_session_settings(&config, &workspace)?;
         let store: Arc<dyn SessionStore> =
@@ -300,6 +304,7 @@ impl CodingSession {
             workspace: workspace.clone(),
             store: store.clone(),
             provider: provider.clone(),
+            provider_name: resolved.provider.clone(),
             model: resolved.model.clone(),
             params: resolved.params.clone(),
             config: config.clone(),
@@ -309,7 +314,12 @@ impl CodingSession {
                 permission_rules.clone(),
                 plan.clone(),
             ),
-        });
+            resources: resources.clone(),
+            toolkit: Toolkit::new(Vec::new(), Vec::new()),
+            hooks: HookRegistry::new(),
+            middlewares: Vec::new(),
+            provider_resolver: None,
+        })?;
         let builtins = construct_builtins(
             &workspace,
             &config,
@@ -329,14 +339,14 @@ impl CodingSession {
         let builtin_middlewares = builtins.middlewares();
         let extension_middlewares = extension_middlewares(&extensions);
         let prompt_capture = PromptCapture::new();
-        let (agent, toolkit, system_prompt) = rebuild_agent(AgentBuild {
+        let (agent, toolkit, system_prompt, middlewares) = rebuild_agent(AgentBuild {
             workspace: &workspace,
             provider: &provider,
             resolved: &resolved,
             tools: &tools,
             extra_groups: builtins.extra_groups(),
             resources: &resources,
-            hooks,
+            hooks: hooks.clone(),
             builtin_middlewares: &builtin_middlewares,
             extension_middlewares: &extension_middlewares,
             config: &config,
@@ -354,7 +364,7 @@ impl CodingSession {
             &system_prompt,
             &tool_names_from_definitions(&toolkit.active_definitions()),
         )?;
-        Ok(Self {
+        let session = Self {
             workspace,
             config,
             catalog,
@@ -368,6 +378,8 @@ impl CodingSession {
             resources,
             toolkit,
             agent,
+            hooks,
+            middlewares,
             pending_steering: Arc::new(Mutex::new(Vec::new())),
             permission_mode,
             permission_rules,
@@ -387,7 +399,9 @@ impl CodingSession {
             reported_resource_errors: Vec::new(),
             prompt_capture,
             activated_groups: Vec::new(),
-        })
+        };
+        session.refresh_subagent_context();
+        Ok(session)
     }
 
     pub fn resume(workspace: impl Into<PathBuf>, session_id: &str) -> Result<Self, LoomError> {
@@ -537,6 +551,7 @@ impl CodingSession {
                 }
             }
         }
+        config::validate_subagent_config(&config, &catalog, &resolved.provider)?;
         let session_id_shared = Arc::new(Mutex::new(session_id.to_string()));
         let extension_ui_slot = extension_ui_slot();
         let user_config_dir = config_dir(&workspace);
@@ -573,6 +588,7 @@ impl CodingSession {
             workspace: workspace.clone(),
             store: store.clone(),
             provider: provider.clone(),
+            provider_name: resolved.provider.clone(),
             model: resolved.model.clone(),
             params: resolved.params.clone(),
             config: config.clone(),
@@ -582,7 +598,12 @@ impl CodingSession {
                 permission_rules.clone(),
                 plan.clone(),
             ),
-        });
+            resources: resources.clone(),
+            toolkit: Toolkit::new(Vec::new(), Vec::new()),
+            hooks: HookRegistry::new(),
+            middlewares: Vec::new(),
+            provider_resolver: None,
+        })?;
         let builtins = construct_builtins(
             &workspace,
             &config,
@@ -602,14 +623,14 @@ impl CodingSession {
         let builtin_middlewares = builtins.middlewares();
         let extension_middlewares = extension_middlewares(&extensions);
         let prompt_capture = PromptCapture::new();
-        let (agent, toolkit, _system_prompt) = rebuild_agent(AgentBuild {
+        let (agent, toolkit, _system_prompt, middlewares) = rebuild_agent(AgentBuild {
             workspace: &workspace,
             provider: &provider,
             resolved: &resolved,
             tools: &tools,
             extra_groups: builtins.extra_groups(),
             resources: &resources,
-            hooks,
+            hooks: hooks.clone(),
             builtin_middlewares: &builtin_middlewares,
             extension_middlewares: &extension_middlewares,
             config: &config,
@@ -620,7 +641,7 @@ impl CodingSession {
             prompt_capture: &prompt_capture,
             activated_groups: &[],
         });
-        Ok(Self {
+        let session = Self {
             workspace,
             config,
             catalog,
@@ -634,6 +655,8 @@ impl CodingSession {
             resources,
             toolkit,
             agent,
+            hooks,
+            middlewares,
             pending_steering: Arc::new(Mutex::new(Vec::new())),
             permission_mode,
             permission_rules,
@@ -653,7 +676,9 @@ impl CodingSession {
             reported_resource_errors: Vec::new(),
             prompt_capture,
             activated_groups: Vec::new(),
-        })
+        };
+        session.refresh_subagent_context();
+        Ok(session)
     }
 
     pub fn workspace(&self) -> &Path {

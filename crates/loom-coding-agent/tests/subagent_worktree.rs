@@ -203,6 +203,8 @@ worktree_cleanup = "keep"
         subagent: SubagentSettings {
             max_concurrent: Some(2),
             max_turns: Some(5),
+            max_depth: None,
+            timeout_ms: None,
             worktree_cleanup: Some(WorktreeCleanup::Clean),
         },
         ..Config::default()
@@ -211,6 +213,8 @@ worktree_cleanup = "keep"
         subagent: SubagentSettings {
             max_concurrent: Some(1),
             max_turns: None,
+            max_depth: None,
+            timeout_ms: None,
             worktree_cleanup: None,
         },
         ..Config::default()

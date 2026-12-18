@@ -7,10 +7,11 @@ use futures::channel::oneshot;
 use futures::executor::block_on;
 use serde_json::{Value, json};
 
-use loom_core::{CancellationToken, ErrorKind, LoomError};
+use loom_core::{CancellationToken, ErrorKind, LoomError, PermissionMode};
 use loom_subagent::{
-    ChildAgentRunner, ChildRunResult, ChildSessionHandle, ChildSessionLauncher, ChildSessionMode,
-    ChildSessionSpec, SubAgentEvent, SubagentLimits, SubagentProgress, SubagentRuntime,
+    ChildAgentRunner, ChildRunResult, ChildRunSpec, ChildSessionHandle, ChildSessionLauncher,
+    ChildSessionMode, ChildSessionSpec, SubAgentEvent, SubagentDefinition, SubagentLimits,
+    SubagentProgress, SubagentRuntime,
 };
 
 struct MockLauncher {
@@ -62,6 +63,9 @@ struct CallRecord {
     child_session_id: String,
     prompt: String,
     max_turns: usize,
+    definition: SubagentDefinition,
+    depth: usize,
+    timeout_ms: Option<u64>,
     saw_progress: bool,
 }
 
@@ -94,9 +98,7 @@ impl MockRunner {
 impl ChildAgentRunner for MockRunner {
     async fn run_child(
         &self,
-        child_session_id: &str,
-        prompt: &str,
-        max_turns: usize,
+        spec: ChildRunSpec,
         _cancel: CancellationToken,
         progress: Option<SubagentProgress>,
     ) -> Result<ChildRunResult, LoomError> {
@@ -105,9 +107,12 @@ impl ChildAgentRunner for MockRunner {
             progress(json!({"step": 1}));
         }
         self.calls.lock().unwrap().push(CallRecord {
-            child_session_id: child_session_id.to_string(),
-            prompt: prompt.to_string(),
-            max_turns,
+            child_session_id: spec.child_session_id,
+            prompt: spec.prompt,
+            max_turns: spec.max_turns,
+            definition: spec.definition,
+            depth: spec.depth,
+            timeout_ms: spec.timeout_ms,
             saw_progress,
         });
         self.results.lock().unwrap().pop_front().unwrap_or_else(|| {
@@ -142,7 +147,8 @@ fn single_delegation_succeeds_with_events_and_forwarded_inputs() {
         *runtime.limits(),
         SubagentLimits {
             max_concurrent: 2,
-            max_turns: 7
+            max_turns: 7,
+            max_depth: 1,
         }
     );
 
@@ -181,6 +187,9 @@ fn single_delegation_succeeds_with_events_and_forwarded_inputs() {
     assert_eq!(calls[0].child_session_id, "child-1");
     assert_eq!(calls[0].prompt, "find the bug");
     assert_eq!(calls[0].max_turns, 7);
+    assert_eq!(calls[0].definition, SubagentDefinition::default());
+    assert_eq!(calls[0].depth, 1);
+    assert_eq!(calls[0].timeout_ms, None);
     assert!(calls[0].saw_progress);
     assert_eq!(progress_count.load(Ordering::SeqCst), 1);
 
@@ -322,9 +331,7 @@ impl GatedRunner {
 impl ChildAgentRunner for GatedRunner {
     async fn run_child(
         &self,
-        child_session_id: &str,
-        prompt: &str,
-        max_turns: usize,
+        spec: ChildRunSpec,
         _cancel: CancellationToken,
         _progress: Option<SubagentProgress>,
     ) -> Result<ChildRunResult, LoomError> {
@@ -337,7 +344,10 @@ impl ChildAgentRunner for GatedRunner {
         }
         self.active.fetch_sub(1, Ordering::SeqCst);
         Ok(ok_result(
-            &format!("{child_session_id}:{prompt}:{max_turns}"),
+            &format!(
+                "{}:{}:{}",
+                spec.child_session_id, spec.prompt, spec.max_turns
+            ),
             None,
         ))
     }
@@ -460,9 +470,7 @@ struct CancelAwareRunner {
 impl ChildAgentRunner for CancelAwareRunner {
     async fn run_child(
         &self,
-        _child_session_id: &str,
-        _prompt: &str,
-        _max_turns: usize,
+        _spec: ChildRunSpec,
         cancel: CancellationToken,
         _progress: Option<SubagentProgress>,
     ) -> Result<ChildRunResult, LoomError> {
@@ -550,14 +558,20 @@ fn limits_defaults_and_new_clamps_to_at_least_one() {
     let default = SubagentLimits::default();
     assert_eq!(default.max_concurrent, 4);
     assert_eq!(default.max_turns, 20);
+    assert_eq!(default.max_depth, 1);
 
     let clamped = SubagentLimits::new(0, 0);
     assert_eq!(clamped.max_concurrent, 1);
     assert_eq!(clamped.max_turns, 1);
+    assert_eq!(clamped.max_depth, 1);
 
-    let explicit = SubagentLimits::new(3, 12);
+    let explicit = SubagentLimits::new(3, 12).with_max_depth(3);
     assert_eq!(explicit.max_concurrent, 3);
     assert_eq!(explicit.max_turns, 12);
+    assert_eq!(explicit.max_depth, 3);
+
+    let clamped_depth = SubagentLimits::new(3, 12).with_max_depth(0);
+    assert_eq!(clamped_depth.max_depth, 1);
 
     // A runtime built with zero limits still runs one at a time and one turn.
     let runtime = SubagentRuntime::new(SubagentLimits::new(0, 0));
@@ -580,12 +594,14 @@ fn limits_defaults_and_new_clamps_to_at_least_one() {
     let literal_zero = SubagentLimits {
         max_concurrent: 0,
         max_turns: 0,
+        max_depth: 0,
     };
     assert_eq!(
         *SubagentRuntime::new(literal_zero).limits(),
         SubagentLimits {
             max_concurrent: 1,
-            max_turns: 1
+            max_turns: 1,
+            max_depth: 1,
         }
     );
 
@@ -620,9 +636,7 @@ struct PanicRunner;
 impl ChildAgentRunner for PanicRunner {
     async fn run_child(
         &self,
-        _child_session_id: &str,
-        _prompt: &str,
-        _max_turns: usize,
+        _spec: ChildRunSpec,
         _cancel: CancellationToken,
         _progress: Option<SubagentProgress>,
     ) -> Result<ChildRunResult, LoomError> {
@@ -714,4 +728,262 @@ fn runner_panic_emits_failed_and_releases_permit() {
     ))
     .unwrap();
     assert_eq!(outcome.result.final_text, "ok");
+}
+
+#[test]
+fn definition_is_validated_and_forwarded_to_launcher_and_runner() {
+    let runtime = SubagentRuntime::new(SubagentLimits::new(2, 7));
+    let launcher = MockLauncher::new("child-9");
+    let runner = MockRunner::scripted(vec![
+        Ok(ok_result("reviewed", None)),
+        Ok(ok_result("plain", None)),
+    ]);
+    let definition = SubagentDefinition::named("reviewer")
+        .with_description("reviews code")
+        .with_prompt("Focus on correctness.")
+        .with_model("anthropic/claude-haiku")
+        .with_tools(vec!["read".to_string()])
+        .with_disallowed_tools(vec!["bash".to_string()])
+        .with_permission_mode(PermissionMode::new(PermissionMode::DONT_ASK))
+        .with_max_turns(3)
+        .with_timeout_ms(500);
+
+    let outcome = block_on(runtime.delegate_with_definition(
+        &launcher,
+        &runner,
+        fresh_spec(),
+        "review this",
+        &definition,
+        1,
+        CancellationToken::new(),
+        None,
+        None,
+    ))
+    .unwrap();
+    assert_eq!(outcome.child_session_id, "child-9");
+    assert_eq!(outcome.result.final_text, "reviewed");
+
+    let calls = runner.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].definition, definition);
+    assert_eq!(calls[0].depth, 1);
+    assert_eq!(calls[0].prompt, "review this");
+    assert_eq!(calls[0].max_turns, 3);
+    assert_eq!(calls[0].timeout_ms, Some(500));
+    {
+        let specs = launcher.specs.lock().unwrap();
+        assert_eq!(specs[0].definition, definition);
+        assert_eq!(specs[0].depth, 1);
+    }
+
+    let plain = SubagentDefinition::named("plain");
+    block_on(runtime.delegate_with_definition(
+        &launcher,
+        &runner,
+        fresh_spec(),
+        "plain task",
+        &plain,
+        1,
+        CancellationToken::new(),
+        None,
+        None,
+    ))
+    .unwrap();
+    let calls = runner.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].definition, plain);
+    assert_eq!(calls[0].max_turns, 7);
+    assert_eq!(calls[0].timeout_ms, None);
+}
+
+#[test]
+fn depth_over_limit_rejected_before_spawn_and_events() {
+    let runtime = SubagentRuntime::new(SubagentLimits::new(1, 5).with_max_depth(2));
+    let launcher = MockLauncher::new("child-1");
+    let runner = MockRunner::ok(ok_result("nested", None));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let sink = event_sink(&events);
+
+    let error = block_on(runtime.delegate_with_depth(
+        &launcher,
+        &runner,
+        fresh_spec(),
+        "too deep",
+        3,
+        CancellationToken::new(),
+        None,
+        Some(&sink),
+    ))
+    .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::InvalidRequest);
+    assert!(error.message.contains("depth 3"), "{}", error.message);
+    assert!(error.message.contains("max_depth 2"), "{}", error.message);
+    assert_eq!(launcher.spawns(), 0);
+    assert!(runner.calls().is_empty());
+    assert!(events.lock().unwrap().is_empty());
+
+    let outcome = block_on(runtime.delegate_with_depth(
+        &launcher,
+        &runner,
+        fresh_spec(),
+        "at limit",
+        2,
+        CancellationToken::new(),
+        None,
+        Some(&sink),
+    ))
+    .unwrap();
+    assert_eq!(outcome.result.final_text, "nested");
+    let calls = runner.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].depth, 2);
+    assert_eq!(calls[0].definition, SubagentDefinition::default());
+    assert_eq!(launcher.specs.lock().unwrap()[0].depth, 2);
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![
+            SubAgentEvent::started("child-1", ChildSessionMode::Fresh),
+            SubAgentEvent::completed("child-1", Some("nested".to_string())),
+        ]
+    );
+}
+
+#[test]
+fn invalid_definition_fails_before_spawn() {
+    let runtime = SubagentRuntime::new(SubagentLimits::default());
+    let launcher = MockLauncher::new("child-1");
+    let runner = MockRunner::ok(ok_result("unused", None));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let sink = event_sink(&events);
+    let mut definition = SubagentDefinition::named("bad");
+    definition.permission_mode = Some(PermissionMode::new("custom"));
+
+    let error = block_on(runtime.delegate_with_definition(
+        &launcher,
+        &runner,
+        fresh_spec(),
+        "work",
+        &definition,
+        1,
+        CancellationToken::new(),
+        None,
+        Some(&sink),
+    ))
+    .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::InvalidRequest);
+    assert!(
+        error.message.contains("permission_mode"),
+        "{}",
+        error.message
+    );
+    assert_eq!(launcher.spawns(), 0);
+    assert!(runner.calls().is_empty());
+    assert!(events.lock().unwrap().is_empty());
+}
+
+#[test]
+fn per_run_timeout_cancels_child_emits_failed_and_releases_permit() {
+    let runtime = SubagentRuntime::new(SubagentLimits::new(1, 5));
+    let launcher = MockLauncher::new("child-1");
+    // Keeping the sender alive leaves the runner pending until the timeout.
+    let (_release_tx, release_rx) = oneshot::channel::<()>();
+    let runner = CancelAwareRunner {
+        entered: Arc::new(AtomicUsize::new(0)),
+        seen_cancel: Mutex::new(None),
+        gate: Mutex::new(Some(release_rx)),
+    };
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let sink = event_sink(&events);
+    let definition = SubagentDefinition::named("slow").with_timeout_ms(20);
+
+    let error = block_on(runtime.delegate_with_definition(
+        &launcher,
+        &runner,
+        fresh_spec(),
+        "long task",
+        &definition,
+        1,
+        CancellationToken::new(),
+        None,
+        Some(&sink),
+    ))
+    .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::ToolTimeout);
+    assert!(error.message.contains("timed out"), "{}", error.message);
+    assert_eq!(runner.entered.load(Ordering::SeqCst), 1);
+    let seen = runner.seen_cancel.lock().unwrap().as_ref().unwrap().clone();
+    assert!(seen.is_cancelled(), "timeout must cancel the child token");
+
+    let recorded = events.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 2, "{recorded:?}");
+    assert_eq!(
+        recorded[0],
+        SubAgentEvent::started("child-1", ChildSessionMode::Fresh)
+    );
+    match &recorded[1] {
+        SubAgentEvent::Failed {
+            child_session_id,
+            error,
+        } => {
+            assert_eq!(child_session_id, "child-1");
+            assert!(error.contains("timed out"), "{error}");
+        }
+        other => panic!("expected failed event, got {other:?}"),
+    }
+
+    // The permit was released after the timeout, so a later run proceeds.
+    events.lock().unwrap().clear();
+    let recovery = MockRunner::ok(ok_result("recovered", None));
+    let outcome = block_on(runtime.delegate_with_definition(
+        &launcher,
+        &recovery,
+        fresh_spec(),
+        "next",
+        &SubagentDefinition::default(),
+        1,
+        CancellationToken::new(),
+        None,
+        Some(&sink),
+    ))
+    .unwrap();
+    assert_eq!(outcome.result.final_text, "recovered");
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![
+            SubAgentEvent::started("child-1", ChildSessionMode::Fresh),
+            SubAgentEvent::completed("child-1", Some("recovered".to_string())),
+        ]
+    );
+}
+
+#[test]
+fn per_run_timeout_does_not_fire_when_child_completes_first() {
+    let runtime = SubagentRuntime::new(SubagentLimits::new(1, 5));
+    let launcher = MockLauncher::new("child-1");
+    let runner = MockRunner::ok(ok_result("fast", None));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let sink = event_sink(&events);
+    let definition = SubagentDefinition::named("fast").with_timeout_ms(5_000);
+
+    let outcome = block_on(runtime.delegate_with_definition(
+        &launcher,
+        &runner,
+        fresh_spec(),
+        "quick task",
+        &definition,
+        1,
+        CancellationToken::new(),
+        None,
+        Some(&sink),
+    ))
+    .unwrap();
+    assert_eq!(outcome.result.final_text, "fast");
+    assert_eq!(runner.calls()[0].timeout_ms, Some(5_000));
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![
+            SubAgentEvent::started("child-1", ChildSessionMode::Fresh),
+            SubAgentEvent::completed("child-1", Some("fast".to_string())),
+        ]
+    );
 }

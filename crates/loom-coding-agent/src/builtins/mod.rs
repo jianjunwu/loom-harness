@@ -70,6 +70,7 @@ pub(crate) struct BuiltinInputs {
 
 /// Immutable built-in registration snapshot plus host-specific contributions
 /// that loom-ext does not model directly (deferred tool groups).
+#[derive(Clone)]
 pub(crate) struct BuiltinSet {
     snapshot: Arc<ExtensionSnapshot>,
     infos: Vec<ExtensionInfo>,

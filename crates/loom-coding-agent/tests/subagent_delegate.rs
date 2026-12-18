@@ -156,6 +156,8 @@ max_concurrent = 2
         SubagentSettings {
             max_concurrent: Some(2),
             max_turns: None,
+            max_depth: None,
+            timeout_ms: None,
             worktree_cleanup: None,
         }
     );
@@ -164,6 +166,7 @@ max_concurrent = 2
         SubagentLimits {
             max_concurrent: 2,
             max_turns: 20,
+            max_depth: 1,
         }
     );
     assert_eq!(
@@ -171,6 +174,7 @@ max_concurrent = 2
         SubagentLimits {
             max_concurrent: 4,
             max_turns: 20,
+            max_depth: 1,
         }
     );
 
@@ -178,6 +182,8 @@ max_concurrent = 2
         subagent: SubagentSettings {
             max_concurrent: Some(2),
             max_turns: Some(5),
+            max_depth: None,
+            timeout_ms: None,
             worktree_cleanup: None,
         },
         ..Config::default()
@@ -186,6 +192,8 @@ max_concurrent = 2
         subagent: SubagentSettings {
             max_concurrent: Some(1),
             max_turns: None,
+            max_depth: None,
+            timeout_ms: None,
             worktree_cleanup: None,
         },
         ..Config::default()
@@ -196,6 +204,8 @@ max_concurrent = 2
         SubagentSettings {
             max_concurrent: Some(1),
             max_turns: Some(5),
+            max_depth: None,
+            timeout_ms: None,
             worktree_cleanup: None,
         }
     );
@@ -205,6 +215,8 @@ max_concurrent = 2
         SubagentSettings {
             max_concurrent: Some(2),
             max_turns: Some(5),
+            max_depth: None,
+            timeout_ms: None,
             worktree_cleanup: None,
         }
     );
@@ -304,7 +316,15 @@ async fn delegate_runs_fresh_child_with_restricted_tools_and_persists_session() 
         .collect();
     assert_eq!(
         child_tools,
-        vec!["read", "write", "edit", "bash", "glob", "grep"]
+        vec![
+            "read",
+            "write",
+            "edit",
+            "bash",
+            "glob",
+            "grep",
+            "tool_search"
+        ]
     );
     assert!(!child_tools.contains(&"delegate".to_string()));
     assert!(!child_tools.contains(&"ask_user".to_string()));
@@ -452,6 +472,7 @@ max_turns = 2
         SubagentLimits {
             max_concurrent: 1,
             max_turns: 2,
+            max_depth: 1,
         }
     );
 

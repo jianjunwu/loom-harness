@@ -6,22 +6,34 @@ use std::sync::{Arc, Mutex as StdMutex};
 
 use futures::StreamExt;
 use loom_core::{
-    Agent, AgentEndReason, AgentEvent, ContentBlock, ErrorKind, LoomError, Message, ModelParams,
-    ModelProvider, PromptSection, Role, Tool, ToolDefinition,
+    Agent, AgentEndReason, AgentEvent, ContentBlock, ErrorKind, HookRegistry, LoomError, Message,
+    Middleware, ModelParams, ModelProvider, PermissionPolicy, PromptSection, Role, Tool,
+    ToolDefinition, Toolkit,
 };
+use loom_policy::PolicyEngine;
 use loom_resources::ResourceSet;
 use loom_session::{EntryKind, SessionStore, record_prompt_snapshot, record_usage};
 use loom_subagent::{
-    ChildRunResult, ChildSessionHandle, ChildSessionSpec, SubagentProgress, SubagentRuntime,
+    ChildRunResult, ChildRunSpec, ChildSessionHandle, ChildSessionSpec, DELEGATE_TOOL_NAME,
+    SubagentDefinition, SubagentProgress, SubagentRegistry, SubagentRuntime, apply_tool_filter,
+    ensure_toolset_non_empty,
 };
 use serde_json::json;
 
-use crate::config::{Config, WorktreeCleanup};
+use crate::config::{
+    Config, ResolvedModel, WorktreeCleanup, build_catalog, build_subagent_registry,
+};
 use crate::permission::CodingPermissionSnapshot;
+use crate::tools::DelegateTool;
 
 const WORKTREE_DIFF_LIMIT: usize = 4000;
-const SUBAGENT_PROMPT: &str =
+const SUBAGENT_PROMPT: &str = "Complete the delegated task and return a concise final answer.";
+const SUBAGENT_PROMPT_LEAF: &str =
     "Complete the delegated task and return a concise final answer; you cannot delegate further.";
+const SUBAGENT_EXCLUDED_TOOLS: [&str; 3] = ["ask_user", "enter_plan_mode", "exit_plan_mode"];
+
+pub type ProviderResolver =
+    Arc<dyn Fn(&ResolvedModel) -> Result<Arc<dyn ModelProvider>, LoomError> + Send + Sync>;
 
 /// Snapshot of the parent session state a child inherits at run and spawn time.
 #[derive(Clone)]
@@ -29,11 +41,17 @@ pub struct SubagentContext {
     pub workspace: PathBuf,
     pub store: Arc<dyn SessionStore>,
     pub provider: Arc<dyn ModelProvider>,
+    pub provider_name: String,
     pub model: String,
     pub params: ModelParams,
     pub config: Config,
     pub session_id: String,
     pub permission_snapshot: CodingPermissionSnapshot,
+    pub resources: Arc<ResourceSet>,
+    pub toolkit: Toolkit,
+    pub hooks: HookRegistry,
+    pub middlewares: Vec<Arc<dyn Middleware>>,
+    pub provider_resolver: Option<ProviderResolver>,
 }
 
 /// Shared delegation host: owns the runtime limits and a mutable current
@@ -43,19 +61,42 @@ pub struct SubagentContext {
 pub struct SubagentHost {
     runtime: Arc<SubagentRuntime>,
     context: Arc<StdMutex<SubagentContext>>,
+    registry: Arc<StdMutex<SubagentRegistry>>,
+}
+
+fn registry_for_context(context: &SubagentContext) -> Result<SubagentRegistry, LoomError> {
+    let catalog = build_catalog(&context.config);
+    build_subagent_registry(&context.config, &catalog, &context.provider_name)
 }
 
 impl SubagentHost {
-    pub fn new(context: SubagentContext) -> Self {
+    pub fn new(context: SubagentContext) -> Result<Self, LoomError> {
         let limits = context.config.subagent.resolved();
-        Self {
+        let registry = registry_for_context(&context)?;
+        Ok(Self {
             runtime: Arc::new(SubagentRuntime::new(limits)),
             context: Arc::new(StdMutex::new(context)),
-        }
+            registry: Arc::new(StdMutex::new(registry)),
+        })
     }
 
     pub fn runtime(&self) -> Arc<SubagentRuntime> {
         self.runtime.clone()
+    }
+
+    /// Clone the current definitions registry. Definitions are built-in
+    /// `default` plus config definitions in precedence order with the global
+    /// timeout applied.
+    pub fn registry(&self) -> SubagentRegistry {
+        self.registry
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    /// Resolve one definition by name, listing available names on failure.
+    pub fn resolve_definition(&self, name: &str) -> Result<SubagentDefinition, LoomError> {
+        self.registry().resolve(name)
     }
 
     /// Clone the current parent context, or `None` if the shared slot is
@@ -65,6 +106,13 @@ impl SubagentHost {
     }
 
     pub fn update_context(&self, context: SubagentContext) {
+        if let Ok(registry) = registry_for_context(&context) {
+            let mut guard = self
+                .registry
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            *guard = registry;
+        }
         let mut guard = self
             .context
             .lock()
@@ -130,9 +178,7 @@ impl SubagentHost {
     /// Run a child agent loop in the parent workspace or a fresh git worktree.
     pub async fn run_child_with_worktree(
         &self,
-        child_session_id: &str,
-        prompt: &str,
-        max_turns: usize,
+        spec: &ChildRunSpec,
         worktree: bool,
         cancel: loom_core::CancellationToken,
         progress: Option<SubagentProgress>,
@@ -140,6 +186,10 @@ impl SubagentHost {
         let context = self.snapshot().ok_or_else(|| {
             LoomError::new(ErrorKind::Internal, "subagent context is not available")
         })?;
+        let child_session_id = spec.child_session_id.as_str();
+        let prompt = spec.prompt.as_str();
+        let max_turns = spec.max_turns;
+        let definition = &spec.definition;
         let worktree_path = if worktree {
             let path = worktree_path_for(&context.workspace, child_session_id)?;
             if !path.is_dir() {
@@ -156,17 +206,49 @@ impl SubagentHost {
             .clone()
             .unwrap_or_else(|| context.workspace.clone());
         let max_image_bytes = context.config.media.resolved_read_max_image_bytes();
-        let child_tools: Vec<Arc<dyn Tool>> = vec![
-            Arc::new(crate::tools::ReadTool::with_max_image_bytes(
-                child_workspace.clone(),
-                max_image_bytes,
-            )),
-            Arc::new(crate::tools::WriteTool::new(child_workspace.clone())),
-            Arc::new(crate::tools::EditTool::new(child_workspace.clone())),
-            Arc::new(crate::tools::BashTool::new(child_workspace.clone())),
-            Arc::new(crate::tools::GlobTool::new(child_workspace.clone())),
-            Arc::new(crate::tools::GrepTool::new(child_workspace.clone())),
-        ];
+        let parent_tools = context.toolkit.active_tools();
+        let mut assembled_tools = Vec::with_capacity(parent_tools.len() + 1);
+        let delegate_tool: Arc<dyn Tool> = wrap_child_tool(
+            Arc::new(
+                DelegateTool::at_depth(self.clone(), spec.depth)
+                    .with_parent_session(child_session_id.to_string()),
+            ),
+            &context.config,
+        );
+        let mut delegate_placed = false;
+        for tool in &parent_tools {
+            if tool.name() == DELEGATE_TOOL_NAME {
+                if !delegate_placed {
+                    assembled_tools.push(delegate_tool.clone());
+                    delegate_placed = true;
+                }
+                continue;
+            }
+            if worktree_path.is_some()
+                && let Some(rebound) = workspace_tool(
+                    tool.name(),
+                    &child_workspace,
+                    max_image_bytes,
+                    &context.config,
+                )
+            {
+                assembled_tools.push(rebound);
+            } else {
+                assembled_tools.push(tool.clone());
+            }
+        }
+        if !delegate_placed {
+            assembled_tools.push(delegate_tool);
+        }
+        let max_depth = self.runtime.limits().max_depth;
+        let child_tools = apply_tool_filter(
+            assembled_tools,
+            definition,
+            spec.depth,
+            max_depth,
+            &SUBAGENT_EXCLUDED_TOOLS,
+        );
+        ensure_toolset_non_empty(definition, &child_tools)?;
         let definitions: Vec<ToolDefinition> = child_tools
             .iter()
             .map(|tool| ToolDefinition::from(&tool.spec()))
@@ -175,29 +257,85 @@ impl SubagentHost {
         let mut system_prompt = crate::prompt::build_system_prompt_sections_with_trust(
             &child_workspace,
             &definitions,
-            &ResourceSet::default(),
+            &context.resources,
             context.config.trust_project,
         );
-        system_prompt.push(PromptSection::new("subagent", "Subagent", SUBAGENT_PROMPT));
-        let permission_mode = context.permission_snapshot.mode().clone();
-        let policy = Arc::new(context.permission_snapshot.narrowed(None));
-        // Child compaction is intentionally skipped; max_turns bounds the run.
-        let agent = Agent::builder(context.provider.clone(), context.model.clone())
+        let subagent_prompt = if spec.depth < max_depth {
+            SUBAGENT_PROMPT
+        } else {
+            SUBAGENT_PROMPT_LEAF
+        };
+        system_prompt.push(PromptSection::new("subagent", "Subagent", subagent_prompt));
+        if let Some(definition_prompt) = definition
+            .prompt
+            .as_deref()
+            .map(str::trim)
+            .filter(|prompt| !prompt.is_empty())
+        {
+            system_prompt.push(PromptSection::new(
+                "subagent_definition",
+                "Subagent Definition",
+                definition_prompt,
+            ));
+        }
+        let restriction: Option<Arc<dyn PermissionPolicy>> = definition
+            .permission_mode
+            .as_ref()
+            .map(|mode| Arc::new(PolicyEngine::new(mode.clone())) as Arc<dyn PermissionPolicy>);
+        let policy = Arc::new(context.permission_snapshot.narrowed(restriction));
+        let permission_mode = definition
+            .permission_mode
+            .clone()
+            .unwrap_or_else(|| context.permission_snapshot.mode().clone());
+        let (child_provider, child_provider_name, child_model, child_params) =
+            match definition.model.as_deref() {
+                Some(reference) => {
+                    let catalog = build_catalog(&context.config);
+                    let resolved = crate::config::resolve_subagent_model(
+                        &context.config,
+                        &catalog,
+                        &context.provider_name,
+                        reference,
+                    )?;
+                    let provider = if resolved.provider == context.provider_name {
+                        context.provider.clone()
+                    } else if let Some(resolver) = &context.provider_resolver {
+                        resolver(&resolved)?
+                    } else {
+                        crate::config::build_provider_with_config(&context.config, &resolved)?
+                    };
+                    let mut params = context.params.clone();
+                    if params.max_tokens.is_none() && resolved.params.max_tokens.is_some() {
+                        params.max_tokens = resolved.params.max_tokens;
+                    }
+                    (provider, resolved.provider, resolved.model, params)
+                }
+                None => (
+                    context.provider.clone(),
+                    logical_provider_name(&context),
+                    context.model.clone(),
+                    context.params.clone(),
+                ),
+            };
+        let mut builder = Agent::builder(child_provider, child_model.clone())
             .tools(child_tools)
-            .params(context.params.clone())
+            .hooks(context.hooks.clone())
+            .params(child_params)
             .max_turns(max_turns)
             .system_prompt(system_prompt.clone())
             .permission_mode(permission_mode)
-            .permission_policy(policy)
-            .build();
+            .permission_policy(policy);
+        for middleware in &context.middlewares {
+            builder = builder.middleware(Arc::clone(middleware));
+        }
+        let agent = builder.build();
 
         let store = context.store.clone();
-        let logical_provider = logical_provider_name(&context);
         store.append(
             child_session_id,
             EntryKind::ModelChange {
-                model: context.model.clone(),
-                provider: Some(logical_provider),
+                model: child_model.clone(),
+                provider: Some(child_provider_name),
             },
         )?;
         record_prompt_snapshot(
@@ -266,7 +404,7 @@ impl SubagentHost {
                                 store.as_ref(),
                                 child_session_id,
                                 &usage,
-                                Some(context.model.as_str()),
+                                Some(child_model.as_str()),
                             )?;
                         }
                     }
@@ -410,6 +548,35 @@ impl SubagentHost {
             apply_cleanup_warning(result, warning)
         }
     }
+}
+
+fn wrap_child_tool(tool: Arc<dyn Tool>, config: &Config) -> Arc<dyn Tool> {
+    if config.tools.default_timeout_ms.is_some() || !config.tools.timeouts.is_empty() {
+        let timeout = config.tools.resolve_timeout(tool.name());
+        return Arc::new(crate::tools::TimeoutTool::new(tool, timeout));
+    }
+    tool
+}
+
+fn workspace_tool(
+    name: &str,
+    workspace: &Path,
+    max_image_bytes: usize,
+    config: &Config,
+) -> Option<Arc<dyn Tool>> {
+    let tool: Arc<dyn Tool> = match name {
+        "read" => Arc::new(crate::tools::ReadTool::with_max_image_bytes(
+            workspace.to_path_buf(),
+            max_image_bytes,
+        )),
+        "write" => Arc::new(crate::tools::WriteTool::new(workspace.to_path_buf())),
+        "edit" => Arc::new(crate::tools::EditTool::new(workspace.to_path_buf())),
+        "bash" => Arc::new(crate::tools::BashTool::new(workspace.to_path_buf())),
+        "glob" => Arc::new(crate::tools::GlobTool::new(workspace.to_path_buf())),
+        "grep" => Arc::new(crate::tools::GrepTool::new(workspace.to_path_buf())),
+        _ => return None,
+    };
+    Some(wrap_child_tool(tool, config))
 }
 
 fn apply_cleanup_warning(

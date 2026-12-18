@@ -1661,6 +1661,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "futures",
+ "futures-timer",
  "loom-core",
  "serde",
  "serde_json",

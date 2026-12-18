@@ -1,0 +1,268 @@
+use std::path::Path;
+use std::sync::Arc;
+
+use loom_coding_agent::config::{Config, ModelOverride, SubagentDefinitionConfig};
+use loom_coding_agent::permission::PlanModeState;
+use loom_coding_agent::session::{CodingSession, sessions_dir};
+use loom_coding_agent::{CodingPermissionSnapshot, SubagentContext, SubagentHost};
+use loom_core::{
+    AgentEndReason, CancellationToken, ContentBlock, HookRegistry, Message, ModelEvent,
+    ModelParams, ModelProvider, PermissionMode, Role, Toolkit,
+};
+use loom_resources::ResourceSet;
+use loom_session::{FileSessionStore, SessionStore};
+use loom_testing::ScriptedProvider;
+use serde_json::json;
+
+fn test_config() -> Config {
+    let mut config = Config {
+        model: Some("test-model".to_string()),
+        provider: Some("openai".to_string()),
+        ..Config::default()
+    };
+    config.models.insert(
+        "test-model".to_string(),
+        ModelOverride {
+            provider: Some("openai".to_string()),
+            context_window: None,
+            max_output_tokens: None,
+        },
+    );
+    config
+}
+
+fn host_context(workspace: &Path, config: Config) -> SubagentContext {
+    let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(sessions_dir(workspace)));
+    let provider: Arc<dyn ModelProvider> = Arc::new(ScriptedProvider::new(vec![]));
+    SubagentContext {
+        workspace: workspace.to_path_buf(),
+        store,
+        provider,
+        provider_name: "openai".to_string(),
+        model: "test-model".to_string(),
+        params: ModelParams::default(),
+        config,
+        session_id: "parent".to_string(),
+        permission_snapshot: CodingPermissionSnapshot::new(
+            PermissionMode::new("bypass"),
+            Vec::new(),
+            PlanModeState::new(workspace, "parent"),
+        ),
+        resources: Arc::new(ResourceSet::default()),
+        toolkit: Toolkit::new(Vec::new(), Vec::new()),
+        hooks: HookRegistry::new(),
+        middlewares: Vec::new(),
+        provider_resolver: None,
+    }
+}
+
+fn registry_names(host: &SubagentHost) -> Vec<String> {
+    let mut names: Vec<String> = host
+        .registry()
+        .iter()
+        .map(|definition| definition.name.clone())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn host_registry_applies_global_timeout_and_refreshes_on_context_update() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let mut config = test_config();
+    config.subagent.timeout_ms = Some(700);
+    config.subagents.insert(
+        "default".to_string(),
+        SubagentDefinitionConfig {
+            description: "override default".to_string(),
+            ..SubagentDefinitionConfig::default()
+        },
+    );
+    config.subagents.insert(
+        "reviewer".to_string(),
+        SubagentDefinitionConfig {
+            description: "reviews".to_string(),
+            max_turns: Some(3),
+            ..SubagentDefinitionConfig::default()
+        },
+    );
+    config.subagents.insert(
+        "fast".to_string(),
+        SubagentDefinitionConfig {
+            timeout_ms: Some(25),
+            ..SubagentDefinitionConfig::default()
+        },
+    );
+    let host = SubagentHost::new(host_context(&workspace, config.clone())).unwrap();
+    assert_eq!(registry_names(&host), vec!["default", "fast", "reviewer"]);
+    let default = host.registry().default_definition().cloned().unwrap();
+    assert_eq!(default.description, "override default");
+    assert_eq!(default.timeout_ms, Some(700));
+    let reviewer = host.resolve_definition("reviewer").unwrap();
+    assert_eq!(reviewer.description, "reviews");
+    assert_eq!(reviewer.max_turns, Some(3));
+    assert_eq!(reviewer.timeout_ms, Some(700));
+    assert_eq!(host.registry().get("fast").unwrap().timeout_ms, Some(25));
+    let error = host.resolve_definition("missing").unwrap_err();
+    assert!(
+        error.message.contains("available: default, fast, reviewer"),
+        "{error}"
+    );
+
+    let mut updated = config;
+    updated.subagents.remove("fast");
+    updated
+        .subagents
+        .insert("extra".to_string(), SubagentDefinitionConfig::default());
+    host.update_context(host_context(&workspace, updated));
+    assert_eq!(registry_names(&host), vec!["default", "extra", "reviewer"]);
+    assert_eq!(host.registry().get("extra").unwrap().timeout_ms, Some(700));
+}
+
+async fn run_timeout_case(global_ms: Option<u64>, definition_ms: Option<u64>) -> (String, bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let mut config = test_config();
+    config.subagent.timeout_ms = global_ms;
+    let subagent = if let Some(ms) = definition_ms {
+        config.subagents.insert(
+            "slow".to_string(),
+            SubagentDefinitionConfig {
+                timeout_ms: Some(ms),
+                ..SubagentDefinitionConfig::default()
+            },
+        );
+        "slow"
+    } else {
+        "default"
+    };
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        vec![ModelEvent::Message(Message::assistant(vec![
+            ContentBlock::tool_call(
+                "call_delegate",
+                "delegate",
+                json!({"prompt": "sleep", "subagent": subagent}),
+            ),
+        ]))],
+        vec![ModelEvent::Message(Message::assistant(vec![
+            ContentBlock::tool_call("call_bash", "bash", json!({"command": "sleep 5"})),
+        ]))],
+        vec![ModelEvent::Message(Message::assistant_text("parent done"))],
+    ]));
+    let mut session =
+        CodingSession::new_with_provider(&workspace, config, provider.clone()).unwrap();
+    let reason = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session.run_turn("delegate slow", CancellationToken::new(), &mut |_| {}),
+    )
+    .await
+    .expect("timeout case must not hang")
+    .unwrap();
+    assert_eq!(reason, AgentEndReason::Completed);
+    let messages = session.project().unwrap();
+    let result = messages
+        .iter()
+        .filter(|message| message.role == Role::Tool)
+        .flat_map(|message| &message.content)
+        .find_map(|block| match block {
+            ContentBlock::ToolResult {
+                tool_name,
+                content,
+                is_error,
+                ..
+            } if tool_name.as_deref() == Some("delegate") => {
+                let text = assistant_text_of(content);
+                Some((text, *is_error))
+            }
+            _ => None,
+        })
+        .expect("delegate tool result");
+    result
+}
+
+fn assistant_text_of(content: &[ContentBlock]) -> String {
+    content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[tokio::test]
+async fn global_and_definition_timeout_ms_fail_the_delegate_call() {
+    for (global_ms, definition_ms) in [(Some(60), None), (Some(10_000), Some(60))] {
+        let (text, is_error) = run_timeout_case(global_ms, definition_ms).await;
+        assert!(is_error, "{text}");
+        assert!(
+            text.contains("delegation failed: subagent timed out after 60ms"),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn config_load_accepts_bare_model_before_final_parent_provider_is_known() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("user.toml");
+    std::fs::write(
+        &path,
+        r#"
+provider = "anthropic"
+
+[subagents.bare]
+model = "gpt-4o"
+"#,
+    )
+    .unwrap();
+    let config = Config::load_paths(None, Some(&path))
+        .expect("bare model load must not assume the config provider overrides env/CLI");
+    assert!(config.subagents.contains_key("bare"));
+
+    std::fs::write(
+        &path,
+        r#"
+provider = "anthropic"
+
+[subagents.bad]
+model = "anthropic/gpt-4o"
+"#,
+    )
+    .unwrap();
+    let error = Config::load_paths(None, Some(&path)).unwrap_err();
+    assert!(
+        error.message.contains("belongs to provider `openai`"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn switch_model_rejects_definition_invalid_for_new_parent_provider() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let mut config = test_config();
+    config.subagents.insert(
+        "bare".to_string(),
+        SubagentDefinitionConfig {
+            model: Some("gpt-4o".to_string()),
+            ..SubagentDefinitionConfig::default()
+        },
+    );
+    let provider = Arc::new(ScriptedProvider::new(vec![]));
+    let mut session = CodingSession::new_with_provider(&workspace, config, provider).unwrap();
+    // openai parent keeps the bare gpt-4o definition valid; switching to
+    // anthropic must fail before mutating session state.
+    session
+        .switch_model("gpt-4o-mini")
+        .expect("openai switch ok");
+    let error = session
+        .switch_model("claude-sonnet-4-5")
+        .expect_err("anthropic switch must reject openai-only definition");
+    assert!(error.message.contains("gpt-4o"), "{error}");
+}

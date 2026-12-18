@@ -185,7 +185,9 @@ pub(crate) struct AgentBuild<'a> {
     pub(crate) activated_groups: &'a [String],
 }
 
-pub(crate) fn rebuild_agent(build: AgentBuild<'_>) -> (Agent, Toolkit, SystemPrompt) {
+pub(crate) fn rebuild_agent(
+    build: AgentBuild<'_>,
+) -> (Agent, Toolkit, SystemPrompt, Vec<Arc<dyn Middleware>>) {
     let mut groups = builtin_groups(&build.config.tools);
     groups.extend(build.extra_groups.iter().cloned());
     let toolkit = tools::toolkit_with_tool_search(build.tools.to_vec(), groups);
@@ -201,12 +203,53 @@ pub(crate) fn rebuild_agent(build: AgentBuild<'_>) -> (Agent, Toolkit, SystemPro
         build.plan,
         build.config.trust_project,
     );
-    let agent = build_agent(&build, toolkit.clone(), system_prompt.clone());
-    (agent, toolkit, system_prompt)
+    let blob_store: Arc<dyn BlobStore> = Arc::new(FileBlobStore::for_workspace(build.workspace));
+    let middlewares = runtime_middlewares(&build, &blob_store);
+    let agent = build_agent(&build, toolkit.clone(), system_prompt.clone(), &middlewares);
+    (agent, toolkit, system_prompt, middlewares)
 }
 
-fn build_agent(build: &AgentBuild<'_>, toolkit: Toolkit, system_prompt: SystemPrompt) -> Agent {
-    let blob_store: Arc<dyn BlobStore> = Arc::new(FileBlobStore::for_workspace(build.workspace));
+/// Runtime middleware shared by parent and child agents. Prompt-capture
+/// middlewares are parent-only and stay outside this list.
+pub(crate) fn runtime_middlewares(
+    build: &AgentBuild<'_>,
+    blob_store: &Arc<dyn BlobStore>,
+) -> Vec<Arc<dyn Middleware>> {
+    let mut middlewares: Vec<Arc<dyn Middleware>> = Vec::new();
+    // Middleware order is outermost-first: media resolution/capability gating
+    // runs before retry so those errors are never retried, retry wraps
+    // compaction so a compacted-and-retried call stays inside the retry budget,
+    // and compaction sits closest to the provider.
+    middlewares.push(Arc::new(MediaMiddleware::new(
+        blob_store.clone(),
+        build.resolved.info.effective_capabilities().clone(),
+    )));
+    middlewares.push(Arc::new(RetryMiddleware::new(
+        build.config.retry.resolved(),
+    )));
+    for middleware in build.builtin_middlewares {
+        middlewares.push(Arc::clone(middleware));
+    }
+    if let Some(max_output_chars) = build.config.output_budget_chars
+        && max_output_chars > 0
+    {
+        middlewares.push(Arc::new(OutputBudgetMiddleware::new(
+            OutputBudgetConfig::new(max_output_chars),
+            Some(blob_store.clone()),
+        )));
+    }
+    for middleware in build.extension_middlewares {
+        middlewares.push(Arc::clone(middleware));
+    }
+    middlewares
+}
+
+fn build_agent(
+    build: &AgentBuild<'_>,
+    toolkit: Toolkit,
+    system_prompt: SystemPrompt,
+    middlewares: &[Arc<dyn Middleware>],
+) -> Agent {
     let policy = Arc::new(CodingPermissionPolicy::new(
         PolicyEngine::with_rules(
             build.permission_mode.clone(),
@@ -214,15 +257,6 @@ fn build_agent(build: &AgentBuild<'_>, toolkit: Toolkit, system_prompt: SystemPr
         ),
         build.plan.clone(),
     ));
-    // Middleware order is outermost-first: media resolution/capability gating
-    // runs before retry so those errors are never retried, retry wraps
-    // compaction so a compacted-and-retried call stays inside the retry budget,
-    // and compaction sits closest to the provider.
-    let media = MediaMiddleware::new(
-        blob_store.clone(),
-        build.resolved.info.effective_capabilities().clone(),
-    );
-    let retry = RetryMiddleware::new(build.config.retry.resolved());
     let mut builder = Agent::builder(build.provider.clone(), build.resolved.model.clone())
         .toolkit(toolkit)
         .hooks(build.hooks.clone())
@@ -232,25 +266,12 @@ fn build_agent(build: &AgentBuild<'_>, toolkit: Toolkit, system_prompt: SystemPr
         .permission_policy(policy)
         .middleware(Arc::new(SystemPromptCaptureMiddleware::new(
             build.prompt_capture.clone(),
-        )))
-        .middleware(Arc::new(media))
-        .middleware(Arc::new(retry));
-    for middleware in build.builtin_middlewares {
+        )));
+    for middleware in middlewares {
         builder = builder.middleware(Arc::clone(middleware));
     }
     if let Some(broker) = build.permission_broker {
         builder = builder.permission_broker(Arc::clone(broker));
-    }
-    if let Some(max_output_chars) = build.config.output_budget_chars
-        && max_output_chars > 0
-    {
-        builder = builder.middleware(Arc::new(OutputBudgetMiddleware::new(
-            OutputBudgetConfig::new(max_output_chars),
-            Some(blob_store.clone()),
-        )));
-    }
-    for middleware in build.extension_middlewares {
-        builder = builder.middleware(Arc::clone(middleware));
     }
     builder = builder.middleware(Arc::new(ModelRequestCaptureMiddleware::new(
         build.prompt_capture.clone(),

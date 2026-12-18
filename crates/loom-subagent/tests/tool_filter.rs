@@ -1,0 +1,140 @@
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use serde_json::{Value, json};
+
+use loom_core::{ErrorKind, Tool, ToolContext, ToolResult};
+use loom_subagent::{SubagentDefinition, apply_tool_filter, ensure_toolset_non_empty};
+
+struct NamedTool {
+    name: String,
+}
+
+#[async_trait]
+impl Tool for NamedTool {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn description(&self) -> &str {
+        "test tool"
+    }
+
+    fn parameters(&self) -> Value {
+        json!({"type": "object", "properties": {}})
+    }
+
+    async fn execute(&self, _args: Value, _ctx: ToolContext) -> ToolResult {
+        ToolResult::text(self.name.clone())
+    }
+}
+
+fn tools(names: &[&str]) -> Vec<Arc<dyn Tool>> {
+    names
+        .iter()
+        .map(|name| {
+            Arc::new(NamedTool {
+                name: (*name).to_string(),
+            }) as Arc<dyn Tool>
+        })
+        .collect()
+}
+
+fn names(filtered: &[Arc<dyn Tool>]) -> Vec<String> {
+    filtered
+        .iter()
+        .map(|tool| tool.name().to_string())
+        .collect()
+}
+
+#[test]
+fn allowlist_keeps_only_listed_tools_in_original_order() {
+    let source = tools(&["bash", "read", "write", "grep"]);
+    let definition = SubagentDefinition::named("reader")
+        .with_tools(vec!["grep".to_string(), "read".to_string()]);
+    let filtered = apply_tool_filter(source, &definition, 1, 1, &[]);
+    assert_eq!(names(&filtered), vec!["read", "grep"]);
+}
+
+#[test]
+fn deny_takes_precedence_over_allowlist_and_none_inherits() {
+    let source = tools(&["read", "write", "bash"]);
+    let deny = SubagentDefinition::named("readonly")
+        .with_tools(vec![
+            "read".to_string(),
+            "write".to_string(),
+            "bash".to_string(),
+        ])
+        .with_disallowed_tools(vec!["write".to_string(), "bash".to_string()]);
+    let filtered = apply_tool_filter(source, &deny, 1, 1, &[]);
+    assert_eq!(names(&filtered), vec!["read"]);
+
+    let inherit =
+        SubagentDefinition::named("inherit").with_disallowed_tools(vec!["bash".to_string()]);
+    let filtered = apply_tool_filter(tools(&["read", "write", "bash"]), &inherit, 1, 1, &[]);
+    assert_eq!(names(&filtered), vec!["read", "write"]);
+}
+
+#[test]
+fn unknown_allow_or_deny_names_are_simply_absent() {
+    let source = tools(&["read", "write"]);
+    let definition = SubagentDefinition::named("sparse")
+        .with_tools(vec!["read".to_string(), "missing".to_string()])
+        .with_disallowed_tools(vec!["also_missing".to_string()]);
+    let filtered = apply_tool_filter(source, &definition, 1, 1, &[]);
+    assert_eq!(names(&filtered), vec!["read"]);
+
+    let all_missing = SubagentDefinition::named("empty")
+        .with_tools(vec!["missing".to_string()])
+        .with_disallowed_tools(vec!["also_missing".to_string()]);
+    let filtered = apply_tool_filter(tools(&["read"]), &all_missing, 1, 1, &[]);
+    assert!(filtered.is_empty());
+}
+
+#[test]
+fn framework_excluded_tools_are_always_removed() {
+    let source = tools(&["read", "ask_user", "enter_plan_mode", "exit_plan_mode"]);
+    let definition = SubagentDefinition::named("wide").with_tools(vec![
+        "read".to_string(),
+        "ask_user".to_string(),
+        "enter_plan_mode".to_string(),
+        "exit_plan_mode".to_string(),
+    ]);
+    let filtered = apply_tool_filter(
+        source,
+        &definition,
+        1,
+        1,
+        &["ask_user", "enter_plan_mode", "exit_plan_mode"],
+    );
+    assert_eq!(names(&filtered), vec!["read"]);
+}
+
+#[test]
+fn delegate_is_removed_at_max_depth_but_kept_below_it() {
+    let source = tools(&["read", "delegate"]);
+    let definition = SubagentDefinition::named("worker");
+
+    let below = apply_tool_filter(tools(&["read", "delegate"]), &definition, 1, 2, &[]);
+    assert_eq!(names(&below), vec!["read", "delegate"]);
+
+    let at_limit = apply_tool_filter(source, &definition, 2, 2, &[]);
+    assert_eq!(names(&at_limit), vec!["read"]);
+
+    let root_child = SubagentDefinition::named("worker").with_tools(vec!["delegate".to_string()]);
+    let at_default_limit = apply_tool_filter(tools(&["delegate"]), &root_child, 1, 1, &[]);
+    assert!(at_default_limit.is_empty());
+}
+
+#[test]
+fn empty_toolset_is_detectable_with_definition_name() {
+    let definition = SubagentDefinition::named("narrow").with_tools(vec!["missing".to_string()]);
+    let filtered = apply_tool_filter(tools(&["read", "write"]), &definition, 1, 1, &[]);
+    assert!(filtered.is_empty());
+    let error = ensure_toolset_non_empty(&definition, &filtered).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::ToolError);
+    assert_eq!(error.message, "definition `narrow` resolved no tools");
+
+    let non_empty = tools(&["read"]);
+    assert!(ensure_toolset_non_empty(&definition, &non_empty).is_ok());
+}

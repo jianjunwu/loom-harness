@@ -4,6 +4,12 @@ use serde_json::Value;
 
 use loom_core::error::LoomError;
 
+use crate::definition::SubagentDefinition;
+
+fn default_child_depth() -> usize {
+    1
+}
+
 /// How a child session's transcript begins.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -21,6 +27,12 @@ pub struct ChildSessionSpec {
     pub mode: ChildSessionMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// Resolved definition pinned at spawn time.
+    #[serde(default)]
+    pub definition: SubagentDefinition,
+    /// Depth of the child being spawned (root agent is 0, direct child is 1).
+    #[serde(default = "default_child_depth")]
+    pub depth: usize,
 }
 
 impl ChildSessionSpec {
@@ -30,6 +42,8 @@ impl ChildSessionSpec {
             parent_entry_id: None,
             mode,
             name: None,
+            definition: SubagentDefinition::default(),
+            depth: default_child_depth(),
         }
     }
 
@@ -40,6 +54,16 @@ impl ChildSessionSpec {
 
     pub fn with_name(mut self, name: impl Into<String>) -> Self {
         self.name = Some(name.into());
+        self
+    }
+
+    pub fn with_definition(mut self, definition: SubagentDefinition) -> Self {
+        self.definition = definition;
+        self
+    }
+
+    pub fn with_depth(mut self, depth: usize) -> Self {
+        self.depth = depth;
         self
     }
 }
