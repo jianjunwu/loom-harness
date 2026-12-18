@@ -34,50 +34,121 @@ pub(crate) fn is_subagent_notification_message(message: &Message) -> bool {
 
 pub(super) fn parse_notification(text: &str) -> Option<CellKind> {
     let rest = text.strip_prefix(NOTIFICATION_PREFIX)?;
-    let (header, mut body) = match rest.split_once('\n') {
-        Some((header, body)) => (header, body),
-        None => (rest, ""),
+    let (header, after_header) = match rest.split_once('\n') {
+        Some((header, after)) => (header, Some(after)),
+        None => (rest, None),
     };
     let Some(kind) = header.strip_suffix(']') else {
+        // Malformed header: keep the remaining text as the body instead of
+        // dropping it.
         return Some(CellKind::SubagentNotification {
             kind: header.trim().to_string(),
             child_session_id: None,
             definition: None,
-            text: String::new(),
+            text: after_header.unwrap_or("").to_string(),
         });
     };
-    // Canonical frames put a child header first and a definition header only
-    // after it. Values must be single non-empty tokens so ordinary body prose
-    // starting with `child:` or `definition:` is not mistaken for metadata.
-    let mut child_session_id = None;
-    let mut definition = None;
-    if let Some((child, remaining)) = take_header(body, CHILD_PREFIX) {
-        child_session_id = Some(child);
-        body = remaining;
-        if let Some((name, remaining)) = take_header(body, DEFINITION_PREFIX) {
-            definition = Some(name);
-            body = remaining;
-        }
-    }
+    let kind = kind.trim().to_string();
+    let after = after_header.unwrap_or("");
+    let (child_session_id, definition, body) =
+        parse_canonical_headers(after).unwrap_or_else(|| parse_legacy_headers(after));
     Some(CellKind::SubagentNotification {
-        kind: kind.trim().to_string(),
+        kind,
         child_session_id,
         definition,
         text: body.to_string(),
     })
 }
 
-fn take_header<'a>(body: &'a str, prefix: &str) -> Option<(String, &'a str)> {
-    let rest = body.strip_prefix(prefix)?;
-    let (value, remaining) = match rest.split_once('\n') {
-        Some((value, remaining)) => (value, remaining),
-        None => (rest, ""),
-    };
-    let value = value.trim();
-    if value.is_empty() || value.chars().any(char::is_whitespace) {
+/// Parses the canonical frame layout: optional `child:` line, optional
+/// `definition:` line, an empty separator line, then body verbatim. Header
+/// values may contain interior whitespace (trimmed, non-empty).
+fn parse_canonical_headers(after: &str) -> Option<(Option<String>, Option<String>, &str)> {
+    let mut cursor = HeaderCursor::new(after);
+    let mut child_session_id = None;
+    let mut definition = None;
+    if let Some(line) = cursor.peek_line()
+        && let Some(value) = header_value(line, CHILD_PREFIX)
+    {
+        cursor.take_line();
+        child_session_id = Some(value);
+    }
+    if let Some(line) = cursor.peek_line()
+        && let Some(value) = header_value(line, DEFINITION_PREFIX)
+    {
+        cursor.take_line();
+        definition = Some(value);
+    }
+    let blank = cursor.peek_line()?;
+    if !blank.trim().is_empty() {
         return None;
     }
-    Some((value.to_string(), remaining))
+    cursor.take_line();
+    Some((child_session_id, definition, cursor.remainder()))
+}
+
+/// Best-effort parsing for legacy frames without the blank-line separator.
+/// Only canonical header positions are consumed, and legacy header values
+/// stay single tokens (except definitions after a child when a body line
+/// follows) so ordinary body prose is not mistaken for metadata.
+fn parse_legacy_headers(after: &str) -> (Option<String>, Option<String>, &str) {
+    let (first, rest) = split_line(after);
+    let Some(child) =
+        header_value(first, CHILD_PREFIX).filter(|value| !value.chars().any(char::is_whitespace))
+    else {
+        return (None, None, after);
+    };
+    let Some(rest) = rest.filter(|rest| !rest.is_empty()) else {
+        // A single header-like line is treated as a bare frame's body.
+        return (None, None, after);
+    };
+    let (second, body) = split_line(rest);
+    if let Some(definition) = header_value(second, DEFINITION_PREFIX)
+        && body.is_some_and(|body| !body.is_empty())
+    {
+        return (Some(child), Some(definition), body.unwrap_or(""));
+    }
+    (Some(child), None, rest)
+}
+
+fn split_line(text: &str) -> (&str, Option<&str>) {
+    match text.split_once('\n') {
+        Some((line, rest)) => (line, Some(rest)),
+        None => (text, None),
+    }
+}
+
+fn header_value(line: &str, prefix: &str) -> Option<String> {
+    let value = line.strip_prefix(prefix)?.trim();
+    if value.is_empty() {
+        return None;
+    }
+    Some(value.to_string())
+}
+
+struct HeaderCursor<'a> {
+    rest: Option<&'a str>,
+}
+
+impl<'a> HeaderCursor<'a> {
+    fn new(text: &'a str) -> Self {
+        Self { rest: Some(text) }
+    }
+
+    fn peek_line(&self) -> Option<&'a str> {
+        self.rest.map(|text| split_line(text).0)
+    }
+
+    fn take_line(&mut self) -> Option<&'a str> {
+        let text = self.rest?;
+        let (line, rest) = split_line(text);
+        self.rest = rest;
+        Some(line)
+    }
+
+    fn remainder(&self) -> &'a str {
+        self.rest.unwrap_or("")
+    }
 }
 
 /// Latest child session referenced by a delegate tool output or a notification.

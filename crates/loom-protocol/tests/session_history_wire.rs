@@ -51,6 +51,7 @@ fn session_history_result_roundtrip_and_optional_fields() {
             },
         ],
         next_cursor: Some("e3".into()),
+        child_event_cursor: Some(7),
     };
     let value = serde_json::to_value(&result).unwrap();
     assert_eq!(value["session_id"], "s1");
@@ -58,6 +59,7 @@ fn session_history_result_roundtrip_and_optional_fields() {
     assert_eq!(value["messages"][0]["entry_id"], "e3");
     assert!(value["messages"][1].get("entry_id").is_none());
     assert_eq!(value["next_cursor"], "e3");
+    assert_eq!(value["child_event_cursor"], 7);
     assert_eq!(
         serde_json::from_value::<SessionHistoryResult>(value).unwrap(),
         result
@@ -68,7 +70,9 @@ fn session_history_result_roundtrip_and_optional_fields() {
     assert_eq!(minimal.leaf, None);
     assert!(minimal.messages.is_empty());
     assert_eq!(minimal.next_cursor, None);
+    assert_eq!(minimal.child_event_cursor, None);
     let value = serde_json::to_value(&minimal).unwrap();
     assert!(value.get("leaf").is_none());
     assert!(value.get("next_cursor").is_none());
+    assert!(value.get("child_event_cursor").is_none());
 }

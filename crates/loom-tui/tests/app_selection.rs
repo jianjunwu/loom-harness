@@ -474,6 +474,7 @@ fn panel_history(session_id: &str, messages: Vec<loom_core::Message>) -> Session
             })
             .collect(),
         next_cursor: None,
+        child_event_cursor: None,
     }
 }
 

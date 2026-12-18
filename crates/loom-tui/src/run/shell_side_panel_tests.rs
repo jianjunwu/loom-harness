@@ -226,6 +226,7 @@ async fn child_event_buffers_while_loading_and_is_ignored_when_error_or_wrong_se
             leaf: None,
             messages: panel_messages("loaded"),
             next_cursor: None,
+            child_event_cursor: None,
         }),
     });
     assert_eq!(child_panel_cells(&shell, 0), 2);

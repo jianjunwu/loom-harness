@@ -352,6 +352,17 @@ fn invalid_param(message: impl Into<String>) -> RpcError {
     )
 }
 
+/// Forwarded child-event cursor for `session_id` across the registered
+/// runtimes on this connection; child events are forwarded through the parent
+/// runtime, so the child itself has no runtime entry.
+async fn child_event_cursor_for(state: &Arc<ConnectionState>, session_id: &str) -> Option<u64> {
+    let sessions = state.sessions.lock().await;
+    sessions
+        .values()
+        .filter_map(|runtime| runtime.shared.child_event_cursor(session_id))
+        .max()
+}
+
 /// Bounded page of the projected persisted transcript for the current leaf.
 /// Reads the store directly so it works during an active turn and emits no
 /// events; pending synthetic user messages are intentionally excluded.
@@ -370,6 +381,7 @@ pub(super) async fn session_history(
         .await
         .map_err(|_| RpcError::session_not_found(&params.session_id))?;
     let session = store.load(&params.session_id).map_err(map_store_error)?;
+    let child_event_cursor = child_event_cursor_for(state, &params.session_id).await;
     let projected: Vec<SnapshotMessage> = session
         .project_entries()
         .map_err(map_session_error)?
@@ -395,6 +407,7 @@ pub(super) async fn session_history(
         leaf: session.leaf.clone(),
         messages,
         next_cursor,
+        child_event_cursor,
     })
 }
 

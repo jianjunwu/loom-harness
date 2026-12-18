@@ -371,6 +371,105 @@ fn notification_body_lines_starting_with_headers_stay_in_body() {
     }
 }
 
+fn single_notification_cell(text: &str) -> (String, Option<String>, Option<String>, String) {
+    let transcript = Transcript::from_snapshot(&snapshot(vec![Message::user(text)]));
+    assert_eq!(transcript.cells().len(), 1);
+    match transcript.cells()[0].kind() {
+        CellKind::SubagentNotification {
+            kind,
+            child_session_id,
+            definition,
+            text,
+        } => (
+            kind.clone(),
+            child_session_id.clone(),
+            definition.clone(),
+            text.clone(),
+        ),
+        other => panic!("expected notification cell, got {other:?}"),
+    }
+}
+
+#[test]
+fn canonical_frame_preserves_whitespace_definition_and_header_like_body() {
+    let framed = "[subagent notification: completed]\nchild: child-1\ndefinition: code reviewer\n\nfirst body line\ndefinition: body definition\nchild: body child";
+    let (kind, child, definition, body) = single_notification_cell(framed);
+    assert_eq!(kind, "completed");
+    assert_eq!(child.as_deref(), Some("child-1"));
+    assert_eq!(definition.as_deref(), Some("code reviewer"));
+    assert_eq!(
+        body,
+        "first body line\ndefinition: body definition\nchild: body child"
+    );
+
+    // A canonical child frame without a definition keeps a body first line
+    // starting with `definition:` intact.
+    let no_definition =
+        "[subagent notification: completed]\nchild: child-1\n\ndefinition: body token\nmore body";
+    let (_, child, definition, body) = single_notification_cell(no_definition);
+    assert_eq!(child.as_deref(), Some("child-1"));
+    assert_eq!(definition, None);
+    assert_eq!(body, "definition: body token\nmore body");
+
+    // A canonical bare frame preserves body lines starting with headers.
+    for body_token in ["definition: token\nmore", "child: token\nmore"] {
+        let bare = format!("[subagent notification: completed]\n\n{body_token}");
+        let (kind, child, definition, body) = single_notification_cell(&bare);
+        assert_eq!(kind, "completed");
+        assert_eq!(child, None);
+        assert_eq!(definition, None);
+        assert_eq!(body, body_token);
+    }
+}
+
+#[test]
+fn legacy_frame_preserves_header_like_body_prose() {
+    // Bare frames: a single body line resembling a header is body, not metadata.
+    let (_, child, definition, body) =
+        single_notification_cell("[subagent notification: completed]\nchild: token");
+    assert!(child.is_none() && definition.is_none());
+    assert_eq!(body, "child: token");
+
+    let (_, child, definition, body) =
+        single_notification_cell("[subagent notification: completed]\ndefinition: token");
+    assert!(child.is_none() && definition.is_none());
+    assert_eq!(body, "definition: token");
+
+    // A legacy child frame whose body begins with a definition-like line keeps
+    // that line in the body when no body line follows it.
+    let (_, child, definition, body) = single_notification_cell(
+        "[subagent notification: completed]\nchild: child-1\ndefinition: body token",
+    );
+    assert_eq!(child.as_deref(), Some("child-1"));
+    assert_eq!(definition, None);
+    assert_eq!(body, "definition: body token");
+
+    // Legacy definition headers accept interior whitespace when a body follows.
+    let framed = "[subagent notification: completed]\nchild: child-1\ndefinition: code reviewer\ndefinition: body line\nmore";
+    let (_, child, definition, body) = single_notification_cell(framed);
+    assert_eq!(child.as_deref(), Some("child-1"));
+    assert_eq!(definition.as_deref(), Some("code reviewer"));
+    assert_eq!(body, "definition: body line\nmore");
+
+    // A legacy child body line starting with `child:` stays in the body.
+    let (_, child, definition, body) = single_notification_cell(
+        "[subagent notification: completed]\nchild: child-1\nchild: body token\nmore",
+    );
+    assert_eq!(child.as_deref(), Some("child-1"));
+    assert_eq!(definition, None);
+    assert_eq!(body, "child: body token\nmore");
+}
+
+#[test]
+fn malformed_header_without_bracket_preserves_body() {
+    let framed = "[subagent notification: completed\nchild: child-1\nbody line";
+    let (kind, child, definition, body) = single_notification_cell(framed);
+    assert_eq!(kind, "completed");
+    assert_eq!(child, None);
+    assert_eq!(definition, None);
+    assert_eq!(body, "child: child-1\nbody line");
+}
+
 #[test]
 fn latest_child_session_id_ignores_non_delegate_tool_output() {
     let transcript = Transcript::from_snapshot(&snapshot(vec![

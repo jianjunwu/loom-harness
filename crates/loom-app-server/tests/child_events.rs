@@ -451,6 +451,70 @@ async fn child_events_forward_user_prompts_and_steered_inputs() {
 }
 
 #[tokio::test]
+async fn session_history_reports_forwarded_child_event_cursor() {
+    let dir = TempDir::new().unwrap();
+    let sessions_root = dir.path().join("sessions");
+    let hooks = Arc::new(ChildHooks::default());
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let (mut client, _handle) = spawn_child_server(sessions_root.clone(), hooks.clone(), requests);
+    client.initialize().await;
+    let parent_id = client.call("session/create", json!({})).await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let store = FileSessionStore::new(sessions_root);
+    let child_a = store.create().unwrap().id;
+    let child_b = store.create().unwrap().id;
+
+    let before = client
+        .call("session/history", json!({"session_id": child_a}))
+        .await;
+    assert!(
+        before.get("child_event_cursor").is_none(),
+        "no forwarded events yet: {before}"
+    );
+
+    hooks.emit(&child_a, AgentEvent::AgentStart);
+    hooks.emit(&child_a, AgentEvent::TurnStart { turn: 0 });
+    hooks.emit(&child_b, AgentEvent::AgentStart);
+
+    let seen = client
+        .events_until(|params| {
+            params.session_id == child_b && matches!(params.event, SessionEvent::AgentStart)
+        })
+        .await;
+    let child_a_events = child_event_stream(&seen, &child_a);
+    assert_eq!(child_a_events.len(), 2, "{child_a_events:?}");
+    assert_eq!(
+        child_a_events
+            .iter()
+            .map(|params| params.seq)
+            .collect::<Vec<_>>(),
+        vec![1, 2]
+    );
+    let child_b_events = child_event_stream(&seen, &child_b);
+    assert_eq!(child_b_events.len(), 1, "{child_b_events:?}");
+    assert_eq!(child_b_events[0].seq, 1, "per-child event sequence");
+
+    let page_a = client
+        .call("session/history", json!({"session_id": child_a}))
+        .await;
+    assert_eq!(page_a["child_event_cursor"].as_u64(), Some(2));
+    let page_b = client
+        .call("session/history", json!({"session_id": child_b}))
+        .await;
+    assert_eq!(page_b["child_event_cursor"].as_u64(), Some(1));
+    let parent_page = client
+        .call("session/history", json!({"session_id": parent_id}))
+        .await;
+    assert!(
+        parent_page.get("child_event_cursor").is_none(),
+        "parent history has no child event cursor: {parent_page}"
+    );
+}
+
+#[tokio::test]
 async fn session_history_reads_store_only_session_without_creating_runtime() {
     let dir = TempDir::new().unwrap();
     let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(dir.path()));

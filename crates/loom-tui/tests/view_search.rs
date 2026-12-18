@@ -204,6 +204,7 @@ fn jump_to_backfilled_match_scrolls_into_view() {
             entry("old-3", user_message("older filler two")),
         ],
         next_cursor: None,
+        child_event_cursor: None,
     };
     let effects = state.apply_rpc(RpcOutcome::History {
         session_id: SESSION.to_string(),

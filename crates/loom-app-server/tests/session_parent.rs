@@ -83,6 +83,79 @@ async fn session_list_reports_parent_session_id_from_subagent_metadata() {
 }
 
 #[tokio::test]
+async fn session_list_uses_earliest_child_metadata_and_ignores_other_records() {
+    let env = TestEnv::new(vec![]);
+    let (mut client, _handle) = spawn_server(&env);
+    client.initialize().await;
+    let first_parent = create_session(&mut client).await;
+    let second_parent = create_session(&mut client).await;
+    let tagged_child = create_session(&mut client).await;
+    let legacy_child = create_session(&mut client).await;
+    let status_only = create_session(&mut client).await;
+    let store = env.store();
+
+    // Tagged spawn entry pins the parent; later child_metadata, status, and
+    // non-string record entries must not overwrite it.
+    for data in [
+        json!({"record": "child_metadata", "parent_session_id": first_parent, "depth": 1}),
+        json!({"record": "child_metadata", "parent_session_id": second_parent, "depth": 1}),
+        json!({"record": "status", "parent_session_id": second_parent, "status": "running"}),
+        json!({"record": 7, "parent_session_id": second_parent}),
+    ] {
+        store
+            .append(
+                &tagged_child,
+                EntryKind::Custom {
+                    namespace: Some("subagent".to_string()),
+                    data,
+                },
+            )
+            .unwrap();
+    }
+
+    // Legacy untagged entries stay readable and the earliest one wins.
+    for data in [
+        json!({"parent_session_id": first_parent, "mode": "fresh"}),
+        json!({"parent_session_id": second_parent, "mode": "fresh"}),
+    ] {
+        store
+            .append(
+                &legacy_child,
+                EntryKind::Custom {
+                    namespace: Some("subagent".to_string()),
+                    data,
+                },
+            )
+            .unwrap();
+    }
+
+    // Status-only records cannot mark a session as a child.
+    store
+        .append(
+            &status_only,
+            EntryKind::Custom {
+                namespace: Some("subagent".to_string()),
+                data: json!({"record": "status", "parent_session_id": first_parent}),
+            },
+        )
+        .unwrap();
+
+    let listed = client.call("session/list", json!({})).await;
+    let sessions = listed["sessions"].as_array().unwrap();
+    let parent_of = |id: &str| {
+        sessions
+            .iter()
+            .find(|entry| entry["session_id"] == id)
+            .unwrap()
+            .get("parent_session_id")
+            .cloned()
+    };
+    assert_eq!(parent_of(&tagged_child), Some(json!(first_parent)));
+    assert_eq!(parent_of(&legacy_child), Some(json!(first_parent)));
+    assert_eq!(parent_of(&status_only), None);
+}
+
+#[tokio::test]
 async fn session_load_snapshot_includes_subagent_notification_projection() {
     let env = TestEnv::new(vec![]);
     let (mut client, _handle) = spawn_server(&env);
@@ -109,6 +182,6 @@ async fn session_load_snapshot_includes_subagent_notification_projection() {
     assert_eq!(messages[0]["message"]["role"], "user");
     assert_eq!(
         messages[0]["message"]["content"][0]["text"],
-        "[subagent notification: completed]\nchild: child-1\ndefinition: reviewer\nfinished"
+        "[subagent notification: completed]\nchild: child-1\ndefinition: reviewer\n\nfinished"
     );
 }

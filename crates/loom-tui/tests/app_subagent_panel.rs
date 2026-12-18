@@ -53,6 +53,14 @@ fn child_params(session_id: &str, seq: u64, event: SessionEvent) -> SessionEvent
 }
 
 fn history_result(session_id: &str, messages: Vec<Message>) -> SessionHistoryResult {
+    history_result_with_cursor(session_id, messages, None)
+}
+
+fn history_result_with_cursor(
+    session_id: &str,
+    messages: Vec<Message>,
+    child_event_cursor: Option<u64>,
+) -> SessionHistoryResult {
     SessionHistoryResult {
         session_id: session_id.to_string(),
         leaf: None,
@@ -64,6 +72,7 @@ fn history_result(session_id: &str, messages: Vec<Message>) -> SessionHistoryRes
             })
             .collect(),
         next_cursor: None,
+        child_event_cursor,
     }
 }
 
@@ -656,6 +665,94 @@ fn resumed_child_user_prompt_renders_as_user_cell_in_side_panel() {
         .last()
         .expect("user cell");
     assert!(matches!(cell.kind(), CellKind::User { text, .. } if text == "steered child prompt"));
+}
+
+#[test]
+fn history_cursor_filters_buffered_events_and_suppresses_replays() {
+    let mut state = delegate_state();
+    press(&mut state, alt_o());
+
+    // Events arrive while history is loading; their sequence numbers sit at
+    // or below the history cursor.
+    for seq in [5, 6] {
+        assert!(!state.handle_side_panel_event(&child_params(
+            "child-1",
+            seq,
+            transcript_support::message_end(
+                &format!("m-history-{seq}"),
+                assistant_message(&format!("history reply {seq}")),
+            ),
+        )));
+    }
+    assert!(!state.handle_side_panel_event(&child_params(
+        "child-1",
+        9,
+        transcript_support::message_end("m-fresh", assistant_message("fresh buffered reply")),
+    )));
+
+    let history = vec![
+        assistant_message("history reply 5"),
+        assistant_message("history reply 6"),
+    ];
+    state.apply_rpc(RpcOutcome::SubagentHistory {
+        session_id: "child-1".to_string(),
+        result: Ok(history_result_with_cursor("child-1", history, Some(6))),
+    });
+    let text = panel_text(&mut state);
+    assert_eq!(text.matches("history reply 5").count(), 1, "{text}");
+    assert_eq!(text.matches("history reply 6").count(), 1, "{text}");
+    assert_eq!(text.matches("fresh buffered reply").count(), 1, "{text}");
+
+    // Replaying an event at or below the applied cursor is ignored.
+    assert!(!state.handle_side_panel_event(&child_params(
+        "child-1",
+        9,
+        transcript_support::message_end("m-fresh", assistant_message("fresh buffered reply")),
+    )));
+    assert!(!state.handle_side_panel_event(&child_params(
+        "child-1",
+        6,
+        transcript_support::message_end("m-history-6", assistant_message("history reply 6")),
+    )));
+    let text = panel_text(&mut state);
+    assert_eq!(text.matches("history reply 6").count(), 1, "{text}");
+    assert_eq!(text.matches("fresh buffered reply").count(), 1, "{text}");
+
+    // A newer event still applies.
+    assert!(state.handle_side_panel_event(&child_params(
+        "child-1",
+        10,
+        transcript_support::message_end("m-new", assistant_message("new live reply")),
+    )));
+    assert!(panel_text(&mut state).contains("new live reply"));
+}
+
+#[test]
+fn history_cursor_above_buffered_events_discards_all_replays() {
+    let mut state = delegate_state();
+    press(&mut state, alt_o());
+    assert!(!state.handle_side_panel_event(&child_params(
+        "child-1",
+        4,
+        transcript_support::message_end("m-dup", assistant_message("persisted reply")),
+    )));
+    state.apply_rpc(RpcOutcome::SubagentHistory {
+        session_id: "child-1".to_string(),
+        result: Ok(history_result_with_cursor(
+            "child-1",
+            vec![assistant_message("persisted reply")],
+            Some(4),
+        )),
+    });
+    let text = panel_text(&mut state);
+    assert_eq!(text.matches("persisted reply").count(), 1, "{text}");
+    // Replayed duplicate after ready is ignored as well.
+    assert!(!state.handle_side_panel_event(&child_params(
+        "child-1",
+        4,
+        transcript_support::message_end("m-dup", assistant_message("persisted reply")),
+    )));
+    assert_eq!(panel_text(&mut state).matches("persisted reply").count(), 1);
 }
 
 #[test]

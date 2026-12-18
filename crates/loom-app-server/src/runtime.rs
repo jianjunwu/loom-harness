@@ -66,10 +66,11 @@ pub struct RuntimeShared {
     /// connection; suppresses later emits from any in-flight work so the
     /// connection stops receiving events for the old runtime.
     unsubscribed: AtomicBool,
-    /// Seq counter for forwarded child/subagent events. Kept separate from
-    /// the parent session's `RuntimeState::seq` so child events never perturb
-    /// the parent's journal or replay cursors.
-    child_seq: AtomicU64,
+    /// Per-child seq counters for forwarded child/subagent events. Kept
+    /// separate from the parent session's `RuntimeState::seq` so child events
+    /// never perturb the parent's journal or replay cursors, and per child so
+    /// `session/history` can report a child's forwarded-event cursor.
+    child_event_seqs: std::sync::Mutex<HashMap<String, u64>>,
 }
 
 /// A synthesized user message awaiting persistence in the session store.
@@ -165,27 +166,38 @@ pub(crate) fn latest_session_name(session: &Session) -> Option<String> {
     name
 }
 
-/// Latest parent session id recorded on subagent metadata custom entries.
+/// Parent session id pinned in the child's spawn metadata entry.
+///
+/// The spawn entry is the earliest `Custom("subagent")` record that carries
+/// `parent_session_id` and no `child_session_id`: legacy entries are untagged
+/// and newer entries carry `"record": "child_metadata"`. Later tagged records
+/// (status, nested parent records) share the namespace and must not override
+/// the pinned spawn parent.
 pub(crate) fn latest_parent_session_id(session: &Session) -> Option<String> {
-    let mut parent = None;
-    for entry in &session.entries {
-        if let EntryKind::Custom {
+    session.entries.iter().find_map(|entry| {
+        let EntryKind::Custom {
             namespace: Some(namespace),
             data,
         } = &entry.kind
-            && namespace == SUBAGENT_NAMESPACE
-            // Parent-side ParentChildRecord entries also name the parent
-            // session; they are identified by `child_session_id`.
-            && data.get("child_session_id").is_none()
-            && let Some(value) = data
-                .get("parent_session_id")
-                .and_then(serde_json::Value::as_str)
-            && value != session.id
+        else {
+            return None;
+        };
+        // Parent-side ParentChildRecord entries also name the parent session;
+        // they are identified by `child_session_id`.
+        if namespace != SUBAGENT_NAMESPACE
+            || data.get("child_session_id").is_some()
+            || data.get("parent_session_id").is_none()
+            || data
+                .get("record")
+                .is_some_and(|record| record.as_str() != Some("child_metadata"))
         {
-            parent = Some(value.to_string());
+            return None;
         }
-    }
-    parent
+        let value = data
+            .get("parent_session_id")
+            .and_then(serde_json::Value::as_str)?;
+        (value != session.id).then(|| value.to_string())
+    })
 }
 
 /// Latest model recorded on the current branch: a `ModelChange` entry, or the
@@ -464,7 +476,7 @@ impl RuntimeShared {
             deleted: AtomicBool::new(false),
             deleting: AtomicBool::new(false),
             unsubscribed: AtomicBool::new(false),
-            child_seq: AtomicU64::new(0),
+            child_event_seqs: std::sync::Mutex::new(HashMap::new()),
         }
     }
 
@@ -538,12 +550,21 @@ impl RuntimeShared {
 
     /// Emits a forwarded child/subagent event as a `session/event`
     /// notification whose envelope carries `child_session_id`. Child events
-    /// are not journaled and do not advance the parent session's `seq`.
+    /// are not journaled and do not advance the parent session's `seq`; each
+    /// child has its own monotonic forwarded-event sequence.
     pub async fn emit_child_event(&self, child_session_id: &str, event: SessionEvent) {
         if self.is_closed() {
             return;
         }
-        let seq = self.child_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let seq = {
+            let mut seqs = self
+                .child_event_seqs
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let next = seqs.entry(child_session_id.to_string()).or_insert(0);
+            *next += 1;
+            *next
+        };
         let params = SessionEventParams {
             session_id: child_session_id.to_string(),
             seq,
@@ -558,6 +579,16 @@ impl RuntimeShared {
             _ = self.outbound_close.cancelled() => {}
             _ = self.outbound.send(Outbound::Notification(notification)) => {}
         }
+    }
+
+    /// Forwarded-event sequence watermark for `child_session_id`; events with
+    /// `seq` at or below it have already been forwarded to this connection.
+    pub fn child_event_cursor(&self, child_session_id: &str) -> Option<u64> {
+        self.child_event_seqs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(child_session_id)
+            .copied()
     }
 
     /// Shares the connection's outbound-close token so blocking emits yield

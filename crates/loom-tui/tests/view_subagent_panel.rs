@@ -34,6 +34,7 @@ fn history_result(session_id: &str, messages: Vec<Message>) -> SessionHistoryRes
             })
             .collect(),
         next_cursor: None,
+        child_event_cursor: None,
     }
 }
 

@@ -22,6 +22,7 @@ fn history_page(messages: Vec<SnapshotMessage>, next_cursor: Option<&str>) -> Se
         leaf: None,
         messages,
         next_cursor: next_cursor.map(str::to_string),
+        child_event_cursor: None,
     }
 }
 

@@ -162,6 +162,12 @@ pub struct SessionTreeResult {
 /// One bounded page of the projected persisted transcript for the current
 /// leaf, in chronological order. `next_cursor` is the oldest page entry id
 /// when older projected messages exist and can be passed as `before_entry_id`.
+///
+/// `child_event_cursor` is the parent runtime's forwarded child-event
+/// sequence for this session when child events are forwarded over the same
+/// connection. A child session event whose `seq` is less than or equal to
+/// this cursor is already represented in `messages` and must not be applied
+/// again. Absent when no child events have been forwarded for the session.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionHistoryResult {
     pub session_id: String,
@@ -171,6 +177,8 @@ pub struct SessionHistoryResult {
     pub messages: Vec<SnapshotMessage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_event_cursor: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

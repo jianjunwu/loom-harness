@@ -128,6 +128,10 @@ impl AppState {
         match result {
             Ok(page) if page.session_id == session_id => {
                 panel.transcript = Transcript::from_snapshot_messages(&page.messages);
+                // Events at or below the history cursor are already reflected
+                // in the loaded messages; seed the cursor gate before replaying
+                // buffered events so replays cannot duplicate history cells.
+                panel.applied_seq = page.child_event_cursor;
                 panel.status = SidePanelStatus::Ready;
                 let buffered = std::mem::take(&mut panel.buffered_events);
                 for event in buffered {
