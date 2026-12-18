@@ -207,6 +207,7 @@ worktree_cleanup = "keep"
             timeout_ms: None,
             worktree_cleanup: Some(WorktreeCleanup::Clean),
             default_background: None,
+            budget: None,
         },
         ..Config::default()
     };
@@ -218,6 +219,7 @@ worktree_cleanup = "keep"
             timeout_ms: None,
             worktree_cleanup: None,
             default_background: None,
+            budget: None,
         },
         ..Config::default()
     };

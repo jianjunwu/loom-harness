@@ -2,6 +2,7 @@ pub mod app_server;
 pub mod approval;
 pub mod artifacts;
 pub mod attachments;
+mod budget;
 pub mod builtins;
 pub mod compaction;
 pub mod config;
@@ -29,4 +30,7 @@ pub use config::Config;
 pub use frontend::{ext_cli, ext_commands, headless, render, repl};
 pub use permission::{CodingPermissionPolicy, CodingPermissionSnapshot, PlanModeState};
 pub use session::{CodingSession, SteerHandle, build_system_prompt, build_system_prompt_sections};
-pub use subagent::{SendMessageOutcome, SubagentContext, SubagentHost, SubagentNotifications};
+pub use subagent::{
+    ADVISORY_WAKE_TURN_LIMIT, SendMessageOutcome, SubagentContext, SubagentHost,
+    SubagentNotifications,
+};

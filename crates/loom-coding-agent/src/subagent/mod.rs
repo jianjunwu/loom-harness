@@ -13,15 +13,17 @@ use std::sync::{Arc, Mutex as StdMutex};
 use loom_core::{HookRegistry, LoomError, Middleware, ModelParams, ModelProvider, Toolkit};
 use loom_resources::ResourceSet;
 use loom_session::SessionStore;
-use loom_subagent::{SubagentDefinition, SubagentRegistry, SubagentRuntime, TaskSpawner};
+use loom_subagent::{
+    RolloutBudget, SubagentDefinition, SubagentRegistry, SubagentRuntime, TaskSpawner,
+};
 
 use crate::config::{Config, ResolvedModel, build_catalog, build_subagent_registry};
 use crate::permission::CodingPermissionSnapshot;
 use crate::session_build::SteerHandle;
 
 pub use background::SendMessageOutcome;
-pub use notifications::SubagentNotifications;
 pub(crate) use notifications::status_event_sink;
+pub use notifications::{ADVISORY_WAKE_TURN_LIMIT, SubagentNotifications};
 pub(crate) use worktree::worktree_path_for;
 
 pub type ProviderResolver =
@@ -46,6 +48,8 @@ pub struct SubagentContext {
     pub provider_resolver: Option<ProviderResolver>,
     /// Shared notification/wake handle installed by the owning session host.
     pub notifications: Option<SubagentNotifications>,
+    /// Shared rollout budget for the session tree.
+    pub budget: Option<Arc<RolloutBudget>>,
 }
 
 /// Spawns detached background tasks on the ambient tokio runtime.
@@ -102,12 +106,17 @@ impl SubagentHost {
     pub fn new(context: SubagentContext) -> Result<Self, LoomError> {
         let limits = context.config.subagent.resolved();
         let registry = registry_for_context(&context)?;
+        let runtime = match &context.budget {
+            Some(budget) => SubagentRuntime::with_spawner_and_budget(
+                limits,
+                Arc::new(TokioSpawner),
+                budget.clone(),
+            ),
+            None => SubagentRuntime::with_spawner(limits, Arc::new(TokioSpawner)),
+        };
         Ok(Self {
             inner: Arc::new(HostInner {
-                runtime: Arc::new(SubagentRuntime::with_spawner(
-                    limits,
-                    Arc::new(TokioSpawner),
-                )),
+                runtime: Arc::new(runtime),
                 context: StdMutex::new(context),
                 registry: StdMutex::new(registry),
                 steers: StdMutex::new(HashMap::new()),

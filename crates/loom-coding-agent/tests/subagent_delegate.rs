@@ -160,6 +160,7 @@ max_concurrent = 2
             timeout_ms: None,
             worktree_cleanup: None,
             default_background: None,
+            budget: None,
         }
     );
     assert_eq!(
@@ -187,6 +188,7 @@ max_concurrent = 2
             timeout_ms: None,
             worktree_cleanup: None,
             default_background: None,
+            budget: None,
         },
         ..Config::default()
     };
@@ -198,6 +200,7 @@ max_concurrent = 2
             timeout_ms: None,
             worktree_cleanup: None,
             default_background: None,
+            budget: None,
         },
         ..Config::default()
     };
@@ -211,6 +214,7 @@ max_concurrent = 2
             timeout_ms: None,
             worktree_cleanup: None,
             default_background: None,
+            budget: None,
         }
     );
     let reverse = overlay.merged_with(&base);
@@ -223,6 +227,7 @@ max_concurrent = 2
             timeout_ms: None,
             worktree_cleanup: None,
             default_background: None,
+            budget: None,
         }
     );
 }

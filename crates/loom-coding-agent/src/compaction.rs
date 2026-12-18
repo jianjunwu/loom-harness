@@ -16,6 +16,7 @@ use loom_session::{
     CompactionConfig, CompactionOptions, EntryKind, Session, SessionStore, Summarizer,
     needs_compaction_with_usage,
 };
+use loom_subagent::RolloutBudget;
 
 /// Usage reported after the last compaction on the current path. Usage entries
 /// older than the last compaction describe a pre-compaction transcript and must
@@ -164,6 +165,7 @@ pub struct ProviderSummarizer {
     model: String,
     params: ModelParams,
     cancel: Option<CancellationToken>,
+    budget: Option<Arc<RolloutBudget>>,
 }
 
 /// Summarization is a plain text completion: tool selection, structured
@@ -193,6 +195,7 @@ impl ProviderSummarizer {
             model: model.into(),
             params,
             cancel: None,
+            budget: None,
         }
     }
 
@@ -200,6 +203,12 @@ impl ProviderSummarizer {
     /// such as branch summaries that do not accept an explicit token.
     pub fn with_cancel(mut self, cancel: CancellationToken) -> Self {
         self.cancel = Some(cancel);
+        self
+    }
+
+    /// Charge summarizer usage to the shared rollout budget.
+    pub fn with_budget(mut self, budget: Option<Arc<RolloutBudget>>) -> Self {
+        self.budget = budget;
         self
     }
 
@@ -236,6 +245,11 @@ impl ProviderSummarizer {
             };
             match event {
                 Some(ModelEvent::Message(message)) => {
+                    if let Some(usage) = &message.usage
+                        && let Some(budget) = &self.budget
+                    {
+                        budget.record_usage(usage);
+                    }
                     match message.stop_reason {
                         Some(StopReason::MaxTokens) => {
                             return Err(LoomError::provider(

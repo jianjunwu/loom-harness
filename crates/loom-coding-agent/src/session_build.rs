@@ -10,8 +10,10 @@ use loom_core::{
 use loom_policy::{PermissionRule, PolicyEngine};
 use loom_resources::ResourceSet;
 use loom_session::{EntryKind, SessionStore, record_prompt_snapshot};
+use loom_subagent::RolloutBudget;
 
 use crate::artifacts::FileBlobStore;
+use crate::budget::BudgetMiddleware;
 use crate::config::{self, Config, ResolvedModel};
 use crate::media::MediaMiddleware;
 use crate::permission::{CodingPermissionPolicy, PlanModeState};
@@ -183,6 +185,7 @@ pub(crate) struct AgentBuild<'a> {
     /// Tool group names dynamically activated for this session (for example
     /// via `tool_search`) that must be re-applied on every rebuild.
     pub(crate) activated_groups: &'a [String],
+    pub(crate) budget: Option<&'a Arc<RolloutBudget>>,
 }
 
 pub(crate) fn rebuild_agent(
@@ -229,6 +232,12 @@ pub(crate) fn runtime_middlewares(
     )));
     for middleware in build.builtin_middlewares {
         middlewares.push(Arc::clone(middleware));
+    }
+    // Budget sits inside retry and after compaction: compaction replaces the
+    // request messages before the request-only reminder is appended, and
+    // budget errors are marked non-retryable.
+    if let Some(budget) = build.budget {
+        middlewares.push(Arc::new(BudgetMiddleware::new(Arc::clone(budget))));
     }
     if let Some(max_output_chars) = build.config.output_budget_chars
         && max_output_chars > 0

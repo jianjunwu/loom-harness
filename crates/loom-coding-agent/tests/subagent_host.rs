@@ -54,6 +54,7 @@ fn host_context(workspace: &Path, config: Config) -> SubagentContext {
         middlewares: Vec::new(),
         provider_resolver: None,
         notifications: None,
+        budget: None,
     }
 }
 

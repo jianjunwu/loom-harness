@@ -12,6 +12,7 @@ use loom_policy::PermissionRule;
 use loom_providers::ModelCatalog;
 use loom_resources::{ResourceSet, load_resources};
 use loom_session::{EntryKind, FileSessionStore, Session, SessionStore, SessionSummary};
+use loom_subagent::RolloutBudget;
 
 use crate::approval::{
     ApprovalRequest, ChannelPermissionBroker, ChannelUserInputBroker, UserInputRequest,
@@ -34,7 +35,9 @@ use crate::session_build::{
     AgentBuild, UserInputSlot, append_initial_entries, assemble_tools, rebuild_agent,
     resolve_session_settings, tool_names_from_definitions,
 };
-use crate::subagent::{SubagentContext, SubagentHost, SubagentNotifications};
+use crate::subagent::{
+    ADVISORY_WAKE_TURN_LIMIT, SubagentContext, SubagentHost, SubagentNotifications,
+};
 
 pub use crate::compaction::{ProviderSummarizer, render_transcript};
 pub use crate::prompt::{build_system_prompt, build_system_prompt_sections};
@@ -82,6 +85,7 @@ pub struct CodingSession {
     reported_resource_errors: Vec<String>,
     prompt_capture: PromptCapture,
     activated_groups: Vec<String>,
+    budget: Option<Arc<RolloutBudget>>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -98,6 +102,7 @@ fn construct_builtins(
     store: &Arc<dyn SessionStore>,
     session_id: &str,
     plan: &PlanModeState,
+    budget: &Option<Arc<RolloutBudget>>,
 ) -> BuiltinSet {
     let (tools, groups) = {
         let manager = futures::executor::block_on(mcp.lock());
@@ -121,6 +126,7 @@ fn construct_builtins(
         resolved: resolved.clone(),
         store: store.clone(),
         config: config.clone(),
+        budget: budget.clone(),
     })
 }
 
@@ -257,11 +263,19 @@ impl CodingSession {
         resolved.params.thinking = config::resolved_thinking(&config)?;
         let permission_mode = config::resolved_permission_mode(&config)?;
         config::validate_subagent_config(&config, &catalog, &resolved.provider)?;
+        let budget_config = config.subagent.resolved_budget();
+        let budget = budget_config
+            .as_ref()
+            .map(|settings| RolloutBudget::new(settings.clone()))
+            .transpose()?;
         let (permission_rules, user_config_path, user_input_slot) =
             resolve_session_settings(&config, &workspace)?;
         let store: Arc<dyn SessionStore> =
             Arc::new(FileSessionStore::new(sessions_dir(&workspace)));
         let notifications = SubagentNotifications::new(store.clone());
+        if budget_config.is_some_and(|settings| !settings.enforce_limit) {
+            notifications.set_wake_turn_limit(Some(ADVISORY_WAKE_TURN_LIMIT));
+        }
         let session = store.create()?;
         let session_id = session.id;
         let session_id_shared = Arc::new(Mutex::new(session_id.clone()));
@@ -322,6 +336,7 @@ impl CodingSession {
             middlewares: Vec::new(),
             provider_resolver: None,
             notifications: Some(notifications.clone()),
+            budget: budget.clone(),
         })?;
         let builtins = construct_builtins(
             &workspace,
@@ -336,6 +351,7 @@ impl CodingSession {
             &store,
             &session_id,
             &plan,
+            &budget,
         );
         let tools = assemble_tools(&workspace, extension_tools(&builtins, &extensions), &config);
         let hooks = extension_hooks(&builtins, &extensions);
@@ -359,6 +375,7 @@ impl CodingSession {
             plan: &plan,
             prompt_capture: &prompt_capture,
             activated_groups: &[],
+            budget: budget.as_ref(),
         });
         append_initial_entries(
             store.as_ref(),
@@ -403,6 +420,7 @@ impl CodingSession {
             reported_resource_errors: Vec::new(),
             prompt_capture,
             activated_groups: Vec::new(),
+            budget,
         };
         session.refresh_subagent_context();
         Ok(session)
@@ -557,6 +575,14 @@ impl CodingSession {
             }
         }
         config::validate_subagent_config(&config, &catalog, &resolved.provider)?;
+        let budget_config = config.subagent.resolved_budget();
+        let budget = budget_config
+            .as_ref()
+            .map(|settings| RolloutBudget::new(settings.clone()))
+            .transpose()?;
+        if budget_config.is_some_and(|settings| !settings.enforce_limit) {
+            notifications.set_wake_turn_limit(Some(ADVISORY_WAKE_TURN_LIMIT));
+        }
         let session_id_shared = Arc::new(Mutex::new(session_id.to_string()));
         let extension_ui_slot = extension_ui_slot();
         let user_config_dir = config_dir(&workspace);
@@ -609,6 +635,7 @@ impl CodingSession {
             middlewares: Vec::new(),
             provider_resolver: None,
             notifications: Some(notifications.clone()),
+            budget: budget.clone(),
         })?;
         let builtins = construct_builtins(
             &workspace,
@@ -623,6 +650,7 @@ impl CodingSession {
             &store,
             session_id,
             &plan,
+            &budget,
         );
         let tools = assemble_tools(&workspace, extension_tools(&builtins, &extensions), &config);
         let hooks = extension_hooks(&builtins, &extensions);
@@ -646,6 +674,7 @@ impl CodingSession {
             plan: &plan,
             prompt_capture: &prompt_capture,
             activated_groups: &[],
+            budget: budget.as_ref(),
         });
         let session = Self {
             workspace,
@@ -683,6 +712,7 @@ impl CodingSession {
             reported_resource_errors: Vec::new(),
             prompt_capture,
             activated_groups: Vec::new(),
+            budget,
         };
         session.refresh_subagent_context();
         Ok(session)
@@ -998,6 +1028,14 @@ impl CodingSession {
     /// Drain queued background-child wake inputs in delivery order.
     pub fn take_wake_inputs(&self) -> Vec<AgentInput> {
         self.notifications.take_wake_inputs()
+    }
+
+    pub fn budget(&self) -> Option<Arc<RolloutBudget>> {
+        self.budget.clone()
+    }
+
+    pub fn notifications(&self) -> &SubagentNotifications {
+        &self.notifications
     }
 }
 

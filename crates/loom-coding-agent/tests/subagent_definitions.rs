@@ -216,7 +216,7 @@ timeout_ms = 1000
             max_depth: Some(2),
             timeout_ms: Some(500),
             worktree_cleanup: Some(WorktreeCleanup::Clean),
-            default_background: None,
+            ..SubagentSettings::default()
         },
         ..Config::default()
     };

@@ -24,6 +24,7 @@ use loom_ext::{
 use loom_protocol::results::ExtensionInfo;
 use loom_resources::{ResourceSet, SkillTool};
 use loom_session::{SessionStore, Summarizer};
+use loom_subagent::RolloutBudget;
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::artifacts::FileBlobStore;
@@ -69,6 +70,7 @@ pub(crate) struct BuiltinInputs {
     pub(crate) resolved: ResolvedModel,
     pub(crate) store: Arc<dyn SessionStore>,
     pub(crate) config: Config,
+    pub(crate) budget: Option<Arc<RolloutBudget>>,
 }
 
 /// Immutable built-in registration snapshot plus host-specific contributions
@@ -322,11 +324,14 @@ async fn add_builtin(
 /// Build one immutable built-in snapshot from current session state.
 pub(crate) fn build_builtins(input: BuiltinInputs) -> BuiltinSet {
     let compaction_config = config::compaction_config(&input.resolved, &input.config);
-    let summarizer: Arc<dyn Summarizer> = Arc::new(ProviderSummarizer::new(
-        input.provider.clone(),
-        input.resolved.model.clone(),
-        input.resolved.params.clone(),
-    ));
+    let summarizer: Arc<dyn Summarizer> = Arc::new(
+        ProviderSummarizer::new(
+            input.provider.clone(),
+            input.resolved.model.clone(),
+            input.resolved.params.clone(),
+        )
+        .with_budget(input.budget.clone()),
+    );
     let blob_store: Arc<dyn BlobStore> = Arc::new(FileBlobStore::for_workspace(&input.workspace));
     let handler: Arc<dyn CompactionHandler> = Arc::new(CodingCompactionHandler::new(
         input.store.clone(),

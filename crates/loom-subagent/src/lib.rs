@@ -1,11 +1,13 @@
 //! Bounded sub-agent delegation contracts and runtime.
 
+mod budget;
 mod contracts;
 mod definition;
 mod runtime;
 mod semaphore;
 mod tools;
 
+pub use budget::{RolloutBudget, RolloutBudgetConfig};
 pub use contracts::{
     ChildNotification, ChildNotificationKind, ChildNotificationSink, ChildSessionHandle,
     ChildSessionLauncher, ChildSessionMode, ChildSessionSpec, ChildState, ChildStatus,

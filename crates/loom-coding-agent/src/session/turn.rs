@@ -35,6 +35,7 @@ impl CodingSession {
     ) -> Result<AgentEndReason, LoomError> {
         let input: AgentInput = input.into();
         self.notifications.clear_wake_inputs();
+        self.notifications.reset_wake_turns();
         self.run_turn_inner(input, TurnMode::Prompt, cancel, on_event)
             .await
     }
@@ -49,6 +50,7 @@ impl CodingSession {
         on_event: &mut F,
     ) -> Result<AgentEndReason, LoomError> {
         let _ = input;
+        self.notifications.note_wake_turn();
         self.run_turn_inner(AgentInput::default(), TurnMode::Wake, cancel, on_event)
             .await
     }
@@ -373,7 +375,8 @@ impl CodingSession {
             self.resolved.model.clone(),
             self.resolved.params.clone(),
         )
-        .with_cancel(cancel.clone());
+        .with_cancel(cancel.clone())
+        .with_budget(self.budget.clone());
         let options = CompactionOptions {
             force,
             ..CompactionOptions::default()
@@ -429,7 +432,8 @@ impl CodingSession {
             self.resolved.model.clone(),
             self.resolved.params.clone(),
         )
-        .with_cancel(cancel);
+        .with_cancel(cancel)
+        .with_budget(self.budget.clone());
         let compaction = config::compaction_config(&self.resolved, &self.config);
         let budget = (compaction.context_window > 0).then(|| compaction.input_budget());
         let outcome = loom_session::switch_leaf_with_summary_with_budget(
@@ -464,7 +468,8 @@ impl CodingSession {
             self.resolved.model.clone(),
             self.resolved.params.clone(),
         )
-        .with_cancel(cancel);
+        .with_cancel(cancel)
+        .with_budget(self.budget.clone());
         let compaction = config::compaction_config(&self.resolved, &self.config);
         let budget = (compaction.context_window > 0).then(|| compaction.input_budget());
         let outcome = loom_session::fork_with_summary_with_budget(

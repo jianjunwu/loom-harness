@@ -12,6 +12,7 @@ use serde_json::Value;
 use loom_core::cancellation::CancellationToken;
 use loom_core::error::{ErrorKind, LoomError};
 
+use crate::budget::RolloutBudget;
 use crate::contracts::{
     ChildNotification, ChildNotificationKind, ChildNotificationSink, ChildSessionLauncher,
     ChildSessionSpec, ChildState, ChildStatus, SubAgentEvent, TaskSpawner,
@@ -139,6 +140,7 @@ struct RuntimeInner {
     limits: SubagentLimits,
     semaphore: Semaphore,
     spawner: Option<Arc<dyn TaskSpawner>>,
+    budget: Option<Arc<RolloutBudget>>,
     children: Mutex<HashMap<String, BackgroundChild>>,
     shutdown: AtomicBool,
 }
@@ -171,17 +173,29 @@ enum BackgroundAttempt {
 
 impl SubagentRuntime {
     pub fn new(limits: SubagentLimits) -> Self {
-        Self::with_optional_spawner(limits, None)
+        Self::with_optional_spawner(limits, None, None)
     }
 
     /// Build a runtime that can run background delegations through `spawner`.
     pub fn with_spawner(limits: SubagentLimits, spawner: Arc<dyn TaskSpawner>) -> Self {
-        Self::with_optional_spawner(limits, Some(spawner))
+        Self::with_optional_spawner(limits, Some(spawner), None)
+    }
+
+    /// Build a runtime with a task spawner and a shared rollout budget handle.
+    /// The runtime exposes the handle but does not itself cancel siblings or
+    /// block spawns when the budget is exhausted.
+    pub fn with_spawner_and_budget(
+        limits: SubagentLimits,
+        spawner: Arc<dyn TaskSpawner>,
+        budget: Arc<RolloutBudget>,
+    ) -> Self {
+        Self::with_optional_spawner(limits, Some(spawner), Some(budget))
     }
 
     fn with_optional_spawner(
         limits: SubagentLimits,
         spawner: Option<Arc<dyn TaskSpawner>>,
+        budget: Option<Arc<RolloutBudget>>,
     ) -> Self {
         // Public fields allow constructing zero values directly; normalize
         // through the clamping constructor so limits and semaphore agree.
@@ -193,6 +207,7 @@ impl SubagentRuntime {
                 limits,
                 semaphore,
                 spawner,
+                budget,
                 children: Mutex::new(HashMap::new()),
                 shutdown: AtomicBool::new(false),
             }),
@@ -201,6 +216,10 @@ impl SubagentRuntime {
 
     pub fn limits(&self) -> &SubagentLimits {
         &self.inner.limits
+    }
+
+    pub fn budget(&self) -> Option<Arc<RolloutBudget>> {
+        self.inner.budget.clone()
     }
 
     /// Run one single-level delegation end to end with the default definition

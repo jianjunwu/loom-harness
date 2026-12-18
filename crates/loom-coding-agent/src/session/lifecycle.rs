@@ -150,6 +150,7 @@ impl CodingSession {
             middlewares: self.middlewares.clone(),
             provider_resolver: Some(self.provider_resolver()),
             notifications: Some(self.notifications.clone()),
+            budget: self.budget.clone(),
         }
     }
 
@@ -173,6 +174,7 @@ impl CodingSession {
             &self.store,
             session_id,
             plan,
+            &self.budget,
         );
         let tools = assemble_tools(
             &self.workspace,
@@ -199,6 +201,7 @@ impl CodingSession {
             plan,
             prompt_capture: &self.prompt_capture,
             activated_groups: &self.activated_groups,
+            budget: self.budget.as_ref(),
         });
         self.builtins = builtins;
         self.tools = tools;

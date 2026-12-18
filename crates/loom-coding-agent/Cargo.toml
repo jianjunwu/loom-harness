@@ -29,6 +29,7 @@ loom-resources = { path = "../loom-resources" }
 loom-session = { path = "../loom-session" }
 loom-script = { path = "../loom-script", optional = true }
 async-trait = "0.1"
+async-stream = "0.3"
 base64 = "0.22"
 futures = "0.3"
 futures-timer = "3"

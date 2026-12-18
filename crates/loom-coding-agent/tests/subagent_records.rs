@@ -328,6 +328,7 @@ fn host_context(
         middlewares: Vec::new(),
         provider_resolver: None,
         notifications: None,
+        budget: None,
     }
 }
 

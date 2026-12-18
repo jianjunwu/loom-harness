@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use loom_core::{AgentInput, LoomError};
@@ -14,18 +15,28 @@ use super::SubagentContext;
 
 pub(crate) const MAX_STATUS_TEXT_CHARS: usize = 2000;
 
+/// Cap on consecutive notification-triggered wake turns when the rollout
+/// budget is advisory, so a budget that never fails can still not wake the
+/// parent forever.
+pub const ADVISORY_WAKE_TURN_LIMIT: u32 = 8;
+
+type WakerSlot = Arc<StdMutex<Option<Arc<dyn Fn() + Send + Sync>>>>;
+
 /// Shared handle that appends subagent notifications to a parent session log
 /// and wakes the live session runtime.
 #[derive(Clone)]
 pub struct SubagentNotifications {
     store: Arc<dyn SessionStore>,
     wake: Arc<StdMutex<Vec<AgentInput>>>,
-    waker: Arc<StdMutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
+    waker: WakerSlot,
     /// Session id of the live runtime that owns this wake channel. Only
     /// notifications addressed to this session wake it; nested children whose
     /// parent is an intermediate child session append to that session log
     /// without waking the root runtime with an unprojected input.
     owner: Arc<StdMutex<Option<String>>>,
+    /// Advisory-budget wake cap; `None` means no cap.
+    wake_turn_limit: Arc<StdMutex<Option<u32>>>,
+    consecutive_wake_turns: Arc<AtomicU32>,
 }
 
 impl SubagentNotifications {
@@ -35,7 +46,42 @@ impl SubagentNotifications {
             wake: Arc::new(StdMutex::new(Vec::new())),
             waker: Arc::new(StdMutex::new(None)),
             owner: Arc::new(StdMutex::new(None)),
+            wake_turn_limit: Arc::new(StdMutex::new(None)),
+            consecutive_wake_turns: Arc::new(AtomicU32::new(0)),
         }
+    }
+
+    pub(crate) fn set_wake_turn_limit(&self, limit: Option<u32>) {
+        *self
+            .wake_turn_limit
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = limit;
+    }
+
+    /// Record a notification-triggered wake turn.
+    pub fn note_wake_turn(&self) {
+        let _ = self.consecutive_wake_turns.fetch_update(
+            Ordering::AcqRel,
+            Ordering::Acquire,
+            |count| Some(count.saturating_add(1)),
+        );
+    }
+
+    /// Reset the consecutive wake-turn counter on a normal user turn.
+    pub fn reset_wake_turns(&self) {
+        self.consecutive_wake_turns.store(0, Ordering::Release);
+    }
+
+    pub fn consecutive_wake_turns(&self) -> u32 {
+        self.consecutive_wake_turns.load(Ordering::Acquire)
+    }
+
+    fn wake_cap_reached(&self) -> bool {
+        let limit = *self
+            .wake_turn_limit
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        limit.is_some_and(|limit| self.consecutive_wake_turns() >= limit)
     }
 
     /// Bind this channel to the live session id that owns the wake runtime.
@@ -76,7 +122,7 @@ impl SubagentNotifications {
             .unwrap_or_else(|error| error.into_inner())
             .as_deref()
             == Some(parent_session_id);
-        if !is_owner {
+        if !is_owner || self.wake_cap_reached() {
             return Ok(());
         }
         self.wake
