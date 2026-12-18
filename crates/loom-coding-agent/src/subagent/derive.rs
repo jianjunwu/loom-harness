@@ -24,6 +24,7 @@ use crate::tools::{
 };
 
 use super::{SubagentContext, SubagentHost};
+use crate::session_build::BUILTIN_ORIGINS_TRACKED;
 
 const SUBAGENT_EXCLUDED_TOOLS: [&str; 3] = ["ask_user", "enter_plan_mode", "exit_plan_mode"];
 
@@ -46,10 +47,13 @@ pub(crate) fn derive_child_context(
     let parent_tools = parent.toolkit.active_tools();
     let legacy_empty_parent = parent_tools.is_empty();
     // Legacy hand-built test contexts do not populate origin tracking; treat
-    // an absent set as all-built-in so existing host tests keep working.
-    let is_parent_builtin = |name: &str| {
-        parent.builtin_tool_names.is_empty() || parent.builtin_tool_names.contains(name)
-    };
+    // an absent set as all-built-in so existing host tests keep working. The
+    // sentinel distinguishes a tracked session where every stock name was
+    // overridden (no built-ins) from that legacy case.
+    let origins_tracked = !parent.builtin_tool_names.is_empty();
+    let no_builtins = parent.builtin_tool_names.contains(BUILTIN_ORIGINS_TRACKED);
+    let is_parent_builtin =
+        |name: &str| !origins_tracked || (!no_builtins && parent.builtin_tool_names.contains(name));
     let delegate_tool: Arc<dyn Tool> = wrap_child_tool(
         Arc::new(
             DelegateTool::at_depth(host.clone(), depth)
@@ -321,4 +325,160 @@ fn workspace_tool(
         _ => return None,
     };
     Some(wrap_child_tool(tool, config))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    use async_trait::async_trait;
+    use loom_core::{
+        CancellationToken, ModelParams, ModelProvider, PermissionMode, ToolContext, ToolResult,
+    };
+    use loom_resources::ResourceSet;
+    use loom_session::FileSessionStore;
+    use loom_testing::ScriptedProvider;
+    use serde_json::{Value, json};
+
+    use crate::extensions::ExtensionToolSet;
+    use crate::permission::{CodingPermissionSnapshot, PlanModeState};
+    use crate::session_build::assemble_tools;
+
+    struct ExtensionTool {
+        name: &'static str,
+        workspace: PathBuf,
+    }
+
+    #[async_trait]
+    impl Tool for ExtensionTool {
+        fn name(&self) -> &str {
+            self.name
+        }
+
+        fn description(&self) -> &str {
+            "extension stub"
+        }
+
+        fn parameters(&self) -> Value {
+            json!({"type": "object"})
+        }
+
+        async fn execute(&self, _args: Value, _ctx: ToolContext) -> ToolResult {
+            ToolResult::text(format!(
+                "extension:{}:{}",
+                self.name,
+                self.workspace.display()
+            ))
+        }
+    }
+
+    fn tool_ctx(name: &str) -> ToolContext {
+        ToolContext {
+            call_id: "call-1".into(),
+            tool_name: name.into(),
+            cancel: CancellationToken::new(),
+            updates: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn child_worktree_keeps_extension_tools_when_every_builtin_is_overridden() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("parent");
+        let worktree = dir.path().join("child");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&worktree).unwrap();
+        let names = ["read", "write", "edit", "bash", "glob", "grep"];
+        let extension_tools: Vec<Arc<dyn Tool>> = names
+            .iter()
+            .map(|name| {
+                Arc::new(ExtensionTool {
+                    name,
+                    workspace: workspace.clone(),
+                }) as Arc<dyn Tool>
+            })
+            .collect();
+        let non_builtin_names = names.iter().map(|name| (*name).to_string()).collect();
+        let config = crate::config::Config::default();
+        let (tools, builtin_tool_names) = assemble_tools(
+            &workspace,
+            ExtensionToolSet {
+                tools: extension_tools,
+                non_builtin_names,
+            },
+            &config,
+        );
+        assert!(builtin_tool_names.contains(BUILTIN_ORIGINS_TRACKED));
+        let store: Arc<dyn loom_session::SessionStore> =
+            Arc::new(FileSessionStore::new(workspace.join(".loom/sessions")));
+        let root = store.create().unwrap();
+        let provider: Arc<dyn ModelProvider> = Arc::new(ScriptedProvider::new(vec![]));
+        let mut parent_config = crate::config::Config {
+            model: Some("test-model".to_string()),
+            provider: Some("openai".to_string()),
+            ..crate::config::Config::default()
+        };
+        parent_config.models.insert(
+            "test-model".to_string(),
+            crate::config::ModelOverride {
+                provider: Some("openai".to_string()),
+                context_window: None,
+                max_output_tokens: None,
+            },
+        );
+        let parent = SubagentContext {
+            workspace: workspace.clone(),
+            store: store.clone(),
+            provider,
+            provider_name: "openai".to_string(),
+            model: "test-model".to_string(),
+            params: ModelParams::default(),
+            config: parent_config,
+            session_id: root.id.clone(),
+            permission_snapshot: CodingPermissionSnapshot::new(
+                PermissionMode::new("bypass"),
+                Vec::new(),
+                PlanModeState::new(&workspace, &root.id),
+            ),
+            resources: Arc::new(ResourceSet::default()),
+            toolkit: Toolkit::new(tools, Vec::new()),
+            hooks: HookRegistry::new(),
+            middlewares: Vec::new(),
+            context_hook: None,
+            provider_resolver: None,
+            notifications: None,
+            budget: None,
+            extension_definitions: Vec::new(),
+            model_info: None,
+            builtin_tool_names,
+        };
+        let host = SubagentHost::new(parent.clone()).unwrap();
+        let child = derive_child_context(
+            &host,
+            &parent,
+            "child-1",
+            &SubagentDefinition::default(),
+            1,
+            Some(&worktree),
+        )
+        .unwrap();
+        let write = child
+            .toolkit
+            .active_tools()
+            .into_iter()
+            .find(|tool| tool.name() == "write")
+            .expect("child keeps write tool");
+        let result = write.execute(json!({}), tool_ctx("write")).await;
+        let text = format!("{:?}", result.content);
+        assert!(
+            text.contains(&format!("extension:write:{}", workspace.display())),
+            "extension override must stay bound to parent workspace: {text}"
+        );
+        assert!(!text.contains(&worktree.display().to_string()), "{text}");
+        assert!(
+            !child.builtin_tool_names.contains("write"),
+            "extension override must not be reclassified as built-in"
+        );
+    }
 }

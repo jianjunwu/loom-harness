@@ -250,6 +250,12 @@ fn subagent_config_validation_rejects_invalid_settings_and_definitions() {
         "[subagent]\ntimeout_ms = 0\n",
         "timeout_ms must be at least 1",
     );
+    for field in ["max_concurrent", "max_turns", "max_depth"] {
+        assert_invalid_definition(
+            &format!("[subagent]\n{field} = 0\n"),
+            &format!("{field} must be at least 1"),
+        );
+    }
     assert_invalid_definition(
         "[subagents.\"  \"]\ndescription = \"blank\"\n",
         "name must not be empty",
@@ -334,6 +340,12 @@ model = "anthropic/claude-haiku-4-5"
         &format!("{base}[subagent]\ntimeout_ms = 0\n"),
         "timeout_ms must be at least 1",
     );
+    for field in ["max_concurrent", "max_turns", "max_depth"] {
+        assert_load_invalid(
+            &format!("{base}[subagent]\n{field} = 0\n"),
+            &format!("{field} must be at least 1"),
+        );
+    }
 }
 
 #[test]
@@ -349,16 +361,27 @@ fn session_creation_rejects_invalid_subagent_config() {
     );
     let mut bad_timeout = test_config();
     bad_timeout.subagent.timeout_ms = Some(0);
-    for (config, needle) in [
-        (bad_model, "unknown model `missing-model`"),
-        (bad_timeout, "timeout_ms must be at least 1"),
-    ] {
+    let mut cases = vec![
+        (bad_model, "unknown model `missing-model`".to_string()),
+        (bad_timeout, "timeout_ms must be at least 1".to_string()),
+    ];
+    for field in ["max_concurrent", "max_turns", "max_depth"] {
+        let mut config = test_config();
+        match field {
+            "max_concurrent" => config.subagent.max_concurrent = Some(0),
+            "max_turns" => config.subagent.max_turns = Some(0),
+            "max_depth" => config.subagent.max_depth = Some(0),
+            _ => unreachable!(),
+        }
+        cases.push((config, format!("{field} must be at least 1")));
+    }
+    for (config, needle) in cases {
         let provider = Arc::new(ScriptedProvider::new(vec![]));
         let error = CodingSession::new_with_provider(&workspace, config, provider)
             .err()
             .expect("invalid subagent config must fail session creation");
         assert_eq!(error.kind, ErrorKind::Config);
-        assert!(error.message.contains(needle), "{error}");
+        assert!(error.message.contains(&needle), "{error}");
     }
 }
 

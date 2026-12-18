@@ -1,8 +1,11 @@
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
+
 use loom_core::{ErrorKind, LoomError};
 use loom_session::{EntryKind, SubagentNotificationKind};
 use loom_subagent::{
-    BackgroundHandle, ChildSessionMode, ChildSessionSpec, ChildState, ParentChildRecord,
-    SubagentProgress,
+    BackgroundHandle, ChildSessionMode, ChildSessionSpec, ParentChildRecord, SendInputOutcome,
+    SubAgentEvent, SubAgentEventSink, SubagentProgress,
 };
 
 use super::notifications::{notification_sink, notifications_for_context, status_event_sink};
@@ -33,12 +36,69 @@ impl SubagentHost {
         let depth = spec.depth;
         let parent_session_id = spec.parent_session_id.clone();
         let context = self.context_for(&parent_session_id)?;
-        let events = status_event_sink(context.store.clone(), parent_session_id.clone());
+        let status_sink = status_event_sink(context.store.clone(), parent_session_id.clone());
+        // The runtime emits Started only after admission succeeds; defer the
+        // parent ownership record until then so a refused or rolled-back spawn
+        // cannot leave a dangling record pointing at a deleted child.
+        let host = self.clone();
+        let record_context = context.clone();
+        let record_spec = spec.clone();
+        let recorded = Arc::new(Mutex::new(HashSet::<String>::new()));
+        let rejected = Arc::new(Mutex::new(HashSet::<String>::new()));
+        let record_error = Arc::new(Mutex::new(None::<LoomError>));
+        let events: SubAgentEventSink = {
+            let recorded = Arc::clone(&recorded);
+            let rejected = Arc::clone(&rejected);
+            let record_error = Arc::clone(&record_error);
+            Arc::new(move |event: SubAgentEvent| {
+                if let SubAgentEvent::Started {
+                    child_session_id, ..
+                } = &event
+                {
+                    if rejected
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .contains(child_session_id)
+                    {
+                        return;
+                    }
+                    let first = recorded
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .insert(child_session_id.clone());
+                    if first
+                        && let Err(error) = host.append_parent_record(
+                            &record_context,
+                            &record_spec,
+                            child_session_id,
+                        )
+                    {
+                        rejected
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .insert(child_session_id.clone());
+                        *record_error
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner()) = Some(error);
+                        return;
+                    }
+                } else if let Some(child_session_id) = event_child_session_id(&event)
+                    && rejected
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .contains(&child_session_id)
+                {
+                    return;
+                }
+                status_sink(event);
+            })
+        };
         let notifications = notifications_for_context(&context);
         let sink = notification_sink(notifications, parent_session_id);
         let launcher = self.background_launcher(worktree);
         let runner = self.background_runner(worktree);
-        self.inner
+        let handle = self
+            .inner
             .runtime
             .delegate_background(
                 launcher,
@@ -51,7 +111,17 @@ impl SubagentHost {
                 Some(events),
                 sink,
             )
-            .await
+            .await?;
+        if let Some(error) = record_error
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+        {
+            let _ = self.inner.runtime.stop_child(&handle.child_session_id);
+            self.abort_spawned_child(&handle.child_session_id, worktree);
+            return Err(error);
+        }
+        Ok(handle)
     }
 
     /// Send input to a child session owned by the host's current session:
@@ -115,17 +185,14 @@ impl SubagentHost {
         // the live runtime registry alone is not an authorization boundary.
         let link = find_parent_child_record(context, caller_session_id, child_session_id)?;
         let runtime = self.runtime();
-        if let Some(status) = runtime.child_status(child_session_id) {
-            runtime.send_input(child_session_id, text)?;
-            return Ok(if status.state == ChildState::Running {
-                SendMessageOutcome::Sent
-            } else {
-                SendMessageOutcome::Resumed
-            });
+        if runtime.child_status(child_session_id).is_none() {
+            self.cold_resume(context, link, caller_session_id, child_session_id)?;
         }
-        self.cold_resume(context, link, caller_session_id, child_session_id)?;
-        runtime.send_input(child_session_id, text)?;
-        Ok(SendMessageOutcome::Resumed)
+        let outcome = runtime.send_input_with_outcome(child_session_id, text)?;
+        Ok(match outcome {
+            SendInputOutcome::Steered => SendMessageOutcome::Sent,
+            SendInputOutcome::Resumed => SendMessageOutcome::Resumed,
+        })
     }
 
     fn cold_resume(
@@ -238,6 +305,21 @@ impl SubagentHost {
             definition.as_deref(),
             text,
         )
+    }
+}
+
+fn event_child_session_id(event: &SubAgentEvent) -> Option<String> {
+    match event {
+        SubAgentEvent::Started {
+            child_session_id, ..
+        }
+        | SubAgentEvent::Completed {
+            child_session_id, ..
+        }
+        | SubAgentEvent::Failed {
+            child_session_id, ..
+        } => Some(child_session_id.clone()),
+        SubAgentEvent::Message { .. } => None,
     }
 }
 

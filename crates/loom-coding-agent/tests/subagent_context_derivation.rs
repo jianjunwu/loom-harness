@@ -5,10 +5,16 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
-use loom_coding_agent::config::{PermissionRuleConfig, SubagentDefinitionConfig, build_catalog};
+use loom_coding_agent::config::{
+    ModelOverride, PermissionRuleConfig, SubagentDefinitionConfig, build_catalog,
+    resolve_subagent_model,
+};
 use loom_coding_agent::session::CodingSession;
-use loom_core::{AgentEndReason, ContentBlock, ModelProvider, PermissionMode, Role};
+use loom_core::{
+    AgentEndReason, ContentBlock, ErrorKind, ModelProvider, PermissionMode, Role, ThinkingConfig,
+};
 use loom_session::{EntryKind, SessionStore, SubagentNotificationKind};
+use loom_testing::ScriptedProvider;
 use serde_json::{Value, json};
 
 use subagent_support::{
@@ -591,4 +597,100 @@ loom.register_tool{
     let child_worktree = worktree_path(&metadata_for(&store, &child_id));
     assert!(!child_worktree.join("child-only.txt").exists());
     assert!(!ws.join("child-only.txt").exists());
+}
+
+#[test]
+fn resolve_subagent_model_applies_top_level_thinking_and_target_output_limit() {
+    let mut config = test_config();
+    config.thinking = Some("high".to_string());
+    config.models.insert(
+        "small-model".to_string(),
+        ModelOverride {
+            provider: Some("openai".to_string()),
+            context_window: None,
+            max_output_tokens: Some(2048),
+        },
+    );
+    config.models.insert(
+        "claude-sonnet-4-5".to_string(),
+        ModelOverride {
+            provider: Some("anthropic".to_string()),
+            context_window: None,
+            max_output_tokens: Some(2048),
+        },
+    );
+    let catalog = build_catalog(&config);
+    let child = resolve_subagent_model(&config, &catalog, "openai", "small-model").unwrap();
+    assert_eq!(child.model, "small-model");
+    assert_eq!(child.params.max_tokens, None);
+    assert_eq!(
+        child.params.thinking,
+        Some(ThinkingConfig {
+            enabled: true,
+            budget_tokens: Some(2047),
+        }),
+        "top-level thinking must resolve and clamp to target model max output"
+    );
+    let anthropic =
+        resolve_subagent_model(&config, &catalog, "openai", "anthropic/claude-sonnet-4-5").unwrap();
+    assert_eq!(anthropic.params.max_tokens, Some(2048));
+    assert_eq!(
+        anthropic.params.thinking,
+        Some(ThinkingConfig {
+            enabled: true,
+            budget_tokens: Some(2047),
+        })
+    );
+
+    config.thinking = Some("bogus".to_string());
+    let error = resolve_subagent_model(&config, &catalog, "openai", "small-model")
+        .expect_err("invalid top-level thinking must fail model resolution");
+    assert_eq!(error.kind, ErrorKind::Config);
+    assert!(error.message.contains("unknown thinking level"), "{error}");
+}
+
+#[tokio::test]
+async fn delegate_definition_model_applies_top_level_thinking_clamped_to_target_limit() {
+    let (_dir, workspace) = workspace();
+    let mut config = test_config();
+    config.thinking = Some("high".to_string());
+    config.models.insert(
+        "small-model".to_string(),
+        ModelOverride {
+            provider: Some("openai".to_string()),
+            context_window: None,
+            max_output_tokens: Some(2048),
+        },
+    );
+    config.subagents.insert(
+        "small".to_string(),
+        SubagentDefinitionConfig {
+            description: "small model worker".to_string(),
+            model: Some("small-model".to_string()),
+            ..SubagentDefinitionConfig::default()
+        },
+    );
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        assistant_calls(vec![(
+            "call_small",
+            "delegate",
+            json!({"prompt": "task", "subagent": "small"}),
+        )]),
+        assistant_text("child done"),
+        assistant_text("parent done"),
+    ]));
+    let mut session =
+        CodingSession::new_with_provider(&workspace, config, provider.clone()).unwrap();
+    assert_eq!(run(&mut session, "go").await, AgentEndReason::Completed);
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[1].model, "small-model");
+    assert_eq!(
+        requests[1].params.thinking,
+        Some(ThinkingConfig {
+            enabled: true,
+            budget_tokens: Some(2047),
+        }),
+        "child request must carry top-level thinking clamped to the target model limit"
+    );
 }

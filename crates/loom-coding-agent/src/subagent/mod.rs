@@ -119,6 +119,7 @@ pub(crate) struct HostInner {
     pub(crate) contexts: StdMutex<HostContexts>,
     pub(crate) registry: StdMutex<SubagentRegistry>,
     pub(crate) steers: StdMutex<HashMap<String, SteerHandle>>,
+    extension_source_fingerprint: StdMutex<Option<u64>>,
 }
 
 pub(crate) struct HostContexts {
@@ -182,6 +183,9 @@ impl SubagentHost {
     pub fn new(context: SubagentContext) -> Result<Self, LoomError> {
         let limits = context.config.subagent.resolved();
         let registry = registry_for_context(&context)?;
+        let extension_source_fingerprint = Some(
+            crate::session_build::extension_source_fingerprint(&context.workspace, &context.config),
+        );
         let runtime = match &context.budget {
             Some(budget) => SubagentRuntime::with_spawner_and_budget(
                 limits,
@@ -200,6 +204,7 @@ impl SubagentHost {
                 }),
                 registry: StdMutex::new(registry),
                 steers: StdMutex::new(HashMap::new()),
+                extension_source_fingerprint: StdMutex::new(extension_source_fingerprint),
             }),
         })
     }
@@ -376,24 +381,49 @@ impl SubagentHost {
         }
     }
 
-    pub fn update_context(&self, context: SubagentContext) {
-        if let Ok(registry) = registry_for_context(&context) {
-            let mut guard = self
-                .inner
-                .registry
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            *guard = registry;
-        }
-        let mut guard = self
+    /// Check that `context` produces a valid definition registry without
+    /// mutating the host. Used by reload validation to fail closed before
+    /// swapping extension generations.
+    pub fn validate_context(&self, context: &SubagentContext) -> Result<(), LoomError> {
+        registry_for_context(context).map(|_| ())
+    }
+
+    /// Atomically replace the root context and its definitions registry.
+    /// Invalid definitions return an error and leave both unchanged.
+    pub fn update_context(&self, context: SubagentContext) -> Result<(), LoomError> {
+        let registry = registry_for_context(&context)?;
+        let mut registry_guard = self
+            .inner
+            .registry
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut contexts_guard = self
             .inner
             .contexts
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if guard.root.session_id != context.session_id {
-            guard.derived.clear();
+        if contexts_guard.root.session_id != context.session_id {
+            contexts_guard.derived.clear();
         }
-        guard.root = context;
+        *registry_guard = registry;
+        contexts_guard.root = context;
+        Ok(())
+    }
+
+    pub(crate) fn extension_sources_match(&self, fingerprint: u64) -> bool {
+        self.inner
+            .extension_source_fingerprint
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .is_some_and(|recorded| recorded == fingerprint)
+    }
+
+    pub(crate) fn record_extension_sources(&self, fingerprint: u64) {
+        *self
+            .inner
+            .extension_source_fingerprint
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(fingerprint);
     }
 
     /// Cancel all running background children and refuse future background
@@ -537,7 +567,7 @@ mod tests {
         assert_eq!(derived_len(&host), 1);
         let mut new_root = root.clone();
         new_root.session_id = "new-root".to_string();
-        host.update_context(new_root);
+        host.update_context(new_root).unwrap();
         assert_eq!(derived_len(&host), 0);
         assert_eq!(host.snapshot().unwrap().session_id, "new-root");
         drop(guard);
@@ -726,7 +756,7 @@ mod tests {
         let provider: Arc<dyn ModelProvider> = Arc::new(ScriptedProvider::new(vec![]));
         let (host, root_id, store) = host_for(&workspace, provider);
         let definition = host.resolve_definition("default").unwrap();
-        let spec = ChildSessionSpec::new(root_id, ChildSessionMode::Fresh)
+        let spec = ChildSessionSpec::new(root_id.clone(), ChildSessionMode::Fresh)
             .with_definition(definition)
             .with_depth(1);
         let launcher = host.background_launcher(true);
@@ -742,8 +772,83 @@ mod tests {
         assert!(!git_command(&workspace, &["worktree", "list", "--porcelain"]).contains(&child_id));
         assert!(store.load(&child_id).is_err());
         assert_eq!(store.list().unwrap().len(), 1);
+        assert!(
+            store.load(&root_id).unwrap().entries.is_empty(),
+            "aborted background spawn must not leave a parent-child link"
+        );
 
         // Aborting an already-cleaned child is a no-op.
         launcher.abort_child(&child_id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn background_launcher_abort_nested_worktree_uses_parent_workspace() {
+        let (_dir, workspace) = git_repo_workspace();
+        let provider: Arc<dyn ModelProvider> = Arc::new(ScriptedProvider::new(vec![]));
+        let (host, root_id, store) = host_for(&workspace, provider);
+        let mut root_context = host.context().unwrap();
+        root_context.toolkit = Toolkit::new(
+            vec![Arc::new(crate::tools::ReadTool::new(workspace.clone()))
+                as Arc<dyn loom_core::Tool>],
+            Vec::new(),
+        );
+        host.update_context(root_context).unwrap();
+        let definition = host.resolve_definition("default").unwrap();
+        let launcher = host.background_launcher(true);
+        let parent_handle = launcher
+            .spawn_child(
+                ChildSessionSpec::new(root_id.clone(), ChildSessionMode::Fresh)
+                    .with_definition(definition.clone())
+                    .with_depth(1),
+            )
+            .await
+            .unwrap();
+        let parent_id = parent_handle.child_session_id;
+        let parent_worktree = workspace.join(".loom").join("worktrees").join(&parent_id);
+        assert!(parent_worktree.is_dir(), "{}", parent_worktree.display());
+
+        let grandchild_handle = launcher
+            .spawn_child(
+                ChildSessionSpec::new(parent_id.clone(), ChildSessionMode::Fresh)
+                    .with_definition(definition)
+                    .with_depth(2),
+            )
+            .await
+            .unwrap();
+        let grandchild_id = grandchild_handle.child_session_id;
+        let grandchild_worktree = parent_worktree
+            .join(".loom")
+            .join("worktrees")
+            .join(&grandchild_id);
+        assert!(
+            grandchild_worktree.is_dir(),
+            "{}",
+            grandchild_worktree.display()
+        );
+        assert!(
+            !workspace
+                .join(".loom")
+                .join("worktrees")
+                .join(&grandchild_id)
+                .exists(),
+            "nested child worktree must live under the parent worktree"
+        );
+
+        launcher.abort_child(&grandchild_id).await.unwrap();
+        assert!(
+            !grandchild_worktree.exists(),
+            "nested worktree must be removed using the parent workspace"
+        );
+        assert!(parent_worktree.is_dir(), "parent worktree must remain");
+        assert!(store.load(&grandchild_id).is_err());
+        let parent_entries: Vec<_> = store
+            .load(&parent_id)
+            .unwrap()
+            .entries
+            .into_iter()
+            .map(|entry| entry.kind)
+            .collect();
+        assert_eq!(parent_entries.len(), 1, "{parent_entries:?}");
+        assert!(store.load(&root_id).unwrap().entries.is_empty());
     }
 }

@@ -1,9 +1,12 @@
 //! Session lifecycle: extension reload, command dispatch, built-in rebuilds,
 //! model switching, and new sessions.
 
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex, atomic::Ordering};
 
 use loom_core::{ErrorKind, LoomError, ModelProvider, SystemPrompt};
+#[cfg(feature = "scripting")]
+use loom_resources::ResourceSet;
 use loom_resources::load_resources;
 use loom_session::EntryKind;
 
@@ -13,23 +16,57 @@ use crate::extensions::{
     extension_shared_hooks, extension_subagents, extension_tools, reload_session_extensions,
     select_provider, select_provider_lua,
 };
+#[cfg(feature = "scripting")]
+use crate::packages;
 use crate::permission::{CodingPermissionSnapshot, PlanModeState};
 use crate::session_build::{
-    AgentBuild, append_initial_entries, assemble_tools, rebuild_agent, tool_names_from_definitions,
+    AgentBuild, append_initial_entries, assemble_tools, extension_source_fingerprint,
+    rebuild_agent, tool_names_from_definitions,
 };
 use crate::subagent::{ProviderResolver, SubagentContext};
+use loom_core::Toolkit;
 
 use super::{CodingSession, config_dir, construct_builtins};
 
 impl CodingSession {
     /// Reload extensions when watched files or installed packages changed,
-    /// rebuilding resources, the tool list, hooks, and agent.
+    /// rebuilding resources, the tool list, hooks, and agent. Invalid
+    /// extension definitions are rejected before the live host is mutated and
+    /// the error is swallowed for compatibility; use
+    /// [`Self::try_reload_extensions`] when the caller must surface it.
     pub fn reload_extensions(&mut self) -> bool {
+        match self.try_reload_extensions() {
+            Ok(reloaded) => reloaded,
+            Err(_) => false,
+        }
+    }
+
+    /// Reload extensions, returning a validation error for invalid extension
+    /// subagent definitions while keeping the previous extension generation
+    /// and subagent registry active.
+    pub fn try_reload_extensions(&mut self) -> Result<bool, LoomError> {
         let base_resources = load_resources(
             &self.workspace,
             &config_dir(&self.workspace),
             self.config.trust_project,
         );
+        let fingerprint = extension_source_fingerprint(&self.workspace, &self.config);
+        let source_changed = !self.subagent.extension_sources_match(fingerprint);
+        if source_changed {
+            // The extension host has no rollback API, so validate a candidate
+            // extension generation before reload_session_extensions swaps the
+            // live host. Previewed session lifecycle entries go to a discard
+            // sink and never reach the session log.
+            #[cfg(feature = "scripting")]
+            {
+                let candidate_definitions = self.preview_extension_definitions(&base_resources);
+                let mut candidate = self.subagent_context();
+                candidate.extension_definitions = candidate_definitions;
+                self.subagent.validate_context(&candidate)?;
+            }
+            #[cfg(not(feature = "scripting"))]
+            let _ = &base_resources;
+        }
         let Some(resources) = reload_session_extensions(
             &self.workspace,
             &self.config,
@@ -41,7 +78,7 @@ impl CodingSession {
             &mut self.package_dirs,
             self.extension_ui_slot.clone(),
         ) else {
-            return false;
+            return Ok(false);
         };
         self.resources = resources;
         // An extension-provided provider may have changed with the reload;
@@ -52,8 +89,39 @@ impl CodingSession {
         {
             self.provider = provider;
         }
-        let _ = self.rebuild_current();
-        true
+        self.rebuild_current()?;
+        self.subagent.record_extension_sources(fingerprint);
+        Ok(true)
+    }
+
+    #[cfg(feature = "scripting")]
+    fn preview_extension_definitions(
+        &self,
+        base_resources: &ResourceSet,
+    ) -> Vec<loom_subagent::SubagentDefinition> {
+        struct DiscardEntrySink;
+        impl loom_script::EntrySink for DiscardEntrySink {
+            fn append_entry(
+                &self,
+                _namespace: &str,
+                _data: serde_json::Value,
+            ) -> Result<String, LoomError> {
+                Ok(String::new())
+            }
+        }
+        let layer = packages::discover_package_layer(&self.workspace, &self.config);
+        let capability_resources = merge_preview_resources(base_resources, &layer.resources);
+        let options = loom_script::ExtensionOptions::default()
+            .with_entry_sink(Arc::new(DiscardEntrySink))
+            .with_host_capabilities(packages::host_capabilities(&capability_resources))
+            .with_package_dirs(layer.dirs)
+            .with_workspace_trusted(self.config.trust_project);
+        let preview = loom_script::ExtensionHost::load_with_options(
+            self.workspace.clone(),
+            Some(config_dir(&self.workspace)),
+            options,
+        );
+        preview.current().subagents()
     }
 
     /// Reload extensions if changed, then run a registered command through the
@@ -129,7 +197,11 @@ impl CodingSession {
         })
     }
 
-    fn subagent_context(&self) -> SubagentContext {
+    fn subagent_context_with(
+        &self,
+        toolkit: Toolkit,
+        builtin_tool_names: HashSet<String>,
+    ) -> SubagentContext {
         self.notifications.set_owner(self.session_id.clone());
         SubagentContext {
             workspace: self.workspace.clone(),
@@ -146,7 +218,7 @@ impl CodingSession {
                 self.plan.clone(),
             ),
             resources: self.resources.clone(),
-            toolkit: self.toolkit.clone(),
+            toolkit,
             hooks: extension_shared_hooks(&self.builtins, &self.extensions),
             middlewares: extension_middlewares(&self.extensions),
             context_hook: Some(self.builtins.context_hook()),
@@ -155,20 +227,30 @@ impl CodingSession {
             budget: self.budget.clone(),
             extension_definitions: extension_subagents(&self.extensions),
             model_info: Some(self.resolved.info.clone()),
-            builtin_tool_names: self.builtin_tool_names.clone(),
+            builtin_tool_names,
         }
     }
 
+    fn subagent_context(&self) -> SubagentContext {
+        self.subagent_context_with(self.toolkit.clone(), self.builtin_tool_names.clone())
+    }
+
     pub(super) fn refresh_subagent_context(&self) {
-        self.subagent.update_context(self.subagent_context());
+        let _ = self.subagent.update_context(self.subagent_context());
     }
 
     /// Reconstruct built-ins for the given session identity and plan mode,
     /// then rebuild merged tools, hooks, middlewares, toolkit, and agent.
-    fn rebuild_state(&mut self, session_id: &str, plan: &PlanModeState) -> SystemPrompt {
+    /// Validation of the subagent context happens before any session state is
+    /// replaced so an invalid definitions registry fails closed.
+    fn rebuild_state(
+        &mut self,
+        session_id: &str,
+        plan: &PlanModeState,
+    ) -> Result<SystemPrompt, LoomError> {
         // Builtins capture the definition registry when constructed (for the
         // delegate tool description), so refresh the host before building them.
-        self.subagent.update_context(self.subagent_context());
+        self.subagent.update_context(self.subagent_context())?;
         let builtins = construct_builtins(
             &self.workspace,
             &self.config,
@@ -211,6 +293,8 @@ impl CodingSession {
             activated_groups: &self.activated_groups,
             budget: self.budget.as_ref(),
         });
+        let next_context = self.subagent_context_with(toolkit.clone(), builtin_tool_names.clone());
+        self.subagent.validate_context(&next_context)?;
         self.builtins = builtins;
         self.tools = tools;
         self.builtin_tool_names = builtin_tool_names;
@@ -218,15 +302,22 @@ impl CodingSession {
         self.agent = agent;
         self.hooks = hooks;
         self.middlewares = middlewares;
-        self.refresh_subagent_context();
-        system_prompt
+        self.subagent.update_context(next_context)?;
+        Ok(system_prompt)
     }
 
-    pub(super) fn rebuild_current(&mut self) -> SystemPrompt {
-        self.activated_groups = self.toolkit.active_groups();
+    pub(super) fn rebuild_current(&mut self) -> Result<SystemPrompt, LoomError> {
+        let previous_groups =
+            std::mem::replace(&mut self.activated_groups, self.toolkit.active_groups());
         let session_id = self.session_id.clone();
         let plan = self.plan.clone();
-        self.rebuild_state(&session_id, &plan)
+        match self.rebuild_state(&session_id, &plan) {
+            Ok(system_prompt) => Ok(system_prompt),
+            Err(error) => {
+                self.activated_groups = previous_groups;
+                Err(error)
+            }
+        }
     }
 
     pub(super) fn rebuild_current_agent(&mut self) {
@@ -303,7 +394,21 @@ impl CodingSession {
             .session_id_shared
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = new_id.clone();
-        let system_prompt = self.rebuild_state(&new_id, &plan);
+        let system_prompt = match self.rebuild_state(&new_id, &plan) {
+            Ok(system_prompt) => system_prompt,
+            Err(error) => {
+                self.session_id = old_id.clone();
+                self.plan = old_plan;
+                self.activated_groups = old_groups;
+                self.pending_steering = old_pending;
+                *self
+                    .session_id_shared
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = old_id;
+                let _ = self.store.delete(&new_id);
+                return Err(error);
+            }
+        };
         if let Err(error) = append_initial_entries(
             self.store.as_ref(),
             &new_id,
@@ -320,12 +425,43 @@ impl CodingSession {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = old_id.clone();
             let _ = self.store.delete(&new_id);
-            self.rebuild_state(&old_id, &old_plan);
+            let _ = self.rebuild_state(&old_id, &old_plan);
             return Err(error);
         }
         self.pending_steering = Arc::new(Mutex::new(Vec::new()));
         Ok(new_id)
     }
+}
+
+#[cfg(feature = "scripting")]
+fn merge_preview_resources(base: &ResourceSet, bundled: &ResourceSet) -> ResourceSet {
+    let mut merged = base.clone();
+    for skill in &bundled.skills {
+        if let Some(existing) = merged
+            .skills
+            .iter_mut()
+            .find(|existing| existing.name == skill.name)
+        {
+            *existing = skill.clone();
+        } else {
+            merged.skills.push(skill.clone());
+        }
+    }
+    for template in &bundled.templates {
+        if let Some(existing) = merged
+            .templates
+            .iter_mut()
+            .find(|existing| existing.name == template.name)
+        {
+            *existing = template.clone();
+        } else {
+            merged.templates.push(template.clone());
+        }
+    }
+    merged.errors.extend(bundled.errors.iter().cloned());
+    merged.skills.sort_by(|a, b| a.name.cmp(&b.name));
+    merged.templates.sort_by(|a, b| a.name.cmp(&b.name));
+    merged
 }
 
 #[cfg(test)]

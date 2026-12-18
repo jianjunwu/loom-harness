@@ -81,25 +81,61 @@ impl SubagentHost {
         let Ok(root) = self.context() else {
             return;
         };
-        let metadata = root
-            .store
-            .load(child_session_id)
-            .ok()
-            .and_then(|session| child_metadata(&session));
-        let parent_context = metadata
-            .as_ref()
-            .and_then(|metadata| metadata.parent_session_id.as_deref())
-            .and_then(|parent_id| self.context_for(parent_id).ok())
-            .unwrap_or(root);
-        let worktree_path = match metadata.as_ref() {
-            Some(metadata) if metadata.worktree_path.is_some() => metadata.worktree_path.clone(),
-            Some(metadata) if metadata.worktree || worktree => {
+        let Ok(session) = root.store.load(child_session_id) else {
+            return;
+        };
+        let Some(metadata) = child_metadata(&session) else {
+            return;
+        };
+        let parent_id = metadata
+            .parent_session_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty());
+        let Some(parent_id) = parent_id else {
+            return;
+        };
+        // The parent workspace determines where a worktree child was created;
+        // falling back to the root workspace would target the wrong directory
+        // for nested children and leave the real worktree behind.
+        let Ok(parent_context) = self.context_for(parent_id) else {
+            return;
+        };
+        let worktree_path = match metadata.worktree_path {
+            Some(path) => Some(path),
+            None if metadata.worktree || worktree => {
                 worktree_path_for(&parent_context.workspace, child_session_id).ok()
             }
-            _ if worktree => worktree_path_for(&parent_context.workspace, child_session_id).ok(),
-            _ => None,
+            None => None,
         };
         cleanup_spawned_child(&parent_context, child_session_id, worktree_path.as_deref());
+    }
+
+    /// Append the parent-side ownership record for a spawned child. On
+    /// failure the caller owns rollback of the child session and worktree.
+    pub(crate) fn append_parent_record(
+        &self,
+        parent_context: &SubagentContext,
+        spec: &ChildSessionSpec,
+        child_session_id: &str,
+    ) -> Result<(), LoomError> {
+        let record = serde_json::to_value(ParentChildRecord::from_spec(
+            spec,
+            child_session_id.to_string(),
+        ))
+        .map_err(|error| {
+            LoomError::new(
+                ErrorKind::Internal,
+                format!("failed to serialize parent-child record: {error}"),
+            )
+        })?;
+        parent_context.store.append(
+            &spec.parent_session_id,
+            EntryKind::Custom {
+                namespace: Some("subagent".to_string()),
+                data: record,
+            },
+        )?;
+        Ok(())
     }
 
     /// Create a persisted child session; `worktree` is recorded in the
@@ -108,6 +144,19 @@ impl SubagentHost {
         &self,
         spec: ChildSessionSpec,
         worktree: bool,
+    ) -> Result<ChildSessionHandle, LoomError> {
+        self.spawn_child_with_worktree_inner(spec, worktree, true)
+            .await
+    }
+
+    /// Background launchers defer the parent record until runtime admission
+    /// succeeds so admission refusal rolls back without a dangling
+    /// `ParentChildRecord` in the parent session.
+    pub(crate) async fn spawn_child_with_worktree_inner(
+        &self,
+        spec: ChildSessionSpec,
+        worktree: bool,
+        record_parent: bool,
     ) -> Result<ChildSessionHandle, LoomError> {
         let context = self.context_for(&spec.parent_session_id)?;
         let definition_spec = serde_json::to_value(&spec.definition).map_err(|error| {
@@ -151,24 +200,7 @@ impl SubagentHost {
             cleanup_spawned_child(&context, &child.id, worktree_path.as_deref());
             return Err(error);
         }
-        let parent_record =
-            match serde_json::to_value(ParentChildRecord::from_spec(&spec, child.id.clone())) {
-                Ok(value) => value,
-                Err(error) => {
-                    cleanup_spawned_child(&context, &child.id, worktree_path.as_deref());
-                    return Err(LoomError::new(
-                        ErrorKind::Internal,
-                        format!("failed to serialize parent-child record: {error}"),
-                    ));
-                }
-            };
-        if let Err(error) = context.store.append(
-            &spec.parent_session_id,
-            EntryKind::Custom {
-                namespace: Some("subagent".to_string()),
-                data: parent_record,
-            },
-        ) {
+        if record_parent && let Err(error) = self.append_parent_record(&context, &spec, &child.id) {
             cleanup_spawned_child(&context, &child.id, worktree_path.as_deref());
             return Err(error);
         }

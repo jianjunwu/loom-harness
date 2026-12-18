@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -27,8 +28,74 @@ use crate::tools;
 
 pub const SESSIONS_SUBDIR: &str = ".loom/sessions";
 
+/// Sentinel stored in `builtin_tool_names` when origin tracking is active but
+/// no active tool is built-in (every stock name was overridden by an
+/// extension or MCP layer). Never a real tool name.
+pub(crate) const BUILTIN_ORIGINS_TRACKED: &str = "\0loom-builtin-origins-tracked";
+
 pub fn sessions_dir(workspace: &Path) -> PathBuf {
     workspace.join(SESSIONS_SUBDIR)
+}
+
+fn collect_extension_files(dir: &Path, files: &mut Vec<PathBuf>) {
+    let Ok(meta) = std::fs::symlink_metadata(dir) else {
+        return;
+    };
+    if meta.file_type().is_symlink() {
+        return;
+    }
+    if meta.is_file() {
+        files.push(dir.to_path_buf());
+        return;
+    }
+    if !meta.is_dir() {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut children: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+    children.sort();
+    for child in children {
+        collect_extension_files(&child, files);
+    }
+}
+
+/// Cheap content fingerprint of every file that can affect extension loading:
+/// user and trusted workspace script directories plus the active package
+/// directories. Used to decide whether a reload must be previewed before the
+/// live extension host is mutated.
+pub(crate) fn extension_source_fingerprint(workspace: &Path, config: &Config) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    let config_dir = config_dir(workspace);
+    let mut roots = vec![config_dir.join("extensions")];
+    if config.trust_project {
+        roots.push(workspace.join(".loom").join("extensions"));
+    }
+    let layer = crate::packages::discover_package_layer(workspace, config);
+    roots.extend(layer.dirs.iter().cloned());
+    roots.hash(&mut hasher);
+    for root in roots {
+        let mut files = Vec::new();
+        collect_extension_files(&root, &mut files);
+        files.sort();
+        for path in files {
+            path.hash(&mut hasher);
+            match std::fs::read(&path) {
+                Ok(bytes) => {
+                    0u8.hash(&mut hasher);
+                    bytes.hash(&mut hasher);
+                }
+                Err(error) => {
+                    error.kind().hash(&mut hasher);
+                }
+            }
+        }
+        // Separates file lists across roots so moving a file between roots
+        // changes the fingerprint.
+        1u8.hash(&mut hasher);
+    }
+    hasher.finish()
 }
 
 /// User-level resource/config directory: explicit `LOOM_CONFIG_DIR`, then
@@ -149,11 +216,17 @@ pub(crate) fn assemble_tools(
             tools.push(tool);
         }
     }
-    let builtin_tool_names: HashSet<String> = tools
+    let mut builtin_tool_names: HashSet<String> = tools
         .iter()
         .map(|tool| tool.name().to_string())
         .filter(|name| !non_builtin_names.contains(name))
         .collect();
+    if builtin_tool_names.is_empty() {
+        // Empty means every active tool is extension/MCP-owned; mark the set
+        // so context derivation can distinguish it from legacy untracked
+        // contexts where an absent set means all tools are built-in.
+        builtin_tool_names.insert(BUILTIN_ORIGINS_TRACKED.to_string());
+    }
     if config.tools.default_timeout_ms.is_some() || !config.tools.timeouts.is_empty() {
         tools = tools
             .into_iter()

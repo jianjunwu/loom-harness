@@ -131,9 +131,52 @@ fn host_registry_applies_global_timeout_and_refreshes_on_context_update() {
     updated
         .subagents
         .insert("extra".to_string(), SubagentDefinitionConfig::default());
-    host.update_context(host_context(&workspace, updated));
+    host.update_context(host_context(&workspace, updated))
+        .unwrap();
     assert_eq!(registry_names(&host), vec!["default", "extra", "reviewer"]);
     assert_eq!(host.registry().get("extra").unwrap().timeout_ms, Some(700));
+}
+
+#[test]
+fn host_registry_rejects_invalid_context_update_atomically() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let config = test_config();
+    let host = SubagentHost::new(host_context_with_definitions(
+        &workspace,
+        config.clone(),
+        vec![SubagentDefinition::named("lint").with_description("lint v1")],
+    ))
+    .unwrap();
+    assert_eq!(registry_names(&host), vec!["default", "lint"]);
+
+    let error = host
+        .update_context(host_context_with_definitions(
+            &workspace,
+            config.clone(),
+            vec![
+                SubagentDefinition::named("reviewer").with_description("reviewer v2"),
+                SubagentDefinition::named("bad").with_model("missing-model"),
+            ],
+        ))
+        .unwrap_err();
+    assert_eq!(error.kind, loom_core::ErrorKind::Config);
+    assert!(
+        error.message.contains("unknown model `missing-model`"),
+        "{error}"
+    );
+    assert_eq!(registry_names(&host), vec!["default", "lint"]);
+    assert_eq!(host.registry().get("lint").unwrap().description, "lint v1");
+    assert!(host.registry().get("reviewer").is_none());
+
+    host.update_context(host_context_with_definitions(
+        &workspace,
+        config,
+        vec![SubagentDefinition::named("reviewer").with_description("reviewer v2")],
+    ))
+    .unwrap();
+    assert_eq!(registry_names(&host), vec!["default", "reviewer"]);
 }
 
 #[test]

@@ -113,7 +113,7 @@ pub(crate) struct HostChildLauncher {
 impl ChildSessionLauncher for HostChildLauncher {
     async fn spawn_child(&self, spec: ChildSessionSpec) -> Result<ChildSessionHandle, LoomError> {
         upgrade_host(&self.inner)?
-            .spawn_child_with_worktree(spec, self.worktree)
+            .spawn_child_with_worktree_inner(spec, self.worktree, false)
             .await
     }
 
@@ -162,14 +162,30 @@ impl ChildAgentRunner for HostChildRunner {
 }
 
 /// Removes a child's steer handle when the run future ends, including on
-/// cancellation or error.
+/// cancellation, panic, or error.
 struct SteerGuard {
     inner: Weak<HostInner>,
     child_session_id: String,
+    active: bool,
 }
 
-impl Drop for SteerGuard {
-    fn drop(&mut self) {
+impl SteerGuard {
+    fn new(inner: &Arc<HostInner>, child_session_id: &str) -> Self {
+        Self {
+            inner: Arc::downgrade(inner),
+            child_session_id: child_session_id.to_string(),
+            active: true,
+        }
+    }
+
+    /// Stop accepting steering as soon as the agent loop stops consuming
+    /// input, before tail persistence. Idempotent so Drop remains the panic
+    /// fallback without removing a newer run's handle.
+    fn release(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
         if let Some(inner) = self.inner.upgrade() {
             inner
                 .steers
@@ -177,6 +193,12 @@ impl Drop for SteerGuard {
                 .unwrap_or_else(|error| error.into_inner())
                 .remove(&self.child_session_id);
         }
+    }
+}
+
+impl Drop for SteerGuard {
+    fn drop(&mut self) {
+        self.release();
     }
 }
 
@@ -380,10 +402,7 @@ impl SubagentHost {
                     pending: pending_steering.clone(),
                 },
             );
-        let _steer_guard = SteerGuard {
-            inner: Arc::downgrade(&self.inner),
-            child_session_id: child_session_id.to_string(),
-        };
+        let mut steer_guard = SteerGuard::new(&self.inner, child_session_id);
 
         let store = context.store.clone();
         let agent_context = if resume {
@@ -562,6 +581,10 @@ impl SubagentHost {
                 _ => {}
             }
         }
+        // The loop no longer consumes steering input; release the handle
+        // before tail persistence so concurrent send_message observes the
+        // finished run and resumes instead of queueing unconsumed input.
+        steer_guard.release();
         // Finalize any pending tool calls so the persisted child session
         // remains provider-valid and can be inspected after delegation returns.
         if !tool_results.is_empty() {
@@ -696,4 +719,223 @@ fn assistant_text(message: &Message) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Condvar, Mutex};
+
+    use async_trait::async_trait;
+    use loom_core::{
+        Hook, HookRegistry, ModelEvent, ModelParams, ModelProvider, PermissionMode, StopReason,
+        Toolkit, Usage,
+    };
+    use loom_resources::ResourceSet;
+    use loom_session::{
+        EntryId, FileSessionStore, Session, SessionEntry, SessionStore, SessionSummary,
+    };
+    use loom_subagent::ChildSessionMode;
+    use loom_testing::ScriptedProvider;
+
+    use crate::config::{Config, ModelOverride};
+    use crate::permission::{CodingPermissionSnapshot, PlanModeState};
+    use crate::session_build::sessions_dir;
+
+    struct FailAfterResponse;
+
+    #[async_trait]
+    impl Hook for FailAfterResponse {
+        async fn after_provider_response(&self, _message: &mut Message) -> Result<(), LoomError> {
+            Err(LoomError::new(
+                ErrorKind::Internal,
+                "fail after provider response",
+            ))
+        }
+    }
+
+    struct BlockingToolAppendStore {
+        inner: FileSessionStore,
+        target: Mutex<Option<String>>,
+        entered: AtomicBool,
+        released: (Mutex<bool>, Condvar),
+    }
+
+    impl BlockingToolAppendStore {
+        fn release(&self) {
+            let (lock, ready) = &self.released;
+            *lock.lock().unwrap() = true;
+            ready.notify_all();
+        }
+    }
+
+    impl SessionStore for BlockingToolAppendStore {
+        fn create(&self) -> Result<Session, LoomError> {
+            self.inner.create()
+        }
+
+        fn load(&self, id: &str) -> Result<Session, LoomError> {
+            self.inner.load(id)
+        }
+
+        fn list(&self) -> Result<Vec<SessionSummary>, LoomError> {
+            self.inner.list()
+        }
+
+        fn append(&self, id: &str, kind: EntryKind) -> Result<SessionEntry, LoomError> {
+            let targeted = self.target.lock().unwrap().as_deref() == Some(id);
+            let is_tool_message = matches!(
+                &kind,
+                EntryKind::Message { message } if message.role == Role::Tool
+            );
+            if targeted && is_tool_message {
+                self.entered.store(true, Ordering::SeqCst);
+                let (lock, ready) = &self.released;
+                let mut released = lock.lock().unwrap();
+                while !*released {
+                    released = ready.wait(released).unwrap();
+                }
+            }
+            self.inner.append(id, kind)
+        }
+
+        fn append_from(
+            &self,
+            id: &str,
+            parent_id: &EntryId,
+            kind: EntryKind,
+        ) -> Result<SessionEntry, LoomError> {
+            self.inner.append_from(id, parent_id, kind)
+        }
+
+        fn set_leaf(&self, id: &str, leaf: &EntryId) -> Result<(), LoomError> {
+            self.inner.set_leaf(id, leaf)
+        }
+
+        fn fork(&self, id: &str, entry_id: &EntryId) -> Result<Session, LoomError> {
+            self.inner.fork(id, entry_id)
+        }
+
+        fn delete(&self, id: &str) -> Result<(), LoomError> {
+            self.inner.delete(id)
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn steer_child_rejects_input_after_loop_before_tail_persistence() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let mut config = Config {
+            model: Some("test-model".to_string()),
+            provider: Some("openai".to_string()),
+            ..Config::default()
+        };
+        config.models.insert(
+            "test-model".to_string(),
+            ModelOverride {
+                provider: Some("openai".to_string()),
+                context_window: None,
+                max_output_tokens: None,
+            },
+        );
+        let message = Message {
+            provider: None,
+            model: None,
+            role: Role::Assistant,
+            content: vec![ContentBlock::tool_call(
+                "call_read",
+                "read",
+                json!({"path": "missing.txt"}),
+            )],
+            stop_reason: Some(StopReason::ToolUse),
+            usage: Some(Usage::default()),
+        };
+        let provider: Arc<dyn ModelProvider> =
+            Arc::new(ScriptedProvider::new(vec![vec![ModelEvent::Message(
+                message,
+            )]]));
+        let blocking = Arc::new(BlockingToolAppendStore {
+            inner: FileSessionStore::new(sessions_dir(&workspace)),
+            target: Mutex::new(None),
+            entered: AtomicBool::new(false),
+            released: (Mutex::new(false), Condvar::new()),
+        });
+        let store: Arc<dyn SessionStore> = blocking.clone();
+        let parent = store.create().unwrap();
+        let context = SubagentContext {
+            workspace: workspace.clone(),
+            store: store.clone(),
+            provider,
+            provider_name: "openai".to_string(),
+            model: "test-model".to_string(),
+            params: ModelParams::default(),
+            config,
+            session_id: parent.id.clone(),
+            permission_snapshot: CodingPermissionSnapshot::new(
+                PermissionMode::new("bypass"),
+                Vec::new(),
+                PlanModeState::new(&workspace, &parent.id),
+            ),
+            resources: Arc::new(ResourceSet::default()),
+            toolkit: Toolkit::new(
+                vec![Arc::new(crate::tools::ReadTool::new(workspace.clone()))
+                    as Arc<dyn loom_core::Tool>],
+                Vec::new(),
+            ),
+            hooks: HookRegistry::new().with(Arc::new(FailAfterResponse)),
+            middlewares: Vec::new(),
+            context_hook: None,
+            provider_resolver: None,
+            notifications: None,
+            budget: None,
+            extension_definitions: Vec::new(),
+            model_info: None,
+            builtin_tool_names: Default::default(),
+        };
+        let host = SubagentHost::new(context).unwrap();
+        let definition = host.resolve_definition("default").unwrap();
+        let handle = host
+            .spawn_child_with_worktree(
+                ChildSessionSpec::new(parent.id.clone(), ChildSessionMode::Fresh)
+                    .with_definition(definition.clone())
+                    .with_depth(1),
+                false,
+            )
+            .await
+            .unwrap();
+        let child_id = handle.child_session_id;
+        *blocking.target.lock().unwrap() = Some(child_id.clone());
+        let spec = ChildRunSpec {
+            child_session_id: child_id.clone(),
+            definition,
+            depth: 1,
+            prompt: "task".to_string(),
+            max_turns: 3,
+            timeout_ms: None,
+        };
+        let run_host = host.clone();
+        let join = tokio::spawn(async move {
+            run_host
+                .run_child_with_worktree(&spec, false, CancellationToken::new(), None)
+                .await
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !blocking.entered.load(Ordering::SeqCst) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "tail tool-result append did not block"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let steered = host.steer_child(&child_id, "late").unwrap();
+        blocking.release();
+        assert!(
+            !steered,
+            "steer must be rejected once the child loop stopped consuming input"
+        );
+        let result = join.await.unwrap();
+        assert!(result.is_err(), "hook rejection must fail the child run");
+    }
 }

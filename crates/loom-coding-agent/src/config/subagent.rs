@@ -2,7 +2,7 @@ use loom_core::{LoomError, PermissionMode};
 use loom_providers::{ModelCatalog, ModelInfo};
 use loom_subagent::{RolloutBudgetConfig, SubagentDefinition, SubagentLimits, SubagentRegistry};
 
-use super::{Config, ResolvedModel, build_catalog};
+use super::{Config, ResolvedModel, build_catalog, resolved_thinking};
 
 /// What to do with a delegated child's git worktree after its run.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -168,6 +168,17 @@ impl SubagentSettings {
     }
 
     pub(crate) fn validate(&self) -> Result<(), LoomError> {
+        for (name, value) in [
+            ("max_concurrent", self.max_concurrent),
+            ("max_turns", self.max_turns),
+            ("max_depth", self.max_depth),
+        ] {
+            if value == Some(0) {
+                return Err(LoomError::config(format!(
+                    "subagent {name} must be at least 1"
+                )));
+            }
+        }
         if self.timeout_ms == Some(0) {
             return Err(LoomError::config("subagent timeout_ms must be at least 1"));
         }
@@ -307,6 +318,28 @@ pub fn resolve_subagent_model(
         let max_output = info.effective_capabilities().max_output_tokens;
         if max_output > 0 {
             params.max_tokens = Some(u32::try_from(max_output).unwrap_or(u32::MAX));
+        }
+    }
+    params.thinking = resolved_thinking(config)?;
+    if let Some(thinking) = &mut params.thinking
+        && thinking.enabled
+        && let Some(budget) = thinking.budget_tokens
+    {
+        // Root setup clamps against configured `max_tokens`; a target model
+        // with a smaller catalog output limit needs the same clamp so the
+        // reply still has room on the target provider.
+        let target_max_output = info.effective_capabilities().max_output_tokens;
+        let catalog_limit =
+            (target_max_output > 0).then(|| u32::try_from(target_max_output).unwrap_or(u32::MAX));
+        let limit = match (params.max_tokens, catalog_limit) {
+            (Some(max_tokens), Some(catalog)) => Some(max_tokens.min(catalog)),
+            (Some(max_tokens), None) => Some(max_tokens),
+            (None, Some(catalog)) => Some(catalog),
+            (None, None) => None,
+        };
+        if let Some(limit) = limit {
+            let allowed = limit.saturating_sub(1).max(1);
+            thinking.budget_tokens = Some(budget.min(allowed).max(1));
         }
     }
     Ok(ResolvedModel {

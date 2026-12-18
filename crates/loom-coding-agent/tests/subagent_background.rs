@@ -133,6 +133,23 @@ async fn delegate_background_returns_running_and_notifies_next_turn_once() {
             .count(),
         1
     );
+    let subagent_records: Vec<_> = entries
+        .iter()
+        .filter_map(|kind| match kind {
+            loom_session::EntryKind::Custom {
+                namespace: Some(namespace),
+                data,
+            } if namespace == "subagent" => Some(data),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(subagent_records.len(), 2, "{subagent_records:?}");
+    assert_eq!(
+        subagent_records[0]["child_session_id"], child_id,
+        "parent record must precede the running status record"
+    );
+    assert!(subagent_records[0].get("record").is_none());
+    assert_eq!(subagent_records[1]["record"], "status");
 
     provider.release_gate("child-model");
     let notification = wait_for_notification(

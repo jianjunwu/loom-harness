@@ -318,3 +318,83 @@ loom.register_subagent{ name = "reviewer", description = "review v2" }
         "{description}"
     );
 }
+
+#[cfg(feature = "scripting")]
+#[tokio::test]
+async fn invalid_extension_reload_keeps_previous_generation_and_registry() {
+    let (_dir, workspace) = workspace();
+    let ext_dir = workspace.join(".loom/extensions");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    std::fs::write(
+        ext_dir.join("defs.lua"),
+        r#"
+loom.register_command{ name = "version", execute = function() return "v1" end }
+loom.register_subagent{ name = "lint", description = "lint v1" }
+"#,
+    )
+    .unwrap();
+    let mut config = test_config();
+    config.trust_project = true;
+    let provider = Arc::new(ScriptedProvider::new(vec![]));
+    let mut session =
+        CodingSession::new_with_provider(&workspace, config, provider.clone()).unwrap();
+    let version = session.run_command("version", "").await.unwrap();
+    assert_eq!(version, "v1");
+    let description = delegate_description(&session);
+    assert!(
+        description.lines().any(|line| line == "lint: lint v1"),
+        "{description}"
+    );
+
+    std::fs::write(
+        ext_dir.join("defs.lua"),
+        r#"
+loom.register_command{ name = "version", execute = function() return "v2" end }
+loom.register_subagent{ name = "reviewer", description = "review v2", model = "missing-model" }
+"#,
+    )
+    .unwrap();
+    let error = session.try_reload_extensions().unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Config);
+    assert!(
+        error.message.contains("unknown model `missing-model`"),
+        "{error}"
+    );
+    let description = delegate_description(&session);
+    assert!(
+        description.lines().any(|line| line == "lint: lint v1"),
+        "{description}"
+    );
+    assert!(
+        !description
+            .lines()
+            .any(|line| line.starts_with("reviewer:")),
+        "{description}"
+    );
+    let version = session.run_command("version", "").await.unwrap();
+    assert_eq!(version, "v1");
+    assert!(!session.reload_extensions());
+
+    std::fs::write(
+        ext_dir.join("defs.lua"),
+        r#"
+loom.register_command{ name = "version", execute = function() return "v3" end }
+loom.register_subagent{ name = "reviewer", description = "review v3" }
+"#,
+    )
+    .unwrap();
+    assert!(session.try_reload_extensions().unwrap());
+    let version = session.run_command("version", "").await.unwrap();
+    assert_eq!(version, "v3");
+    let description = delegate_description(&session);
+    assert!(
+        description
+            .lines()
+            .any(|line| line == "reviewer: review v3"),
+        "{description}"
+    );
+    assert!(
+        !description.lines().any(|line| line.starts_with("lint:")),
+        "{description}"
+    );
+}
