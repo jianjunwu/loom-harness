@@ -56,6 +56,8 @@ pub enum CellKind {
         arguments: Value,
         /// Accumulated or final output text.
         output: String,
+        /// Latest transient progress payload, cleared when the call ends.
+        progress: Option<String>,
         /// Running or finished status.
         status: ToolStatus,
         /// Whether the tool call failed.

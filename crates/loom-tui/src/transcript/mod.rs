@@ -192,6 +192,7 @@ impl Transcript {
                                 name: name.clone(),
                                 arguments: arguments.clone(),
                                 output: String::new(),
+                                progress: None,
                                 status: ToolStatus::Running,
                                 is_error: false,
                                 duration_ms: None,
@@ -234,6 +235,7 @@ impl Transcript {
                                     name: tool_name.clone().unwrap_or_else(|| "tool".to_string()),
                                     arguments: Value::Null,
                                     output,
+                                    progress: None,
                                     status: ToolStatus::Done,
                                     is_error: *is_error,
                                     duration_ms: None,
@@ -568,6 +570,7 @@ impl Transcript {
                 name,
                 arguments: cell_arguments,
                 output,
+                progress,
                 status,
                 is_error,
                 duration_ms,
@@ -578,6 +581,7 @@ impl Transcript {
                 *name = tool_name.to_string();
                 *cell_arguments = arguments.clone();
                 output.clear();
+                *progress = None;
                 *status = ToolStatus::Running;
                 *is_error = false;
                 *duration_ms = None;
@@ -592,6 +596,7 @@ impl Transcript {
                     name: tool_name.to_string(),
                     arguments: arguments.clone(),
                     output: String::new(),
+                    progress: None,
                     status: ToolStatus::Running,
                     is_error: false,
                     duration_ms: None,
@@ -604,27 +609,34 @@ impl Transcript {
     }
 
     fn apply_tool_update(&mut self, tool_call_id: &str, update: &ToolUpdate) -> bool {
-        let delta = match update {
-            ToolUpdate::StdoutDelta { delta } | ToolUpdate::StderrDelta { delta } => delta.as_str(),
-            ToolUpdate::Progress { .. } => return false,
-        };
-        if delta.is_empty() {
-            return false;
-        }
         let Some(&index) = self.tool_cells.get(tool_call_id) else {
             return false;
         };
-        let changed = if let CellKind::Tool { output, .. } = &mut self.cells[index].kind {
-            output.push_str(delta);
-            true
-        } else {
-            false
-        };
-        if changed {
-            self.cells[index].invalidate();
-            self.cells[index].set_finalized(false);
+        match update {
+            ToolUpdate::StdoutDelta { delta } | ToolUpdate::StderrDelta { delta } => {
+                if delta.is_empty() {
+                    return false;
+                }
+                if let CellKind::Tool { output, .. } = &mut self.cells[index].kind {
+                    output.push_str(delta);
+                } else {
+                    return false;
+                }
+            }
+            ToolUpdate::Progress { data } => {
+                // Keep only the latest progress payload so repeated updates
+                // replace the line instead of growing the cell unboundedly.
+                let next = progress_text(data);
+                if let CellKind::Tool { progress, .. } = &mut self.cells[index].kind {
+                    *progress = next;
+                } else {
+                    return false;
+                }
+            }
         }
-        changed
+        self.cells[index].invalidate();
+        self.cells[index].set_finalized(false);
+        true
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -655,6 +667,7 @@ impl Transcript {
         if let Some(&index) = self.tool_cells.get(tool_call_id) {
             if let CellKind::Tool {
                 output: cell_output,
+                progress: cell_progress,
                 status,
                 is_error: cell_error,
                 duration_ms: cell_duration,
@@ -663,6 +676,7 @@ impl Transcript {
             } = &mut self.cells[index].kind
             {
                 *cell_output = output;
+                *cell_progress = None;
                 *status = ToolStatus::Done;
                 *cell_error = is_error;
                 *cell_duration = duration_ms;
@@ -677,6 +691,7 @@ impl Transcript {
                     name: tool_name.to_string(),
                     arguments: Value::Null,
                     output,
+                    progress: None,
                     status: ToolStatus::Done,
                     is_error,
                     duration_ms,
@@ -886,6 +901,22 @@ fn extract_content_output(content: &[ContentBlock]) -> String {
         }
     }
     parts.join("\n")
+}
+
+/// Flatten a tool progress payload into display text.
+///
+/// String payloads render directly; structured payloads render as compact
+/// JSON so arbitrary values never panic or explode into many lines.
+fn progress_text(data: &Value) -> Option<String> {
+    let text = match data {
+        Value::String(text) => text.clone(),
+        other => serde_json::to_string(other).unwrap_or_default(),
+    };
+    if text.trim().is_empty() {
+        None
+    } else {
+        Some(text)
+    }
 }
 
 fn retry_start_text(

@@ -69,6 +69,7 @@ fn snapshot_reconstructs_cells_in_order() {
             name,
             arguments,
             output,
+            progress,
             status,
             is_error,
             duration_ms,
@@ -78,6 +79,7 @@ fn snapshot_reconstructs_cells_in_order() {
             assert_eq!(name, "bash");
             assert_eq!(arguments, &bash_args("ls"));
             assert_eq!(output, "out1");
+            assert_eq!(progress, &None);
             assert_eq!(*status, ToolStatus::Done);
             assert!(!is_error);
             assert_eq!(*duration_ms, None);
@@ -395,18 +397,31 @@ fn tool_lifecycle_updates_output_and_finalizes() {
     assert!(transcript.apply_event(&tool_start("c1", "bash", bash_args("ls"))));
     assert!(transcript.apply_event(&stdout_update("c1", "out\n")));
     assert!(transcript.apply_event(&stderr_update("c1", "err\n")));
-    assert!(!transcript.apply_event(&SessionEvent::ToolUpdate {
+    assert!(transcript.apply_event(&SessionEvent::ToolUpdate {
         tool_call_id: "c1".to_string(),
         tool_name: "bash".to_string(),
         update: ToolUpdate::Progress {
             data: json!({"percent": 50}),
         },
     }));
+    assert!(!transcript.apply_event(&SessionEvent::ToolUpdate {
+        tool_call_id: "missing".to_string(),
+        tool_name: "bash".to_string(),
+        update: ToolUpdate::Progress {
+            data: json!({"percent": 10}),
+        },
+    }));
     assert!(!transcript.apply_event(&stdout_update("missing", "ignored")));
 
     match transcript.cells()[0].kind() {
-        CellKind::Tool { output, status, .. } => {
+        CellKind::Tool {
+            output,
+            progress,
+            status,
+            ..
+        } => {
             assert_eq!(output, "out\nerr\n");
+            assert_eq!(progress.as_deref(), Some("{\"percent\":50}"));
             assert_eq!(*status, ToolStatus::Running);
         }
         other => panic!("unexpected cell: {other:?}"),
@@ -443,6 +458,100 @@ fn tool_lifecycle_updates_output_and_finalizes() {
     assert!(transcript.cells()[0].revision() > revision);
 }
 
+fn progress_event(id: &str, data: serde_json::Value) -> SessionEvent {
+    SessionEvent::ToolUpdate {
+        tool_call_id: id.to_string(),
+        tool_name: "bash".to_string(),
+        update: ToolUpdate::Progress { data },
+    }
+}
+
+#[test]
+fn tool_progress_renders_latest_payload_and_replaces_repeated_updates() {
+    let mut transcript = Transcript::new();
+    assert!(transcript.apply_event(&tool_start("c1", "bash", bash_args("ls"))));
+    assert!(transcript.apply_event(&progress_event("c1", json!("waiting for output"))));
+
+    let rendered = lines_to_text(&render_all(&mut transcript, 200));
+    assert_eq!(rendered, "… $ ls\n  progress: waiting for output");
+
+    // Structured payloads render compactly and replace the previous line.
+    let structured = json!({
+        "kind": "subagent_tool_update",
+        "tool": "bash",
+        "update": {"kind": "stdout_delta", "delta": "ls"},
+    });
+    assert!(transcript.apply_event(&progress_event("c1", structured)));
+    let rendered = lines_to_text(&render_all(&mut transcript, 200));
+    assert_eq!(
+        rendered,
+        "… $ ls\n  progress: {\"kind\":\"subagent_tool_update\",\"tool\":\"bash\",\"update\":{\"delta\":\"ls\",\"kind\":\"stdout_delta\"}}"
+    );
+    assert!(!rendered.contains("waiting for output"));
+
+    // Repeating the same update must not grow the cell or its rendered lines.
+    let event = progress_event("c1", json!({"step": 2}));
+    assert!(transcript.apply_event(&event));
+    let once = lines_to_text(&render_all(&mut transcript, 200));
+    for _ in 0..10 {
+        transcript.apply_event(&event);
+    }
+    let repeated = lines_to_text(&render_all(&mut transcript, 200));
+    assert_eq!(repeated, "… $ ls\n  progress: {\"step\":2}");
+    assert_eq!(once, repeated);
+
+    // A newer update replaces the line rather than appending.
+    assert!(transcript.apply_event(&progress_event("c1", json!({"step": 3}))));
+    assert_eq!(
+        lines_to_text(&render_all(&mut transcript, 200)),
+        "… $ ls\n  progress: {\"step\":3}"
+    );
+
+    // Progress is transient and disappears when the final result lands.
+    assert!(transcript.apply_event(&tool_end(
+        "c1",
+        "bash",
+        ToolResult::text("done"),
+        false,
+        None,
+        None,
+        None,
+    )));
+    let finished = lines_to_text(&render_all(&mut transcript, 200));
+    assert_eq!(finished, "✓ $ ls\n  done");
+}
+
+#[test]
+fn tool_progress_handles_arbitrary_json_and_bounds_rendered_lines() {
+    let mut transcript = Transcript::new();
+    assert!(transcript.apply_event(&tool_start("c1", "bash", bash_args("sleep 1"))));
+
+    for data in [
+        json!(["a", 1, true, null]),
+        json!({"nested": {"list": [1, 2, 3]}}),
+        json!(42),
+        json!(null),
+        json!("line one\nline two\nline three\nline four\nline five"),
+    ] {
+        assert!(transcript.apply_event(&progress_event("c1", data)));
+        let lines = render_all(&mut transcript, 20);
+        assert!(
+            lines.len() <= 1 + 3,
+            "progress must stay bounded: {lines:?}"
+        );
+        let text = lines_to_text(&lines);
+        assert!(text.starts_with("… $ sleep 1\n  progress:"), "got: {text}");
+    }
+
+    // Long wrapped payloads are truncated to the line cap, never overflowing.
+    let long = "x".repeat(500);
+    assert!(transcript.apply_event(&progress_event("c1", json!(long))));
+    let lines = render_all(&mut transcript, 20);
+    assert_eq!(lines.len(), 4);
+    let text = lines_to_text(&lines);
+    assert!(text.lines().last().unwrap().ends_with('…'), "got: {text}");
+}
+
 #[test]
 fn tool_end_without_start_and_error_fallbacks() {
     let mut transcript = Transcript::new();
@@ -465,6 +574,7 @@ fn tool_end_without_start_and_error_fallbacks() {
             name,
             arguments,
             output,
+            progress,
             status,
             is_error,
             duration_ms,
@@ -474,6 +584,7 @@ fn tool_end_without_start_and_error_fallbacks() {
             assert_eq!(name, "grep");
             assert_eq!(arguments, &serde_json::Value::Null);
             assert_eq!(output, "boom");
+            assert_eq!(progress, &None);
             assert_eq!(*status, ToolStatus::Done);
             assert!(is_error);
             assert_eq!(*duration_ms, Some(5));

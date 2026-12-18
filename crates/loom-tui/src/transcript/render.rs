@@ -6,17 +6,19 @@ use ratatui::text::{Line, Span};
 use crate::markdown::MarkdownCache;
 use crate::theme::Theme;
 use crate::tool::{ToolStatus, ToolView, render_tool};
-use crate::width::{display_width, sanitize_text, truncate_to_width, wrap_line};
+use crate::width::{display_width, sanitize_text, truncate_to_width, wrap_line, wrap_text};
 
 use super::{AssistantPart, CellKind, NoticeLevel, RenderOptions, Transcript, TranscriptRow};
 
 const COMPACTION_HEADER: &str = "── compaction summary ──";
 const BRANCH_HEADER: &str = "── branch summary ──";
+const PROGRESS_LINE_CAP: usize = 3;
 
 struct ToolFields<'a> {
     name: &'a str,
     arguments: &'a serde_json::Value,
     output: &'a str,
+    progress: Option<&'a str>,
     status: ToolStatus,
     is_error: bool,
     duration_ms: Option<u64>,
@@ -39,6 +41,7 @@ pub(crate) fn render_cell(
             name,
             arguments,
             output,
+            progress,
             status,
             is_error,
             duration_ms,
@@ -49,6 +52,7 @@ pub(crate) fn render_cell(
                 name,
                 arguments,
                 output,
+                progress: progress.as_deref(),
                 status: *status,
                 is_error: *is_error,
                 duration_ms: *duration_ms,
@@ -235,9 +239,15 @@ fn render_tool_lines(
         let marker_text = truncate_to_width(marker, width).to_string();
         let mut out = vec![Line::from(Span::styled(marker_text, marker_style))];
         out.extend(render_tool(&view, expanded, theme, width));
+        if let Some(progress) = fields.progress {
+            out.extend(render_progress(progress, width, theme));
+        }
         return out;
     }
-    let rendered = render_tool(&view, expanded, theme, inner);
+    let mut rendered = render_tool(&view, expanded, theme, inner);
+    if let Some(progress) = fields.progress {
+        rendered.extend(render_progress(progress, inner, theme));
+    }
     if rendered.is_empty() {
         return vec![Line::from(Span::styled(marker.to_string(), marker_style))];
     }
@@ -255,6 +265,27 @@ fn render_tool_lines(
         out.push(line);
     }
     out
+}
+
+/// Render the latest tool progress as a dim, wrapped line bounded to a few rows.
+fn render_progress(progress: &str, width: usize, theme: &Theme) -> Vec<Line<'static>> {
+    let cleaned = sanitize_text(progress);
+    let body = cleaned.trim_end_matches('\n');
+    if body.trim().is_empty() {
+        return Vec::new();
+    }
+    let text = format!("progress: {body}");
+    let width = width.max(1);
+    let mut rows = wrap_text(&text, width);
+    if rows.len() > PROGRESS_LINE_CAP {
+        rows.truncate(PROGRESS_LINE_CAP);
+        if let Some(last) = rows.last_mut() {
+            *last = format!("{}…", truncate_to_width(last, width - 1));
+        }
+    }
+    rows.into_iter()
+        .map(|row| Line::from(Span::styled(row, theme.dim)).style(theme.dim))
+        .collect()
 }
 
 fn render_summary(
