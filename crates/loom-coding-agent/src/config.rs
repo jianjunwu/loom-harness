@@ -777,6 +777,15 @@ fn fallback_capabilities(context_window: usize, max_output_tokens: usize) -> Mod
     }
 }
 
+/// Conservative model info for ids absent from the catalog and config.
+pub(crate) fn fallback_model_info(model: &str, provider: &str) -> ModelInfo {
+    ModelInfo::new(
+        model,
+        provider,
+        fallback_capabilities(FALLBACK_CONTEXT_WINDOW, FALLBACK_MAX_OUTPUT_TOKENS),
+    )
+}
+
 /// Builtin catalog plus configured provider models and `config.models`
 /// overrides. Configured provider models register under their provider name;
 /// declared capabilities stay untouched for builtins, and `config.models`
@@ -1100,8 +1109,15 @@ pub fn build_provider_with_env(
 }
 
 pub fn compaction_config(resolved: &ResolvedModel, config: &Config) -> CompactionConfig {
+    compaction_config_for_model_info(&resolved.info, config)
+}
+
+pub(crate) fn compaction_config_for_model_info(
+    info: &ModelInfo,
+    config: &Config,
+) -> CompactionConfig {
     CompactionConfig {
-        context_window: resolved.info.effective.context_window,
+        context_window: info.effective.context_window,
         reserve_ratio: config
             .compaction
             .as_ref()

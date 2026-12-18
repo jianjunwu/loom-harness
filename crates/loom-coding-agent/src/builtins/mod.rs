@@ -82,6 +82,7 @@ pub(crate) struct BuiltinSet {
     infos: Vec<ExtensionInfo>,
     extra_groups: Vec<ToolGroup>,
     mcp_tool_names: HashSet<String>,
+    context_hook: Arc<ContextPromptHook>,
 }
 
 impl BuiltinSet {
@@ -116,6 +117,12 @@ impl BuiltinSet {
     pub(crate) fn middlewares(&self) -> Vec<Arc<dyn Middleware>> {
         self.snapshot.middlewares()
     }
+
+    /// Workspace-bound context hook template children rebind per child
+    /// workspace instead of inheriting.
+    pub(crate) fn context_hook(&self) -> Arc<ContextPromptHook> {
+        self.context_hook.clone()
+    }
 }
 
 /// Tool names exposed to package capability checks, including the built-in
@@ -146,18 +153,13 @@ pub(crate) fn capability_tool_names(resources: &ResourceSet) -> Vec<String> {
 }
 
 struct ContextFilesExtension {
-    workspace: PathBuf,
-    config_dir: PathBuf,
-    trust_project: bool,
+    hook: Arc<ContextPromptHook>,
 }
 
 #[async_trait]
 impl Extension for ContextFilesExtension {
     async fn setup(&mut self, api: &mut ExtensionApi<'_>) -> Result<(), LoomError> {
-        api.register_hook(Arc::new(
-            ContextPromptHook::new(self.workspace.clone(), self.config_dir.clone())
-                .with_trust_project(self.trust_project),
-        ))?;
+        api.register_hook(self.hook.clone())?;
         Ok(())
     }
 }
@@ -353,6 +355,10 @@ pub(crate) fn build_builtins(input: BuiltinInputs) -> BuiltinSet {
         blob_store,
     ));
     let compaction_middleware: Arc<dyn Middleware> = Arc::new(CompactionMiddleware::new(handler));
+    let context_hook = Arc::new(
+        ContextPromptHook::new(input.workspace.clone(), input.config_dir.clone())
+            .with_trust_project(input.config.trust_project),
+    );
 
     let host = ExtensionHost::new(HostCapabilities::standard());
     let (snapshot, infos) = block_on(async {
@@ -364,9 +370,7 @@ pub(crate) fn build_builtins(input: BuiltinInputs) -> BuiltinSet {
                 "context",
                 &[loom_ext::HOOK_REGISTER],
                 ContextFilesExtension {
-                    workspace: input.workspace.clone(),
-                    config_dir: input.config_dir.clone(),
-                    trust_project: input.config.trust_project,
+                    hook: context_hook.clone(),
                 },
             )
             .await,
@@ -455,5 +459,6 @@ pub(crate) fn build_builtins(input: BuiltinInputs) -> BuiltinSet {
         infos,
         extra_groups: input.mcp.groups,
         mcp_tool_names,
+        context_hook,
     }
 }

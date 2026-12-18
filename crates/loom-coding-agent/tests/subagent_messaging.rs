@@ -581,6 +581,7 @@ async fn live_send_and_stop_reject_unowned_callers_and_allow_owner() {
         toolkit: Toolkit::new(Vec::new(), Vec::new()),
         hooks: HookRegistry::new(),
         middlewares: Vec::new(),
+        context_hook: None,
         provider_resolver: None,
         notifications: None,
         budget: None,

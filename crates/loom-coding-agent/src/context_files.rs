@@ -297,6 +297,16 @@ impl ContextPromptHook {
         self.trust_project = Some(trust_project);
         self
     }
+
+    /// Rebind the hook to another workspace while keeping the user config
+    /// directory and project trust policy.
+    pub fn for_workspace(&self, workspace: impl Into<PathBuf>) -> Self {
+        Self {
+            workspace: workspace.into(),
+            user_config_dir: self.user_config_dir.clone(),
+            trust_project: self.trust_project,
+        }
+    }
 }
 
 #[async_trait::async_trait]

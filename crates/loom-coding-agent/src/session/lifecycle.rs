@@ -10,8 +10,8 @@ use loom_session::EntryKind;
 use crate::config::{self, Config, ResolvedModel};
 use crate::extensions::{
     extension_command_infos, extension_hooks, extension_infos, extension_middlewares,
-    extension_subagents, extension_tools, reload_session_extensions, select_provider,
-    select_provider_lua,
+    extension_shared_hooks, extension_subagents, extension_tools, reload_session_extensions,
+    select_provider, select_provider_lua,
 };
 use crate::permission::{CodingPermissionSnapshot, PlanModeState};
 use crate::session_build::{
@@ -147,8 +147,9 @@ impl CodingSession {
             ),
             resources: self.resources.clone(),
             toolkit: self.toolkit.clone(),
-            hooks: self.hooks.clone(),
-            middlewares: self.middlewares.clone(),
+            hooks: extension_shared_hooks(&self.builtins, &self.extensions),
+            middlewares: extension_middlewares(&self.extensions),
+            context_hook: Some(self.builtins.context_hook()),
             provider_resolver: Some(self.provider_resolver()),
             notifications: Some(self.notifications.clone()),
             budget: self.budget.clone(),

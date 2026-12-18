@@ -165,6 +165,11 @@ impl HookRegistry {
         self.hooks.len()
     }
 
+    /// Registered hooks in execution order.
+    pub fn hooks(&self) -> &[Arc<dyn Hook>] {
+        &self.hooks
+    }
+
     pub async fn transform_input(&self, input: &mut AgentInput) -> Result<(), LoomError> {
         for hook in &self.hooks {
             hook.transform_input(input).await?;

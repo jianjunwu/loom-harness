@@ -20,7 +20,7 @@ use serde_json::json;
 
 use crate::session_build::{SteerHandle, tool_names_from_definitions};
 
-use super::derive::derive_child_context;
+use super::derive::{child_runtime_middlewares, derive_child_context};
 use super::notifications::notifications_for_context;
 use super::spawn::child_metadata;
 use super::worktree::{
@@ -254,14 +254,14 @@ impl SubagentHost {
         let child_params = context.params.clone();
         let mut builder = Agent::builder(child_provider, child_model.clone())
             .tools(child_tools)
-            .hooks(context.hooks.clone())
+            .hooks(context.hooks_for_child_run())
             .params(child_params)
             .max_turns(max_turns)
             .system_prompt(system_prompt.clone())
             .permission_mode(permission_mode)
             .permission_policy(policy);
-        for middleware in &context.middlewares {
-            builder = builder.middleware(Arc::clone(middleware));
+        for middleware in child_runtime_middlewares(&context) {
+            builder = builder.middleware(middleware);
         }
         let agent = builder.build();
         let pending_steering = Arc::new(StdMutex::new(Vec::<AgentInput>::new()));

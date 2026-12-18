@@ -21,6 +21,7 @@ use loom_subagent::{
 };
 
 use crate::config::{Config, ResolvedModel, build_catalog, build_subagent_registry};
+use crate::context_files::ContextPromptHook;
 use crate::permission::CodingPermissionSnapshot;
 use crate::session_build::SteerHandle;
 
@@ -49,8 +50,14 @@ pub struct SubagentContext {
     pub permission_snapshot: CodingPermissionSnapshot,
     pub resources: Arc<ResourceSet>,
     pub toolkit: Toolkit,
+    /// Shared hooks excluding the workspace-bound context hook, which children
+    /// rebuild for their own workspace from `context_hook`.
     pub hooks: HookRegistry,
+    /// Extension middlewares only; session/workspace-bound runtime
+    /// middlewares are reconstructed per child.
     pub middlewares: Vec<Arc<dyn Middleware>>,
+    /// Context prompt hook template for rebinding child workspaces.
+    pub context_hook: Option<Arc<ContextPromptHook>>,
     pub provider_resolver: Option<ProviderResolver>,
     /// Shared notification/wake handle installed by the owning session host.
     pub notifications: Option<SubagentNotifications>,
@@ -64,6 +71,21 @@ pub struct SubagentContext {
     /// Names of active tools owned by the built-in layer. Extension and MCP
     /// tools are excluded, even when they replace a built-in tool name.
     pub builtin_tool_names: HashSet<String>,
+}
+
+impl SubagentContext {
+    /// Build the hook chain for a child run: this context's workspace-bound
+    /// context hook first, then the stateless shared hooks in order.
+    pub(crate) fn hooks_for_child_run(&self) -> HookRegistry {
+        let mut hooks = HookRegistry::new();
+        if let Some(context_hook) = &self.context_hook {
+            hooks.add(context_hook.clone());
+        }
+        for hook in self.hooks.hooks() {
+            hooks.add(hook.clone());
+        }
+        hooks
+    }
 }
 
 /// Spawns detached background tasks on the ambient tokio runtime.
@@ -462,6 +484,7 @@ mod tests {
             toolkit: Toolkit::new(Vec::new(), Vec::new()),
             hooks: HookRegistry::new(),
             middlewares: Vec::new(),
+            context_hook: None,
             provider_resolver: None,
             notifications: None,
             budget: None,

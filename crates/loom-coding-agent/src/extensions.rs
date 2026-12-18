@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use loom_core::{HookRegistry, LoomError, Middleware, ModelProvider, Tool};
+use loom_core::{Hook, HookRegistry, LoomError, Middleware, ModelProvider, Tool};
 use loom_protocol::results::{CommandInfo, CommandKind, ExtensionInfo};
 use loom_resources::ResourceSet;
 #[cfg(feature = "scripting")]
@@ -488,6 +488,32 @@ pub(crate) fn extension_tools(builtins: &BuiltinSet, extensions: &Extensions) ->
 pub(crate) fn extension_hooks(builtins: &BuiltinSet, extensions: &Extensions) -> HookRegistry {
     let mut hooks = HookRegistry::new();
     for hook in builtins.hooks() {
+        hooks.add(hook);
+    }
+    #[cfg(feature = "scripting")]
+    if let Some(host) = extensions.as_ref() {
+        for hook in host.current().hooks() {
+            hooks.add(hook);
+        }
+    }
+    #[cfg(not(feature = "scripting"))]
+    let _ = extensions;
+    hooks
+}
+
+/// Hooks inherited by child sessions: built-in and external extension hooks
+/// except the workspace-bound context hook, which each child rebuilds for its
+/// own workspace.
+pub(crate) fn extension_shared_hooks(
+    builtins: &BuiltinSet,
+    extensions: &Extensions,
+) -> HookRegistry {
+    let mut hooks = HookRegistry::new();
+    let context_hook: Arc<dyn Hook> = builtins.context_hook();
+    for hook in builtins.hooks() {
+        if Arc::ptr_eq(&hook, &context_hook) {
+            continue;
+        }
         hooks.add(hook);
     }
     #[cfg(feature = "scripting")]

@@ -61,6 +61,7 @@ fn host_context_with_definitions(
         toolkit: Toolkit::new(Vec::new(), Vec::new()),
         hooks: HookRegistry::new(),
         middlewares: Vec::new(),
+        context_hook: None,
         provider_resolver: None,
         notifications: None,
         budget: None,

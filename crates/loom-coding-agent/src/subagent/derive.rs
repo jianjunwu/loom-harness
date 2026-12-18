@@ -4,11 +4,20 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 
-use loom_core::{LoomError, Tool, Toolkit};
+use loom_artifacts::{BlobStore, OutputBudgetConfig, OutputBudgetMiddleware};
+use loom_compaction::{CompactionHandler, CompactionMiddleware};
+use loom_core::{HookRegistry, LoomError, Middleware, RetryMiddleware, Tool, Toolkit};
+use loom_providers::ModelInfo;
+use loom_session::Summarizer;
 use loom_subagent::{
     DELEGATE_TOOL_NAME, SubagentDefinition, apply_tool_filter, ensure_toolset_non_empty,
 };
 
+use crate::artifacts::FileBlobStore;
+use crate::budget::BudgetMiddleware;
+use crate::compaction::{CodingCompactionHandler, ProviderSummarizer};
+use crate::config;
+use crate::media::MediaMiddleware;
 use crate::tools::{
     DelegateTool, RESPOND_TO_COORDINATOR_TOOL_NAME, RespondToCoordinatorTool,
     SEND_MESSAGE_TOOL_NAME, STOP_SUBAGENT_TOOL_NAME, SendMessageTool, StopSubagentTool,
@@ -140,56 +149,72 @@ pub(crate) fn derive_child_context(
         .narrowed_by_mode(definition.permission_mode.as_ref());
 
     let catalog = crate::config::build_catalog(&parent.config);
-    let (provider, provider_name, model, params, model_info) = match definition.model.as_deref() {
-        Some(reference) => {
-            let resolved = crate::config::resolve_subagent_model(
-                &parent.config,
-                &catalog,
-                &parent.provider_name,
-                reference,
-            )?;
-            let same_target =
-                resolved.provider == parent.provider_name && resolved.model == parent.model;
-            let provider = if resolved.provider == parent.provider_name {
-                parent.provider.clone()
-            } else if let Some(resolver) = &parent.provider_resolver {
-                resolver(&resolved)?
-            } else {
-                crate::config::build_provider_with_config(&parent.config, &resolved)?
-            };
-            let (params, model_info) = if same_target {
+    let (provider, provider_name, model, params, model_info): (_, _, _, _, ModelInfo) =
+        match definition.model.as_deref() {
+            Some(reference) => {
+                let resolved = crate::config::resolve_subagent_model(
+                    &parent.config,
+                    &catalog,
+                    &parent.provider_name,
+                    reference,
+                )?;
+                let same_target =
+                    resolved.provider == parent.provider_name && resolved.model == parent.model;
+                let provider = if resolved.provider == parent.provider_name {
+                    parent.provider.clone()
+                } else if let Some(resolver) = &parent.provider_resolver {
+                    resolver(&resolved)?
+                } else {
+                    crate::config::build_provider_with_config(&parent.config, &resolved)?
+                };
+                let (params, model_info) = if same_target {
+                    (
+                        parent.params.clone(),
+                        parent
+                            .model_info
+                            .clone()
+                            .unwrap_or_else(|| resolved.info.clone()),
+                    )
+                } else {
+                    (resolved.params.clone(), resolved.info.clone())
+                };
                 (
-                    parent.params.clone(),
-                    parent
-                        .model_info
-                        .clone()
-                        .or_else(|| Some(resolved.info.clone())),
+                    provider,
+                    resolved.provider,
+                    resolved.model,
+                    params,
+                    model_info,
                 )
-            } else {
-                (resolved.params.clone(), Some(resolved.info.clone()))
-            };
-            (
-                provider,
-                resolved.provider,
-                resolved.model,
-                params,
-                model_info,
-            )
-        }
-        None => {
-            let model_info = parent
-                .model_info
-                .clone()
-                .or_else(|| catalog.get(&parent.model).cloned());
-            (
-                parent.provider.clone(),
-                parent.provider_name.clone(),
-                parent.model.clone(),
-                parent.params.clone(),
-                model_info,
-            )
-        }
-    };
+            }
+            None => {
+                let model_info = parent
+                    .model_info
+                    .clone()
+                    .or_else(|| catalog.get(&parent.model).cloned())
+                    .unwrap_or_else(|| {
+                        config::fallback_model_info(&parent.model, &parent.provider_name)
+                    });
+                (
+                    parent.provider.clone(),
+                    parent.provider_name.clone(),
+                    parent.model.clone(),
+                    parent.params.clone(),
+                    model_info,
+                )
+            }
+        };
+
+    let mut hooks = HookRegistry::new();
+    let context_hook = parent
+        .context_hook
+        .as_ref()
+        .map(|template| Arc::new(template.for_workspace(&child_workspace)));
+    // `hooks` carries only stateless shared hooks; the workspace-bound context
+    // hook lives in `context_hook` and is rebuilt for each descendant so
+    // ancestor workspaces are never re-applied.
+    for hook in parent.hooks.hooks() {
+        hooks.add(hook.clone());
+    }
 
     Ok(SubagentContext {
         workspace: child_workspace,
@@ -198,20 +223,75 @@ pub(crate) fn derive_child_context(
         provider_name,
         model,
         params,
-        model_info,
+        model_info: Some(model_info),
         config: parent.config.clone(),
         session_id: child_session_id.to_string(),
         permission_snapshot,
         resources: parent.resources.clone(),
         toolkit: Toolkit::new(child_tools, Vec::new()),
         builtin_tool_names,
-        hooks: parent.hooks.clone(),
+        hooks,
+        // Only stateless extension middlewares are inherited; child run
+        // middlewares are rebuilt from this context's own bindings.
         middlewares: parent.middlewares.clone(),
+        context_hook,
         provider_resolver: parent.provider_resolver.clone(),
         notifications: parent.notifications.clone(),
         budget: parent.budget.clone(),
         extension_definitions: parent.extension_definitions.clone(),
     })
+}
+
+/// Runtime middleware chain for one child run, rebuilt from the child's own
+/// session id/store, resolved model capabilities, workspace, and blob store.
+pub(crate) fn child_runtime_middlewares(context: &SubagentContext) -> Vec<Arc<dyn Middleware>> {
+    let catalog = crate::config::build_catalog(&context.config);
+    let model_info = context
+        .model_info
+        .clone()
+        .or_else(|| catalog.get(&context.model).cloned())
+        .unwrap_or_else(|| config::fallback_model_info(&context.model, &context.provider_name));
+    let blob_store: Arc<dyn BlobStore> = Arc::new(FileBlobStore::for_workspace(&context.workspace));
+    // Mirrors `session_build::runtime_middlewares` order with child-bound
+    // components: media resolution and capability gating, retry, compaction
+    // against the child session, shared budget, output-budget artifacts in the
+    // child workspace, then inherited extension middlewares.
+    let mut middlewares: Vec<Arc<dyn Middleware>> = vec![
+        Arc::new(MediaMiddleware::new(
+            blob_store.clone(),
+            model_info.effective_capabilities().clone(),
+        )),
+        Arc::new(RetryMiddleware::new(context.config.retry.resolved())),
+    ];
+    let summarizer: Arc<dyn Summarizer> = Arc::new(
+        ProviderSummarizer::new(
+            context.provider.clone(),
+            context.model.clone(),
+            context.params.clone(),
+        )
+        .with_budget(context.budget.clone()),
+    );
+    let handler: Arc<dyn CompactionHandler> = Arc::new(CodingCompactionHandler::new(
+        context.store.clone(),
+        context.session_id.clone(),
+        config::compaction_config_for_model_info(&model_info, &context.config),
+        summarizer,
+        blob_store.clone(),
+    ));
+    middlewares.push(Arc::new(CompactionMiddleware::new(handler)));
+    if let Some(budget) = &context.budget {
+        middlewares.push(Arc::new(BudgetMiddleware::new(Arc::clone(budget))));
+    }
+    if let Some(max_output_chars) = context.config.output_budget_chars
+        && max_output_chars > 0
+    {
+        middlewares.push(Arc::new(OutputBudgetMiddleware::new(
+            OutputBudgetConfig::new(max_output_chars),
+            Some(blob_store),
+        )));
+    }
+    middlewares.extend(context.middlewares.iter().cloned());
+    middlewares
 }
 
 fn wrap_child_tool(tool: Arc<dyn Tool>, config: &crate::config::Config) -> Arc<dyn Tool> {
