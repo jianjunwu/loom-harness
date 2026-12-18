@@ -18,6 +18,7 @@ use crate::notify::{
 use crate::slash::{SlashCommand, SlashPalette, builtin_commands, merge_commands};
 use crate::term::TerminalMode;
 use crate::transcript::{RenderOptions, Transcript};
+use crate::vim::{VimSettings, VimState};
 use crate::width::{sanitize_text, truncate_with_ellipsis};
 
 use super::effects::{Activity, AttachmentChip, Effect, ForkChoice};
@@ -70,6 +71,8 @@ pub struct AppState {
     pub commands: Vec<SlashCommand>,
     /// Context-aware keymap used for key dispatch; starts from the defaults.
     pub keymap: KeyMap,
+    /// Composer-local Vim modal state; disabled by default.
+    pub vim: VimState,
     /// Committed attachment chips for the next prompt.
     pub attachments: Vec<AttachmentChip>,
     /// Spinner and status activity.
@@ -136,6 +139,7 @@ impl AppState {
             models: Vec::new(),
             commands,
             keymap: KeyMap::default_keymap(),
+            vim: VimState::default(),
             attachments: Vec::new(),
             activity: if running {
                 Activity::Working
@@ -179,6 +183,35 @@ impl AppState {
     /// Replace the active keymap, for example with user-configured bindings.
     pub fn set_keymap(&mut self, keymap: KeyMap) {
         self.keymap = keymap;
+    }
+
+    /// Apply resolved Vim settings and clamp the composer cursor for Normal mode.
+    pub fn set_vim_settings(&mut self, settings: VimSettings) {
+        self.vim.set_settings(settings);
+        self.vim.reconcile(self.composer.editor_mut());
+    }
+
+    /// Apply the result of an external-editor session to the composer.
+    ///
+    /// A successful edit replaces the composer text and resets modal state to
+    /// Normal; a failure keeps the previous text and sets a status hint.
+    pub(crate) fn apply_external_editor_result(
+        &mut self,
+        result: Result<String, String>,
+    ) -> Vec<Effect> {
+        match result {
+            Ok(text) => {
+                self.composer.set_text(&text);
+                self.vim.after_external_change(self.composer.editor_mut());
+                self.status_hint = None;
+                self.sync_palette();
+                self.sync_file_search()
+            }
+            Err(message) => {
+                self.status_hint = Some(message);
+                Vec::new()
+            }
+        }
     }
 
     /// Update the viewport size in columns and rows.
@@ -360,4 +393,72 @@ fn user_message_preview(message: &Message) -> String {
         trimmed
     };
     truncate_with_ellipsis(label, FORK_LABEL_WIDTH)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vim::{VimMode, VimSettings};
+
+    fn state() -> AppState {
+        let snapshot = Snapshot {
+            session_id: "session-1".to_string(),
+            log_epoch: 1,
+            seq: 1,
+            status: SessionStatus::Idle,
+            active_turn: None,
+            info: SessionInfo::default(),
+            messages: Vec::new(),
+            history_cursor: None,
+            pending_interactions: Vec::new(),
+            usage: None,
+        };
+        let mut state = AppState::from_snapshot(&snapshot, "/work".to_string());
+        state.set_vim_settings(VimSettings::enabled(true));
+        state
+    }
+
+    #[test]
+    fn external_editor_success_replaces_text_and_resets_modal_state() {
+        let mut state = state();
+        state.composer.set_text("/mo");
+        state.sync_palette();
+        assert!(state.palette.is_active());
+        state.vim.set_enabled(true);
+        // Enter Insert mode through the state machine's normal key path.
+        state.handle_term(crate::input::TermInput::Key(crate::input::KeyStroke::char(
+            'i',
+        )));
+        assert_eq!(state.vim.mode(), VimMode::Insert);
+
+        let effects = state.apply_external_editor_result(Ok("edited\ntext".to_string()));
+        assert!(effects.is_empty());
+        assert_eq!(state.composer.expanded_text(), "edited\ntext");
+        assert_eq!(state.vim.mode(), VimMode::Normal);
+        assert!(state.status_hint.is_none());
+        assert!(!state.palette.is_active());
+        assert!(!state.file_search.is_open());
+    }
+
+    #[test]
+    fn external_editor_failure_keeps_previous_text_and_shows_hint() {
+        let mut state = state();
+        state.composer.set_text("keep me");
+        // Typing 'i' is treated as Insert entry because Vim starts in Normal.
+        state.handle_term(crate::input::TermInput::Key(crate::input::KeyStroke::char(
+            'i',
+        )));
+        assert_eq!(state.vim.mode(), VimMode::Insert);
+
+        let effects = state.apply_external_editor_result(Err(
+            "external editor: editor exited with status 1".to_string(),
+        ));
+        assert!(effects.is_empty());
+        assert_eq!(state.composer.expanded_text(), "keep me");
+        assert_eq!(state.vim.mode(), VimMode::Insert);
+        assert_eq!(
+            state.status_hint.as_deref(),
+            Some("external editor: editor exited with status 1")
+        );
+    }
 }

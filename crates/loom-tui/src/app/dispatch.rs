@@ -5,13 +5,25 @@
 //! (`DispatchOutcome::Declined`) must return before mutating state so the next
 //! context sees an unchanged application state.
 
+use crossterm::event::{KeyCode, KeyModifiers};
+
 use crate::action::Action;
 use crate::input::{DEFAULT_LOOKUP_CONTEXTS, KeyStroke};
 use crate::keymap::Context;
+use crate::vim::{InsertPrepare, VimMode};
 
 use super::effects::Effect;
 use super::modal_keys::ModalKeyOutcome;
 use super::state::AppState;
+
+/// Lookup contexts while Vim is enabled: configurable Vim overrides sit above
+/// the normal composer bindings, which keep reserved global actions working.
+const VIM_LOOKUP_CONTEXTS: [Context; 4] = [
+    Context::Vim,
+    Context::Composer,
+    Context::Transcript,
+    Context::Global,
+];
 
 /// Result of offering one key press to a context handler.
 pub(crate) enum DispatchOutcome {
@@ -27,8 +39,7 @@ impl AppState {
         if !self.modals.is_empty() {
             effects.extend(self.file_search.reset());
         }
-        let clears_or_quits =
-            self.keymap.resolve(&DEFAULT_LOOKUP_CONTEXTS, key) == Some(Action::ClearOrQuit);
+        let clears_or_quits = self.lookup_action(key) == Some(Action::ClearOrQuit);
         if !clears_or_quits {
             self.quit_armed = false;
             self.status_hint = None;
@@ -151,23 +162,130 @@ impl AppState {
         let mention = crate::file_search::mention_text(&path);
         self.composer
             .replace_range(token.start, token.end, &mention);
+        self.vim.note_non_vim_edit(self.composer.editor_mut());
         let effects = self.file_search.reset();
         self.sync_palette();
         effects
     }
 
+    fn lookup_action(&self, key: KeyStroke) -> Option<Action> {
+        if self.vim.enabled() {
+            self.keymap.resolve(&VIM_LOOKUP_CONTEXTS, key)
+        } else {
+            self.keymap.resolve(&DEFAULT_LOOKUP_CONTEXTS, key)
+        }
+    }
+
     fn dispatch_main_key(&mut self, key: KeyStroke) -> DispatchOutcome {
-        match self.keymap.resolve(&DEFAULT_LOOKUP_CONTEXTS, key) {
-            Some(action) => DispatchOutcome::Handled(self.perform_action(action, key)),
-            None => {
-                let (handled, effects) = self.delegate_edit(key);
-                if handled {
-                    DispatchOutcome::Handled(effects)
-                } else {
-                    DispatchOutcome::Declined
+        if self.vim.enabled() {
+            match self.vim.mode() {
+                VimMode::Insert => return self.dispatch_vim_insert_key(key),
+                VimMode::Visual | VimMode::VisualLine => {
+                    if plain_escape(key) {
+                        let (vim, composer) = (&mut self.vim, &mut self.composer);
+                        vim.escape(composer.editor_mut());
+                        self.sync_palette();
+                        let effects = self.sync_file_search();
+                        return DispatchOutcome::Handled(effects);
+                    }
+                }
+                VimMode::Normal => {
+                    if plain_escape(key) && self.vim.has_pending() {
+                        let (vim, composer) = (&mut self.vim, &mut self.composer);
+                        vim.escape(composer.editor_mut());
+                        return DispatchOutcome::Handled(Vec::new());
+                    }
                 }
             }
         }
+        match self.lookup_action(key) {
+            Some(action) => {
+                let effects = self.perform_action(action, key);
+                if self.vim.enabled() {
+                    self.vim.reconcile(self.composer.editor_mut());
+                }
+                DispatchOutcome::Handled(effects)
+            }
+            None => {
+                if self.vim.enabled() {
+                    let (handled, effects) = self.handle_vim_normal_edit(key);
+                    if handled {
+                        DispatchOutcome::Handled(effects)
+                    } else {
+                        DispatchOutcome::Declined
+                    }
+                } else {
+                    let (handled, effects) = self.delegate_edit(key);
+                    if handled {
+                        DispatchOutcome::Handled(effects)
+                    } else {
+                        DispatchOutcome::Declined
+                    }
+                }
+            }
+        }
+    }
+
+    fn dispatch_vim_insert_key(&mut self, key: KeyStroke) -> DispatchOutcome {
+        let prepare = {
+            let (vim, composer) = (&mut self.vim, &mut self.composer);
+            vim.prepare_insert_key(key, composer.editor_mut())
+        };
+        match prepare {
+            InsertPrepare::Buffered => return DispatchOutcome::Handled(Vec::new()),
+            InsertPrepare::Exit => {
+                self.sync_palette();
+                let effects = self.sync_file_search();
+                return DispatchOutcome::Handled(effects);
+            }
+            InsertPrepare::Continue => {}
+        }
+        // Insert Enter inserts a newline; Normal Enter keeps the Submit action.
+        if key.code == KeyCode::Enter && key.modifiers == KeyModifiers::NONE {
+            {
+                let (vim, composer) = (&mut self.vim, &mut self.composer);
+                vim.insert_newline(composer.editor_mut());
+            }
+            self.sync_palette();
+            let effects = self.sync_file_search();
+            return DispatchOutcome::Handled(effects);
+        }
+        if let Some(action) = self.lookup_action(key) {
+            let effects = self.perform_action(action, key);
+            if self.vim.enabled() {
+                self.vim.reconcile(self.composer.editor_mut());
+            }
+            return DispatchOutcome::Handled(effects);
+        }
+        let (_handled, effects) = self.handle_vim_insert_edit(key);
+        DispatchOutcome::Handled(effects)
+    }
+
+    fn handle_vim_insert_edit(&mut self, key: KeyStroke) -> (bool, Vec<Effect>) {
+        let width = self.composer_width();
+        let handled = {
+            let (vim, composer) = (&mut self.vim, &mut self.composer);
+            vim.handle_insert_key(key, composer.editor_mut(), width)
+        };
+        let mut effects = Vec::new();
+        if handled {
+            self.sync_palette();
+            effects.extend(self.sync_file_search());
+        }
+        (handled, effects)
+    }
+
+    fn handle_vim_normal_edit(&mut self, key: KeyStroke) -> (bool, Vec<Effect>) {
+        let handled = {
+            let (vim, composer) = (&mut self.vim, &mut self.composer);
+            vim.handle_normal_key(key, composer.editor_mut()).handled
+        };
+        let mut effects = Vec::new();
+        if handled {
+            self.sync_palette();
+            effects.extend(self.sync_file_search());
+        }
+        (handled, effects)
     }
 
     fn perform_action(&mut self, action: Action, key: KeyStroke) -> Vec<Effect> {
@@ -215,7 +333,7 @@ impl AppState {
                     self.transcript.scroll_top();
                     Vec::new()
                 } else {
-                    self.delegate_edit(key).1
+                    self.perform_edit_fallback(action, key).1
                 }
             }
             Action::ScrollBottom => {
@@ -223,39 +341,47 @@ impl AppState {
                     self.transcript.scroll_bottom();
                     Vec::new()
                 } else {
-                    self.delegate_edit(key).1
+                    self.perform_edit_fallback(action, key).1
                 }
             }
             Action::HistoryPrev => {
                 if self.composer.is_empty() || self.composer.history_index().is_some() {
                     let mut effects = Vec::new();
                     if self.composer.history_prev() {
+                        self.vim.note_non_vim_edit(self.composer.editor_mut());
                         self.sync_palette();
                         effects.extend(self.sync_file_search());
                     }
                     effects
                 } else {
-                    self.delegate_edit(key).1
+                    self.perform_edit_fallback(action, key).1
                 }
             }
             Action::HistoryNext => {
                 if self.composer.is_empty() || self.composer.history_index().is_some() {
                     let mut effects = Vec::new();
                     if self.composer.history_next() {
+                        self.vim.note_non_vim_edit(self.composer.editor_mut());
                         self.sync_palette();
                         effects.extend(self.sync_file_search());
                     }
                     effects
                 } else {
-                    self.delegate_edit(key).1
+                    self.perform_edit_fallback(action, key).1
                 }
             }
             Action::Complete => Vec::new(),
+            Action::ToggleVim => {
+                let enabled = self.vim.toggle();
+                self.status_hint = Some(format!("vim: {}", if enabled { "on" } else { "off" }));
+                Vec::new()
+            }
+            Action::OpenExternalEditor => vec![Effect::OpenExternalEditor],
             Action::Suspend => {
                 if self.composer.is_empty() {
                     vec![Effect::Suspend]
                 } else {
-                    self.delegate_edit(key).1
+                    self.perform_edit_fallback(action, key).1
                 }
             }
             // Context-specific palette and modal actions are consumed by their
@@ -264,9 +390,26 @@ impl AppState {
         }
     }
 
+    /// Route action fallbacks that delegate to editing through the active Vim
+    /// mode so arrows/Home/End stay motions in Normal mode and Insert capture
+    /// stays consistent.
+    fn perform_edit_fallback(&mut self, action: Action, key: KeyStroke) -> (bool, Vec<Effect>) {
+        if !self.vim.enabled() {
+            return self.delegate_edit(key);
+        }
+        match (self.vim.mode(), action) {
+            (VimMode::Insert, _) => self.handle_vim_insert_edit(key),
+            // Ctrl+Z keeps its existing undo fallback when the composer is
+            // non-empty instead of being swallowed as an unbound Vim key.
+            (_, Action::Suspend) => self.delegate_edit(key),
+            _ => self.handle_vim_normal_edit(key),
+        }
+    }
+
     fn handle_ctrl_c(&mut self) -> Vec<Effect> {
         if !self.composer.is_empty() || !self.attachments.is_empty() {
             self.composer.clear();
+            self.vim.after_external_change(self.composer.editor_mut());
             self.attachments.clear();
             self.palette.reset();
             return self.file_search.reset();
@@ -283,6 +426,7 @@ impl AppState {
     fn complete_palette(&mut self) {
         if let Some(completed) = self.palette.complete() {
             self.composer.set_text(&completed);
+            self.vim.note_non_vim_edit(self.composer.editor_mut());
             self.sync_palette();
         }
     }
@@ -292,6 +436,7 @@ impl AppState {
         let handled = self.composer.handle_edit_key(key, width);
         let mut effects = Vec::new();
         if handled {
+            self.vim.reconcile(self.composer.editor_mut());
             self.sync_palette();
             effects.extend(self.sync_file_search());
         }
@@ -301,4 +446,8 @@ impl AppState {
     fn page_rows(&self) -> usize {
         self.viewport_height.saturating_sub(1).max(1)
     }
+}
+
+fn plain_escape(key: KeyStroke) -> bool {
+    key.code == KeyCode::Esc && key.modifiers == KeyModifiers::NONE
 }

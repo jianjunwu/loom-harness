@@ -208,6 +208,10 @@ pub enum Effect {
     },
     /// Switch the terminal UI between fullscreen and inline display modes.
     SetTerminalMode(TerminalMode),
+    /// Edit the composer text in the external editor through the runner's
+    /// terminal lifecycle path. The runner restores the terminal, runs
+    /// `$VISUAL`/`$EDITOR` (fallback `vi`), and always re-enters the terminal.
+    OpenExternalEditor,
     /// Suspend the terminal UI and hand control back to the shell.
     Suspend,
     /// Quit the application.

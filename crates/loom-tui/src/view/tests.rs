@@ -376,6 +376,46 @@ fn inline_live_composes_file_search_popup_with_highlight_and_selection() {
 }
 
 #[test]
+fn inline_live_shows_vim_mode_and_handles_tiny_widths() {
+    use super::inline::compose_inline_live;
+    use crate::input::{KeyStroke, TermInput};
+    use crate::vim::VimSettings;
+
+    let mut state = test_state();
+    state.set_vim_settings(VimSettings::enabled(true));
+    let theme = Theme::dark();
+    let flush = |state: &mut AppState| -> String {
+        let live = compose_inline_live(state, 0, false, 80, 8, &theme);
+        (0..live.height)
+            .map(|y| {
+                (0..80)
+                    .map(|x| live.buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    let normal = flush(&mut state);
+    assert!(normal.contains("NORMAL"), "{normal}");
+    let _ = state.handle_term(TermInput::Key(KeyStroke::char('i')));
+    let insert = flush(&mut state);
+    assert!(insert.contains("INSERT"), "{insert}");
+    assert!(!insert.contains("NORMAL"), "{insert}");
+    let _ = state.handle_term(TermInput::Key(KeyStroke::new(
+        crossterm::event::KeyCode::Esc,
+        crossterm::event::KeyModifiers::NONE,
+    )));
+    let _ = state.handle_term(TermInput::Key(KeyStroke::char('v')));
+    let visual = flush(&mut state);
+    assert!(visual.contains("VISUAL"), "{visual}");
+
+    for (width, height) in [(12, 4), (6, 3), (2, 2), (1, 1), (0, 0)] {
+        let _ = compose_inline_live(&mut state, 0, false, width, height, &theme);
+    }
+}
+
+#[test]
 fn inline_live_composes_extension_ui_modal_with_cursor() {
     use super::inline::compose_inline_live;
     use loom_app_client::{ClientEvent, ExtensionUiShowParams, UiDocument, UiNode};

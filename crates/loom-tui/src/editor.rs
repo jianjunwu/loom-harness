@@ -201,6 +201,15 @@ impl Editor {
         self.cursor
     }
 
+    /// Move the cursor to `cursor`, clamped to the buffer bounds.
+    ///
+    /// Moving the cursor also breaks insert-coalescing so the next edit starts
+    /// a new undo step.
+    pub fn set_cursor(&mut self, cursor: usize) {
+        self.coalesce_insert = false;
+        self.cursor = cursor.min(self.atoms.len());
+    }
+
     /// Plain-string kill buffer (last kill; yank keeps it).
     pub fn kill_buffer(&self) -> &str {
         &self.kill_buffer
@@ -238,7 +247,11 @@ impl Editor {
         out
     }
 
-    fn expanded_range(&self, start: usize, end: usize) -> String {
+    /// Expanded text for the atom range `start..end`, clamped to the buffer.
+    pub fn expanded_range(&self, start: usize, end: usize) -> String {
+        let len = self.atoms.len();
+        let start = start.min(len);
+        let end = end.clamp(start, len);
         let mut out = String::new();
         for atom in &self.atoms[start..end] {
             out.push_str(atom.expanded());
@@ -301,6 +314,39 @@ impl Editor {
             self.begin_edit(false);
             self.insert_atoms(sanitized_atoms(&sanitized));
         }
+    }
+
+    /// Delete the atom range `start..end` as one undo step and put the cursor
+    /// at the range start. When `coalesce_followup` is true, a subsequent plain
+    /// `insert_char` is grouped into the same undo step (used by Vim change
+    /// operators).
+    pub fn delete_range(&mut self, start: usize, end: usize, coalesce_followup: bool) -> bool {
+        let len = self.atoms.len();
+        let start = start.min(len);
+        let end = end.clamp(start, len);
+        if start == end {
+            return false;
+        }
+        self.begin_edit(false);
+        self.atoms.drain(start..end);
+        self.cursor = start;
+        self.coalesce_insert = coalesce_followup;
+        true
+    }
+
+    /// Insert a line break at `index`, place the cursor at `cursor`, and leave
+    /// the next plain insert coalesced into the same undo step.
+    pub fn insert_line_break(&mut self, index: usize, cursor: usize) {
+        let index = index.min(self.atoms.len());
+        self.begin_edit(false);
+        self.atoms.insert(index, Atom::Text("\n".to_string()));
+        self.cursor = cursor.min(self.atoms.len());
+        self.coalesce_insert = true;
+    }
+
+    /// Stop grouping subsequent inserts into the current undo snapshot.
+    pub fn finish_change_group(&mut self) {
+        self.coalesce_insert = false;
     }
 
     /// Replace the atom range `start..end` with sanitized plain text and put

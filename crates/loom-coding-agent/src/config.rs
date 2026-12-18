@@ -17,8 +17,10 @@ use loom_subagent::SubagentLimits;
 
 mod keymap;
 mod notifications;
+mod vim;
 pub use keymap::{UiKeymapSettings, resolved_ui_keymap};
 pub use notifications::{UiNotificationsSettings, resolved_ui_notifications};
+pub use vim::resolved_ui_vim;
 
 pub const DEFAULT_MODEL: &str = "claude-sonnet-4-5";
 pub const FALLBACK_CONTEXT_WINDOW: usize = 128_000;
@@ -90,6 +92,12 @@ pub struct UiSettings {
     pub notifications: UiNotificationsSettings,
     #[serde(default, skip_serializing_if = "UiKeymapSettings::is_empty")]
     pub keymap: UiKeymapSettings,
+    /// Enable composer-local Vim modal editing (default disabled).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vim: Option<bool>,
+    /// Optional two-character Insert-mode Escape sequence, for example `jj`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vim_escape: Option<String>,
 }
 
 /// `[packages]`: package registry locator from the user config layer only.

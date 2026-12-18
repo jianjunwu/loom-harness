@@ -15,6 +15,7 @@ pub mod app;
 pub mod diff;
 pub mod editor;
 pub mod error;
+pub mod external_editor;
 pub mod file_search;
 pub mod frame;
 pub mod highlight;
@@ -30,6 +31,7 @@ pub mod theme;
 pub mod tool;
 pub mod transcript;
 pub mod view;
+pub mod vim;
 pub mod width;
 
 pub use action::Action;
@@ -45,6 +47,10 @@ pub use editor::{
     MAX_HISTORY, MAX_UNDO, PASTE_MAX_CHARS, PASTE_MAX_NEWLINES, PasteBlock, paste_label,
 };
 pub use error::TuiError;
+pub use external_editor::{
+    ExternalEditorError, edit_text, edit_text_from_env, resolve_editor_command, spawn_editor,
+    split_editor_command,
+};
 pub use file_search::{
     FILE_SEARCH_DEBOUNCE_TICKS, FileSearchState, FileToken, detect_file_token, mention_text,
 };
@@ -87,6 +93,7 @@ pub use transcript::{
 pub use view::{
     OverlayKind, Scene, SceneOverlay, SceneRegion, TranscriptScene, compose, render_frame,
 };
+pub use vim::{VimMode, VimSettings, VimState, validate_vim_escape_sequence};
 pub use width::{
     display_width, sanitize_text, truncate_to_width, truncate_with_ellipsis, wrap_line, wrap_text,
 };

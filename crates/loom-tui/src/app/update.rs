@@ -423,7 +423,9 @@ impl AppState {
             modal.handle_paste(text);
             return Vec::new();
         }
+        self.vim.prepare_paste(self.composer.editor_mut());
         self.composer.insert_str(text);
+        self.vim.note_paste(self.composer.editor_mut(), text);
         self.sync_palette();
         self.sync_file_search()
     }
@@ -455,6 +457,7 @@ impl AppState {
         self.modals.clear();
         self.attachments.clear();
         self.composer.set_text("");
+        self.vim.after_submit();
         self.palette.reset();
         self.notification_policy.clear_dedupe();
         self.notification_queue.clear();

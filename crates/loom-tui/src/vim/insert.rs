@@ -1,0 +1,169 @@
+//! Insert-mode key handling and escape-sequence buffering.
+
+use crossterm::event::{KeyCode, KeyModifiers};
+
+use super::motion;
+use super::operator;
+use super::{InsertEntry, InsertPrepare, LastChange, Operator, VimMode, VimState};
+use crate::editor::Editor;
+use crate::input::KeyStroke;
+use crate::width::sanitize_text;
+
+impl VimState {
+    /// Pre-process an Insert-mode key for Esc and the configured two-character
+    /// escape sequence. Returns `Exit` when Insert mode was left.
+    pub(crate) fn prepare_insert_key(
+        &mut self,
+        key: KeyStroke,
+        editor: &mut Editor,
+    ) -> InsertPrepare {
+        let plain = !key.modifiers.contains(KeyModifiers::CONTROL)
+            && !key.modifiers.contains(KeyModifiers::ALT);
+        let is_escape = key.code == KeyCode::Esc && key.modifiers == KeyModifiers::NONE;
+        if is_escape {
+            self.flush_escape_pending(editor);
+            self.exit_insert(editor);
+            return InsertPrepare::Exit;
+        }
+        if let Some(sequence) = self.settings.escape_sequence.clone() {
+            let chars: Vec<char> = sequence.chars().collect();
+            if chars.len() == 2 {
+                let (first, second) = (chars[0], chars[1]);
+                if let Some(pending) = self.escape_pending {
+                    let completes = plain && matches!(key.code, KeyCode::Char(ch) if ch == second);
+                    if completes {
+                        self.escape_pending = None;
+                        self.exit_insert(editor);
+                        return InsertPrepare::Exit;
+                    }
+                    let _ = pending;
+                    self.flush_escape_pending(editor);
+                } else if plain && matches!(key.code, KeyCode::Char(ch) if ch == first) {
+                    self.escape_pending = Some(first);
+                    return InsertPrepare::Buffered;
+                }
+            }
+        } else if self.escape_pending.is_some() {
+            self.flush_escape_pending(editor);
+        }
+        InsertPrepare::Continue
+    }
+
+    /// Process a plain Enter in Insert mode as a newline (never submit).
+    pub(crate) fn insert_newline(&mut self, editor: &mut Editor) {
+        if self.mode != VimMode::Insert {
+            return;
+        }
+        editor.newline();
+        self.insert_capture.push('\n');
+    }
+
+    /// Handle a generic editing key in Insert mode. Returns whether the editor
+    /// consumed the key.
+    pub(crate) fn handle_insert_key(
+        &mut self,
+        key: KeyStroke,
+        editor: &mut Editor,
+        width: usize,
+    ) -> bool {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        if ctrl && !alt && matches!(key.code, KeyCode::Char(ch) if ch.eq_ignore_ascii_case(&'r')) {
+            let changed = editor.redo();
+            if changed {
+                self.insert_capture.clear();
+            }
+            return true;
+        }
+        let before_len = editor.atoms().len();
+        let before_cursor = editor.cursor();
+        let handled = editor.handle_edit_key(key, width);
+        if !handled {
+            return false;
+        }
+        match key.code {
+            KeyCode::Char(ch) if !ctrl && !alt => {
+                if ch == '\n' {
+                    self.insert_capture.push('\n');
+                } else if ch == '\t' || !ch.is_control() {
+                    self.insert_capture
+                        .push_str(&sanitize_text(&ch.to_string()));
+                }
+            }
+            KeyCode::Backspace if !ctrl => {
+                let deleted = editor.atoms().len() < before_len;
+                if deleted {
+                    self.insert_capture.pop();
+                }
+            }
+            KeyCode::Char(_) if ctrl => {
+                if let KeyCode::Char(ch) = key.code {
+                    let lower = ch.to_ascii_lowercase();
+                    if matches!(lower, 'z' | 'k' | 'u' | 'w') {
+                        self.insert_capture.clear();
+                    } else if lower == 'y' {
+                        let killed = editor.kill_buffer().to_string();
+                        self.insert_capture.push_str(&sanitize_text(&killed));
+                    }
+                }
+            }
+            _ => {
+                let _ = before_cursor;
+            }
+        }
+        true
+    }
+
+    pub(super) fn flush_escape_pending(&mut self, editor: &mut Editor) {
+        if let Some(ch) = self.escape_pending.take() {
+            self.insert_typed_char(editor, ch);
+        }
+    }
+
+    fn insert_typed_char(&mut self, editor: &mut Editor, ch: char) {
+        if ch == '\n' {
+            editor.newline();
+            self.insert_capture.push('\n');
+            return;
+        }
+        let sanitized = sanitize_text(&ch.to_string());
+        if sanitized.is_empty() {
+            return;
+        }
+        editor.insert_char(ch);
+        self.insert_capture.push_str(&sanitized);
+    }
+
+    pub(super) fn exit_insert(&mut self, editor: &mut Editor) {
+        self.escape_pending = None;
+        editor.finish_change_group();
+        let cursor = editor.cursor().saturating_sub(1);
+        editor.set_cursor(cursor);
+        motion::clamp_normal_cursor(editor);
+        let text = std::mem::take(&mut self.insert_capture);
+        if let Some((target, register)) = self.insert_prefix.take() {
+            self.last_change = Some(LastChange::Operator {
+                operator: Operator::Change,
+                target,
+                register,
+                insert: Some(text),
+            });
+        } else if let Some(entry) = self.insert_entry.take() {
+            self.last_change = Some(LastChange::Insert { entry, text });
+        }
+        self.mode = VimMode::Normal;
+        self.visual_anchor = None;
+        self.reset_pending();
+    }
+
+    pub(super) fn enter_insert_entry(&mut self, editor: &mut Editor, entry: InsertEntry) {
+        operator::apply_insert_entry(editor, entry);
+        self.mode = VimMode::Insert;
+        self.insert_entry = Some(entry);
+        self.insert_prefix = None;
+        self.insert_capture.clear();
+        self.escape_pending = None;
+        self.visual_anchor = None;
+        self.reset_pending();
+    }
+}

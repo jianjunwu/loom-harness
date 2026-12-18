@@ -26,6 +26,7 @@ use crate::keymap::{KeyMap, default_keymap};
 use crate::notify::{NotificationSettings, resolve_notifications};
 use crate::term::{CapabilityProfile, TerminalMode, TerminalSession};
 use crate::theme::{Theme, ThemeMode, resolve_theme};
+use crate::vim::VimSettings;
 
 pub use effects::mime_for_path;
 use effects::{execute_effect, open_session};
@@ -53,6 +54,8 @@ pub struct RunOptions {
     pub notifications: NotificationSettings,
     /// Resolved keymap applied to application state before the event loop.
     pub keymap: KeyMap,
+    /// Resolved composer Vim modal settings (`[ui] vim` / `vim_escape`).
+    pub vim: VimSettings,
 }
 
 impl RunOptions {
@@ -66,6 +69,7 @@ impl RunOptions {
             terminal_mode: None,
             notifications: NotificationSettings::default(),
             keymap: default_keymap(),
+            vim: VimSettings::default(),
         }
     }
 
@@ -98,11 +102,18 @@ impl RunOptions {
         self.keymap = keymap;
         self
     }
+
+    /// Set resolved composer Vim modal editing settings.
+    pub fn with_vim(mut self, vim: VimSettings) -> Self {
+        self.vim = vim;
+        self
+    }
 }
 
 /// Apply run options to freshly built application state before input dispatch.
 pub(crate) fn apply_run_options(state: &mut AppState, options: &RunOptions) {
     state.set_keymap(options.keymap.clone());
+    state.set_vim_settings(options.vim.clone());
 }
 
 /// Whether an initial model override request should be sent.
@@ -436,6 +447,24 @@ fn dispatch_effects(
                 session.suspend()?;
                 let (width, height) = session.size()?;
                 state.set_viewport(width as usize, height as usize);
+                shared.coalescer.request_immediate(start.elapsed());
+            }
+            Effect::OpenExternalEditor => {
+                let initial = state.composer.expanded_text();
+                session.restore()?;
+                let outcome = crate::external_editor::edit_text_from_env(&initial);
+                let reentered = session.reenter();
+                let size = session.size();
+                if let Ok((width, height)) = &size {
+                    state.set_viewport(*width as usize, *height as usize);
+                }
+                reentered?;
+                size?;
+                let result = outcome.map_err(|error| format!("external editor: {error}"));
+                let effects = state.apply_external_editor_result(result);
+                if !effects.is_empty() {
+                    dispatch_effects(effects, state, session, shared)?;
+                }
                 shared.coalescer.request_immediate(start.elapsed());
             }
             Effect::OpenSession { target } => {

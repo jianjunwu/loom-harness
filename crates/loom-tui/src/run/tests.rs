@@ -44,6 +44,7 @@ fn run_options_defaults_and_builders() {
     assert_eq!(options.terminal_mode, None);
     assert_eq!(options.notifications, NotificationSettings::default());
     assert_eq!(options.keymap, default_keymap());
+    assert_eq!(options.vim, crate::vim::VimSettings::default());
 
     let notifications = NotificationSettings {
         mode: NotificationMode::Auto,
@@ -59,17 +60,20 @@ fn run_options_defaults_and_builders() {
             crate::action::Action::ToggleTools,
         )
         .expect("bind");
+    let vim = crate::vim::VimSettings::enabled(true).with_escape_sequence(Some("jj".to_string()));
     let options = options
         .with_theme_mode(ThemeMode::Light)
         .with_model_override("claude-opus")
         .with_terminal_mode(TerminalMode::Inline)
         .with_notifications(notifications)
-        .with_keymap(keymap.clone());
+        .with_keymap(keymap.clone())
+        .with_vim(vim.clone());
     assert_eq!(options.theme_mode, ThemeMode::Light);
     assert_eq!(options.model_override.as_deref(), Some("claude-opus"));
     assert_eq!(options.terminal_mode, Some(TerminalMode::Inline));
     assert_eq!(options.notifications, notifications);
     assert_eq!(options.keymap, keymap);
+    assert_eq!(options.vim, vim);
 }
 
 fn minimal_snapshot() -> Snapshot {
@@ -142,6 +146,32 @@ fn run_options_keymap_applies_before_event_loop_dispatch() {
             behavior: StreamingBehavior::FollowUp,
         }]
     );
+}
+
+#[test]
+fn run_options_vim_applies_before_event_loop_dispatch() {
+    let vim = crate::vim::VimSettings::enabled(true).with_escape_sequence(Some("jj".to_string()));
+    let options =
+        RunOptions::new("/work", SessionTarget::New { model: None }).with_vim(vim.clone());
+    let mut state = AppState::from_snapshot(&minimal_snapshot(), "/work".to_string());
+    apply_run_options(&mut state, &options);
+    assert!(state.vim.enabled());
+    assert_eq!(state.vim.mode(), crate::vim::VimMode::Normal);
+    assert_eq!(state.vim.settings(), &vim);
+
+    let _ = state.handle_term(TermInput::Key(KeyStroke::char('i')));
+    let _ = state.handle_term(TermInput::Key(KeyStroke::char('a')));
+    assert_eq!(state.vim.mode(), crate::vim::VimMode::Insert);
+    assert_eq!(state.composer.expanded_text(), "a");
+    let _ = state.handle_term(TermInput::Key(KeyStroke::char('j')));
+    let _ = state.handle_term(TermInput::Key(KeyStroke::char('j')));
+    assert_eq!(state.vim.mode(), crate::vim::VimMode::Normal);
+    assert_eq!(state.composer.expanded_text(), "a");
+    let effects = state.handle_term(TermInput::Key(KeyStroke::new(
+        crossterm::event::KeyCode::Enter,
+        crossterm::event::KeyModifiers::NONE,
+    )));
+    assert!(matches!(effects.as_slice(), [Effect::Prompt { .. }]));
 }
 
 #[test]

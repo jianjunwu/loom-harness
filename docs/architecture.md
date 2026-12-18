@@ -788,7 +788,10 @@ secrets come from env vars (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or
 (`registry`, user layer only), `[ui]` (`theme`: `auto`, `dark`, `light`;
 `mode`: `fullscreen`, `inline`, `auto`; `[ui.notifications]` `mode`: `auto`,
 `off`; `condition`: `unfocused`, `always`; `method`: `auto`, `osc777`, `osc9`,
-`bel`; `passthrough`: `auto`, `on`, `off`; `[ui.keymap.<context>.<action>]`
+`bel`; `passthrough`: `auto`, `on`, `off`; `vim`: boolean, default `false`,
+enabling composer-local Vim editing; `vim_escape`: optional two-character
+Insert-mode Escape sequence such as `"jj"`, validated after trimming as exactly
+two non-control, non-whitespace characters; `[ui.keymap.<context>.<action>]`
 with contexts `global`, `composer`, `transcript`, `modal`, `palette`, `vim`
 and stable `Action` ids (`submit`, `help`, `toggle_tools`, `modal_cancel`,
 etc., as printed by `/keymap`); each value is one key string, an array of key
@@ -843,9 +846,9 @@ servers use `mcp.json` (user `<config_dir>/mcp.json` plus trusted project
   `permission_mode` is `bypass` when omitted. The dangerous-command heuristic
   is advisory only, not a security boundary, and escalates allow/read-only
   rules to Ask/Deny (explicit deny wins; bypass skips it). `trust_project`,
-  `permission_mode`, `[ui]` (`theme`, `mode`, `notifications`, `keymap`), and
-  `[packages].registry` come only from the user config layer, never project
-  config.
+  `permission_mode`, `[ui]` (`theme`, `mode`, `notifications`, `keymap`, `vim`,
+  `vim_escape`), and `[packages].registry` come only from the user config layer,
+  never project config.
 - Context-window usage is `Usage::prompt_tokens()` (input plus cache
   read/creation; the OpenAI adapter normalizes its inclusive `prompt_tokens`
   to exclusive input); `latest_usage` resets at compaction and `migrate_entry`
@@ -1015,8 +1018,8 @@ servers use `mcp.json` (user `<config_dir>/mcp.json` plus trusted project
   preferred over a server error. `loom` enters the TUI only when stdin and
   stdout are both TTYs and `--repl`/`--app-server`/`--print`/help/version are
   absent, so redirected or piped streams keep the line REPL.
-- TUI theme, display-mode, notification, and keymap resolution happens before
-  terminal startup from user config `[ui]` (`theme = "auto"` probes the
+- TUI theme, display-mode, notification, keymap, and Vim resolution happens
+  before terminal startup from user config `[ui]` (`theme = "auto"` probes the
   terminal if needed; `mode` is `fullscreen`, `inline`, or `auto`;
   `[ui.notifications]` `mode` is `auto`/`off`, `condition` is
   `unfocused`/`always`, `method` is `auto`/`osc777`/`osc9`/`bel`, and
@@ -1024,9 +1027,28 @@ servers use `mcp.json` (user `<config_dir>/mcp.json` plus trusted project
   overrides default keys, `[]` disables an action with unbind tombstones, and
   reserved `Esc`/`Ctrl+C`/`Ctrl+D`/`Ctrl+Z` stay on their default actions;
   unknown values, actions, contexts, malformed keys, and key conflicts are
-  config errors); project `[ui]` is ignored. The resolved keymap travels
-  through `RunOptions` and is applied to `AppState` before the event loop;
-  `/keymap` shows every effective binding and tombstone by context. Tests pin
+  config errors; invalid `vim_escape` values are config errors naming
+  `vim_escape`); project `[ui]` is ignored. The resolved keymap and Vim
+  settings travel through `RunOptions` and are applied to `AppState` before the
+  event loop; `/keymap` shows every effective binding and tombstone by context.
+  Vim is disabled by default so existing composer behavior is unchanged; when
+  enabled the composer starts in Normal mode and `/vim [on|off]` or the
+  `toggle_vim` action (`Alt+V` default) toggles it at runtime. Vim mode is
+  composer-local: Normal/Visual keys route through a state machine (counts,
+  motions, text objects, operators, registers, undo/redo, dot repeat) before
+  generic editing; Insert mode preserves composer editing except for configured
+  Escape and Enter inserts a newline, while Normal Enter submits. `Alt+Enter`
+  and custom `submit` bindings still submit from Insert, `Context::Vim` bindings
+  run before Vim keys, and modal, palette, file-search,
+  `Ctrl+C`/`Ctrl+D`/`Ctrl+Z` precedence stays intact. `toggle_vim` and
+  `open_external_editor` are
+  configurable keymap actions included in `/keymap` output. The footer shows
+  `NORMAL`, `INSERT`, or `VISUAL` in fullscreen and inline views only while Vim
+  is enabled. `open_external_editor` (`Ctrl+G` default) is a runner lifecycle
+  effect that restores the terminal, edits a temporary copy of the composer
+  text with `$VISUAL`, then `$EDITOR`, else `vi` (simple quoted command
+  arguments), and always re-enters the terminal; non-zero exit or I/O failure
+  keeps the previous composer text and shows a status hint. Tests pin
   `theme = "dark"` so no OSC 11 probe is emitted, clear terminal identity env,
   and pass `--ui-mode` where fullscreen coverage is required because xterm
   defaults to inline. The terminal session enters/leaves the alternate screen

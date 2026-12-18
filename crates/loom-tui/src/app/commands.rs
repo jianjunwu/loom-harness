@@ -48,6 +48,7 @@ impl AppState {
         };
         if let Some(invocation) = invocation {
             self.composer.set_text("");
+            self.vim.after_submit();
             self.palette.reset();
             self.attachments.clear();
             let mut effects = search_effects;
@@ -75,6 +76,7 @@ impl AppState {
             self.composer.push_history(&text);
         }
         self.composer.set_text("");
+        self.vim.after_submit();
         self.palette.reset();
         let mut effects = search_effects;
         effects.push(Effect::Prompt { content, behavior });
@@ -273,6 +275,23 @@ impl AppState {
                 self.open_info("Keymap".to_string(), keymap_report(&self.keymap));
                 Vec::new()
             }
+            "vim" => {
+                let trimmed = arguments.trim();
+                let enabled = match trimmed.to_ascii_lowercase().as_str() {
+                    "" => !self.vim.enabled(),
+                    "on" => true,
+                    "off" => false,
+                    _ => {
+                        self.transcript
+                            .push_error("usage: /vim [on|off]".to_string());
+                        return Vec::new();
+                    }
+                };
+                self.vim.set_enabled(enabled);
+                self.vim.reconcile(self.composer.editor_mut());
+                self.status_hint = Some(format!("vim: {}", if enabled { "on" } else { "off" }));
+                Vec::new()
+            }
             "help" => {
                 self.open_help();
                 Vec::new()
@@ -375,7 +394,13 @@ fn help_text(commands: &[SlashCommand]) -> String {
   Up / Down      History when input is empty; cursor rows otherwise\n\
   Home / End     Cursor home/end; transcript top/bottom when input is empty\n\
   Tab            Complete slash command\n\
-  Ctrl+K/U/W/Y   Kill to end/start/word and yank\n\n\
+  Alt+V          Toggle Vim modal editing\n\
+  Ctrl+G         Edit composer in $VISUAL/$EDITOR\n\
+  Ctrl+K/U/W/Y   Kill to end/start/word and yank\n\
+\n\
+Vim mode (enabled with /vim or [ui] vim = true):\n\
+  Normal Enter submits, Insert Enter inserts a newline; Esc returns to Normal.\n\
+  Motions and operators are fixed in the composer state machine.\n\n\
 Slash commands:\n",
     );
     for command in commands {

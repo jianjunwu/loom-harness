@@ -19,9 +19,14 @@ pub(crate) fn footer_line(state: &AppState, width: usize, theme: &Theme) -> Line
     Line::from(compose_footer(left, right, width))
 }
 
-/// Left-aligned footer segments: hint, session, model, mode, plan, thinking.
+/// Left-aligned footer segments: Vim mode, hint, session, model, mode, plan,
+/// thinking. The Vim segment is omitted when modal editing is disabled so
+/// footer output stays unchanged by default.
 pub(crate) fn footer_left_spans(state: &AppState, theme: &Theme) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
+    if let Some(label) = state.vim.mode_label() {
+        push_segment(&mut spans, label, theme.accent, theme);
+    }
     if let Some(hint) = state.status_hint.as_deref() {
         let hint = sanitize_inline(hint);
         let hint = hint.trim();

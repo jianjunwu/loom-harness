@@ -92,6 +92,7 @@ pub async fn run_tui_frontend(
         .and_then(TerminalMode::parse);
     let notifications = config::resolved_ui_notifications(&config)?;
     let keymap = config::resolved_ui_keymap(&config)?;
+    let vim = config::resolved_ui_vim(&config)?;
     let (client, events, mut server) = connect_in_process(workspace.clone(), config).await?;
     let start = match resume {
         Some(session_id) => SessionTarget::Resume(session_id),
@@ -100,7 +101,8 @@ pub async fn run_tui_frontend(
     let mut options = RunOptions::new(workspace.display().to_string(), start)
         .with_theme_mode(theme_mode)
         .with_notifications(notifications)
-        .with_keymap(keymap);
+        .with_keymap(keymap)
+        .with_vim(vim);
     if let Some(model) = model_override {
         options = options.with_model_override(model);
     }

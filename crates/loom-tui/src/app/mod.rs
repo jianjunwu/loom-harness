@@ -29,6 +29,7 @@
 //! | `ListExtensions` / `ReloadExtensions` | `extension/list` / `extension/reload` | `RpcOutcome::Extensions` / `RpcOutcome::ExtensionsReloaded` |
 //! | `AttachFile` | read file, infer mime, `upload_attachment` | `RpcOutcome::Attachment` |
 //! | `FileSearch` / `FileSearchCancel` | `files/search` / `files/search/cancel` spawned concurrently | `RpcOutcome::FileSearch` / `RpcOutcome::FileSearchCancelled` |
+//! | `OpenExternalEditor` | restore terminal, run external editor, re-enter, apply result | none |
 //! | `Suspend` / `Quit` | terminal lifecycle owned by the runner | none |
 
 mod commands;

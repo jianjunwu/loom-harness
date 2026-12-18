@@ -68,6 +68,7 @@ pub fn builtin_commands() -> Vec<SlashCommand> {
         SlashCommand::builtin("mcp", "Show or manage MCP servers"),
         SlashCommand::builtin("ext", "Show or manage extension packages"),
         SlashCommand::builtin("keymap", "Show effective keybindings"),
+        SlashCommand::builtin("vim", "Toggle Vim modal editing or set on/off"),
         SlashCommand::builtin("help", "Show keybindings and help"),
         SlashCommand::builtin("quit", "Exit the application"),
     ]

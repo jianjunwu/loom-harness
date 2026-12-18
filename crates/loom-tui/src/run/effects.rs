@@ -160,7 +160,10 @@ pub(crate) async fn execute_effect(
             let result = client.files_search_cancel(&search_id).await;
             RpcOutcome::FileSearchCancelled { search_id, result }
         }
-        Effect::SetTerminalMode(_) | Effect::Suspend | Effect::Quit => RpcOutcome::Error {
+        Effect::SetTerminalMode(_)
+        | Effect::OpenExternalEditor
+        | Effect::Suspend
+        | Effect::Quit => RpcOutcome::Error {
             context: "effect",
             error: ClientError::Protocol(
                 "lifecycle effect must be handled by the runner".to_string(),

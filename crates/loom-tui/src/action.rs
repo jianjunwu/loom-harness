@@ -40,6 +40,10 @@ pub enum Action {
     Help,
     /// Suspend the TUI and hand control back to the shell.
     Suspend,
+    /// Toggle composer-local Vim modal editing.
+    ToggleVim,
+    /// Edit the composer text in the external editor.
+    OpenExternalEditor,
     /// Move the palette selection up.
     PalettePrev,
     /// Move the palette selection down.
@@ -91,6 +95,8 @@ impl Action {
         Self::ToggleThinking,
         Self::Help,
         Self::Suspend,
+        Self::ToggleVim,
+        Self::OpenExternalEditor,
         Self::PalettePrev,
         Self::PaletteNext,
         Self::PaletteAccept,
@@ -127,6 +133,8 @@ impl Action {
             Self::ToggleThinking => "toggle_thinking",
             Self::Help => "help",
             Self::Suspend => "suspend",
+            Self::ToggleVim => "toggle_vim",
+            Self::OpenExternalEditor => "open_external_editor",
             Self::PalettePrev => "palette_prev",
             Self::PaletteNext => "palette_next",
             Self::PaletteAccept => "palette_accept",

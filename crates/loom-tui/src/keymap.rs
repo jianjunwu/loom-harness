@@ -18,8 +18,9 @@ use crate::keymap_config::key_label;
 
 /// Keyboard context a binding belongs to.
 ///
-/// [`Context::Vim`] is reserved for future modal editing and has no default
-/// bindings or active-state transitions yet.
+/// [`Context::Vim`] holds configurable Vim-mode overrides; the modal editing
+/// keys themselves are fixed in the composer Vim state machine. `toggle_vim`
+/// and `open_external_editor` have defaults in [`Context::Composer`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Context {
     /// Application-wide bindings consulted last.
@@ -32,7 +33,7 @@ pub enum Context {
     Modal,
     /// Slash-command palette bindings.
     Palette,
-    /// Placeholder for future Vim normal/insert modes.
+    /// Vim modal keymap overrides (motions and operators are not configurable).
     Vim,
 }
 
@@ -471,6 +472,16 @@ pub fn default_bindings() -> Vec<KeyBinding> {
             Context::Composer,
             KeyStroke::new(KeyCode::Tab, none),
             Action::Complete,
+        ),
+        KeyBinding::action(
+            Context::Composer,
+            KeyStroke::new(KeyCode::Char('v'), alt),
+            Action::ToggleVim,
+        ),
+        KeyBinding::action(
+            Context::Composer,
+            KeyStroke::new(KeyCode::Char('g'), ctrl),
+            Action::OpenExternalEditor,
         ),
         // Transcript bindings.
         KeyBinding::action(
