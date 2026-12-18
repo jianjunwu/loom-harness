@@ -27,6 +27,6 @@ pub use approval::{
 };
 pub use config::Config;
 pub use frontend::{ext_cli, ext_commands, headless, render, repl};
-pub use permission::{CodingPermissionPolicy, PlanModeState};
+pub use permission::{CodingPermissionPolicy, CodingPermissionSnapshot, PlanModeState};
 pub use session::{CodingSession, SteerHandle, build_system_prompt, build_system_prompt_sections};
 pub use subagent::{SubagentContext, SubagentHost};

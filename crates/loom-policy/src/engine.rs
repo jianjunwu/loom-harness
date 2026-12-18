@@ -169,68 +169,83 @@ impl PolicyEngine {
     pub fn has_matching_rule(&self, request: &PermissionRequest) -> bool {
         self.rules.iter().any(|rule| rule.matches(request))
     }
+}
 
-    fn fallback(&self, request: &PermissionRequest) -> PermissionDecision {
-        let mode = self.mode.as_str();
-        if mode == PermissionMode::BYPASS {
-            return PermissionDecision::allow();
-        }
-        if let Some(reason) = dangerous_command_reason(&request.arguments) {
-            return PermissionDecision::ask(format!("dangerous command: {reason}"));
-        }
-        if request.is_read_only {
-            return PermissionDecision::allow();
-        }
-        let ask_reason = format!("tool `{}` requires approval", request.tool_name);
-        if mode == PermissionMode::DONT_ASK {
-            return PermissionDecision::deny(format!(
-                "tool `{}` requires approval (dont-ask mode)",
-                request.tool_name
-            ));
-        }
-        if mode == PermissionMode::ACCEPT_EDITS
-            && matches!(request.tool_name.as_str(), "write" | "edit" | "apply_patch")
-        {
-            return PermissionDecision::allow();
-        }
-        PermissionDecision::ask(ask_reason)
+fn fallback_for(mode: &PermissionMode, request: &PermissionRequest) -> PermissionDecision {
+    let mode_name = mode.as_str();
+    if mode_name == PermissionMode::BYPASS {
+        return PermissionDecision::allow();
     }
+    if let Some(reason) = dangerous_command_reason(&request.arguments) {
+        return PermissionDecision::ask(format!("dangerous command: {reason}"));
+    }
+    if request.is_read_only {
+        return PermissionDecision::allow();
+    }
+    let ask_reason = format!("tool `{}` requires approval", request.tool_name);
+    if mode_name == PermissionMode::DONT_ASK {
+        return PermissionDecision::deny(format!(
+            "tool `{}` requires approval (dont-ask mode)",
+            request.tool_name
+        ));
+    }
+    if mode_name == PermissionMode::ACCEPT_EDITS
+        && matches!(request.tool_name.as_str(), "write" | "edit" | "apply_patch")
+    {
+        return PermissionDecision::allow();
+    }
+    PermissionDecision::ask(ask_reason)
+}
 
-    fn apply_mode(&self, decision: PermissionDecision) -> PermissionDecision {
+fn apply_mode(
+    mode: &PermissionMode,
+    decision: PermissionDecision,
+    widen_ask: bool,
+) -> PermissionDecision {
+    match decision {
+        PermissionDecision::Ask { reason } => match mode.as_str() {
+            PermissionMode::BYPASS if widen_ask => PermissionDecision::allow(),
+            PermissionMode::DONT_ASK => PermissionDecision::deny(reason),
+            _ => PermissionDecision::ask(reason),
+        },
+        other => other,
+    }
+}
+
+/// Evaluate a rule list and mode fallback. `widen_ask` is true for live engine
+/// evaluation (bypass turns an explicit `Ask` into `Allow`) and false for
+/// snapshots used as parent policies, where an ask must never widen.
+pub(crate) fn evaluate_policy(
+    mode: &PermissionMode,
+    rules: &[PermissionRule],
+    request: &PermissionRequest,
+    widen_ask: bool,
+) -> PermissionDecision {
+    let decision = rules
+        .iter()
+        .find(|rule| rule.matches(request))
+        .map(|rule| rule.decision.clone())
+        .unwrap_or_else(|| fallback_for(mode, request));
+    // A broad allow rule must not wave through a dangerous command: the
+    // heuristic escalates any remaining Allow/Ask unless a rule explicitly
+    // denies. Bypass mode deliberately skips the heuristic.
+    let decision = if mode.as_str() != PermissionMode::BYPASS
+        && let Some(reason) = dangerous_command_reason(&request.arguments)
+    {
         match decision {
-            PermissionDecision::Ask { reason } => match self.mode.as_str() {
-                PermissionMode::BYPASS => PermissionDecision::allow(),
-                PermissionMode::DONT_ASK => PermissionDecision::deny(reason),
-                _ => PermissionDecision::ask(reason),
-            },
+            PermissionDecision::Allow => {
+                PermissionDecision::ask(format!("dangerous command: {reason}"))
+            }
             other => other,
         }
-    }
+    } else {
+        decision
+    };
+    apply_mode(mode, decision, widen_ask)
 }
 
 impl PermissionPolicy for PolicyEngine {
     fn evaluate(&self, request: &PermissionRequest) -> PermissionDecision {
-        let decision = self
-            .rules
-            .iter()
-            .find(|rule| rule.matches(request))
-            .map(|rule| rule.decision.clone())
-            .unwrap_or_else(|| self.fallback(request));
-        // A broad allow rule must not wave through a dangerous command: the
-        // heuristic escalates any remaining Allow/Ask unless a rule explicitly
-        // denies. Bypass mode deliberately skips the heuristic.
-        let decision = if self.mode.as_str() != PermissionMode::BYPASS
-            && let Some(reason) = dangerous_command_reason(&request.arguments)
-        {
-            match decision {
-                PermissionDecision::Allow => {
-                    PermissionDecision::ask(format!("dangerous command: {reason}"))
-                }
-                other => other,
-            }
-        } else {
-            decision
-        };
-        self.apply_mode(decision)
+        evaluate_policy(&self.mode, &self.rules, request, true)
     }
 }

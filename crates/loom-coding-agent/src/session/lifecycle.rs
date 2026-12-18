@@ -12,7 +12,7 @@ use crate::extensions::{
     extension_command_infos, extension_hooks, extension_infos, extension_middlewares,
     extension_tools, reload_session_extensions, select_provider, select_provider_lua,
 };
-use crate::permission::PlanModeState;
+use crate::permission::{CodingPermissionSnapshot, PlanModeState};
 use crate::session_build::{
     AgentBuild, append_initial_entries, assemble_tools, rebuild_agent, tool_names_from_definitions,
 };
@@ -126,7 +126,11 @@ impl CodingSession {
             params: self.resolved.params.clone(),
             config: self.config.clone(),
             session_id: self.session_id.clone(),
-            permission_rules: self.permission_rules.clone(),
+            permission_snapshot: CodingPermissionSnapshot::new(
+                self.permission_mode.clone(),
+                self.permission_rules.clone(),
+                self.plan.clone(),
+            ),
         }
     }
 

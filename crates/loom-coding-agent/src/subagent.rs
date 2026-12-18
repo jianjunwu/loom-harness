@@ -7,9 +7,8 @@ use std::sync::{Arc, Mutex as StdMutex};
 use futures::StreamExt;
 use loom_core::{
     Agent, AgentEndReason, AgentEvent, ContentBlock, ErrorKind, LoomError, Message, ModelParams,
-    ModelProvider, PermissionMode, PromptSection, Role, Tool, ToolDefinition,
+    ModelProvider, PromptSection, Role, Tool, ToolDefinition,
 };
-use loom_policy::{PermissionRule, PolicyEngine};
 use loom_resources::ResourceSet;
 use loom_session::{EntryKind, SessionStore, record_prompt_snapshot, record_usage};
 use loom_subagent::{
@@ -19,6 +18,7 @@ use loom_subagent::{
 use serde_json::json;
 
 use crate::config::Config;
+use crate::permission::CodingPermissionSnapshot;
 
 const WORKTREE_DIFF_LIMIT: usize = 4000;
 const SUBAGENT_PROMPT: &str =
@@ -34,7 +34,7 @@ pub struct SubagentContext {
     pub params: ModelParams,
     pub config: Config,
     pub session_id: String,
-    pub permission_rules: Vec<PermissionRule>,
+    pub permission_snapshot: CodingPermissionSnapshot,
 }
 
 /// Shared delegation host: owns the runtime limits and a mutable current
@@ -159,18 +159,15 @@ impl SubagentHost {
             context.config.trust_project,
         );
         system_prompt.push(PromptSection::new("subagent", "Subagent", SUBAGENT_PROMPT));
-        let bypass = PermissionMode::new(PermissionMode::BYPASS);
-        let policy = Arc::new(PolicyEngine::with_rules(
-            bypass.clone(),
-            context.permission_rules.clone(),
-        ));
+        let permission_mode = context.permission_snapshot.mode().clone();
+        let policy = Arc::new(context.permission_snapshot.narrowed(None));
         // Child compaction is intentionally skipped; max_turns bounds the run.
         let agent = Agent::builder(context.provider.clone(), context.model.clone())
             .tools(child_tools)
             .params(context.params.clone())
             .max_turns(max_turns)
             .system_prompt(system_prompt.clone())
-            .permission_mode(bypass)
+            .permission_mode(permission_mode)
             .permission_policy(policy)
             .build();
 

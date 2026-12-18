@@ -3,7 +3,7 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 
-use loom_coding_agent::config::{Config, ModelOverride, SubagentSettings};
+use loom_coding_agent::config::{Config, ModelOverride, PermissionRuleConfig, SubagentSettings};
 use loom_coding_agent::session::CodingSession;
 use loom_core::{
     AgentEndReason, CancellationToken, ContentBlock, ErrorKind, LoomError, Message, ModelEvent,
@@ -804,6 +804,177 @@ async fn delegate_child_prompt_respects_parent_session_workspace_trust() {
     assert!(
         trusted_parent.contains("TRUSTED-SYSTEM-MARKER"),
         "{trusted_parent}"
+    );
+}
+
+fn child_tool_result_text(session: &CodingSession, child_id: &str) -> String {
+    let child = session.store().load(child_id).unwrap();
+    let projected = child.project().unwrap();
+    projected
+        .iter()
+        .filter(|message| message.role == Role::Tool)
+        .flat_map(|message| message.content.iter())
+        .filter_map(|block| match block {
+            ContentBlock::ToolResult { content, .. } => Some(tool_result_text(content)),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[tokio::test]
+async fn delegate_child_keeps_parent_ask_rule_and_fails_closed_without_broker() {
+    let (_dir, workspace) = make_workspace();
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        assistant_calls(vec![(
+            "call_delegate",
+            "delegate",
+            json!({"prompt": "run shell"}),
+        )]),
+        assistant_calls(vec![(
+            "call_bash",
+            "bash",
+            json!({"command": "touch blocked-by-ask.txt"}),
+        )]),
+        assistant_text("child done"),
+        assistant_text("parent done"),
+    ]));
+    let mut config = test_config();
+    // Default config resolves to bypass mode; the explicit ask rule must still
+    // stay ask for the child instead of being widened by bypass.
+    assert!(config.permission_mode.is_none());
+    config.permissions.rules = vec![PermissionRuleConfig {
+        action: "ask".to_string(),
+        tool: "bash".to_string(),
+        command: Some("touch *".to_string()),
+        reason: Some("confirm shell".to_string()),
+        ..PermissionRuleConfig::default()
+    }];
+    let mut session =
+        CodingSession::new_with_provider(&workspace, config, provider.clone()).unwrap();
+
+    assert_eq!(
+        run(&mut session, "delegate shell").await,
+        AgentEndReason::Completed
+    );
+    let results = projected_tool_results(&session);
+    assert_eq!(results.len(), 1);
+    assert!(!results[0].is_error, "{}", results[0].text);
+    assert!(
+        results[0].text.contains("child done"),
+        "{}",
+        results[0].text
+    );
+    assert!(
+        !workspace.join("blocked-by-ask.txt").exists(),
+        "child executed a tool matching the parent ask rule without approval"
+    );
+    let child_id = child_session_id(&results[0].text);
+    let child_results = child_tool_result_text(&session, &child_id);
+    assert!(
+        child_results.contains("tool call denied: approval required: confirm shell"),
+        "{child_results}"
+    );
+}
+
+#[tokio::test]
+async fn delegate_child_inherits_parent_plan_mode_restrictions() {
+    let (_dir, workspace) = make_workspace();
+    std::fs::write(workspace.join("README.txt"), "seed").unwrap();
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        assistant_calls(vec![
+            ("call_enter", "enter_plan_mode", json!({})),
+            ("call_delegate", "delegate", json!({"prompt": "mutate"})),
+        ]),
+        assistant_calls(vec![
+            (
+                "call_write",
+                "write",
+                json!({"path": "notes.txt", "content": "nope"}),
+            ),
+            (
+                "call_edit",
+                "edit",
+                json!({"path": "README.txt", "old_string": "seed", "new_string": "changed"}),
+            ),
+            ("call_bash", "bash", json!({"command": "touch marker.txt"})),
+        ]),
+        assistant_text("child done"),
+        assistant_text("parent done"),
+    ]));
+    let mut session =
+        CodingSession::new_with_provider(&workspace, test_config(), provider.clone()).unwrap();
+
+    assert_eq!(
+        run(&mut session, "enter plan and delegate").await,
+        AgentEndReason::Completed
+    );
+    assert!(session.is_plan_mode(), "parent should be in plan mode");
+    let results = projected_tool_results(&session);
+    let delegate = results
+        .iter()
+        .find(|result| result.tool_name.as_deref() == Some("delegate"))
+        .expect("delegate result");
+    assert!(!delegate.is_error, "{}", delegate.text);
+    assert!(delegate.text.contains("child done"), "{}", delegate.text);
+    assert!(!workspace.join("notes.txt").exists());
+    assert!(!workspace.join("marker.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("README.txt")).unwrap(),
+        "seed"
+    );
+    let child_id = child_session_id(&delegate.text);
+    let child_results = child_tool_result_text(&session, &child_id);
+    assert!(
+        child_results.contains("plan mode is read-only"),
+        "{child_results}"
+    );
+}
+
+#[tokio::test]
+async fn delegate_child_keeps_parent_deny_rule() {
+    let (_dir, workspace) = make_workspace();
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        assistant_calls(vec![(
+            "call_delegate",
+            "delegate",
+            json!({"prompt": "run shell"}),
+        )]),
+        assistant_calls(vec![(
+            "call_bash",
+            "bash",
+            json!({"command": "touch blocked-by-deny.txt"}),
+        )]),
+        assistant_text("child done"),
+        assistant_text("parent done"),
+    ]));
+    let mut config = test_config();
+    config.permissions.rules = vec![PermissionRuleConfig {
+        action: "deny".to_string(),
+        tool: "bash".to_string(),
+        command: Some("touch *".to_string()),
+        reason: Some("no touch".to_string()),
+        ..PermissionRuleConfig::default()
+    }];
+    let mut session =
+        CodingSession::new_with_provider(&workspace, config, provider.clone()).unwrap();
+
+    assert_eq!(
+        run(&mut session, "delegate shell").await,
+        AgentEndReason::Completed
+    );
+    let results = projected_tool_results(&session);
+    assert_eq!(results.len(), 1);
+    assert!(!results[0].is_error, "{}", results[0].text);
+    assert!(
+        !workspace.join("blocked-by-deny.txt").exists(),
+        "child executed a tool matching the parent deny rule"
+    );
+    let child_id = child_session_id(&results[0].text);
+    let child_results = child_tool_result_text(&session, &child_id);
+    assert!(
+        child_results.contains("tool call denied: no touch"),
+        "{child_results}"
     );
 }
 

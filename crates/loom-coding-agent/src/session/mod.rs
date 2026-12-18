@@ -27,7 +27,7 @@ use crate::extensions::{
     select_provider_lua,
 };
 use crate::mcp::{McpManager, McpServerStatus};
-use crate::permission::PlanModeState;
+use crate::permission::{CodingPermissionSnapshot, PlanModeState};
 use crate::prompt_capture::PromptCapture;
 use crate::session_build::{
     AgentBuild, UserInputSlot, append_initial_entries, assemble_tools, rebuild_agent,
@@ -304,7 +304,11 @@ impl CodingSession {
             params: resolved.params.clone(),
             config: config.clone(),
             session_id: session_id.clone(),
-            permission_rules: permission_rules.clone(),
+            permission_snapshot: CodingPermissionSnapshot::new(
+                permission_mode.clone(),
+                permission_rules.clone(),
+                plan.clone(),
+            ),
         });
         let builtins = construct_builtins(
             &workspace,
@@ -573,7 +577,11 @@ impl CodingSession {
             params: resolved.params.clone(),
             config: config.clone(),
             session_id: session_id.to_string(),
-            permission_rules: permission_rules.clone(),
+            permission_snapshot: CodingPermissionSnapshot::new(
+                permission_mode.clone(),
+                permission_rules.clone(),
+                plan.clone(),
+            ),
         });
         let builtins = construct_builtins(
             &workspace,

@@ -3,8 +3,8 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use loom_core::{PermissionDecision, PermissionPolicy, PermissionRequest};
-use loom_policy::{PermissionRule, PolicyEngine, escape_glob};
+use loom_core::{PermissionDecision, PermissionMode, PermissionPolicy, PermissionRequest};
+use loom_policy::{NarrowedPolicy, PermissionRule, PolicyEngine, PolicySnapshot, escape_glob};
 
 const PLAN_WRITE_DENIED: &str =
     "plan mode is read-only; only files under .loom/plans may be modified";
@@ -174,6 +174,54 @@ fn resolve_argument_path(workspace: &Path, raw: &str) -> PathBuf {
     normalize_lexical(&joined)
 }
 
+/// Plan-mode restriction overlay applied on top of a base permission decision.
+fn apply_plan_overlay(
+    base: PermissionDecision,
+    base_has_matching_rule: bool,
+    plan: &PlanModeState,
+    request: &PermissionRequest,
+) -> PermissionDecision {
+    if !plan.is_active() {
+        return base;
+    }
+    // Explicit ordered rules from the base policy always win, including
+    // deny/ask. A non-allow decision produced only by the base mode fallback
+    // (for example default mode asking for every write) stays subject to the
+    // plan-mode restriction overlay below.
+    if base_has_matching_rule && !matches!(base, PermissionDecision::Allow) {
+        return base;
+    }
+    if request.tool_name == "exit_plan_mode" {
+        return PermissionDecision::ask("approve plan before leaving plan mode");
+    }
+    if request.is_read_only {
+        return PermissionDecision::allow();
+    }
+    if matches!(
+        request.tool_name.as_str(),
+        "enter_plan_mode" | "skill" | "tool_search"
+    ) {
+        return PermissionDecision::allow();
+    }
+    if matches!(request.tool_name.as_str(), "write" | "edit") {
+        let Some(raw_path) = request
+            .arguments
+            .get("path")
+            .and_then(|value| value.as_str())
+        else {
+            return PermissionDecision::deny(PLAN_WRITE_DENIED);
+        };
+        if plan.allows_write_path(raw_path) {
+            return PermissionDecision::allow();
+        }
+        return PermissionDecision::deny(PLAN_WRITE_DENIED);
+    }
+    PermissionDecision::deny(format!(
+        "plan mode is read-only; tool `{}` is unavailable until the plan is approved",
+        request.tool_name
+    ))
+}
+
 /// Coding-agent policy: plan mode is a restriction overlay on the configured
 /// base policy. Base deny/ask decisions always win, and `exit_plan_mode`
 /// always needs user approval while plan mode is active so leaving read-only
@@ -192,45 +240,52 @@ impl CodingPermissionPolicy {
 impl PermissionPolicy for CodingPermissionPolicy {
     fn evaluate(&self, request: &PermissionRequest) -> PermissionDecision {
         let base = self.base.evaluate(request);
-        if !self.plan.is_active() {
-            return base;
+        apply_plan_overlay(
+            base,
+            self.base.has_matching_rule(request),
+            &self.plan,
+            request,
+        )
+    }
+}
+
+/// Immutable snapshot of the parent's effective coding permission policy,
+/// shared with subagent runs. The base snapshot never widens an `Ask` into an
+/// `Allow`, and the shared plan flag propagates plan-mode toggles live.
+#[derive(Clone)]
+pub struct CodingPermissionSnapshot {
+    base: PolicySnapshot,
+    plan: PlanModeState,
+}
+
+impl CodingPermissionSnapshot {
+    pub fn new(mode: PermissionMode, rules: Vec<PermissionRule>, plan: PlanModeState) -> Self {
+        Self {
+            base: PolicySnapshot::new(mode, rules),
+            plan,
         }
-        // Explicit ordered rules from the base policy always win, including
-        // deny/ask. A non-allow decision produced only by the base mode
-        // fallback (for example default mode asking for every write) stays
-        // subject to the plan-mode restriction overlay below.
-        if self.base.has_matching_rule(request) && !matches!(base, PermissionDecision::Allow) {
-            return base;
-        }
-        if request.tool_name == "exit_plan_mode" {
-            return PermissionDecision::ask("approve plan before leaving plan mode");
-        }
-        if request.is_read_only {
-            return PermissionDecision::allow();
-        }
-        if matches!(
-            request.tool_name.as_str(),
-            "enter_plan_mode" | "skill" | "tool_search"
-        ) {
-            return PermissionDecision::allow();
-        }
-        if matches!(request.tool_name.as_str(), "write" | "edit") {
-            let Some(raw_path) = request
-                .arguments
-                .get("path")
-                .and_then(|value| value.as_str())
-            else {
-                return PermissionDecision::deny(PLAN_WRITE_DENIED);
-            };
-            if self.plan.allows_write_path(raw_path) {
-                return PermissionDecision::allow();
-            }
-            return PermissionDecision::deny(PLAN_WRITE_DENIED);
-        }
-        PermissionDecision::deny(format!(
-            "plan mode is read-only; tool `{}` is unavailable until the plan is approved",
-            request.tool_name
-        ))
+    }
+
+    pub fn mode(&self) -> &PermissionMode {
+        self.base.mode()
+    }
+
+    /// Narrow this snapshot for a child policy. The restriction can add
+    /// further restrictions but can never widen the parent snapshot.
+    pub fn narrowed(&self, restriction: Option<Arc<dyn PermissionPolicy>>) -> NarrowedPolicy {
+        NarrowedPolicy::new(Arc::new(self.clone()), restriction)
+    }
+}
+
+impl PermissionPolicy for CodingPermissionSnapshot {
+    fn evaluate(&self, request: &PermissionRequest) -> PermissionDecision {
+        let base = self.base.evaluate(request);
+        apply_plan_overlay(
+            base,
+            self.base.has_matching_rule(request),
+            &self.plan,
+            request,
+        )
     }
 }
 
