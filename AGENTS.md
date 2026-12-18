@@ -124,6 +124,7 @@ python tools/check_changes.py          # checks matching changed files vs origin
 python tools/check_changes.py --all    # every CI gate across the workspace
 python tools/check_file_size.py        # 1000-line Rust file ratchet
 python tools/check_file_size.py --report   # per-file production/test counts
+python tools/tui_mux_smoke.py          # optional tmux inline TUI smoke; skips when tmux is absent
 python -m unittest discover -s tools/tests -p 'test_*.py'
 
 python tools/verify_agent_notes.py
