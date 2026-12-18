@@ -35,6 +35,7 @@ impl AppState {
                 // Pending approvals/questions that arrived while focused must
                 // still notify when the user leaves the terminal.
                 self.notify_pending_interactions();
+                self.notify_pending_extension_ui();
                 Vec::new()
             }
         }
@@ -166,9 +167,12 @@ impl AppState {
                     .push_error(format!("protocol error: {}", error.message));
                 Vec::new()
             }
-            ClientEvent::ExtensionUiShow(_)
-            | ClientEvent::ExtensionUiUpdate(_)
-            | ClientEvent::ExtensionUiClose(_) => Vec::new(),
+            ClientEvent::ExtensionUiShow(params) => self.apply_extension_ui_show(params),
+            ClientEvent::ExtensionUiUpdate(params) => self.apply_extension_ui_update(params),
+            ClientEvent::ExtensionUiClose(params) => {
+                self.apply_extension_ui_close(params);
+                Vec::new()
+            }
             ClientEvent::Notification { .. } => Vec::new(),
             ClientEvent::Disconnected(detail) => {
                 let message = match detail {
@@ -186,8 +190,9 @@ impl AppState {
     pub fn apply_rpc(&mut self, outcome: RpcOutcome) -> Vec<Effect> {
         match outcome {
             RpcOutcome::Opened(Ok(opened)) => {
-                self.apply_opened(opened);
-                self.file_search.reset()
+                let mut effects = self.apply_opened(opened);
+                effects.extend(self.file_search.reset());
+                effects
             }
             RpcOutcome::Opened(Err(error)) => {
                 self.report_error("open session", &error);
@@ -197,8 +202,9 @@ impl AppState {
                 // A stale reload from a session the user already switched away
                 // from must not replace the current transcript.
                 if result.snapshot.session_id == self.session_id {
-                    self.apply_reloaded(&result.snapshot);
-                    return self.file_search.reset();
+                    let mut effects = self.apply_reloaded(&result.snapshot);
+                    effects.extend(self.file_search.reset());
+                    return effects;
                 }
                 Vec::new()
             }
@@ -304,6 +310,13 @@ impl AppState {
                     if let Some(interaction) = interaction {
                         self.ensure_interaction_modal(&interaction);
                     }
+                    Vec::new()
+                }
+            },
+            RpcOutcome::ExtensionUiResolved { result, .. } => match result {
+                Ok(_) => Vec::new(),
+                Err(error) => {
+                    self.report_error("resolve extension UI", &error);
                     Vec::new()
                 }
             },
@@ -420,8 +433,10 @@ impl AppState {
         self.info.context = context;
     }
 
-    fn apply_opened(&mut self, opened: OpenedSession) {
+    fn apply_opened(&mut self, opened: OpenedSession) -> Vec<Effect> {
         let snapshot = &opened.snapshot;
+        let outgoing_session = self.session_id.clone();
+        let effects = self.cancel_pending_extension_ui(&outgoing_session);
         self.session_id = opened.session_id;
         self.transcript = crate::transcript::Transcript::from_snapshot(snapshot);
         self.info = snapshot.info.clone();
@@ -448,9 +463,12 @@ impl AppState {
         self.set_models(opened.models);
         self.ensure_pending_modals();
         self.notify_pending_interactions();
+        effects
     }
 
-    fn apply_reloaded(&mut self, snapshot: &Snapshot) {
+    fn apply_reloaded(&mut self, snapshot: &Snapshot) -> Vec<Effect> {
+        let outgoing_session = self.session_id.clone();
+        let effects = self.cancel_pending_extension_ui(&outgoing_session);
         self.session_id = snapshot.session_id.clone();
         self.transcript = crate::transcript::Transcript::from_snapshot(snapshot);
         self.info = snapshot.info.clone();
@@ -469,6 +487,7 @@ impl AppState {
         self.modals.clear();
         self.ensure_pending_modals();
         self.notify_pending_interactions();
+        effects
     }
 
     fn apply_sessions(&mut self, sessions: Vec<SessionListEntry>) {

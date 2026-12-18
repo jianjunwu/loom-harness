@@ -73,11 +73,15 @@ impl AppState {
             ModalKeyOutcome::None => DispatchOutcome::Handled(Vec::new()),
             ModalKeyOutcome::Effect(effect) => DispatchOutcome::Handled(vec![effect]),
             ModalKeyOutcome::Close => {
-                self.modals.pop();
+                if let Some(modal) = self.modals.pop() {
+                    self.cleanup_closed_modal(&modal);
+                }
                 DispatchOutcome::Handled(Vec::new())
             }
             ModalKeyOutcome::CloseWith(effect) => {
-                self.modals.pop();
+                if let Some(modal) = self.modals.pop() {
+                    self.cleanup_closed_modal(&modal);
+                }
                 DispatchOutcome::Handled(vec![effect])
             }
         }

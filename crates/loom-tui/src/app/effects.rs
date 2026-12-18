@@ -5,16 +5,18 @@
 //! each result into a [`RpcOutcome`], which [`super::AppState::apply_rpc`]
 //! consumes synchronously.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use loom_app_client::{
     AttachmentCommitResult, AttachmentRef, ClientError, CommandInfo, CommandRunResult,
-    ExtensionListResult, ExtensionReloadResult, FileSearchCancelResult, FileSearchResult,
-    InteractionResolution, InteractionResolveResult, ModelListResult, ModelSummary,
-    SessionDeleteResult, SessionForkResult, SessionListResult, SessionLoadResult,
-    SessionPromptResult, SessionSwitchLeafResult, SessionTreeResult, Snapshot,
+    ExtensionListResult, ExtensionReloadResult, ExtensionUiAction, ExtensionUiResolveResult,
+    FileSearchCancelResult, FileSearchResult, InteractionResolution, InteractionResolveResult,
+    ModelListResult, ModelSummary, SessionDeleteResult, SessionForkResult, SessionListResult,
+    SessionLoadResult, SessionPromptResult, SessionSwitchLeafResult, SessionTreeResult, Snapshot,
 };
 use loom_protocol::{PromptContent, StreamingBehavior};
+use serde_json::Value as JsonValue;
 
 use crate::term::TerminalMode;
 
@@ -155,6 +157,20 @@ pub enum Effect {
         /// Resolution to submit.
         resolution: InteractionResolution,
     },
+    /// Resolve a pending extension custom UI request via
+    /// `extension/ui/resolve`. The explicit session id lets session switches
+    /// cancel requests for the outgoing session after state has switched.
+    /// Report [`RpcOutcome::ExtensionUiResolved`].
+    ExtensionUiResolve {
+        /// Session that owns the request.
+        session_id: String,
+        /// Request id from `extension/ui/show`.
+        request_id: String,
+        /// Submitted or cancelled action.
+        action: ExtensionUiAction,
+        /// Scalar response values keyed by interactive node id.
+        values: BTreeMap<String, JsonValue>,
+    },
     /// Run a server command via `command/run`. Report
     /// [`RpcOutcome::CommandRun`].
     RunCommand {
@@ -263,6 +279,15 @@ pub enum RpcOutcome {
         interaction_id: String,
         /// Success or failure.
         result: Result<InteractionResolveResult, ClientError>,
+    },
+    /// Result of [`Effect::ExtensionUiResolve`].
+    ExtensionUiResolved {
+        /// Session that owned the resolved request.
+        session_id: String,
+        /// Extension UI request that was resolved.
+        request_id: String,
+        /// Resolution acknowledgement or failure.
+        result: Result<ExtensionUiResolveResult, ClientError>,
     },
     /// Result of [`Effect::RunCommand`].
     CommandRun {

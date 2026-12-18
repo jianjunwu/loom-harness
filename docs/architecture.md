@@ -576,6 +576,37 @@ frontends.
   waiter if the updated document is static; `close` and `close_session` fail
   waiters with a `Cancelled` error and clear the display. REPL exit fails any
   pending requests and rejects new ones.
+- TUI extension custom UI: the coding-agent TUI connects with
+  `ClientConfig::with_extension_ui(true)` while headless and REPL connections
+  keep their existing capabilities; external `loom-tui` callers opt in through
+  the same `ClientConfig` builder. `AppState` accepts `ExtensionUiShow`,
+  `ExtensionUiUpdate`, and `ExtensionUiClose` only for the current session and
+  ignores malformed documents, unbound request ids, and late events after
+  resolution or session switch. `show` pushes an `ExtensionUi` entry onto the
+  shared modal stack and records the pending request; `update` replaces the
+  document while preserving values and focus for controls with matching ids and
+  type (dropping focus to the first control when the focused one disappears);
+  `close` removes the modal without resolving. Enter submits scalar values
+  keyed by control id (select option string, confirm bool, input text; forms
+  and rows contribute their nested fields), Esc cancels with empty values, and
+  either action closes the modal and emits `Effect::ExtensionUiResolve` carrying
+  the request's explicit session id so session switch/reload can cancel pending
+  requests for the outgoing session after the active session has changed.
+  Resolve RPC errors are reported; an idempotent `resolved: false` response is
+  ignored. Controls are traversed in document order; Tab/Shift+Tab move focus,
+  arrows adjust select/confirm values or edit the focused input through the
+  shared composer (Alt+Enter inserts a newline only in multiline inputs, paste
+  goes to the focused input with newlines flattened for single-line fields),
+  and PageUp/PageDown/Home/End scroll long documents. The renderer in
+  `view/extension_ui.rs` produces a `ModalView` for both fullscreen and inline
+  modal composition: sanitized wrapped text with links shown as URL text, list
+  rows, bounded progress bars, select/confirm markers, composer-backed inputs
+  with secret fields masked by cell width, side-by-side or stacked rows, and
+  bounded truncation/scroll without terminal escapes; focused controls use the
+  selection style. A `show` queues one `ExtensionUiWait` notification per
+  request id using the document title, first text node, or first control label,
+  and focus loss flushes pending extension UI waits alongside pending
+  interactions; updates, closes, and resolved requests never notify.
 - Workspace file search (`loom-app-server::search` and `handlers/files.rs`)
   runs on demand with no persistent index and no session, using
   `ServerConfig.workspace.root` as the boundary (`-32003` when unconfigured or
@@ -641,8 +672,8 @@ frontends.
   custom UI notifications are delivered as typed `ClientEvent::ExtensionUiShow`,
   `ExtensionUiUpdate`, and `ExtensionUiClose` variants with unknown methods
   falling back to `ClientEvent::Notification`, and clients opt in with
-  `ClientConfig::with_extension_ui(true)` and answer through
-  `AppClient::extension_ui_resolve`. The TUI enables raw mode and bracketed
+  `ClientConfig::with_extension_ui(true)` (the coding-agent TUI enables it;
+  headless does not) and answer through `AppClient::extension_ui_resolve`. The TUI enables raw mode and bracketed
   paste in both display modes, enters the alternate screen only in fullscreen
   mode, restores the terminal (and leaves the alternate screen only when
   active) on normal exit, error, or panic hook, and resolves `[ui] theme` and
@@ -967,7 +998,8 @@ servers use `mcp.json` (user `<config_dir>/mcp.json` plus trusted project
   `loom-app-client`, never on `loom-coding-agent`; all runtime effects go
   through app-server methods and the event stream. The coding-agent TUI entry
   uses `app_server_components` and an in-process duplex so `--app-server` and
-  the TUI share one host setup, including the `initialize` workspace metadata.
+  the TUI share one host setup, including the `initialize` workspace metadata;
+  the TUI client handshake advertises the `extension_ui` capability.
   Shutdown drops the client/event stream, awaits
   the server task for a bounded 1 s timeout, then aborts it; a TUI error is
   preferred over a server error. `loom` enters the TUI only when stdin and

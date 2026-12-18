@@ -7,6 +7,7 @@
 
 mod chrome;
 mod composer;
+mod extension_ui;
 mod file_palette;
 mod footer;
 mod format;

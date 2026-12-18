@@ -124,6 +124,21 @@ pub(crate) async fn execute_effect(
                 .interaction_resolve(&interaction_id, resolution)
                 .await,
         },
+        Effect::ExtensionUiResolve {
+            session_id: target,
+            request_id,
+            action,
+            values,
+        } => {
+            let result = client
+                .extension_ui_resolve(&target, &request_id, action, values)
+                .await;
+            RpcOutcome::ExtensionUiResolved {
+                session_id: target,
+                request_id,
+                result,
+            }
+        }
         Effect::RunCommand { name, arguments } => RpcOutcome::CommandRun {
             name: name.clone(),
             result: client.command_run(session_id, &name, &arguments).await,

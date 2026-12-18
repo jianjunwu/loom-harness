@@ -36,6 +36,15 @@ pub fn should_use_tui(parsed: &CliArgs, stdin_is_tty: bool, stdout_is_tty: bool)
         && stdout_is_tty
 }
 
+/// Client handshake for the interactive TUI.
+///
+/// The TUI renders and resolves extension custom UI, so it advertises the
+/// `extension_ui` capability to the server; headless and REPL connections keep
+/// their own capability sets.
+fn tui_client_config() -> ClientConfig {
+    ClientConfig::new("loom", env!("CARGO_PKG_VERSION")).with_extension_ui(true)
+}
+
 /// Start the in-process app server and connect a typed client to it.
 ///
 /// The returned server task completes when the client side is dropped and the
@@ -50,8 +59,7 @@ pub async fn connect_in_process(
     let server = tokio::spawn(async move {
         loom_app_server::serve(server_read, server_write, server_config, factory).await
     });
-    let client_config = ClientConfig::new("loom", env!("CARGO_PKG_VERSION"));
-    match loom_app_client::connect_stream(client_io, client_config).await {
+    match loom_app_client::connect_stream(client_io, tui_client_config()).await {
         Ok((client, events)) => Ok((client, events, server)),
         Err(error) => {
             server.abort();
@@ -129,7 +137,7 @@ fn map_tui_error(error: TuiError) -> LoomError {
 
 #[cfg(test)]
 mod tests {
-    use super::should_use_tui;
+    use super::{should_use_tui, tui_client_config};
     use crate::frontend::headless::OutputFormat;
     use crate::frontend::repl::{CliArgs, parse_cli_args};
 
@@ -161,6 +169,14 @@ mod tests {
         assert!(!should_use_tui(&base(), false, true));
         assert!(!should_use_tui(&base(), true, false));
         assert!(!should_use_tui(&base(), false, false));
+    }
+
+    #[test]
+    fn tui_client_config_enables_extension_ui_capability() {
+        let config = tui_client_config();
+        assert!(config.extension_ui);
+        assert_eq!(config.client_info.name, "loom");
+        assert_eq!(config.client_info.version, env!("CARGO_PKG_VERSION"));
     }
 
     #[test]

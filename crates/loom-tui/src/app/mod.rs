@@ -24,6 +24,7 @@
 //! | `LoadSessions` | `session/list` | `RpcOutcome::Sessions` |
 //! | `LoadModels` | `model/list` | `RpcOutcome::Models` |
 //! | `ResolveInteraction` | `interaction/resolve` | `RpcOutcome::Resolved` |
+//! | `ExtensionUiResolve` | `extension/ui/resolve` with the explicit owning session id | `RpcOutcome::ExtensionUiResolved` |
 //! | `RunCommand` | `command/run` | `RpcOutcome::CommandRun` |
 //! | `ListExtensions` / `ReloadExtensions` | `extension/list` / `extension/reload` | `RpcOutcome::Extensions` / `RpcOutcome::ExtensionsReloaded` |
 //! | `AttachFile` | read file, infer mime, `upload_attachment` | `RpcOutcome::Attachment` |
@@ -33,6 +34,8 @@
 mod commands;
 mod dispatch;
 mod effects;
+mod extension_ui;
+mod extension_ui_keys;
 mod modal_keys;
 mod modals;
 mod state;
@@ -42,6 +45,9 @@ mod update;
 pub use commands::INIT_PROMPT;
 pub use effects::{
     Activity, AttachmentChip, Effect, ForkChoice, OpenedSession, RpcOutcome, SessionTarget,
+};
+pub use extension_ui::{
+    ExtensionUiControlState, controls_from_document, extension_ui_prompt, extension_ui_values,
 };
 pub use modals::{
     ApprovalChoice, MODAL_SCROLL_PAGE, Modal, ModalStack, PickerMode, THINKING_LEVELS,

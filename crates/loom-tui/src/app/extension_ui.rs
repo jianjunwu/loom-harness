@@ -1,0 +1,437 @@
+//! Extension custom UI lifecycle, pending request tracking, and form state.
+
+use std::collections::BTreeMap;
+
+use loom_app_client::{
+    ExtensionUiAction, ExtensionUiCloseParams, ExtensionUiShowParams, ExtensionUiUpdateParams,
+    UiDocument, UiListItem, UiNode, validate_ui_document,
+};
+use serde_json::Value as JsonValue;
+
+use crate::editor::Composer;
+use crate::width::{sanitize_text, truncate_with_ellipsis};
+
+use super::effects::Effect;
+use super::modals::Modal;
+use super::state::AppState;
+
+/// Upper bound on notification prompt text derived from a document.
+const PROMPT_WIDTH: usize = 120;
+
+/// Pending request metadata tracked outside the modal stack so notifications
+/// and session switches can act on requests even when covered by another modal.
+#[derive(Debug, Clone)]
+pub(crate) struct PendingExtensionUi {
+    pub(crate) session_id: String,
+    pub(crate) prompt: String,
+}
+
+/// Interactive state for one id-bearing node in a UI document.
+#[derive(Debug, Clone)]
+pub enum ExtensionUiControlState {
+    /// Select control with the current option index.
+    Select {
+        /// Node id used as the response key.
+        id: String,
+        /// Options from the latest document.
+        options: Vec<String>,
+        /// Selected option index.
+        selected: usize,
+    },
+    /// Confirm control with its current boolean value.
+    Confirm {
+        /// Node id used as the response key.
+        id: String,
+        /// Current boolean value.
+        value: bool,
+    },
+    /// Text input control backed by the shared composer editor.
+    Input {
+        /// Node id used as the response key.
+        id: String,
+        /// Shared editor state for the field.
+        composer: Composer,
+        /// Whether the value must be masked when rendered.
+        secret: bool,
+        /// Whether newline insertion is allowed.
+        multiline: bool,
+    },
+}
+
+impl ExtensionUiControlState {
+    /// Stable node id for this control.
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Select { id, .. } | Self::Confirm { id, .. } | Self::Input { id, .. } => id,
+        }
+    }
+
+    /// Scalar response value for this control.
+    pub fn value(&self) -> JsonValue {
+        match self {
+            Self::Select {
+                options, selected, ..
+            } => JsonValue::String(options.get(*selected).cloned().unwrap_or_else(String::new)),
+            Self::Confirm { value, .. } => JsonValue::Bool(*value),
+            Self::Input { composer, .. } => JsonValue::String(composer.expanded_text()),
+        }
+    }
+}
+
+/// Extract controls in document order with defaults from the nodes.
+pub fn controls_from_document(document: &UiDocument) -> Vec<ExtensionUiControlState> {
+    let mut controls = Vec::new();
+    collect_controls(&document.body, &mut controls);
+    controls
+}
+
+fn collect_controls(nodes: &[UiNode], controls: &mut Vec<ExtensionUiControlState>) {
+    for node in nodes {
+        match node {
+            UiNode::Select {
+                id,
+                options,
+                default,
+                ..
+            } => {
+                let selected = default
+                    .as_deref()
+                    .and_then(|value| options.iter().position(|option| option == value))
+                    .unwrap_or(0);
+                controls.push(ExtensionUiControlState::Select {
+                    id: id.clone(),
+                    options: options.clone(),
+                    selected,
+                });
+            }
+            UiNode::Confirm { id, default, .. } => {
+                controls.push(ExtensionUiControlState::Confirm {
+                    id: id.clone(),
+                    value: default.unwrap_or(false),
+                });
+            }
+            UiNode::Input {
+                id,
+                default,
+                secret,
+                multiline,
+                ..
+            } => {
+                let mut composer = Composer::new();
+                if let Some(default) = default {
+                    composer.set_text(default);
+                }
+                controls.push(ExtensionUiControlState::Input {
+                    id: id.clone(),
+                    composer,
+                    secret: *secret,
+                    multiline: *multiline,
+                });
+            }
+            UiNode::Row { children } => collect_controls(children, controls),
+            UiNode::Form { fields, .. } => collect_controls(fields, controls),
+            UiNode::Text { .. } | UiNode::List { .. } | UiNode::Progress { .. } => {}
+        }
+    }
+}
+
+/// Replace a modal's document while preserving matching control values and focus.
+pub(crate) fn replace_extension_ui_document(modal: &mut Modal, new_document: UiDocument) {
+    let Modal::ExtensionUi {
+        document,
+        controls,
+        focus,
+        ..
+    } = modal
+    else {
+        return;
+    };
+    let old_focus = controls.get(*focus).map(|control| control.id().to_string());
+    let old_controls = std::mem::take(controls);
+    let mut next = controls_from_document(&new_document);
+    for control in &mut next {
+        let Some(previous) = old_controls
+            .iter()
+            .find(|previous| previous.id() == control.id())
+        else {
+            continue;
+        };
+        match (control, previous) {
+            (
+                ExtensionUiControlState::Select {
+                    options, selected, ..
+                },
+                ExtensionUiControlState::Select {
+                    options: previous_options,
+                    selected: previous_selected,
+                    ..
+                },
+            ) => {
+                if let Some(value) = previous_options.get(*previous_selected)
+                    && let Some(index) = options.iter().position(|option| option == value)
+                {
+                    *selected = index;
+                }
+            }
+            (
+                ExtensionUiControlState::Confirm { value, .. },
+                ExtensionUiControlState::Confirm {
+                    value: previous_value,
+                    ..
+                },
+            ) => {
+                *value = *previous_value;
+            }
+            (
+                ExtensionUiControlState::Input { composer, .. },
+                ExtensionUiControlState::Input {
+                    composer: previous_composer,
+                    ..
+                },
+            ) => {
+                *composer = previous_composer.clone();
+            }
+            _ => {}
+        }
+    }
+    *focus = old_focus
+        .and_then(|id| next.iter().position(|control| control.id() == id))
+        .unwrap_or(0);
+    *controls = next;
+    *document = new_document;
+}
+
+/// Build the scalar values map submitted for the current controls.
+pub fn extension_ui_values(controls: &[ExtensionUiControlState]) -> BTreeMap<String, JsonValue> {
+    controls
+        .iter()
+        .map(|control| (control.id().to_string(), control.value()))
+        .collect()
+}
+
+/// Derive a notification prompt from the document title, first text, or label.
+pub fn extension_ui_prompt(document: &UiDocument) -> String {
+    let candidate = document
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+        .or_else(|| first_text(&document.body))
+        .or_else(|| first_label(&document.body))
+        .unwrap_or("extension UI");
+    let cleaned = sanitize_text(candidate).replace('\n', " ");
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        "extension UI".to_string()
+    } else {
+        truncate_with_ellipsis(trimmed, PROMPT_WIDTH)
+    }
+}
+
+fn first_text(nodes: &[UiNode]) -> Option<&str> {
+    for node in nodes {
+        match node {
+            UiNode::Text { text, .. } => {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed);
+                }
+            }
+            UiNode::Row { children } => {
+                if let Some(text) = first_text(children) {
+                    return Some(text);
+                }
+            }
+            UiNode::Form { fields, .. } => {
+                if let Some(text) = first_text(fields) {
+                    return Some(text);
+                }
+            }
+            UiNode::Select { .. }
+            | UiNode::Confirm { .. }
+            | UiNode::Input { .. }
+            | UiNode::List { .. }
+            | UiNode::Progress { .. } => {}
+        }
+    }
+    None
+}
+
+fn non_empty_label(label: &str) -> Option<&str> {
+    let trimmed = label.trim();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+fn first_label(nodes: &[UiNode]) -> Option<&str> {
+    for node in nodes {
+        match node {
+            UiNode::Text { .. } => {}
+            UiNode::Row { children } => {
+                if let Some(label) = first_label(children) {
+                    return Some(label);
+                }
+            }
+            UiNode::Select { label, .. }
+            | UiNode::Confirm { label, .. }
+            | UiNode::Input { label, .. } => {
+                if let Some(label) = non_empty_label(label) {
+                    return Some(label);
+                }
+            }
+            UiNode::Form {
+                fields,
+                submit_label,
+            } => {
+                if let Some(label) = first_label(fields) {
+                    return Some(label);
+                }
+                if let Some(label) = submit_label.as_deref().and_then(non_empty_label) {
+                    return Some(label);
+                }
+            }
+            UiNode::List { items } => {
+                if let Some(label) = first_list_label(items) {
+                    return Some(label);
+                }
+            }
+            UiNode::Progress { label, .. } => {
+                if let Some(label) = label.as_deref().and_then(non_empty_label) {
+                    return Some(label);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn first_list_label(items: &[UiListItem]) -> Option<&str> {
+    items.iter().find_map(|item| non_empty_label(&item.label))
+}
+
+impl AppState {
+    pub(crate) fn apply_extension_ui_show(&mut self, params: ExtensionUiShowParams) -> Vec<Effect> {
+        if params.session_id != self.session_id || params.request_id.is_empty() {
+            return Vec::new();
+        }
+        if validate_ui_document(&params.document).is_err() {
+            return Vec::new();
+        }
+        let prompt = extension_ui_prompt(&params.document);
+        if self.pending_extension_ui.contains_key(&params.request_id) {
+            let current = self.session_id.clone();
+            if let Some(modal) = self.modals.extension_ui_mut(&params.request_id)
+                && let Modal::ExtensionUi { session_id, .. } = &*modal
+                && *session_id == current
+            {
+                replace_extension_ui_document(modal, params.document);
+            }
+            if let Some(pending) = self.pending_extension_ui.get_mut(&params.request_id) {
+                pending.prompt = prompt;
+            }
+            return Vec::new();
+        }
+        let controls = controls_from_document(&params.document);
+        let request_id = params.request_id.clone();
+        self.modals.push(Modal::ExtensionUi {
+            request_id: request_id.clone(),
+            session_id: params.session_id.clone(),
+            extension: params.extension,
+            generation: params.generation,
+            document: params.document,
+            controls,
+            focus: 0,
+            scroll: 0,
+        });
+        self.pending_extension_ui.insert(
+            request_id.clone(),
+            PendingExtensionUi {
+                session_id: params.session_id,
+                prompt: prompt.clone(),
+            },
+        );
+        self.notify_extension_ui_wait(request_id, prompt);
+        self.file_search.reset()
+    }
+
+    pub(crate) fn apply_extension_ui_update(
+        &mut self,
+        params: ExtensionUiUpdateParams,
+    ) -> Vec<Effect> {
+        let current = self.session_id.clone();
+        let Some(pending) = self.pending_extension_ui.get(&params.request_id) else {
+            return Vec::new();
+        };
+        if pending.session_id != current {
+            return Vec::new();
+        }
+        if validate_ui_document(&params.document).is_err() {
+            return Vec::new();
+        }
+        let prompt = extension_ui_prompt(&params.document);
+        let Some(modal) = self.modals.extension_ui_mut(&params.request_id) else {
+            return Vec::new();
+        };
+        if let Modal::ExtensionUi { session_id, .. } = &*modal
+            && *session_id != current
+        {
+            return Vec::new();
+        }
+        replace_extension_ui_document(modal, params.document);
+        if let Some(pending) = self.pending_extension_ui.get_mut(&params.request_id) {
+            pending.prompt = prompt;
+        }
+        Vec::new()
+    }
+
+    pub(crate) fn apply_extension_ui_close(&mut self, params: ExtensionUiCloseParams) {
+        let current = self.session_id.clone();
+        let Some(pending) = self.pending_extension_ui.get(&params.request_id) else {
+            return;
+        };
+        if pending.session_id != current {
+            return;
+        }
+        self.pending_extension_ui.remove(&params.request_id);
+        self.modals.remove_extension_ui(&params.request_id);
+    }
+
+    pub(crate) fn cancel_pending_extension_ui(&mut self, session_id: &str) -> Vec<Effect> {
+        let ids: Vec<String> = self
+            .pending_extension_ui
+            .iter()
+            .filter(|(_, pending)| pending.session_id == session_id)
+            .map(|(request_id, _)| request_id.clone())
+            .collect();
+        let mut effects = Vec::new();
+        for request_id in ids {
+            let Some(pending) = self.pending_extension_ui.remove(&request_id) else {
+                continue;
+            };
+            self.modals.remove_extension_ui(&request_id);
+            effects.push(Effect::ExtensionUiResolve {
+                session_id: pending.session_id,
+                request_id,
+                action: ExtensionUiAction::Cancelled,
+                values: BTreeMap::new(),
+            });
+        }
+        effects
+    }
+
+    pub(crate) fn notify_pending_extension_ui(&mut self) {
+        let pending: Vec<(String, String)> = self
+            .pending_extension_ui
+            .iter()
+            .map(|(request_id, pending)| (request_id.clone(), pending.prompt.clone()))
+            .collect();
+        for (request_id, prompt) in pending {
+            self.notify_extension_ui_wait(request_id, prompt);
+        }
+    }
+
+    pub(crate) fn cleanup_closed_modal(&mut self, modal: &Modal) {
+        if let Modal::ExtensionUi { request_id, .. } = modal {
+            self.pending_extension_ui.remove(request_id);
+        }
+    }
+}

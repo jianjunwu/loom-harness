@@ -147,6 +147,25 @@ impl Modal {
                 let lines = filter_line_count(Some(body.as_str()));
                 scroll_view_key(lines, scroll, action)
             }
+            Self::ExtensionUi {
+                request_id,
+                session_id,
+                controls,
+                focus,
+                scroll,
+                ..
+            } => super::extension_ui_keys::extension_ui_key(
+                super::extension_ui_keys::ExtensionUiBindings {
+                    session_id,
+                    request_id,
+                },
+                controls,
+                focus,
+                scroll,
+                key,
+                action,
+                width,
+            ),
         }
     }
 
@@ -180,6 +199,9 @@ impl Modal {
                 filter.insert_str(&single_line_paste(text));
                 *selected = 0;
             }
+            Self::ExtensionUi {
+                controls, focus, ..
+            } => super::extension_ui_keys::extension_ui_paste(controls, *focus, text),
             _ => {}
         }
     }

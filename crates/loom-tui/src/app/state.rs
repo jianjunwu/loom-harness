@@ -1,6 +1,6 @@
 //! Application state shared by the TUI renderer and the event loop.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 use loom_app_client::{
     ActiveTurn, CommandInfo, ContextUsage, ModelSummary, PendingInteraction, PendingInteractions,
@@ -21,6 +21,7 @@ use crate::transcript::{RenderOptions, Transcript};
 use crate::width::{sanitize_text, truncate_with_ellipsis};
 
 use super::effects::{Activity, AttachmentChip, Effect, ForkChoice};
+use super::extension_ui::PendingExtensionUi;
 use super::modals::{ModalStack, modal_for_interaction};
 
 /// Default terminal width before the first resize event.
@@ -61,6 +62,8 @@ pub struct AppState {
     pub modals: ModalStack,
     /// Pending tool approvals and user-input questions.
     pub pending: PendingInteractions,
+    /// Pending extension custom UI requests keyed by request id.
+    pub(crate) pending_extension_ui: BTreeMap<String, PendingExtensionUi>,
     /// Models available from `model/list`.
     pub models: Vec<ModelSummary>,
     /// Slash commands: built-ins merged with server commands.
@@ -129,6 +132,7 @@ impl AppState {
             file_search: FileSearchState::new(),
             modals: ModalStack::new(),
             pending: PendingInteractions::from_snapshot(snapshot),
+            pending_extension_ui: BTreeMap::new(),
             models: Vec::new(),
             commands,
             keymap: KeyMap::default_keymap(),

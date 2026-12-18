@@ -33,9 +33,10 @@ pub mod width;
 
 pub use action::Action;
 pub use app::{
-    Activity, AppState, ApprovalChoice, AttachmentChip, Effect, ForkChoice, INIT_PROMPT, Modal,
-    ModalStack, OpenedSession, PickerMode, RpcOutcome, SessionTarget, THINKING_LEVELS,
-    filter_models, filter_sessions,
+    Activity, AppState, ApprovalChoice, AttachmentChip, Effect, ExtensionUiControlState,
+    ForkChoice, INIT_PROMPT, Modal, ModalStack, OpenedSession, PickerMode, RpcOutcome,
+    SessionTarget, THINKING_LEVELS, controls_from_document, extension_ui_prompt,
+    extension_ui_values, filter_models, filter_sessions,
 };
 pub use diff::{render_file_diff, render_unified_diff};
 pub use editor::{

@@ -375,6 +375,56 @@ fn inline_live_composes_file_search_popup_with_highlight_and_selection() {
     }
 }
 
+#[test]
+fn inline_live_composes_extension_ui_modal_with_cursor() {
+    use super::inline::compose_inline_live;
+    use loom_app_client::{ClientEvent, ExtensionUiShowParams, UiDocument, UiNode};
+
+    let mut state = test_state();
+    state.handle_client_event(ClientEvent::ExtensionUiShow(ExtensionUiShowParams {
+        session_id: "session-1".to_string(),
+        request_id: "req-1".to_string(),
+        extension: "demo-ext".to_string(),
+        generation: 1,
+        document: UiDocument {
+            title: Some("Inline Panel".to_string()),
+            body: vec![
+                UiNode::Text {
+                    text: "Pick a value".to_string(),
+                    link: None,
+                },
+                UiNode::Input {
+                    id: "name".to_string(),
+                    label: "Name".to_string(),
+                    placeholder: None,
+                    default: Some("Ada".to_string()),
+                    secret: false,
+                    multiline: false,
+                },
+            ],
+        },
+    }));
+    let theme = Theme::dark();
+    let live = compose_inline_live(&mut state, 0, false, 80, 24, &theme);
+    let lines: Vec<String> = (0..live.height)
+        .map(|y| {
+            (0..80)
+                .map(|x| live.buffer[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect();
+    let text = lines.join("\n");
+    assert!(text.contains("Inline Panel"), "{text}");
+    assert!(text.contains("Pick a value"), "{text}");
+    assert!(text.contains("› Name:"), "{text}");
+    assert!(text.contains("Ada"), "{text}");
+    assert!(live.cursor.is_some());
+
+    for (width, height) in [(10, 4), (4, 2), (0, 0)] {
+        let _ = compose_inline_live(&mut state, 0, false, width, height, &theme);
+    }
+}
+
 fn char_offset(line: &str, needle: &str) -> u16 {
     let byte = line.find(needle).expect("needle in line");
     line[..byte].chars().count() as u16

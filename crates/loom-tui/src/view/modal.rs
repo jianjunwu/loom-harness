@@ -210,6 +210,25 @@ fn build_modal(modal: &Modal, width: usize, body_cap: usize, theme: &Theme) -> M
             body,
             scroll,
         } => info_view(title, body, *scroll, width, body_cap, theme),
+        Modal::ExtensionUi {
+            extension,
+            document,
+            controls,
+            focus,
+            scroll,
+            ..
+        } => super::extension_ui::extension_ui_view(
+            super::extension_ui::ExtensionUiViewState {
+                extension,
+                document,
+                controls,
+                focus: *focus,
+                scroll: *scroll,
+            },
+            width,
+            body_cap,
+            theme,
+        ),
     }
 }
 

@@ -2,12 +2,15 @@
 
 use std::collections::BTreeSet;
 
-use loom_app_client::{ModelSummary, PendingInteraction, SessionListEntry, SessionTreeResult};
+use loom_app_client::{
+    ModelSummary, PendingInteraction, SessionListEntry, SessionTreeResult, UiDocument,
+};
 use loom_core::InteractionKind;
 
 use crate::editor::Composer;
 
 use super::effects::{ForkChoice, SessionTarget};
+use super::extension_ui::ExtensionUiControlState;
 
 /// Thinking levels offered by the thinking picker.
 pub const THINKING_LEVELS: [&str; 4] = ["off", "low", "medium", "high"];
@@ -164,6 +167,25 @@ pub enum Modal {
         /// Top line offset.
         scroll: usize,
     },
+    /// Interactive custom UI document from an extension.
+    ExtensionUi {
+        /// Server-issued request identifier used to resolve the request.
+        request_id: String,
+        /// Session that owns the request; resolution effects carry this id.
+        session_id: String,
+        /// Extension that declared the document.
+        extension: String,
+        /// Extension generation that produced the request.
+        generation: u64,
+        /// Latest declarative document delivered by show or update.
+        document: UiDocument,
+        /// Interactive control state in document order.
+        controls: Vec<ExtensionUiControlState>,
+        /// Index into `controls` for the focused control.
+        focus: usize,
+        /// Top content line offset.
+        scroll: usize,
+    },
 }
 
 impl Modal {
@@ -273,6 +295,36 @@ impl ModalStack {
             modal
                 .interaction()
                 .is_none_or(|interaction| interaction.id != interaction_id)
+        });
+    }
+
+    /// Whether an extension UI modal is open for the given request id.
+    pub fn has_extension_ui(&self, request_id: &str) -> bool {
+        self.modals.iter().any(|modal| {
+            matches!(
+                modal,
+                Modal::ExtensionUi { request_id: id, .. } if id == request_id
+            )
+        })
+    }
+
+    /// Mutably borrow the extension UI modal for the given request id.
+    pub(crate) fn extension_ui_mut(&mut self, request_id: &str) -> Option<&mut Modal> {
+        self.modals.iter_mut().find(|modal| {
+            matches!(
+                modal,
+                Modal::ExtensionUi { request_id: id, .. } if id == request_id
+            )
+        })
+    }
+
+    /// Remove any modal bound to the given extension UI request id.
+    pub fn remove_extension_ui(&mut self, request_id: &str) {
+        self.modals.retain(|modal| {
+            !matches!(
+                modal,
+                Modal::ExtensionUi { request_id: id, .. } if id == request_id
+            )
         });
     }
 }

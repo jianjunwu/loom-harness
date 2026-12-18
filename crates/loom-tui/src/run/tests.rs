@@ -1,7 +1,10 @@
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
 
-use loom_app_client::{AppClient, ClientConfig, ClientError, EventStream, connect_stream};
+use loom_app_client::{
+    AppClient, ClientConfig, ClientError, EventStream, ExtensionUiAction, connect_stream,
+};
 use loom_protocol::{parse_frame_bytes, read_frame, write_frame};
 use serde_json::{Value, json};
 use tokio::io::{BufReader, DuplexStream, ReadHalf, WriteHalf};
@@ -363,5 +366,66 @@ async fn file_search_and_cancel_spawn_concurrently() {
         .expect("task join timeout")
     {
         joined.expect("search task panicked");
+    }
+}
+
+#[tokio::test]
+async fn extension_ui_resolve_effect_uses_explicit_session_id_and_values() {
+    let (client, _events, mut peer) = connect_pair().await;
+    let task = tokio::spawn({
+        let client = client.clone();
+        async move {
+            execute_effect(
+                Effect::ExtensionUiResolve {
+                    session_id: "session-old".to_string(),
+                    request_id: "req-1".to_string(),
+                    action: ExtensionUiAction::Submitted,
+                    values: BTreeMap::from([
+                        ("color".to_string(), json!("blue")),
+                        ("verbose".to_string(), json!(true)),
+                    ]),
+                },
+                &client,
+                "session-current",
+            )
+            .await
+        }
+    });
+    let request = peer
+        .read_line()
+        .await
+        .expect("extension/ui/resolve request");
+    assert_eq!(request["method"], "extension/ui/resolve");
+    assert_eq!(
+        request["params"],
+        json!({
+            "session_id": "session-old",
+            "request_id": "req-1",
+            "action": "submitted",
+            "values": {"color": "blue", "verbose": true}
+        })
+    );
+    peer.send(&json!({
+        "jsonrpc": "2.0",
+        "id": request["id"],
+        "result": {"request_id": "req-1", "resolved": true}
+    }))
+    .await;
+    let outcome = timeout(Duration::from_secs(5), task)
+        .await
+        .expect("timeout")
+        .expect("join");
+    match outcome {
+        RpcOutcome::ExtensionUiResolved {
+            session_id,
+            request_id,
+            result: Ok(resolved),
+        } => {
+            assert_eq!(session_id, "session-old");
+            assert_eq!(request_id, "req-1");
+            assert_eq!(resolved.request_id, "req-1");
+            assert!(resolved.resolved);
+        }
+        other => panic!("unexpected outcome: {other:?}"),
     }
 }
