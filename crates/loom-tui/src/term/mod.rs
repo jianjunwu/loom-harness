@@ -15,10 +15,12 @@ pub use output::{
 
 use std::io::Write;
 use std::sync::Once;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use crossterm::cursor;
-use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
+use crossterm::event::{
+    DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste, EnableFocusChange,
+};
 use crossterm::execute;
 use crossterm::style::ResetColor;
 use crossterm::terminal::{
@@ -44,6 +46,7 @@ const ACTIVE_INLINE: u8 = 2;
 
 static PANIC_HOOK: Once = Once::new();
 static TERMINAL_ACTIVE: AtomicU8 = AtomicU8::new(ACTIVE_INACTIVE);
+static FOCUS_REPORTING_ENABLED: AtomicBool = AtomicBool::new(false);
 
 fn active_code(mode: TerminalMode) -> u8 {
     match mode {
@@ -115,6 +118,9 @@ fn restore_terminal_io(leave_alternate_screen: bool) -> std::io::Result<()> {
             first_error = Some(error);
         }
     };
+    if FOCUS_REPORTING_ENABLED.swap(false, Ordering::SeqCst) {
+        record(execute!(stdout, DisableFocusChange));
+    }
     record(execute!(stdout, DisableBracketedPaste));
     if leave_alternate_screen {
         record(execute!(stdout, LeaveAlternateScreen));
@@ -197,12 +203,24 @@ impl TerminalSession {
     /// Enter the preferred terminal mode for the detected capability profile.
     pub fn enter() -> Result<Self, TuiError> {
         let profile = CapabilityProfile::detect();
-        Self::enter_with_mode(profile.preferred_mode(None))
+        Self::enter_with_profile(profile.preferred_mode(None), profile)
     }
 
     /// Enter raw mode, bracketed paste, and the alternate screen for fullscreen
     /// mode or the normal screen for inline mode.
     pub fn enter_with_mode(mode: TerminalMode) -> Result<Self, TuiError> {
+        Self::enter_with_profile(mode, CapabilityProfile::detect())
+    }
+
+    /// Enter with an already-resolved capability profile.
+    ///
+    /// Focus reporting is enabled only when `profile.focus_reporting` is set;
+    /// restoration always disables it so a failed or absent enter cannot leave
+    /// focus sequences enabled.
+    pub fn enter_with_profile(
+        mode: TerminalMode,
+        profile: CapabilityProfile,
+    ) -> Result<Self, TuiError> {
         let _span = tracing::debug_span!("tui.enter").entered();
         install_panic_hook();
         enable_raw_mode()?;
@@ -216,6 +234,13 @@ impl TerminalSession {
         if let Err(error) = entered {
             let _ = restore_terminal_io(mode == TerminalMode::Fullscreen);
             return Err(error.into());
+        }
+        if profile.focus_reporting {
+            if let Err(error) = execute!(stdout, EnableFocusChange) {
+                let _ = restore_terminal_io(mode == TerminalMode::Fullscreen);
+                return Err(error.into());
+            }
+            FOCUS_REPORTING_ENABLED.store(true, Ordering::SeqCst);
         }
         let capture = CaptureWriter::default();
         let terminal = match new_terminal(&capture) {
@@ -236,7 +261,7 @@ impl TerminalSession {
         Ok(Self {
             terminal,
             capture,
-            output: TerminalOutput::new(std::io::stdout(), CapabilityProfile::detect()),
+            output: TerminalOutput::new(std::io::stdout(), profile),
             state: ActiveFlag { active: true },
             mode,
             inline: InlineRenderer::default(),
@@ -421,6 +446,13 @@ impl TerminalSession {
         if let Err(error) = entered {
             let _ = restore_terminal_io(self.mode == TerminalMode::Fullscreen);
             return Err(error.into());
+        }
+        if self.output.profile().focus_reporting {
+            if let Err(error) = execute!(stdout, EnableFocusChange) {
+                let _ = restore_terminal_io(self.mode == TerminalMode::Fullscreen);
+                return Err(error.into());
+            }
+            FOCUS_REPORTING_ENABLED.store(true, Ordering::SeqCst);
         }
         match self.mode {
             TerminalMode::Fullscreen => {

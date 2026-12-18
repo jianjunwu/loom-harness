@@ -21,6 +21,7 @@ use crate::app::{AppState, Effect, OpenedSession, RpcOutcome, SessionTarget};
 use crate::error::TuiError;
 use crate::frame::FrameCoalescer;
 use crate::input::convert_event;
+use crate::notify::{NotificationSettings, resolve_notifications};
 use crate::term::{CapabilityProfile, TerminalMode, TerminalSession};
 use crate::theme::{Theme, ThemeMode, resolve_theme};
 
@@ -46,6 +47,8 @@ pub struct RunOptions {
     /// Explicit terminal display mode; `None` selects from the capability
     /// profile.
     pub terminal_mode: Option<TerminalMode>,
+    /// Terminal notification settings applied against the detected profile.
+    pub notifications: NotificationSettings,
 }
 
 impl RunOptions {
@@ -57,6 +60,7 @@ impl RunOptions {
             start,
             model_override: None,
             terminal_mode: None,
+            notifications: NotificationSettings::default(),
         }
     }
 
@@ -75,6 +79,12 @@ impl RunOptions {
     /// Set an explicit terminal display mode, overriding capability detection.
     pub fn with_terminal_mode(mut self, mode: TerminalMode) -> Self {
         self.terminal_mode = Some(mode);
+        self
+    }
+
+    /// Set terminal notification settings.
+    pub fn with_notifications(mut self, notifications: NotificationSettings) -> Self {
+        self.notifications = notifications;
         self
     }
 }
@@ -124,8 +134,12 @@ pub async fn run_tui(
         client.session_set_model(&session_id, model).await?;
     }
 
-    let mode = CapabilityProfile::detect().preferred_mode(options.terminal_mode);
-    let mut session = TerminalSession::enter_with_mode(mode)?;
+    let profile = CapabilityProfile::detect();
+    let resolved = resolve_notifications(&options.notifications, &profile);
+    let mode = resolved.profile.preferred_mode(options.terminal_mode);
+    state.set_notification_settings(options.notifications);
+    state.notify_pending_interactions();
+    let mut session = TerminalSession::enter_with_profile(mode, resolved.profile)?;
     state.terminal_mode = session.mode();
     let (width, height) = session.size()?;
     state.set_viewport(width as usize, height as usize);
@@ -333,6 +347,7 @@ async fn event_loop_inner(
         if coalescer.take_due(start.elapsed()) {
             session.draw_state(state, theme)?;
         }
+        emit_notifications(state, session)?;
         if disconnected {
             break Err(TuiError::Client(ClientError::Disconnected));
         }
@@ -340,6 +355,16 @@ async fn event_loop_inner(
             break Ok(());
         }
     }
+}
+
+/// Emit queued notifications between frames through the serialized output
+/// arbiter. Must run outside `TerminalSession::draw` so control sequences are
+/// never written inside synchronized frames.
+fn emit_notifications(state: &mut AppState, session: &mut TerminalSession) -> Result<(), TuiError> {
+    for notification in state.take_notifications() {
+        session.notify(&notification.title, &notification.body)?;
+    }
+    Ok(())
 }
 
 fn send_effect(

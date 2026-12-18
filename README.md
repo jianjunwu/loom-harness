@@ -126,6 +126,8 @@ Top-level keys:
 | `[subagent]` | `max_concurrent` (default 4), `max_turns` (default 20) |
 | `[compaction]` | `reserve_ratio` (default 0.2), `keep_turns` (default 2) |
 | `[packages]` | `registry` — HTTP(S) registry index URL or `file://`/`local:`/plain path index (user layer only) |
+| `[ui]` | Terminal UI preferences: `theme` (`auto`/`dark`/`light`) and `mode` (`fullscreen`/`inline`/`auto`) (user layer only) |
+| `[ui.notifications]` | Terminal notifications: `mode` (`auto`/`off`), `condition` (`unfocused`/`always`), `method` (`auto`/`osc777`/`osc9`/`bel`), `passthrough` (`auto`/`on`/`off`) (user layer only) |
 | `permission_mode` | Builtin mode `default`, `accept-edits`, `bypass`, or `dont-ask`; omitted resolves to `bypass` |
 | `trust_project` | Enables project resources, project MCP servers, and project packages (user layer only) |
 | `max_turns` | Caps model/tool turns per agent run (unbounded when omitted) |

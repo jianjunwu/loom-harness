@@ -20,6 +20,7 @@ pub mod highlight;
 pub mod input;
 pub mod keymap;
 pub mod markdown;
+pub mod notify;
 pub mod run;
 pub mod slash;
 pub mod term;
@@ -49,6 +50,11 @@ pub use keymap::{
     default_keymap,
 };
 pub use markdown::{MarkdownCache, render_markdown};
+pub use notify::{
+    AppNotification, FocusState, NotificationCondition, NotificationContext,
+    NotificationMethodSetting, NotificationMode, NotificationPassthrough, NotificationPolicy,
+    NotificationSettings, NotificationTrigger, ResolvedNotifications, resolve_notifications,
+};
 pub use run::{RunOptions, mime_for_path, run_tui};
 pub use slash::{
     SlashCommand, SlashInvocation, SlashPalette, builtin_commands, merge_commands, parse_slash,

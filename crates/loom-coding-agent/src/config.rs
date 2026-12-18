@@ -15,6 +15,9 @@ use loom_providers::{
 use loom_session::CompactionConfig;
 use loom_subagent::SubagentLimits;
 
+mod notifications;
+pub use notifications::{UiNotificationsSettings, resolved_ui_notifications};
+
 pub const DEFAULT_MODEL: &str = "claude-sonnet-4-5";
 pub const FALLBACK_CONTEXT_WINDOW: usize = 128_000;
 pub const FALLBACK_MAX_OUTPUT_TOKENS: usize = 8_192;
@@ -80,6 +83,8 @@ pub struct UiSettings {
     pub theme: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
+    #[serde(default, skip_serializing_if = "UiNotificationsSettings::is_empty")]
+    pub notifications: UiNotificationsSettings,
 }
 
 /// `[packages]`: package registry locator from the user config layer only.

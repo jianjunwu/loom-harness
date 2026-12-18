@@ -3,10 +3,14 @@ use std::time::Duration;
 use loom_coding_agent::config::{
     Config, DEFAULT_MAX_CONTEXT_IMAGES, DEFAULT_READ_MAX_IMAGE_BYTES, MediaSettings,
     PermissionRuleConfig, PermissionsSettings, RetrySettings, ToolsSettings, permission_rules,
-    resolved_ui_mode, resolved_ui_theme, validate_tool_groups,
+    resolved_ui_mode, resolved_ui_notifications, resolved_ui_theme, validate_tool_groups,
 };
 use loom_core::{ErrorKind, PermissionDecision};
 use loom_policy::PermissionRule;
+use loom_tui::{
+    NotificationCondition, NotificationMethodSetting, NotificationMode, NotificationPassthrough,
+    NotificationSettings,
+};
 
 fn parse(toml_str: &str) -> Config {
     toml::from_str(toml_str).expect("valid config TOML")
@@ -414,6 +418,108 @@ fn ui_mode_comes_from_user_layer_and_validates_names() {
     let error = resolved_ui_mode(&invalid).unwrap_err();
     assert_eq!(error.kind, ErrorKind::Config);
     assert!(error.message.contains("unknown ui mode: split"), "{error}");
+}
+
+#[test]
+fn ui_notifications_come_from_user_layer_and_validate_names() {
+    let default = Config::default();
+    assert_eq!(
+        resolved_ui_notifications(&default).unwrap(),
+        NotificationSettings::default()
+    );
+    assert_eq!(
+        resolved_ui_notifications(&default).unwrap(),
+        NotificationSettings {
+            mode: NotificationMode::Auto,
+            condition: NotificationCondition::Unfocused,
+            method: NotificationMethodSetting::Auto,
+            passthrough: NotificationPassthrough::Auto,
+        }
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let user_path = dir.path().join("user.toml");
+    let project_path = dir.path().join("project.toml");
+    std::fs::write(
+        &user_path,
+        "[ui.notifications]\nmode = \"off\"\ncondition = \"always\"\nmethod = \"osc9\"\npassthrough = \"on\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &project_path,
+        "[ui.notifications]\nmode = \"auto\"\ncondition = \"unfocused\"\nmethod = \"bel\"\npassthrough = \"off\"\n",
+    )
+    .unwrap();
+
+    let config = Config::load_paths(Some(&project_path), Some(&user_path)).unwrap();
+    let resolved = resolved_ui_notifications(&config).unwrap();
+    assert_eq!(resolved.mode, NotificationMode::Off);
+    assert_eq!(resolved.condition, NotificationCondition::Always);
+    assert_eq!(resolved.method, NotificationMethodSetting::Osc9);
+    assert_eq!(resolved.passthrough, NotificationPassthrough::On);
+
+    // Project [ui] is still ignored: the project file parses but cannot set
+    // notification preferences.
+    let project_only = Config::load_paths(Some(&project_path), None).unwrap();
+    assert!(project_only.ui.notifications.is_empty());
+    assert_eq!(
+        resolved_ui_notifications(&project_only).unwrap(),
+        NotificationSettings::default()
+    );
+
+    for raw in ["  OFF ", "\tAuto\n", "enabled"] {
+        let parsed = parse(&format!(
+            "[ui.notifications]\nmode = \"{}\"\n",
+            raw.escape_debug()
+        ));
+        let expected = match raw.trim().to_ascii_lowercase().as_str() {
+            "off" => NotificationMode::Off,
+            _ => NotificationMode::Auto,
+        };
+        assert_eq!(
+            resolved_ui_notifications(&parsed).unwrap().mode,
+            expected,
+            "raw={raw:?}"
+        );
+    }
+    for raw in [" OSC777 ", "\tOsc9\n", "bel", "auto"] {
+        let parsed = parse(&format!(
+            "[ui.notifications]\nmethod = \"{}\"\n",
+            raw.escape_debug()
+        ));
+        let expected = match raw.trim().to_ascii_lowercase().as_str() {
+            "osc777" => NotificationMethodSetting::Osc777,
+            "osc9" => NotificationMethodSetting::Osc9,
+            "bel" => NotificationMethodSetting::Bel,
+            _ => NotificationMethodSetting::Auto,
+        };
+        assert_eq!(
+            resolved_ui_notifications(&parsed).unwrap().method,
+            expected,
+            "raw={raw:?}"
+        );
+    }
+
+    for (body, needle) in [
+        ("mode = \"bogus\"", "unknown ui notifications mode: bogus"),
+        (
+            "condition = \"focused\"",
+            "unknown ui notifications condition: focused",
+        ),
+        (
+            "method = \"osc99\"",
+            "unknown ui notifications method: osc99",
+        ),
+        (
+            "passthrough = \"maybe\"",
+            "unknown ui notifications passthrough: maybe",
+        ),
+    ] {
+        let parsed = parse(&format!("[ui.notifications]\n{body}\n"));
+        let error = resolved_ui_notifications(&parsed).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Config);
+        assert!(error.message.contains(needle), "{error}");
+    }
 }
 
 #[test]

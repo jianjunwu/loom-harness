@@ -417,8 +417,8 @@ frontends.
   closed when no recorder is available or persistence fails, and retains the
   resulting `RememberedApproval` matcher so matching permission requests in the
   same runtime auto-allow before creating a pending interaction. `trust_project`,
-  `permission_mode`, `[ui]` (`theme`, `mode`), and `[packages].registry` are
-  user-layer only.
+  `permission_mode`, `[ui]` (`theme`, `mode`, `notifications`), and
+  `[packages].registry` are user-layer only.
 - User input is a fail-closed broker seam: core defines `UserInputBroker`,
   `PendingInteraction::user_input`, and `request_user_input_with_options`;
   `InteractionKind::UserInput` carries optional structured `options` (omitted
@@ -624,6 +624,21 @@ frontends.
   mode, restores the terminal (and leaves the alternate screen only when
   active) on normal exit, error, or panic hook, and resolves `[ui] theme` and
   `[ui] mode` before entering the terminal.
+  Terminal notifications follow resolved settings from `RunOptions`: the
+  capability profile gates focus reporting, OSC 777/OSC 9/BEL selection, and
+  tmux/screen DCS passthrough; `mode = "off"` disables notifications, focus
+  reporting, and passthrough; an explicit `method` forces that capability even
+  on conservative profiles; explicit `passthrough = "on"` wraps tmux/screen
+  only (never zellij). Pending interactions (approvals, `ask_user`, and the
+  reusable extension-UI wait hook) and agent completion/error/max-turns queue
+  notifications from `AppState`; cancellations, reconnects, and ordinary
+  events never notify. The default `unfocused` condition requires known lost
+  focus (unknown/focused suppresses unless `condition = "always"`), and one
+  notification is delivered per interaction id and per agent run. The runner
+  drains queued notifications between frames through the sanitized,
+  bounded `TerminalOutput` arbiter; OSC 99 is never emitted. Focus reporting
+  is enabled only when the resolved profile supports it and disabled on
+  restore, suspend, and panic restore.
 - TUI layering and `loom-app-client` contract: `loom-tui` separates terminal
   engine/drawing (`term`, `frame`, `width`, `input`, `theme`), renderers
   (`markdown`, `highlight`, `diff`, `tool`, `slash`, `view`, `transcript`),
@@ -699,7 +714,9 @@ secrets come from env vars (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or
 `[retry]`, `[tools]` (`default_timeout_ms`, per-tool `timeouts`,
 `active_groups`), `[media]`, `[subagent]`, `[compaction]`, `[packages]`
 (`registry`, user layer only), `[ui]` (`theme`: `auto`, `dark`, `light`;
-`mode`: `fullscreen`, `inline`, `auto`; user layer only, project `[ui]` is
+`mode`: `fullscreen`, `inline`, `auto`; `[ui.notifications]` `mode`: `auto`,
+`off`; `condition`: `unfocused`, `always`; `method`: `auto`, `osc777`, `osc9`,
+`bel`; `passthrough`: `auto`, `on`, `off`; user layer only, project `[ui]` is
 ignored), `permission_mode` (user layer only),
 `trust_project` (user layer only), `max_turns`, `output_budget_chars`. MCP
 servers use `mcp.json` (user `<config_dir>/mcp.json` plus trusted project
@@ -744,8 +761,9 @@ servers use `mcp.json` (user `<config_dir>/mcp.json` plus trusted project
   `permission_mode` is `bypass` when omitted. The dangerous-command heuristic
   is advisory only, not a security boundary, and escalates allow/read-only
   rules to Ask/Deny (explicit deny wins; bypass skips it). `trust_project`,
-  `permission_mode`, `[ui]` (`theme`, `mode`), and `[packages].registry` come
-  only from the user config layer, never project config.
+  `permission_mode`, `[ui]` (`theme`, `mode`, `notifications`), and
+  `[packages].registry` come only from the user config layer, never project
+  config.
 - Context-window usage is `Usage::prompt_tokens()` (input plus cache
   read/creation; the OpenAI adapter normalizes its inclusive `prompt_tokens`
   to exclusive input); `latest_usage` resets at compaction and `migrate_entry`
@@ -818,8 +836,8 @@ servers use `mcp.json` (user `<config_dir>/mcp.json` plus trusted project
   fail the gate.
 - Permission rules come only from the user config layer; project
   `.loom/config.toml` cannot define `permissions`, `permission_mode`,
-  `[ui]` (`theme`, `mode`), `trust_project`, or `[packages].registry` (merge
-  preserves the user layer).
+  `[ui]` (`theme`, `mode`, `notifications`), `trust_project`, or
+  `[packages].registry` (merge preserves the user layer).
   Always-allow rules from the REPL escape glob metacharacters in `command`
   (bash) and `path` arguments and are written to the user config after the
   turn; they auto-allow matching calls in the same turn. The app-server
@@ -914,15 +932,20 @@ servers use `mcp.json` (user `<config_dir>/mcp.json` plus trusted project
   preferred over a server error. `loom` enters the TUI only when stdin and
   stdout are both TTYs and `--repl`/`--app-server`/`--print`/help/version are
   absent, so redirected or piped streams keep the line REPL.
-- TUI theme and display-mode resolution happens before terminal startup from
-  user config `[ui]` (`theme = "auto"` probes the terminal if needed; `mode`
-  is `fullscreen`, `inline`, or `auto`); project `[ui]` is ignored. Tests pin
+- TUI theme, display-mode, and notification resolution happens before terminal
+  startup from user config `[ui]` (`theme = "auto"` probes the terminal if
+  needed; `mode` is `fullscreen`, `inline`, or `auto`; `[ui.notifications]`
+  `mode` is `auto`/`off`, `condition` is `unfocused`/`always`, `method` is
+  `auto`/`osc777`/`osc9`/`bel`, and `passthrough` is `auto`/`on`/`off`;
+  unknown values are config errors); project `[ui]` is ignored. Tests pin
   `theme = "dark"` so no OSC 11 probe is emitted, clear terminal identity env,
   and pass `--ui-mode` where fullscreen coverage is required because xterm
   defaults to inline. The terminal session enters/leaves the alternate screen
   (`\x1b[?1049h`/`\x1b[?1049l`) only in fullscreen mode, enables bracketed
-  paste in both modes, and restores raw mode, cursor, and paste state on
-  drop/panic; inline reloads start a new scrollback segment without erasing
+  paste in both modes, enables focus reporting (`\x1b[?1004h`) only when the
+  resolved profile supports it and disables it (`\x1b[?1004l`) on restore,
+  suspend, and panic restore, and restores raw mode, cursor, and paste state
+  on drop/panic; inline reloads start a new scrollback segment without erasing
   committed history. Ctrl+D quits the composer, Enter submits.
   `session/list` ordering, events, and pending interactions come from the
   protocol; the TUI must not reconstruct session state from local guesses.

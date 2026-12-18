@@ -48,6 +48,14 @@ impl PtyHarness {
     }
 
     async fn new_delayed(assistant_text: &str, delay: Duration) -> (Self, MockServer) {
+        Self::new_with_notifications(assistant_text, delay, "").await
+    }
+
+    async fn new_with_notifications(
+        assistant_text: &str,
+        delay: Duration,
+        notifications: &str,
+    ) -> (Self, MockServer) {
         let server = mount_server(assistant_text, delay).await;
         let dir = tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
@@ -63,6 +71,7 @@ permission_mode = "bypass"
 
 [ui]
 theme = "dark"
+{notifications}
 
 [providers.mock]
 kind = "openai-compatible"
@@ -528,6 +537,115 @@ async fn display_switch_is_blocked_during_active_turn() {
     assert!(
         status.success(),
         "blocked-switch session exited with {status:?}"
+    );
+}
+
+#[tokio::test]
+async fn notifications_emit_osc_after_focus_lost_and_agent_end() {
+    let (harness, _server) = PtyHarness::new_with_notifications(
+        "NOTIFY_ANSWER",
+        Duration::ZERO,
+        "[ui.notifications]\nmethod = \"osc777\"\n",
+    )
+    .await;
+    let workspace_arg = harness.workspace.to_str().unwrap().to_string();
+    let mut pty = PtyChild::spawn(
+        &harness,
+        &["--ui-mode", "fullscreen", "--workspace", &workspace_arg],
+    );
+
+    pty.wait_for_screen("mock-model");
+    pty.wait_for_raw("\x1b[?1004h");
+
+    // Focus reporting enables delivery; a focus-lost report followed by a
+    // normal completion emits OSC 777 outside synchronized frames.
+    pty.send(b"\x1b[O");
+    pty.send(b"notify prompt\r");
+    pty.wait_for_screen("NOTIFY_ANSWER");
+    pty.wait_for_raw("\x1b]777;notify;loom: ");
+    pty.wait_for_raw("agent completed");
+
+    pty.send(&[0x04]);
+    let status = pty.wait_for_exit();
+    assert!(status.success(), "loom exited with {status:?}");
+    let raw = pty.raw_text();
+    assert!(
+        raw.contains("\x1b[?1004l"),
+        "focus reporting must be disabled on restore:\n{raw}"
+    );
+}
+
+#[tokio::test]
+async fn focused_terminal_suppresses_default_unfocused_notification() {
+    let (harness, _server) = PtyHarness::new_with_notifications(
+        "FOCUSED_ANSWER",
+        Duration::ZERO,
+        "[ui.notifications]\nmethod = \"osc777\"\n",
+    )
+    .await;
+    let workspace_arg = harness.workspace.to_str().unwrap().to_string();
+    let mut pty = PtyChild::spawn(
+        &harness,
+        &["--ui-mode", "fullscreen", "--workspace", &workspace_arg],
+    );
+
+    pty.wait_for_screen("mock-model");
+    pty.wait_for_raw("\x1b[?1004h");
+    pty.send(b"\x1b[I");
+    pty.send(b"focused prompt\r");
+    pty.wait_for_screen("FOCUSED_ANSWER");
+    pty.wait_for_screen("compaction skipped");
+    pty.send(b"\x1b[I");
+    // Give the runner a frame interval to process any queued notification.
+    pty.drain(Duration::from_millis(200));
+    assert!(
+        !pty.raw_text().contains("\x1b]777;notify;"),
+        "focused terminal must not notify:\n{}",
+        pty.raw_text()
+    );
+
+    pty.send(&[0x04]);
+    let status = pty.wait_for_exit();
+    assert!(status.success(), "loom exited with {status:?}");
+}
+
+#[tokio::test]
+async fn notifications_off_suppresses_sequences_and_focus_reporting() {
+    let (harness, _server) = PtyHarness::new_with_notifications(
+        "OFF_ANSWER",
+        Duration::ZERO,
+        "[ui.notifications]\nmode = \"off\"\ncondition = \"always\"\n",
+    )
+    .await;
+    let workspace_arg = harness.workspace.to_str().unwrap().to_string();
+    let mut pty = PtyChild::spawn(
+        &harness,
+        &["--ui-mode", "fullscreen", "--workspace", &workspace_arg],
+    );
+
+    pty.wait_for_screen("mock-model");
+    pty.send(b"\x1b[O");
+    pty.send(b"off prompt\r");
+    pty.wait_for_screen("OFF_ANSWER");
+    pty.wait_for_screen("compaction skipped");
+    pty.drain(Duration::from_millis(200));
+    let raw = pty.raw_text();
+    assert!(
+        !raw.contains("\x1b[?1004h") && !raw.contains("\x1b[?1004l"),
+        "mode off must not enable focus reporting:\n{raw}"
+    );
+    assert!(
+        !raw.contains("\x1b]777;notify;") && !raw.contains("\x1b]9;"),
+        "mode off must not emit notifications:\n{raw}"
+    );
+
+    pty.send(&[0x04]);
+    let status = pty.wait_for_exit();
+    assert!(status.success(), "loom exited with {status:?}");
+    let raw = pty.raw_text();
+    assert!(
+        !raw.contains("\x1b[?1004"),
+        "focus reporting touched:\n{raw}"
     );
 }
 

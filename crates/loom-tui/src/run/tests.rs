@@ -5,6 +5,10 @@ use loom_app_client::{ClientConfig, ClientError, connect_stream};
 use super::effects::{execute_effect, mime_for_path};
 use super::{RunOptions, model_override_needed};
 use crate::app::{Effect, RpcOutcome, SessionTarget};
+use crate::notify::{
+    NotificationCondition, NotificationMethodSetting, NotificationMode, NotificationPassthrough,
+    NotificationSettings,
+};
 use crate::term::TerminalMode;
 use crate::theme::ThemeMode;
 
@@ -26,14 +30,23 @@ fn run_options_defaults_and_builders() {
     assert_eq!(options.theme_mode, ThemeMode::Auto);
     assert_eq!(options.model_override, None);
     assert_eq!(options.terminal_mode, None);
+    assert_eq!(options.notifications, NotificationSettings::default());
 
+    let notifications = NotificationSettings {
+        mode: NotificationMode::Auto,
+        condition: NotificationCondition::Always,
+        method: NotificationMethodSetting::Osc777,
+        passthrough: NotificationPassthrough::Off,
+    };
     let options = options
         .with_theme_mode(ThemeMode::Light)
         .with_model_override("claude-opus")
-        .with_terminal_mode(TerminalMode::Inline);
+        .with_terminal_mode(TerminalMode::Inline)
+        .with_notifications(notifications);
     assert_eq!(options.theme_mode, ThemeMode::Light);
     assert_eq!(options.model_override.as_deref(), Some("claude-opus"));
     assert_eq!(options.terminal_mode, Some(TerminalMode::Inline));
+    assert_eq!(options.notifications, notifications);
 }
 
 #[test]

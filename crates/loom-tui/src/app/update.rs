@@ -9,6 +9,7 @@ use loom_app_client::{
 use loom_protocol::SessionListEntry;
 
 use crate::input::TermInput;
+use crate::notify::{FocusState, NotificationTrigger};
 use crate::transcript::NoticeLevel;
 
 use super::effects::{Activity, AttachmentChip, Effect, OpenedSession, RpcOutcome, SessionTarget};
@@ -25,7 +26,17 @@ impl AppState {
             }
             TermInput::Paste(text) => self.handle_paste(&text),
             TermInput::Key(key) => self.handle_key(key),
-            TermInput::FocusGained | TermInput::FocusLost => Vec::new(),
+            TermInput::FocusGained => {
+                self.set_focus(FocusState::Focused);
+                Vec::new()
+            }
+            TermInput::FocusLost => {
+                self.set_focus(FocusState::Unfocused);
+                // Pending approvals/questions that arrived while focused must
+                // still notify when the user leaves the terminal.
+                self.notify_pending_interactions();
+                Vec::new()
+            }
         }
     }
 
@@ -55,11 +66,18 @@ impl AppState {
             SessionEvent::AgentStart => {
                 self.running = true;
                 self.activity = Activity::Working;
+                self.agent_run = self.agent_run.wrapping_add(1);
             }
-            SessionEvent::AgentEnd { .. } => {
+            SessionEvent::AgentEnd { reason } => {
                 self.running = false;
                 self.activity = Activity::Idle;
                 self.active_turn = None;
+                let run = self.agent_run;
+                let trigger = NotificationTrigger::AgentEnd {
+                    run,
+                    reason: reason.clone(),
+                };
+                self.queue_notification_trigger(&trigger);
                 return vec![Effect::RefreshSnapshot];
             }
             SessionEvent::StateChanged { info } => {
@@ -119,6 +137,11 @@ impl AppState {
             SessionEvent::InteractionPending { interaction } => {
                 self.pending.apply(event);
                 self.ensure_interaction_modal(interaction);
+                let trigger = NotificationTrigger::Interaction {
+                    id: interaction.id.clone(),
+                    kind: interaction.kind.clone(),
+                };
+                self.queue_notification_trigger(&trigger);
             }
             SessionEvent::InteractionResolved { interaction_id, .. } => {
                 self.pending.apply(event);
@@ -401,9 +424,13 @@ impl AppState {
         self.attachments.clear();
         self.composer.set_text("");
         self.palette.reset();
+        self.notification_policy.clear_dedupe();
+        self.notification_queue.clear();
+        self.agent_run = 0;
         self.set_commands(opened.commands);
         self.set_models(opened.models);
         self.ensure_pending_modals();
+        self.notify_pending_interactions();
     }
 
     fn apply_reloaded(&mut self, snapshot: &Snapshot) {
@@ -424,6 +451,7 @@ impl AppState {
         };
         self.modals.clear();
         self.ensure_pending_modals();
+        self.notify_pending_interactions();
     }
 
     fn apply_sessions(&mut self, sessions: Vec<SessionListEntry>) {

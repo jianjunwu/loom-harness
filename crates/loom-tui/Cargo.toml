@@ -12,6 +12,7 @@ diffy = "0.4"
 futures = "0.3"
 pulldown-cmark = "0.13"
 ratatui = "0.30"
+serde.workspace = true
 serde_json.workspace = true
 syntect = { version = "5", default-features = false, features = ["default-fancy"] }
 thiserror.workspace = true

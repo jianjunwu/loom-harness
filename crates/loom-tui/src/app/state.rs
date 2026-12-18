@@ -1,5 +1,7 @@
 //! Application state shared by the TUI renderer and the event loop.
 
+use std::collections::VecDeque;
+
 use loom_app_client::{
     ActiveTurn, CommandInfo, ContextUsage, ModelSummary, PendingInteraction, PendingInteractions,
     SessionCursor, SessionInfo, SessionStatus, SessionUsageSummary, Snapshot,
@@ -8,6 +10,10 @@ use loom_core::{ContentBlock, Message, Role};
 
 use crate::editor::Composer;
 use crate::keymap::KeyMap;
+use crate::notify::{
+    AppNotification, FocusState, NotificationContext, NotificationPolicy, NotificationSettings,
+    NotificationTrigger,
+};
 use crate::slash::{SlashCommand, SlashPalette, builtin_commands, merge_commands};
 use crate::term::TerminalMode;
 use crate::transcript::{RenderOptions, Transcript};
@@ -84,6 +90,14 @@ pub struct AppState {
     pub viewport_height: usize,
     /// Active terminal display mode.
     pub terminal_mode: TerminalMode,
+    /// Last observed terminal focus state from focus reporting events.
+    pub focus: FocusState,
+    /// Notification settings used by the trigger/dedupe policy.
+    pub notification_settings: NotificationSettings,
+    pub(crate) notification_policy: NotificationPolicy,
+    pub(crate) notification_queue: VecDeque<AppNotification>,
+    /// Monotonic agent run counter used for per-run notification dedupe.
+    pub(crate) agent_run: u64,
     /// Last contiguous event cursor for the current session log epoch.
     pub(crate) cursor: Option<SessionCursor>,
 }
@@ -131,6 +145,11 @@ impl AppState {
             viewport_width: DEFAULT_VIEWPORT_WIDTH,
             viewport_height: DEFAULT_VIEWPORT_HEIGHT,
             terminal_mode: TerminalMode::Fullscreen,
+            focus: FocusState::Unknown,
+            notification_settings: NotificationSettings::default(),
+            notification_policy: NotificationPolicy::default(),
+            notification_queue: VecDeque::new(),
+            agent_run: 0,
             cursor: Some(SessionCursor::from_snapshot(snapshot)),
         };
         state.ensure_pending_modals();
@@ -201,6 +220,75 @@ impl AppState {
     pub(crate) fn ensure_interaction_modal(&mut self, interaction: &PendingInteraction) {
         if !self.modals.has_interaction(&interaction.id) {
             self.modals.push(modal_for_interaction(interaction));
+        }
+    }
+
+    /// Replace notification settings and update the trigger/dedupe policy.
+    pub fn set_notification_settings(&mut self, settings: NotificationSettings) {
+        self.notification_settings = settings;
+        self.notification_policy.set_settings(settings);
+    }
+
+    /// Record the latest terminal focus state.
+    pub fn set_focus(&mut self, focus: FocusState) {
+        self.focus = focus;
+    }
+
+    /// Notification context for the active tab.
+    pub fn notification_context(&self) -> NotificationContext {
+        NotificationContext::active(self.workspace.clone(), self.info.name.clone(), self.focus)
+    }
+
+    /// Evaluate a trigger against the active-tab context and queue any
+    /// resulting notification.
+    pub fn queue_notification_trigger(
+        &mut self,
+        trigger: &NotificationTrigger,
+    ) -> Option<AppNotification> {
+        let context = self.notification_context();
+        self.notify_with_context(trigger, &context)
+    }
+
+    /// Reusable policy hook for callers that supply their own context, such as
+    /// background tabs or extension-hosted waits. Applies mode, focus, and
+    /// dedupe policy and queues the notification for the runner.
+    pub fn notify_with_context(
+        &mut self,
+        trigger: &NotificationTrigger,
+        context: &NotificationContext,
+    ) -> Option<AppNotification> {
+        let notification = self.notification_policy.trigger(trigger, context)?;
+        self.notification_queue.push_back(notification.clone());
+        Some(notification)
+    }
+
+    /// Reusable hook for a pending extension UI wait; deduplicated by `id`.
+    pub fn notify_extension_ui_wait(
+        &mut self,
+        id: impl Into<String>,
+        prompt: impl Into<String>,
+    ) -> Option<AppNotification> {
+        let trigger = NotificationTrigger::ExtensionUiWait {
+            id: id.into(),
+            prompt: prompt.into(),
+        };
+        self.queue_notification_trigger(&trigger)
+    }
+
+    /// Drain notifications queued for the runner to emit between frames.
+    pub fn take_notifications(&mut self) -> Vec<AppNotification> {
+        self.notification_queue.drain(..).collect()
+    }
+
+    /// Queue triggers for pending interactions that arrived via a snapshot.
+    pub fn notify_pending_interactions(&mut self) {
+        let pending: Vec<(String, loom_core::InteractionKind)> = self
+            .pending
+            .iter()
+            .map(|interaction| (interaction.id.clone(), interaction.kind.clone()))
+            .collect();
+        for (id, kind) in pending {
+            self.queue_notification_trigger(&NotificationTrigger::Interaction { id, kind });
         }
     }
 }
